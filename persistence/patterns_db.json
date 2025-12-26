@@ -1,0 +1,49 @@
+{
+  "P-3c3357f4": {
+    "id": "P-3c3357f4",
+    "name": "caso de fuego",
+    "description": "adgadgad",
+    "severity": "info",
+    "window_type": "simple",
+    "logic": {
+      "type": "AND",
+      "conditions": [
+        {
+          "field": "temperature",
+          "operator": ">",
+          "value": 85
+        }
+      ]
+    },
+    "enabled": true,
+    "tags": [],
+    "created_at": 1765878869.6207771
+  },
+  "P-0a845101": {
+    "id": "P-0a845101",
+    "name": "Peligro de Incendio por Aumento R\u00e1pido",
+    "description": "Detecta un aumento del 50% en la temperatura, seguido por un aumento del 20% en la presi\u00f3n, ambos en menos de 60 segundos, indicando un riesgo cr\u00edtico de incendio.",
+    "severity": "critical",
+    "window_type": "sequence",
+    "logic": {
+      "steps": [
+        {
+          "field": "temperatura",
+          "aggregator": "rate",
+          "operator": ">",
+          "value": 0.5
+        },
+        {
+          "field": "presion",
+          "aggregator": "rate",
+          "operator": ">",
+          "value": 0.2
+        }
+      ],
+      "within_seconds": 60
+    },
+    "enabled": true,
+    "tags": [],
+    "created_at": 1766158951.5462425
+  }
+}

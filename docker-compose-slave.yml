@@ -1,0 +1,16 @@
+version: '3.8'
+services:
+  taskmanager:
+    build: ./flink_job
+    network_mode: "host"
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: ${MASTER_IP}
+        
+        taskmanager.bind-host: 0.0.0.0
+        taskmanager.host: ${WORKER_IP}
+        
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 2048m
