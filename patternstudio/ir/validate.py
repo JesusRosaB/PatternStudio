@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from patternstudio.ir.models import (
     AGGREGATORS,
     AllOf,
@@ -36,32 +38,57 @@ def _refs(pred: Predicate | None) -> list[str]:
     return []
 
 
-def _check_refs(pred: Predicate | None, aliases: set[str]) -> None:
-    for ref in _refs(pred):
+_DEFAULT_ALIAS = re.compile(r"^step_\d+$")
+
+
+def _check_refs(pred: Predicate | None, scope: set[str] | None, where: str) -> None:
+    """Refs in ``pred`` must name an alias bound earlier in the same sequence.
+
+    ``scope`` is None where no bindings exist at evaluation time (an event pattern outside a
+    sequence, e.g. a top-level or ``all_of``/``any_of`` event child, and a window ``where``):
+    such a Ref could never resolve, so the predicate could never match.
+    """
+    refs = _refs(pred)
+    if not refs:
+        return
+    if scope is None:
+        raise RuleValidationError(
+            f"reference {refs[0]!r} in {where}: Refs are only allowed inside a sequence, "
+            "to an alias bound by an earlier step"
+        )
+    for ref in refs:
         alias = ref.split(".", 1)[0]
-        if alias not in aliases:
+        if alias not in scope:
             raise RuleValidationError(f"reference to unknown or later alias: {ref!r}")
 
 
 def _define(alias: str | None, aliases: set[str]) -> None:
     if alias is None:
         return
+    if _DEFAULT_ALIAS.match(alias):
+        raise RuleValidationError(
+            f"alias {alias!r} is reserved: 'step_<n>' names unaliased sequence steps"
+        )
     if alias in aliases:
         raise RuleValidationError(f"duplicate alias: {alias!r}")
     aliases.add(alias)
 
 
 def _check_node(node: PatternNode, aliases: set[str]) -> None:
+    """``aliases``: every alias defined so far in the rule (aliases are unique per rule,
+    because composite matches merge the bindings of their children)."""
     if isinstance(node, EventNode):
-        _check_refs(node.where, aliases)
+        _check_refs(node.where, None, "an event pattern outside a sequence")
         _define(node.alias, aliases)
     elif isinstance(node, SequenceNode):
         _check_sequence(node, aliases)
     elif isinstance(node, WindowNode):
-        _check_window(node, aliases)
+        _check_window(node)
     elif isinstance(node, (AllOf, AnyOf)):
         if not node.items:
             raise RuleValidationError("composite pattern must have at least one item")
+        if isinstance(node, AllOf) and node.within_ms is not None and node.within_ms <= 0:
+            raise RuleValidationError("all_of within_ms must be positive")
         for item in node.items:
             _check_node(item, aliases)
 
@@ -73,6 +100,7 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
         raise RuleValidationError("within_ms must be positive")
     if node.steps[0].mode == "not":
         raise RuleValidationError("a sequence must start with a 'match' step, not a 'not' step")
+    scope: set[str] = set()  # aliases a Ref may use: earlier steps of THIS sequence
     for step in node.steps:
         ev = step.event
         if step.mode == "not" and ev.alias is not None:
@@ -83,16 +111,20 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
                 raise RuleValidationError("quantifier min must be >= 0")
             if q.max is not None and q.min > q.max:
                 raise RuleValidationError("quantifier min must be <= max")
-            _check_refs(q.until, aliases)
-        _check_refs(ev.where, aliases)
+            if q.max is not None and q.max < 1:
+                raise RuleValidationError("quantifier max must be >= 1 (or None)")
+            _check_refs(q.until, scope, "a quantifier 'until'")
+        _check_refs(ev.where, scope, "a sequence step")
         _define(ev.alias, aliases)
+        if ev.alias is not None:
+            scope.add(ev.alias)
     last = node.steps[-1]
     if last.mode == "not" and node.within_ms is None:
         raise RuleValidationError("a trailing 'not' step requires within_ms")
 
 
-def _check_window(node: WindowNode, aliases: set[str]) -> None:
-    _check_refs(node.where, aliases)
+def _check_window(node: WindowNode) -> None:
+    _check_refs(node.where, None, "a window 'where'")
     w = node.window
     if w.type == "session":
         if w.gap_ms is None or w.gap_ms <= 0:
@@ -105,4 +137,10 @@ def _check_window(node: WindowNode, aliases: set[str]) -> None:
 
 def validate_rule(rule: Rule) -> None:
     """Raise RuleValidationError if the rule is semantically invalid."""
+    if rule.cooldown_ms < 0:
+        raise RuleValidationError("cooldown_ms must be >= 0")
+    if rule.allowed_lateness_ms < 0:
+        raise RuleValidationError("allowed_lateness_ms must be >= 0")
+    if len(set(rule.partition_by)) != len(rule.partition_by):
+        raise RuleValidationError(f"duplicate partition_by field in {rule.partition_by!r}")
     _check_node(rule.pattern, set())
