@@ -30,9 +30,9 @@ services:
       cub kafka-ready -b kafka:29092 1 20
       
       echo -e '🚀 Creando topics...'
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sensor-data --replication-factor 1 --partitions 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic rules-control --replication-factor 1 --partitions 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic detected-alerts --replication-factor 1 --partitions 1
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sensor-data --replication-factor 1 --partitions ${EVENT_TOPIC_PARTITIONS:-1}
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic rules-control --replication-factor 1 --partitions ${RULES_TOPIC_PARTITIONS:-1}
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic detected-alerts --replication-factor 1 --partitions ${ALERT_TOPIC_PARTITIONS:-1}
       
       echo -e '✅ Topics listos.'
       "
@@ -54,7 +54,7 @@ services:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
-        taskmanager.numberOfTaskSlots: 2
+        taskmanager.numberOfTaskSlots: ${TASK_SLOTS:-2}
     depends_on: [jobmanager]
 
   # --- NUEVO: AUTOMATIZADOR DEL JOB ---
@@ -71,7 +71,7 @@ services:
       echo '🚀 JobManager listo. Lanzando Job...'
       
       # CORRECCIÓN AQUÍ: Añadimos '-m jobmanager:8081'
-      ./bin/flink run -m jobmanager:8081 -d -py /opt/flink/job.py
+      ./bin/flink run -m jobmanager:8081 -p ${JOB_PARALLELISM:-1} -d -py /opt/flink/job.py
       
       echo '✅ Job enviado.'
       "

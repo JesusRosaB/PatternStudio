@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import time
 import math
@@ -565,22 +566,30 @@ def run():
     
     # Configuración del entorno
     env = StreamExecutionEnvironment.get_execution_environment()
-    env.set_parallelism(1)
+    job_parallelism = int(os.getenv('JOB_PARALLELISM', '1'))
+    event_topic = os.getenv('SENSOR_TOPIC', 'sensor-data')
+    rule_topic = os.getenv('RULES_TOPIC', 'rules-control')
+    alert_topic = os.getenv('ALERT_TOPIC', 'detected-alerts')
+    kafka_bootstrap = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:29092')
+    kafka_group_id = os.getenv('KAFKA_GROUP_ID', 'flink-cep-engine-v4')
+    key_by_field = os.getenv('KEY_BY_FIELD', 'sensor_id')
+
+    env.set_parallelism(job_parallelism)
     
     kafka_props = {
-        'bootstrap.servers': 'kafka:29092',
-        'group.id': 'flink-cep-engine-v4'
+        'bootstrap.servers': kafka_bootstrap,
+        'group.id': kafka_group_id
     }
     
     # Fuentes de datos
     event_source = FlinkKafkaConsumer(
-        'sensor-data',
+        event_topic,
         SimpleStringSchema(),
         properties=kafka_props
     )
     
     rule_source = FlinkKafkaConsumer(
-        'rules-control',
+        rule_topic,
         SimpleStringSchema(),
         properties=kafka_props
     )
@@ -600,16 +609,16 @@ def run():
     
     # Procesar eventos con reglas
     alert_stream = event_stream \
-        .key_by(lambda x: json.loads(x).get('sensor_id', 'global')) \
+        .key_by(lambda x: json.loads(x).get(key_by_field, 'global')) \
         .connect(broadcast_stream) \
         .process(EnhancedPatternEngine(rule_descriptor)) \
         .map(lambda x: x, output_type=Types.STRING())
     
     # Sink de alertas
     alert_sink = FlinkKafkaProducer(
-        'detected-alerts',
+        alert_topic,
         SimpleStringSchema(),
-        producer_config={'bootstrap.servers': 'kafka:29092'}
+        producer_config={'bootstrap.servers': kafka_bootstrap}
     )
     
     alert_stream.add_sink(alert_sink)

@@ -30,9 +30,9 @@ services:
       cub kafka-ready -b kafka:29092 1 20
       
       echo -e '🚀 Creando topics...'
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sensor-data --replication-factor 1 --partitions 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic rules-control --replication-factor 1 --partitions 1
-      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic detected-alerts --replication-factor 1 --partitions 1
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sensor-data --replication-factor 1 --partitions ${EVENT_TOPIC_PARTITIONS:-1}
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic rules-control --replication-factor 1 --partitions ${RULES_TOPIC_PARTITIONS:-1}
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic detected-alerts --replication-factor 1 --partitions ${ALERT_TOPIC_PARTITIONS:-1}
       
       echo -e '✅ Topics listos.'
       "
@@ -62,7 +62,7 @@ services:
         jobmanager.rpc.address: ${MASTER_IP}
         taskmanager.bind-host: 0.0.0.0
         taskmanager.host: ${MASTER_IP}
-        taskmanager.numberOfTaskSlots: 4
+        taskmanager.numberOfTaskSlots: ${TASK_SLOTS:-4}
         taskmanager.memory.process.size: 2048m
 
   # --- AUTOMATIZADOR DEL JOB ---
