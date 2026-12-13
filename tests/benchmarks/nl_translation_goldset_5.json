@@ -1,0 +1,68 @@
+[
+    {
+        "id":  "simple-01",
+        "prompt":  "Alert if temperature is greater than 75",
+        "expected":  {
+                         "window_type":  "simple",
+                         "logic":  {
+                                       "field":  "temperature",
+                                       "operator":  "\u003e",
+                                       "value":  75
+                                   }
+                     }
+    },
+    {
+        "id":  "simple-02",
+        "prompt":  "Raise a warning when humidity drops below 20",
+        "expected":  {
+                         "window_type":  "simple",
+                         "logic":  {
+                                       "field":  "humidity",
+                                       "operator":  "\u003c",
+                                       "value":  20
+                                   }
+                     }
+    },
+    {
+        "id":  "tumbling-01",
+        "prompt":  "Trigger when the average temperature exceeds 75 during 60-second windows",
+        "expected":  {
+                         "window_type":  "tumbling",
+                         "logic":  {
+                                       "field":  "temperature",
+                                       "aggregator":  "avg",
+                                       "window_seconds":  60,
+                                       "operator":  "\u003e",
+                                       "value":  75
+                                   }
+                     }
+    },
+    {
+        "id":  "sliding-01",
+        "prompt":  "Alert if the p95 of latency goes above 250 over a sliding window of 30 seconds",
+        "expected":  {
+                         "window_type":  "sliding",
+                         "logic":  {
+                                       "field":  "latency",
+                                       "aggregator":  "p95",
+                                       "window_seconds":  30,
+                                       "operator":  "\u003e",
+                                       "value":  250
+                                   }
+                     }
+    },
+    {
+        "id":  "sliding-02",
+        "prompt":  "Notify me when the count of vibration events is greater than 20 in the last 15 seconds",
+        "expected":  {
+                         "window_type":  "sliding",
+                         "logic":  {
+                                       "field":  "vibration",
+                                       "aggregator":  "count",
+                                       "window_seconds":  15,
+                                       "operator":  "\u003e",
+                                       "value":  20
+                                   }
+                     }
+    }
+]

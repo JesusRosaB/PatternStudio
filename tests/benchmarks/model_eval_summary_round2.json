@@ -1,0 +1,42 @@
+[
+  {
+    "backend": "openrouter",
+    "model": "deepseek/deepseek-r1",
+    "cases": 19,
+    "exact_match_rate": 0.0,
+    "structural_match_rate": 0.631578947368421,
+    "api_error_rate": 0.3684210526315789,
+    "avg_manual_corrections": 3.0526315789473686,
+    "output": "tests\\benchmarks\\model_eval_runs\\deepseek__deepseek-r1.json"
+  },
+  {
+    "backend": "openrouter",
+    "model": "meta-llama/llama-3.1-70b-instruct",
+    "cases": 19,
+    "exact_match_rate": 0.0,
+    "structural_match_rate": 0.0,
+    "api_error_rate": 1.0,
+    "avg_manual_corrections": 1.0,
+    "output": "tests\\benchmarks\\model_eval_runs\\meta-llama__llama-3.1-70b-instruct.json"
+  },
+  {
+    "backend": "openrouter",
+    "model": "mistralai/mistral-7b-instruct-v0.1",
+    "cases": 19,
+    "exact_match_rate": 0.0,
+    "structural_match_rate": 0.0,
+    "api_error_rate": 1.0,
+    "avg_manual_corrections": 1.0,
+    "output": "tests\\benchmarks\\model_eval_runs\\mistralai__mistral-7b-instruct-v0.1.json"
+  },
+  {
+    "backend": "openrouter",
+    "model": "google/gemini-2.0-flash-lite-001",
+    "cases": 19,
+    "exact_match_rate": 0.0,
+    "structural_match_rate": 0.0,
+    "api_error_rate": 1.0,
+    "avg_manual_corrections": 1.0,
+    "output": "tests\\benchmarks\\model_eval_runs\\google__gemini-2.0-flash-lite-001.json"
+  }
+]

@@ -1,0 +1,27 @@
+{
+  "rule_name": "rule-update-latency-e234d874",
+  "threshold": 10.0,
+  "event_value": 99.0,
+  "rule_created_at": 1776163543.303359,
+  "rule_id": "P-8e9d93f1",
+  "alert_received_at": 1776163547.3187041,
+  "alert_payload": {
+    "alert_id": "P-8e9d93f1-1776163549584",
+    "rule_id": "P-8e9d93f1",
+    "rule_name": "rule-update-latency-e234d874",
+    "severity": "warning",
+    "window_type": "simple",
+    "timestamp": 1776163544332,
+    "event": {
+      "sensor_id": "latency-probe",
+      "probe_id": "b0e53a9faabe416da9f96fd205115047",
+      "type": "temp_reading",
+      "value": 99.0,
+      "timestamp": 1776163544.3329682
+    },
+    "triggered": true
+  },
+  "event_sent_at": 1776163544.3329682,
+  "control_to_alert_ms": 4015.3450965881348,
+  "event_to_alert_ms": 2985.7358932495117
+}

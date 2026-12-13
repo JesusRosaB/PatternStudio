@@ -1,0 +1,1630 @@
+{
+  "backend": "openrouter",
+  "model": "microsoft/phi-4",
+  "cases": 19,
+  "exact_match_rate": 0.0,
+  "structural_match_rate": 1.0,
+  "api_error_rate": 0.0,
+  "avg_manual_corrections": 3.3157894736842106,
+  "details": [
+    {
+      "id": "simple-01",
+      "prompt": "Alert if temperature is greater than 75",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "temperature",
+          "operator": ">",
+          "value": 75
+        }
+      },
+      "generated": {
+        "name": "Temperature Alert",
+        "description": "Alert when temperature exceeds 75 degrees.",
+        "severity": "critical",
+        "window_type": "simple",
+        "logic": {
+          "condition": "temperature > 75"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173912-OxWB2plrkisaxMy8THDa",
+        "object": "chat.completion",
+        "created": 1776173912,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Temperature Alert\",\n  \"description\": \"Alert when temperature exceeds 75 degrees.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"condition\": \"temperature > 75\"\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 240,
+          "completion_tokens": 60,
+          "total_tokens": 300,
+          "cost": 2.4e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 2.4e-05,
+            "upstream_inference_prompt_cost": 1.56e-05,
+            "upstream_inference_completions_cost": 8.4e-06
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "simple-02",
+      "prompt": "Raise a warning when humidity drops below 20",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "humidity",
+          "operator": "<",
+          "value": 20
+        }
+      },
+      "generated": {
+        "name": "Humidity Drop Warning",
+        "description": "This pattern raises a warning when the humidity drops below 20.",
+        "severity": "warning",
+        "window_type": "simple",
+        "logic": {
+          "operator": "<",
+          "field": "humidity",
+          "threshold": 20
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173913-bZGh7XL9KVMNVDJA9UAh",
+        "object": "chat.completion",
+        "created": 1776173913,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Humidity Drop Warning\",\n  \"description\": \"This pattern raises a warning when the humidity drops below 20.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"operator\": \"<\",\n    \"field\": \"humidity\",\n    \"threshold\": 20\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 241,
+          "completion_tokens": 77,
+          "total_tokens": 318,
+          "cost": 2.6445e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 2.6445e-05,
+            "upstream_inference_prompt_cost": 1.5665e-05,
+            "upstream_inference_completions_cost": 1.078e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "simple-03",
+      "prompt": "Critical alert when CO2 concentration reaches 1200 or more",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "co2",
+          "operator": ">=",
+          "value": 1200
+        }
+      },
+      "generated": {
+        "name": "Critical CO2 Concentration Alert",
+        "description": "This pattern triggers a critical alert when the CO2 concentration reaches or exceeds 1200.",
+        "severity": "critical",
+        "window_type": "simple",
+        "logic": {
+          "operator": ">=",
+          "field": "CO2_concentration",
+          "value": 1200
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173914-2wjIcSJPHUjJsKbhXuLd",
+        "object": "chat.completion",
+        "created": 1776173914,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Critical CO2 Concentration Alert\",\n  \"description\": \"This pattern triggers a critical alert when the CO2 concentration reaches or exceeds 1200.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"operator\": \">=\",\n    \"field\": \"CO2_concentration\",\n    \"value\": 1200\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 244,
+          "completion_tokens": 89,
+          "total_tokens": 333,
+          "cost": 2.832e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 2.832e-05,
+            "upstream_inference_prompt_cost": 1.586e-05,
+            "upstream_inference_completions_cost": 1.246e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "simple-04",
+      "prompt": "Generate an alert when battery_level is equal to 5",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "battery_level",
+          "operator": "==",
+          "value": 5
+        }
+      },
+      "generated": {
+        "name": "Battery Level Alert",
+        "description": "Generates an alert when the battery level is exactly 5.",
+        "severity": "critical",
+        "window_type": "simple",
+        "logic": {
+          "battery_level": {
+            "operator": "==",
+            "value": 5
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173916-PR9PhyZ7N1kshs43aGbK",
+        "object": "chat.completion",
+        "created": 1776173916,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Battery Level Alert\",\n  \"description\": \"Generates an alert when the battery level is exactly 5.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"battery_level\": {\n      \"operator\": \"==\",\n      \"value\": 5\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 243,
+          "completion_tokens": 77,
+          "total_tokens": 320,
+          "cost": 2.6575e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 2.6575e-05,
+            "upstream_inference_prompt_cost": 1.5795e-05,
+            "upstream_inference_completions_cost": 1.078e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "tumbling-01",
+      "prompt": "Trigger when the average temperature exceeds 75 during 60-second windows",
+      "expected": {
+        "window_type": "tumbling",
+        "logic": {
+          "field": "temperature",
+          "aggregator": "avg",
+          "window_seconds": 60,
+          "operator": ">",
+          "value": 75
+        }
+      },
+      "generated": {
+        "name": "Average Temperature Exceeds 75",
+        "description": "Detects when the average temperature exceeds 75 during 60-second tumbling windows.",
+        "severity": "critical",
+        "window_type": "tumbling",
+        "logic": {
+          "aggregator": "avg",
+          "window_size": "60 seconds",
+          "condition": "> 75"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173917-Jv9PcFXojBuzhwZnUc7d",
+        "object": "chat.completion",
+        "created": 1776173917,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Average Temperature Exceeds 75\",\n  \"description\": \"Detects when the average temperature exceeds 75 during 60-second tumbling windows.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"tumbling\",\n  \"logic\": {\n    \"aggregator\": \"avg\",\n    \"window_size\": \"60 seconds\",\n    \"condition\": \"> 75\"\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 245,
+          "completion_tokens": 90,
+          "total_tokens": 335,
+          "cost": 2.8525e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 2.8525e-05,
+            "upstream_inference_prompt_cost": 1.5925e-05,
+            "upstream_inference_completions_cost": 1.26e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "tumbling-02",
+      "prompt": "Raise an alarm if the maximum pressure exceeds 30 over 20-second windows",
+      "expected": {
+        "window_type": "tumbling",
+        "logic": {
+          "field": "pressure",
+          "aggregator": "max",
+          "window_seconds": 20,
+          "operator": ">",
+          "value": 30
+        }
+      },
+      "generated": {
+        "name": "Pressure Exceeds Threshold",
+        "description": "Detects when the maximum pressure exceeds 30 within a 20-second tumbling window.",
+        "severity": "critical",
+        "window_type": "tumbling",
+        "logic": {
+          "type": "simple",
+          "condition": {
+            "operator": "max",
+            "threshold": 30,
+            "time": "20 seconds"
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173919-a2CfsnsqDSYWIu8dghkd",
+        "object": "chat.completion",
+        "created": 1776173919,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Pressure Exceeds Threshold\",\n  \"description\": \"Detects when the maximum pressure exceeds 30 within a 20-second tumbling window.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"tumbling\",\n  \"logic\": {\n    \"type\": \"simple\",\n    \"condition\": {\n      \"operator\": \"max\",\n      \"threshold\": 30,\n      \"time\": \"20 seconds\"\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 247,
+          "completion_tokens": 100,
+          "total_tokens": 347,
+          "cost": 3.0055e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.0055e-05,
+            "upstream_inference_prompt_cost": 1.6055e-05,
+            "upstream_inference_completions_cost": 1.4e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "aggregator",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "tumbling-03",
+      "prompt": "Alert when the sum of energy over 45-second tumbling windows is above 900",
+      "expected": {
+        "window_type": "tumbling",
+        "logic": {
+          "field": "energy",
+          "aggregator": "sum",
+          "window_seconds": 45,
+          "operator": ">",
+          "value": 900
+        }
+      },
+      "generated": {
+        "name": "Energy Sum Alert",
+        "description": "Alert when the sum of energy over 45-second tumbling windows exceeds 900.",
+        "severity": "warning",
+        "window_type": "tumbling",
+        "logic": {
+          "window_size": "45 seconds",
+          "aggregator": "sum",
+          "condition": {
+            "operator": ">",
+            "value": 900
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173920-5vV9lXDOMRa6jLvkyOvq",
+        "object": "chat.completion",
+        "created": 1776173920,
+        "model": "microsoft/phi-4",
+        "provider": "DeepInfra",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Energy Sum Alert\",\n  \"description\": \"Alert when the sum of energy over 45-second tumbling windows exceeds 900.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"tumbling\",\n  \"logic\": {\n    \"window_size\": \"45 seconds\",\n    \"aggregator\": \"sum\",\n    \"condition\": {\n      \"operator\": \">\",\n      \"value\": 900\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 249,
+          "completion_tokens": 98,
+          "total_tokens": 347,
+          "cost": 3.115e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.115e-05,
+            "upstream_inference_prompt_cost": 1.743e-05,
+            "upstream_inference_completions_cost": 1.372e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sliding-01",
+      "prompt": "Alert if the p95 of latency goes above 250 over a sliding window of 30 seconds",
+      "expected": {
+        "window_type": "sliding",
+        "logic": {
+          "field": "latency",
+          "aggregator": "p95",
+          "window_seconds": 30,
+          "operator": ">",
+          "value": 250
+        }
+      },
+      "generated": {
+        "name": "High Latency Alert",
+        "description": "Alert when the p95 of latency exceeds 250 over a sliding window of 30 seconds.",
+        "severity": "critical",
+        "window_type": "sliding",
+        "logic": {
+          "latency": {
+            "p99": {
+              "latency": {
+                "window": {
+                  "seconds": 30,
+                  "type": "sliding"
+                },
+                "threshold": 250
+              }
+            }
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173922-QBb3zuCU20SZllLSbc48",
+        "object": "chat.completion",
+        "created": 1776173922,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"High Latency Alert\",\n  \"description\": \"Alert when the p95 of latency exceeds 250 over a sliding window of 30 seconds.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"sliding\",\n  \"logic\": {\n    \"latency\": {\n      \"p99\": {\n        \"latency\": {\n          \"window\": {\n            \"seconds\": 30,\n            \"type\": \"sliding\"\n          },\n          \"threshold\": 250\n        }\n      }\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 251,
+          "completion_tokens": 117,
+          "total_tokens": 368,
+          "cost": 3.2695e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.2695e-05,
+            "upstream_inference_prompt_cost": 1.6315e-05,
+            "upstream_inference_completions_cost": 1.638e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "aggregator",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sliding-02",
+      "prompt": "Notify me when the count of vibration events is greater than 20 in the last 15 seconds",
+      "expected": {
+        "window_type": "sliding",
+        "logic": {
+          "field": "vibration",
+          "aggregator": "count",
+          "window_seconds": 15,
+          "operator": ">",
+          "value": 20
+        }
+      },
+      "generated": {
+        "name": "Vibration Event Count Alert",
+        "description": "This pattern triggers a notification when the count of vibration events exceeds 20 within a sliding window of 15 seconds.",
+        "severity": "warning",
+        "window_type": "sliding",
+        "logic": {
+          "type": "sequence",
+          "aggregator": "count",
+          "window": {
+            "type": "sliding",
+            "size": "15 seconds",
+            "slide": "1 second"
+          },
+          "condition": {
+            "type": "greater",
+            "value": 20,
+            "event_type": "vibration"
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173924-5ldOl7sKRwhkFP412zyI",
+        "object": "chat.completion",
+        "created": 1776173924,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Vibration Event Count Alert\",\n  \"description\": \"This pattern triggers a notification when the count of vibration events exceeds 20 within a sliding window of 15 seconds.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sliding\",\n  \"logic\": {\n    \"type\": \"sequence\",\n    \"aggregator\": \"count\",\n    \"window\": {\n      \"type\": \"sliding\",\n      \"size\": \"15 seconds\",\n      \"slide\": \"1 second\"\n    },\n    \"condition\": {\n      \"type\": \"greater\",\n      \"value\": 20,\n      \"event_type\": \"vibration\"\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 251,
+          "completion_tokens": 145,
+          "total_tokens": 396,
+          "cost": 3.6615e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.6615e-05,
+            "upstream_inference_prompt_cost": 1.6315e-05,
+            "upstream_inference_completions_cost": 2.03e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sliding-03",
+      "prompt": "Raise an alert if the minimum voltage falls below 210 in a sliding window of 10 seconds",
+      "expected": {
+        "window_type": "sliding",
+        "logic": {
+          "field": "voltage",
+          "aggregator": "min",
+          "window_seconds": 10,
+          "operator": "<",
+          "value": 210
+        }
+      },
+      "generated": {
+        "name": "Low Voltage Alert",
+        "description": "Detects when the minimum voltage falls below 210 in a sliding window of 10 seconds.",
+        "severity": "critical",
+        "window_type": "sliding",
+        "logic": {
+          "aggregator": "min",
+          "operator": "<",
+          "threshold": 210,
+          "window_duration": 10,
+          "window_slide_duration": 10
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173926-XjkCJi7b0fFUPSZ1ibNm",
+        "object": "chat.completion",
+        "created": 1776173926,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Low Voltage Alert\",\n  \"description\": \"Detects when the minimum voltage falls below 210 in a sliding window of 10 seconds.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"sliding\",\n  \"logic\": {\n    \"aggregator\": \"min\",\n    \"operator\": \"<\",\n    \"threshold\": 210,\n    \"window_duration\": 10,\n    \"window_slide_duration\": 10\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 251,
+          "completion_tokens": 101,
+          "total_tokens": 352,
+          "cost": 3.0455e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.0455e-05,
+            "upstream_inference_prompt_cost": 1.6315e-05,
+            "upstream_inference_completions_cost": 1.414e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "window_seconds",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "session-01",
+      "prompt": "Create an alert if there are more than 5 door events before 10 seconds of inactivity",
+      "expected": {
+        "window_type": "session",
+        "logic": {
+          "field": "door_event",
+          "aggregator": "count",
+          "session_gap_seconds": 10,
+          "operator": ">",
+          "value": 5
+        }
+      },
+      "generated": {
+        "name": "Door Events Alert",
+        "description": "Alerts if more than 5 door events occur before 10 seconds of inactivity.",
+        "severity": "warning",
+        "window_type": "session",
+        "logic": {
+          "event_type": "door_event",
+          "session_gap": 10000,
+          "condition": {
+            "operator": ">",
+            "value": 5,
+            "aggregator": "count"
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173928-8HRcv3K2KuPlSoY4SyAy",
+        "object": "chat.completion",
+        "created": 1776173928,
+        "model": "microsoft/phi-4",
+        "provider": "DeepInfra",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Door Events Alert\",\n  \"description\": \"Alerts if more than 5 door events occur before 10 seconds of inactivity.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"session\",\n  \"logic\": {\n    \"event_type\": \"door_event\",\n    \"session_gap\": 10000,\n    \"condition\": {\n      \"operator\": \">\",\n      \"value\": 5,\n      \"aggregator\": \"count\"\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 251,
+          "completion_tokens": 107,
+          "total_tokens": 358,
+          "cost": 3.255e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.255e-05,
+            "upstream_inference_prompt_cost": 1.757e-05,
+            "upstream_inference_completions_cost": 1.498e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "aggregator",
+        "session_gap_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "session-02",
+      "prompt": "Warn if the count of login_attempt events exceeds 3 before 30 seconds of inactivity",
+      "expected": {
+        "window_type": "session",
+        "logic": {
+          "field": "login_attempt",
+          "aggregator": "count",
+          "session_gap_seconds": 30,
+          "operator": ">",
+          "value": 3
+        }
+      },
+      "generated": {
+        "name": "Login Attempt Alert",
+        "description": "This pattern detects a high frequency of login attempts within a session window, triggering a warning if the count exceeds 3 before 30 seconds of inactivity.",
+        "severity": "warning",
+        "window_type": "session",
+        "logic": {
+          "event_type": "login_attempt",
+          "session_timeout": 30,
+          "condition": {
+            "count": {
+              "operator": ">",
+              "value": 3
+            }
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173929-NvzlnVUo7nCzhCfMNYgS",
+        "object": "chat.completion",
+        "created": 1776173929,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Login Attempt Alert\",\n  \"description\": \"This pattern detects a high frequency of login attempts within a session window, triggering a warning if the count exceeds 3 before 30 seconds of inactivity.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"session\",\n  \"logic\": {\n    \"event_type\": \"login_attempt\",\n    \"session_timeout\": 30,\n    \"condition\": {\n      \"count\": {\n        \"operator\": \">\",\n        \"value\": 3\n      }\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 250,
+          "completion_tokens": 118,
+          "total_tokens": 368,
+          "cost": 3.277e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.277e-05,
+            "upstream_inference_prompt_cost": 1.625e-05,
+            "upstream_inference_completions_cost": 1.652e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "aggregator",
+        "session_gap_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "session-03",
+      "prompt": "Raise an alert when the average heart_rate is above 120 before 20 seconds of inactivity",
+      "expected": {
+        "window_type": "session",
+        "logic": {
+          "field": "heart_rate",
+          "aggregator": "avg",
+          "session_gap_seconds": 20,
+          "operator": ">",
+          "value": 120
+        }
+      },
+      "generated": {
+        "name": "High Average Heart Rate Alert",
+        "description": "Detects when the average heart rate exceeds 120 before 20 seconds of inactivity.",
+        "severity": "warning",
+        "window_type": "session",
+        "logic": {
+          "session_gap": "20 seconds",
+          "aggregator": {
+            "type": "avg",
+            "field": "heart_rate",
+            "condition": ">",
+            "value": 120
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173931-CrV1ZmsNnQx01CjxvoXR",
+        "object": "chat.completion",
+        "created": 1776173931,
+        "model": "microsoft/phi-4",
+        "provider": "DeepInfra",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"High Average Heart Rate Alert\",\n  \"description\": \"Detects when the average heart rate exceeds 120 before 20 seconds of inactivity.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"session\",\n  \"logic\": {\n    \"session_gap\": \"20 seconds\",\n    \"aggregator\": {\n      \"type\": \"avg\",\n      \"field\": \"heart_rate\",\n      \"condition\": \">\",\n      \"value\": 120\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 251,
+          "completion_tokens": 108,
+          "total_tokens": 359,
+          "cost": 3.269e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.269e-05,
+            "upstream_inference_prompt_cost": 1.757e-05,
+            "upstream_inference_completions_cost": 1.512e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "aggregator",
+        "session_gap_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "join-01",
+      "prompt": "Join order and payment events by order_id within 60 seconds",
+      "expected": {
+        "window_type": "join",
+        "logic": {
+          "target_event_type": "payment",
+          "join_key_field": "order_id",
+          "within_ms": 60000
+        }
+      },
+      "generated": {
+        "name": "Order and Payment Join",
+        "description": "This pattern joins order and payment events based on the order_id within a 60-second window.",
+        "severity": "info",
+        "window_type": "join",
+        "logic": {
+          "order": {
+            "event_type": "order",
+            "key": "order_id"
+          },
+          "payment": {
+            "event_type": "payment",
+            "key": "order_id",
+            "time_window": "60 seconds"
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173933-A7NybgM9xAk9YwN15pcE",
+        "object": "chat.completion",
+        "created": 1776173933,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Order and Payment Join\",\n  \"description\": \"This pattern joins order and payment events based on the order_id within a 60-second window.\",\n  \"severity\": \"info\",\n  \"window_type\": \"join\",\n  \"logic\": {\n    \"order\": {\n      \"event_type\": \"order\",\n      \"key\": \"order_id\"\n    },\n    \"payment\": {\n      \"event_type\": \"payment\",\n      \"key\": \"order_id\",\n      \"time_window\": \"60 seconds\"\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 244,
+          "completion_tokens": 118,
+          "total_tokens": 362,
+          "cost": 3.238e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.238e-05,
+            "upstream_inference_prompt_cost": 1.586e-05,
+            "upstream_inference_completions_cost": 1.652e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "target_event_type",
+        "join_key_field",
+        "within_ms"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "join-02",
+      "prompt": "Match login with MFA approval using user_id within 120 seconds",
+      "expected": {
+        "window_type": "join",
+        "logic": {
+          "target_event_type": "mfa_approval",
+          "join_key_field": "user_id",
+          "within_ms": 120000
+        }
+      },
+      "generated": {
+        "name": "Login with MFA Approval",
+        "description": "This pattern matches login events with MFA approval events using the user_id within a 120-second window.",
+        "severity": "critical",
+        "window_type": "join",
+        "logic": {
+          "first_event_type": "login",
+          "second_event_type": "mfa_approval",
+          "join_window": {
+            "time": 120,
+            "unit": "seconds"
+          },
+          "join_key": "user_id",
+          "join_condition": "login_event.user_id == mfa_approval_event.user_id"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173935-eG3fqAeCQYappfVpXkhw",
+        "object": "chat.completion",
+        "created": 1776173935,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Login with MFA Approval\",\n  \"description\": \"This pattern matches login events with MFA approval events using the user_id within a 120-second window.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"join\",\n  \"logic\": {\n    \"first_event_type\": \"login\",\n    \"second_event_type\": \"mfa_approval\",\n    \"join_window\": {\n      \"time\": 120,\n      \"unit\": \"seconds\"\n    },\n    \"join_key\": \"user_id\",\n    \"join_condition\": \"login_event.user_id == mfa_approval_event.user_id\"\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 245,
+          "completion_tokens": 135,
+          "total_tokens": 380,
+          "cost": 3.4825e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.4825e-05,
+            "upstream_inference_prompt_cost": 1.5925e-05,
+            "upstream_inference_completions_cost": 1.89e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "target_event_type",
+        "join_key_field",
+        "within_ms"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "join-03",
+      "prompt": "Join shipment with delivery confirmation by tracking_id within 180 seconds",
+      "expected": {
+        "window_type": "join",
+        "logic": {
+          "target_event_type": "delivery_confirmation",
+          "join_key_field": "tracking_id",
+          "within_ms": 180000
+        }
+      },
+      "generated": {
+        "name": "Shipment-Delivery Confirmation Join",
+        "description": "This pattern joins shipment events with delivery confirmation events based on the tracking_id within a 180-second window.",
+        "severity": "info",
+        "window_type": "join",
+        "logic": {
+          "left": {
+            "event_type": "shipment",
+            "key": "tracking_id"
+          },
+          "right": {
+            "event_type": "delivery_confirmation",
+            "key": "tracking_id",
+            "time": {
+              "type": "interval",
+              "value": 180
+            }
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173937-tUBsObA0LUFPZqJvYLD5",
+        "object": "chat.completion",
+        "created": 1776173937,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "```json\n{\n  \"name\": \"Shipment-Delivery Confirmation Join\",\n  \"description\": \"This pattern joins shipment events with delivery confirmation events based on the tracking_id within a 180-second window.\",\n  \"severity\": \"info\",\n  \"window_type\": \"join\",\n  \"logic\": {\n    \"left\": {\n      \"event_type\": \"shipment\",\n      \"key\": \"tracking_id\"\n    },\n    \"right\": {\n      \"event_type\": \"delivery_confirmation\",\n      \"key\": \"tracking_id\",\n      \"time\": {\n        \"type\": \"interval\",\n        \"value\": 180\n      }\n    }\n  }\n}\n```",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 244,
+          "completion_tokens": 135,
+          "total_tokens": 379,
+          "cost": 3.476e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.476e-05,
+            "upstream_inference_prompt_cost": 1.586e-05,
+            "upstream_inference_completions_cost": 1.89e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "target_event_type",
+        "join_key_field",
+        "within_ms"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sequence-01",
+      "prompt": "First detect status pending and then status approved within 120 seconds",
+      "expected": {
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "field": "status",
+              "operator": "==",
+              "value": "pending"
+            },
+            {
+              "field": "status",
+              "operator": "==",
+              "value": "approved"
+            }
+          ],
+          "within_seconds": 120
+        }
+      },
+      "generated": {
+        "name": "Detect Status Pending followed by Status Approved within 120 seconds",
+        "description": "This pattern detects a 'status pending' event followed by a 'status approved' event within a 120-second sliding window.",
+        "severity": "info",
+        "window_type": "sequence",
+        "logic": {
+          "sequence": [
+            {
+              "pattern": "status pending",
+              "pattern_selectors": {
+                "type": "==",
+                "value": "status pending"
+              }
+            },
+            {
+              "pattern": "status approved",
+              "pattern_selectors": {
+                "type": "==",
+                "value": "status approved"
+              },
+              "pattern_constraints": {
+                "within": {
+                  "seconds": 120
+                }
+              }
+            }
+          ]
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173939-iFzOID9S9oYONfaGnkGS",
+        "object": "chat.completion",
+        "created": 1776173939,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "To detect a \"status pending\" followed by a \"status approved\" within 120 seconds using Apache Flink CEP, you can use a sequence pattern with a sliding window. Here's how you can structure the JSON pattern:\n\n```json\n{\n  \"name\": \"Detect Status Pending followed by Status Approved within 120 seconds\",\n  \"description\": \"This pattern detects a 'status pending' event followed by a 'status approved' event within a 120-second sliding window.\",\n  \"severity\": \"info\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"sequence\": [\n      {\n        \"pattern\": \"status pending\",\n        \"pattern_selectors\": {\n          \"type\": \"==\",\n          \"value\": \"status pending\"\n        }\n      },\n      {\n        \"pattern\": \"status approved\",\n        \"pattern_selectors\": {\n          \"type\": \"==\",\n          \"value\": \"status approved\"\n        },\n        \"pattern_constraints\": {\n          \"within\": {\n            \"seconds\": 120\n          }\n        }\n      }\n    ]\n  }\n}\n```\n\nThis pattern uses a sequence window to detect the specified events within the given time constraint.",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 244,
+          "completion_tokens": 239,
+          "total_tokens": 483,
+          "cost": 4.932e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 4.932e-05,
+            "upstream_inference_prompt_cost": 1.586e-05,
+            "upstream_inference_completions_cost": 3.346e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "steps",
+        "within_seconds"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sequence-02",
+      "prompt": "Detect page_view followed by add_to_cart and then checkout within 300 seconds",
+      "expected": {
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "field": "action",
+              "operator": "==",
+              "value": "page_view"
+            },
+            {
+              "field": "action",
+              "operator": "==",
+              "value": "add_to_cart"
+            },
+            {
+              "field": "action",
+              "operator": "==",
+              "value": "checkout"
+            }
+          ],
+          "within_seconds": 300
+        }
+      },
+      "generated": {
+        "name": "Page View to Checkout Sequence",
+        "description": "Detects a sequence of events where a page view is followed by adding to cart and then checkout within 300 seconds.",
+        "severity": "info",
+        "window_type": "sequence",
+        "logic": {
+          "pattern": [
+            {
+              "stream": "page_view",
+              "filter": "true",
+              "outputStrategy": "selectFirst"
+            },
+            {
+              "stream": "add_to_cart",
+              "filter": "true",
+              "outputStrategy": "selectFirst"
+            },
+            {
+              "stream": "checkout",
+              "filter": "true",
+              "outputStrategy": "selectFirst"
+            }
+          ],
+          "timeout": 300,
+          "withInternalTimestamps": true,
+          "internalTimestampExtractor": {
+            "type": "org.apache.flink.streaming.connectors.kafka.FlinkKafkaConsumer$DefaultDeserializationSchema",
+            "timestampExtractor": "org.apache.flink.streaming.connectors.kafka.FlinkKafkaConsumer$DefaultTimestampExtractor"
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173944-8vrZreHB5TzRurkW4CjI",
+        "object": "chat.completion",
+        "created": 1776173944,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "length",
+            "native_finish_reason": "length",
+            "message": {
+              "role": "assistant",
+              "content": "To detect a sequence of events where a `page_view` is followed by `add_to_cart` and then `checkout` within 300 seconds, you can use a sequence pattern in Apache Flink CEP. Here's how you can define this pattern in JSON:\n\n```json\n{\n  \"name\": \"Page View to Checkout Sequence\",\n  \"description\": \"Detects a sequence of events where a page view is followed by adding to cart and then checkout within 300 seconds.\",\n  \"severity\": \"info\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"pattern\": [\n      {\n        \"stream\": \"page_view\",\n        \"filter\": \"true\",\n        \"outputStrategy\": \"selectFirst\"\n      },\n      {\n        \"stream\": \"add_to_cart\",\n        \"filter\": \"true\",\n        \"outputStrategy\": \"selectFirst\"\n      },\n      {\n        \"stream\": \"checkout\",\n        \"filter\": \"true\",\n        \"outputStrategy\": \"selectFirst\"\n      }\n    ],\n    \"timeout\": 300,\n    \"withInternalTimestamps\": true,\n    \"internalTimestampExtractor\": {\n      \"type\": \"org.apache.flink.streaming.connectors.kafka.FlinkKafkaConsumer$DefaultDeserializationSchema\",\n      \"timestampExtractor\": \"org.apache.flink.streaming.connectors.kafka.FlinkKafkaConsumer$DefaultTimestampExtractor\"\n    }\n  }\n}\n```\n\n### Explanation:\n- **Name and Description**: The pattern is named \"Page View to Checkout Sequence\" with a description explaining the sequence of events.\n- **Severity**: Set to \"info\" as this pattern is typically used for monitoring user behavior.\n- **Window Type**: \"sequence\" is used to define the order of events.\n- **Logic**: \n  - The sequence pattern specifies the order of streams: `page_view`, `add_to_cart`, and `checkout`.\n  - Each event in the sequence is filtered to ensure it matches the expected event type.\n  -",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 247,
+          "completion_tokens": 400,
+          "total_tokens": 647,
+          "cost": 7.2055e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 7.2055e-05,
+            "upstream_inference_prompt_cost": 1.6055e-05,
+            "upstream_inference_completions_cost": 5.6e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "steps",
+        "within_seconds"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sequence-03",
+      "prompt": "Detect open followed by acknowledge followed by close within 90 seconds",
+      "expected": {
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "field": "state",
+              "operator": "==",
+              "value": "open"
+            },
+            {
+              "field": "state",
+              "operator": "==",
+              "value": "acknowledge"
+            },
+            {
+              "field": "state",
+              "operator": "==",
+              "value": "close"
+            }
+          ],
+          "within_seconds": 90
+        }
+      },
+      "generated": {
+        "name": "Open-Acknowledge-Close Sequence Detection",
+        "description": "Detects a sequence of 'open' followed by 'acknowledge' followed by 'close' within 90 seconds.",
+        "severity": "critical",
+        "window_type": "sequence",
+        "logic": {
+          "open": {
+            "pattern": {
+              "type": "simple",
+              "conditions": [
+                {
+                  "type": "select",
+                  "from": "open",
+                  "select": "id"
+                }
+              ]
+            }
+          },
+          "acknowledge": {
+            "pattern": {
+              "type": "simple",
+              "conditions": [
+                {
+                  "type": "select",
+                  "from": "acknowledge",
+                  "select": "id",
+                  "within": "90 seconds"
+                }
+              ]
+            }
+          },
+          "close": {
+            "pattern": {
+              "type": "simple",
+              "conditions": [
+                {
+                  "type": "select",
+                  "from": "close",
+                  "select": "id",
+                  "within": "90 seconds"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776173950-3R5jJUHGUSF9uLeb6wQQ",
+        "object": "chat.completion",
+        "created": 1776173950,
+        "model": "microsoft/phi-4",
+        "provider": "NextBit",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "To detect an \"open\" event followed by an \"acknowledge\" event followed by a \"close\" event within 90 seconds using Apache Flink CEP, you can use a sequence pattern with a sliding window. Here's how you can structure the JSON pattern:\n\n```json\n{\n  \"name\": \"Open-Acknowledge-Close Sequence Detection\",\n  \"description\": \"Detects a sequence of 'open' followed by 'acknowledge' followed by 'close' within 90 seconds.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"open\": {\n      \"pattern\": {\n        \"type\": \"simple\",\n        \"conditions\": [\n          {\n            \"type\": \"select\",\n            \"from\": \"open\",\n            \"select\": \"id\"\n          }\n        ]\n      }\n    },\n    \"acknowledge\": {\n      \"pattern\": {\n        \"type\": \"simple\",\n        \"conditions\": [\n          {\n            \"type\": \"select\",\n            \"from\": \"acknowledge\",\n            \"select\": \"id\",\n            \"within\": \"90 seconds\"\n          }\n        ]\n      }\n    },\n    \"close\": {\n      \"pattern\": {\n        \"type\": \"simple\",\n        \"conditions\": [\n          {\n            \"type\": \"select\",\n            \"from\": \"close\",\n            \"select\": \"id\",\n            \"within\": \"90 seconds\"\n          }\n        ]\n      }\n    }\n  }\n}\n```\n\nThis pattern uses a sequence window to detect the specified sequence of events within a 90-second time frame. Each event type is defined with a simple pattern, and the `within` condition specifies the time constraint for the sequence.",
+              "refusal": null,
+              "reasoning": null
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 244,
+          "completion_tokens": 349,
+          "total_tokens": 593,
+          "cost": 6.472e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 6.472e-05,
+            "upstream_inference_prompt_cost": 1.586e-05,
+            "upstream_inference_completions_cost": 4.886e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "steps",
+        "within_seconds"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    }
+  ]
+}

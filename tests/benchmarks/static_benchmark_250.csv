@@ -1,0 +1,2 @@
+timestamp,rules_count,events_sent,alerts_received,duration_sec,throughput_events_sec,match_ratio,latency_mean_ms,latency_p95_ms,latency_p99_ms,cpu_mean_percent,mem_mean_mb
+2026-04-14T12:38:46.001040,250,10000,478046,0.20594525337219238,48556.59373672286,47.8046,14968.265282976292,26040.971040725708,27036.908864974976,121.47522073293385,2049.8391335227275

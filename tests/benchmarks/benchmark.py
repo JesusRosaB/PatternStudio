@@ -2,6 +2,7 @@ import time
 import json
 import uuid
 import csv
+import os
 import threading
 import statistics
 import requests
@@ -18,15 +19,16 @@ KAFKA_BROKER = "localhost:9092"
 INPUT_TOPIC = "sensor-data"
 OUTPUT_TOPIC = "detected-alerts"
 FLINK_CONTAINER_NAME = "patternstudio-taskmanager-1"
-RESULTS_FILE = "benchmark_results_paper.csv"
-RAW_DATA_FILE = "benchmark_raw_data.json"
+RESULTS_FILE = os.getenv("BENCH_RESULTS_FILE", "benchmark_results_paper.csv")
+RAW_DATA_FILE = os.getenv("BENCH_RAW_DATA_FILE", "benchmark_raw_data.json")
+KAFKA_COMPRESSION = os.getenv("BENCH_KAFKA_COMPRESSION", "lz4")
 
 # ESCENARIOS DE PRUEBA NORMALIZADOS
 # Formato: (Num_Reglas, Num_Eventos_Total, Num_Repeticiones)
 # CRÍTICO: Mismo número de eventos para comparación justa
 BASE_EVENTS = 10000  # Fijo para todos los escenarios
 
-SCENARIOS = [
+DEFAULT_SCENARIOS = [
     # Escalabilidad de Reglas (variamos reglas, eventos constantes)
     # Formato: (Num_Reglas, Num_Eventos_Total, Num_Repeticiones)
     (10, BASE_EVENTS, 1),    # Cambiado a 1 repetición por escenario
@@ -42,6 +44,11 @@ SCENARIOS = [
     # (100, 20000, 1),
     # (100, 50000, 1),
 ]
+
+if os.getenv("BENCH_SCENARIOS_JSON"):
+    SCENARIOS = [tuple(item) for item in json.loads(os.getenv("BENCH_SCENARIOS_JSON"))]
+else:
+    SCENARIOS = DEFAULT_SCENARIOS
 
 # Parámetros de estabilización
 WARMUP_EVENTS = 1000  # Pre-calentamiento antes de cada test

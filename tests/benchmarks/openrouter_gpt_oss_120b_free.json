@@ -1,0 +1,1752 @@
+{
+  "backend": "openrouter",
+  "model": "openai/gpt-oss-120b:free",
+  "cases": 19,
+  "exact_match_rate": 0.10526315789473684,
+  "structural_match_rate": 0.8947368421052632,
+  "api_error_rate": 0.0,
+  "avg_manual_corrections": 2.789473684210526,
+  "details": [
+    {
+      "id": "simple-01",
+      "prompt": "Alert if temperature is greater than 75",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "temperature",
+          "operator": ">",
+          "value": 75
+        }
+      },
+      "generated": {
+        "name": "High Temperature Alert",
+        "description": "Triggers when temperature exceeds 75 degrees",
+        "severity": "warning",
+        "window_type": "simple",
+        "logic": {
+          "field": "temperature",
+          "operator": ">",
+          "value": 75
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170903-K4TsQkxXCnjGgoh2tdS9",
+        "object": "chat.completion",
+        "created": 1776170903,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High Temperature Alert\",\n  \"description\": \"Triggers when temperature exceeds 75 degrees\",\n  \"severity\": \"warning\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"field\": \"temperature\",\n    \"operator\": \">\",\n    \"value\": 75\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need simple pattern. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need simple pattern. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 299,
+          "completion_tokens": 84,
+          "total_tokens": 383,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 10,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [],
+      "exact_match": true,
+      "structural_match": true
+    },
+    {
+      "id": "simple-02",
+      "prompt": "Raise a warning when humidity drops below 20",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "humidity",
+          "operator": "<",
+          "value": 20
+        }
+      },
+      "generated": {
+        "name": "Low Humidity Alert",
+        "description": "Triggers when humidity falls below 20%",
+        "severity": "warning",
+        "window_type": "simple",
+        "logic": {
+          "event_type": "humidity",
+          "condition": "value < 20"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170907-M3Li1iVQFGORx54eHXSl",
+        "object": "chat.completion",
+        "created": 1776170907,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Low Humidity Alert\",\n  \"description\": \"Triggers when humidity falls below 20%\",\n  \"severity\": \"warning\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"event_type\": \"humidity\",\n    \"condition\": \"value < 20\"\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need simple pattern. JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need simple pattern. JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 300,
+          "completion_tokens": 82,
+          "total_tokens": 382,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 8,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "simple-03",
+      "prompt": "Critical alert when CO2 concentration reaches 1200 or more",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "co2",
+          "operator": ">=",
+          "value": 1200
+        }
+      },
+      "generated": {
+        "name": "High CO2 Concentration",
+        "description": "Triggers when CO2 concentration reaches 1200 ppm or higher",
+        "severity": "critical",
+        "window_type": "simple",
+        "logic": {
+          "field": "CO2",
+          "operator": ">=",
+          "value": 1200
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170910-wlia5b2CzWUF6cqc11O8",
+        "object": "chat.completion",
+        "created": 1776170910,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High CO2 Concentration\",\n  \"description\": \"Triggers when CO2 concentration reaches 1200 ppm or higher\",\n  \"severity\": \"critical\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"field\": \"CO2\",\n    \"operator\": \">=\",\n    \"value\": 1200\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need simple pattern with condition CO2 >= 1200. severity critical.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need simple pattern with condition CO2 >= 1200. severity critical.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 303,
+          "completion_tokens": 102,
+          "total_tokens": 405,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 18,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "simple-04",
+      "prompt": "Generate an alert when battery_level is equal to 5",
+      "expected": {
+        "window_type": "simple",
+        "logic": {
+          "field": "battery_level",
+          "operator": "==",
+          "value": 5
+        }
+      },
+      "generated": {
+        "name": "Battery level critical",
+        "description": "Triggers when the battery level drops to exactly 5%",
+        "severity": "critical",
+        "window_type": "simple",
+        "logic": {
+          "field": "battery_level",
+          "operator": "==",
+          "value": 5
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170913-0bXwAeDvJXI8AvincBeb",
+        "object": "chat.completion",
+        "created": 1776170913,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Battery level critical\",\n  \"description\": \"Triggers when the battery level drops to exactly 5%\",\n  \"severity\": \"critical\",\n  \"window_type\": \"simple\",\n  \"logic\": {\n    \"field\": \"battery_level\",\n    \"operator\": \"==\",\n    \"value\": 5\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need simple pattern. Use operator ==. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need simple pattern. Use operator ==. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 302,
+          "completion_tokens": 93,
+          "total_tokens": 395,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 14,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [],
+      "exact_match": true,
+      "structural_match": true
+    },
+    {
+      "id": "tumbling-01",
+      "prompt": "Trigger when the average temperature exceeds 75 during 60-second windows",
+      "expected": {
+        "window_type": "tumbling",
+        "logic": {
+          "field": "temperature",
+          "aggregator": "avg",
+          "window_seconds": 60,
+          "operator": ">",
+          "value": 75
+        }
+      },
+      "generated": {
+        "name": "High average temperature alert",
+        "description": "Triggers when the average temperature exceeds 75 degrees within a 60\u2011second tumbling window",
+        "severity": "warning",
+        "window_type": "tumbling",
+        "logic": {
+          "window_length_seconds": 60,
+          "event_type": "temperature",
+          "aggregator": "avg",
+          "field": "value",
+          "condition": {
+            "operator": ">",
+            "threshold": 75
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170916-EToBqG92pdff3Pb5wfxi",
+        "object": "chat.completion",
+        "created": 1776170916,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High average temperature alert\",\n  \"description\": \"Triggers when the average temperature exceeds 75 degrees within a 60\u2011second tumbling window\",\n  \"severity\": \"warning\",\n  \"window_type\": \"tumbling\",\n  \"logic\": {\n    \"window_length_seconds\": 60,\n    \"event_type\": \"temperature\",\n    \"aggregator\": \"avg\",\n    \"field\": \"value\",\n    \"condition\": {\n      \"operator\": \">\",\n      \"threshold\": 75\n    }\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need tumbling window 60 seconds, avg temperature >75. severity maybe warning. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need tumbling window 60 seconds, avg temperature >75. severity maybe warning. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 304,
+          "completion_tokens": 142,
+          "total_tokens": 446,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 24,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "tumbling-02",
+      "prompt": "Raise an alarm if the maximum pressure exceeds 30 over 20-second windows",
+      "expected": {
+        "window_type": "tumbling",
+        "logic": {
+          "field": "pressure",
+          "aggregator": "max",
+          "window_seconds": 20,
+          "operator": ">",
+          "value": 30
+        }
+      },
+      "generated": {
+        "name": "High Pressure Alert",
+        "description": "Triggers when the maximum pressure exceeds 30 within a 20\u2011second tumbling window.",
+        "severity": "critical",
+        "window_type": "tumbling",
+        "logic": {
+          "field": "pressure",
+          "aggregator": "max",
+          "condition": "> 30",
+          "window_size_seconds": 20
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170921-wMvaDJ7AIK06AoiUBPTQ",
+        "object": "chat.completion",
+        "created": 1776170921,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High Pressure Alert\",\n  \"description\": \"Triggers when the maximum pressure exceeds 30 within a 20\u2011second tumbling window.\",\n  \"severity\": \"critical\",\n  \"window_type\": \"tumbling\",\n  \"logic\": {\n    \"field\": \"pressure\",\n    \"aggregator\": \"max\",\n    \"condition\": \"> 30\",\n    \"window_size_seconds\": 20\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sequence? It's a simple aggregation over tumbling window 20 seconds, condition max pressure >30. So window_type tumbling, logic includes field, aggregator, condition, window_size.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sequence? It's a simple aggregation over tumbling window 20 seconds, condition max pressure >30. So window_type tumbling, logic includes field, aggregator, condition, window_size.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 306,
+          "completion_tokens": 138,
+          "total_tokens": 444,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 47,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "tumbling-03",
+      "prompt": "Alert when the sum of energy over 45-second tumbling windows is above 900",
+      "expected": {
+        "window_type": "tumbling",
+        "logic": {
+          "field": "energy",
+          "aggregator": "sum",
+          "window_seconds": 45,
+          "operator": ">",
+          "value": 900
+        }
+      },
+      "generated": {
+        "name": "High Energy Consumption",
+        "description": "Triggers when total energy in a 45\u2011second tumbling window exceeds 900 units",
+        "severity": "warning",
+        "window_type": "tumbling",
+        "logic": {
+          "field": "energy",
+          "window_size": "45s",
+          "aggregator": "sum",
+          "condition": "> 900"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170929-G87QFg9XFAAhp5PlpSpu",
+        "object": "chat.completion",
+        "created": 1776170929,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High Energy Consumption\",\n  \"description\": \"Triggers when total energy in a 45\u2011second tumbling window exceeds 900 units\",\n  \"severity\": \"warning\",\n  \"window_type\": \"tumbling\",\n  \"logic\": {\n    \"field\": \"energy\",\n    \"window_size\": \"45s\",\n    \"aggregator\": \"sum\",\n    \"condition\": \"> 900\"\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need JSON. window_type tumbling. logic should include field, window_size, aggregator, condition. Probably field \"energy\".",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need JSON. window_type tumbling. logic should include field, window_size, aggregator, condition. Probably field \"energy\".",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 308,
+          "completion_tokens": 125,
+          "total_tokens": 433,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 288,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 31,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sliding-01",
+      "prompt": "Alert if the p95 of latency goes above 250 over a sliding window of 30 seconds",
+      "expected": {
+        "window_type": "sliding",
+        "logic": {
+          "field": "latency",
+          "aggregator": "p95",
+          "window_seconds": 30,
+          "operator": ">",
+          "value": 250
+        }
+      },
+      "generated": {
+        "name": "High latency p95 alert",
+        "description": "Triggers when the 95th percentile latency exceeds 250 ms within a 30\u2011second sliding window",
+        "severity": "warning",
+        "window_type": "sliding",
+        "logic": {
+          "window_size_seconds": 30,
+          "step_seconds": 1,
+          "aggregator": "p95",
+          "field": "latency",
+          "condition": {
+            "operator": ">",
+            "value": 250
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170952-0qR8QRcM5ayMFnItHuyF",
+        "object": "chat.completion",
+        "created": 1776170952,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High latency p95 alert\",\n  \"description\": \"Triggers when the 95th percentile latency exceeds 250 ms within a 30\u2011second sliding window\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sliding\",\n  \"logic\": {\n    \"window_size_seconds\": 30,\n    \"step_seconds\": 1,\n    \"aggregator\": \"p95\",\n    \"field\": \"latency\",\n    \"condition\": {\n      \"operator\": \">\",\n      \"value\": 250\n    }\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sliding window, aggregator p95, condition >250. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sliding window, aggregator p95, condition >250. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 310,
+          "completion_tokens": 142,
+          "total_tokens": 452,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 18,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sliding-02",
+      "prompt": "Notify me when the count of vibration events is greater than 20 in the last 15 seconds",
+      "expected": {
+        "window_type": "sliding",
+        "logic": {
+          "field": "vibration",
+          "aggregator": "count",
+          "window_seconds": 15,
+          "operator": ">",
+          "value": 20
+        }
+      },
+      "generated": {
+        "name": "High vibration event rate",
+        "description": "Triggers when more than 20 vibration events occur within the last 15 seconds",
+        "severity": "warning",
+        "window_type": "sliding",
+        "logic": {
+          "event_type": "vibration",
+          "aggregator": "count",
+          "condition": ">",
+          "threshold": 20,
+          "window_length": "15s",
+          "slide_interval": "1s"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170958-y8LYaT4payOPTIXBkk7n",
+        "object": "chat.completion",
+        "created": 1776170958,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High vibration event rate\",\n  \"description\": \"Triggers when more than 20 vibration events occur within the last 15 seconds\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sliding\",\n  \"logic\": {\n    \"event_type\": \"vibration\",\n    \"aggregator\": \"count\",\n    \"condition\": \">\",\n    \"threshold\": 20,\n    \"window_length\": \"15s\",\n    \"slide_interval\": \"1s\"\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need a tumbling or sliding? \"last 15 seconds\" suggests sliding window. Use count aggregator >20. window_type sliding. Provide logic fields: event_type, aggregator, condition, window_size, slide? maybe just window_length. We'll assume fields: event=\"vibration\", aggregator=\"count\", condition=\">\", threshold=20, window=\"15s\".",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need a tumbling or sliding? \"last 15 seconds\" suggests sliding window. Use count aggregator >20. window_type sliding. Provide logic fields: event_type, aggregator, condition, window_size, slide? maybe just window_length. We'll assume fields: event=\"vibration\", aggregator=\"count\", condition=\">\", threshold=20, window=\"15s\".",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 310,
+          "completion_tokens": 188,
+          "total_tokens": 498,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 288,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 82,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sliding-03",
+      "prompt": "Raise an alert if the minimum voltage falls below 210 in a sliding window of 10 seconds",
+      "expected": {
+        "window_type": "sliding",
+        "logic": {
+          "field": "voltage",
+          "aggregator": "min",
+          "window_seconds": 10,
+          "operator": "<",
+          "value": 210
+        }
+      },
+      "generated": {
+        "name": "Low Voltage Alert",
+        "description": "Triggers when the minimum voltage drops below 210V within any 10\u2011second sliding window.",
+        "severity": "warning",
+        "window_type": "sliding",
+        "logic": {
+          "window_size": "10s",
+          "slide_interval": "1s",
+          "event_type": "voltage_reading",
+          "aggregator": "min",
+          "field": "voltage",
+          "condition": "< 210"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170971-5uSAQ6VgQRoU5ZOWHtMf",
+        "object": "chat.completion",
+        "created": 1776170971,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Low Voltage Alert\",\n  \"description\": \"Triggers when the minimum voltage drops below 210V within any 10\u2011second sliding window.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sliding\",\n  \"logic\": {\n    \"window_size\": \"10s\",\n    \"slide_interval\": \"1s\",\n    \"event_type\": \"voltage_reading\",\n    \"aggregator\": \"min\",\n    \"field\": \"voltage\",\n    \"condition\": \"< 210\"\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sliding window, aggregator min, condition <210. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sliding window, aggregator min, condition <210. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 310,
+          "completion_tokens": 136,
+          "total_tokens": 446,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 288,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 18,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "window_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "session-01",
+      "prompt": "Create an alert if there are more than 5 door events before 10 seconds of inactivity",
+      "expected": {
+        "window_type": "session",
+        "logic": {
+          "field": "door_event",
+          "aggregator": "count",
+          "session_gap_seconds": 10,
+          "operator": ">",
+          "value": 5
+        }
+      },
+      "generated": {
+        "name": "Excessive Door Activity",
+        "description": "Triggers when more than 5 door events occur without a 10\u2011second period of inactivity.",
+        "severity": "warning",
+        "window_type": "session",
+        "logic": {
+          "key": "door_id",
+          "gap_seconds": 10,
+          "aggregator": "count",
+          "condition": {
+            "operator": ">",
+            "value": 5
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170977-kZMPhJnfPJqV8P7EtLJt",
+        "object": "chat.completion",
+        "created": 1776170977,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Excessive Door Activity\",\n  \"description\": \"Triggers when more than 5 door events occur without a 10\u2011second period of inactivity.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"session\",\n  \"logic\": {\n    \"key\": \"door_id\",\n    \"gap_seconds\": 10,\n    \"aggregator\": \"count\",\n    \"condition\": {\n      \"operator\": \">\",\n      \"value\": 5\n    }\n  }\n}",
+              "refusal": null,
+              "reasoning": "Need sequence? More than 5 door events before 10s inactivity => count >5 within session gap 10s. Use session window with gap 10s, count aggregator. severity maybe warning.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "Need sequence? More than 5 door events before 10s inactivity => count >5 within session gap 10s. Use session window with gap 10s, count aggregator. severity maybe warning.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 309,
+          "completion_tokens": 154,
+          "total_tokens": 463,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 43,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "session_gap_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "session-02",
+      "prompt": "Warn if the count of login_attempt events exceeds 3 before 30 seconds of inactivity",
+      "expected": {
+        "window_type": "session",
+        "logic": {
+          "field": "login_attempt",
+          "aggregator": "count",
+          "session_gap_seconds": 30,
+          "operator": ">",
+          "value": 3
+        }
+      },
+      "generated": {
+        "name": "Excessive Login Attempts",
+        "description": "Warn when more than three login_attempt events occur within a 30\u2011second period of inactivity",
+        "severity": "warning",
+        "window_type": "session",
+        "logic": {
+          "event_type": "login_attempt",
+          "inactivity_gap_seconds": 30,
+          "aggregations": [
+            {
+              "type": "count",
+              "field": "*",
+              "condition": "> 3"
+            }
+          ]
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170981-bycHbpGKR0p9eOC0JFsm",
+        "object": "chat.completion",
+        "created": 1776170981,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Excessive Login Attempts\",\n  \"description\": \"Warn when more than three login_attempt events occur within a 30\u2011second period of inactivity\",\n  \"severity\": \"warning\",\n  \"window_type\": \"session\",\n  \"logic\": {\n    \"event_type\": \"login_attempt\",\n    \"inactivity_gap_seconds\": 30,\n    \"aggregations\": [\n      {\n        \"type\": \"count\",\n        \"field\": \"*\",\n        \"condition\": \"> 3\"\n      }\n    ]\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sequence? Count of login_attempt exceeds 3 before 30s inactivity => session window with inactivity gap 30s, condition count>3. Use window_type session. severity warning.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sequence? Count of login_attempt exceeds 3 before 30s inactivity => session window with inactivity gap 30s, condition count>3. Use window_type session. severity warning.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 308,
+          "completion_tokens": 160,
+          "total_tokens": 468,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 45,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "field",
+        "aggregator",
+        "session_gap_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "session-03",
+      "prompt": "Raise an alert when the average heart_rate is above 120 before 20 seconds of inactivity",
+      "expected": {
+        "window_type": "session",
+        "logic": {
+          "field": "heart_rate",
+          "aggregator": "avg",
+          "session_gap_seconds": 20,
+          "operator": ">",
+          "value": 120
+        }
+      },
+      "generated": {
+        "name": "High Heart Rate Followed by Inactivity",
+        "description": "Triggers when the average heart_rate exceeds 120 BPM and then no heart_rate events are received for 20 seconds.",
+        "severity": "warning",
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "name": "high_rate",
+              "type": "tumbling",
+              "window_length": "30s",
+              "condition": {
+                "field": "heart_rate",
+                "operator": ">",
+                "value": 120,
+                "aggregator": "avg"
+              }
+            },
+            {
+              "name": "inactivity",
+              "type": "session",
+              "gap": "20s",
+              "condition": {
+                "field": "heart_rate",
+                "operator": "exists",
+                "value": null
+              }
+            }
+          ],
+          "order": [
+            "high_rate",
+            "inactivity"
+          ]
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776170990-XY8ZACo9drK4r1g1EIeX",
+        "object": "chat.completion",
+        "created": 1776170990,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"High Heart Rate Followed by Inactivity\",\n  \"description\": \"Triggers when the average heart_rate exceeds 120 BPM and then no heart_rate events are received for 20 seconds.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"steps\": [\n      {\n        \"name\": \"high_rate\",\n        \"type\": \"tumbling\",\n        \"window_length\": \"30s\",\n        \"condition\": {\n          \"field\": \"heart_rate\",\n          \"operator\": \">\",\n          \"value\": 120,\n          \"aggregator\": \"avg\"\n        }\n      },\n      {\n        \"name\": \"inactivity\",\n        \"type\": \"session\",\n        \"gap\": \"20s\",\n        \"condition\": {\n          \"field\": \"heart_rate\",\n          \"operator\": \"exists\",\n          \"value\": null\n        }\n      }\n    ],\n    \"order\": [\"high_rate\", \"inactivity\"]\n  }\n}",
+              "refusal": null,
+              "reasoning": "Need sequence? average heart_rate >120 before 20s inactivity => detect period of inactivity >20s after avg>120? Probably sequence: first condition avg>120 over some window then inactivity 20s. Use sequence with two steps.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "Need sequence? average heart_rate >120 before 20s inactivity => detect period of inactivity >20s after avg>120? Probably sequence: first condition avg>120 over some window then inactivity 20s. Use sequence with two steps.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 309,
+          "completion_tokens": 264,
+          "total_tokens": 573,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 56,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "window_type",
+        "field",
+        "aggregator",
+        "session_gap_seconds",
+        "operator",
+        "value"
+      ],
+      "exact_match": false,
+      "structural_match": false
+    },
+    {
+      "id": "join-01",
+      "prompt": "Join order and payment events by order_id within 60 seconds",
+      "expected": {
+        "window_type": "join",
+        "logic": {
+          "target_event_type": "payment",
+          "join_key_field": "order_id",
+          "within_ms": 60000
+        }
+      },
+      "generated": {
+        "name": "Order-Payment Join",
+        "description": "Join order events with corresponding payment events by order_id within 60 seconds",
+        "severity": "info",
+        "window_type": "join",
+        "logic": {
+          "left_stream": "order",
+          "right_stream": "payment",
+          "key": "order_id",
+          "join_window_seconds": 60,
+          "conditions": {
+            "left": {},
+            "right": {}
+          }
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776171004-B9Ev17lqPpb2mQolFVYZ",
+        "object": "chat.completion",
+        "created": 1776171004,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Order-Payment Join\",\n  \"description\": \"Join order events with corresponding payment events by order_id within 60 seconds\",\n  \"severity\": \"info\",\n  \"window_type\": \"join\",\n  \"logic\": {\n    \"left_stream\": \"order\",\n    \"right_stream\": \"payment\",\n    \"key\": \"order_id\",\n    \"join_window_seconds\": 60,\n    \"conditions\": {\n      \"left\": {},\n      \"right\": {}\n    }\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need join pattern. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need join pattern. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 303,
+          "completion_tokens": 122,
+          "total_tokens": 425,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 9,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "target_event_type",
+        "join_key_field",
+        "within_ms"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "join-02",
+      "prompt": "Match login with MFA approval using user_id within 120 seconds",
+      "expected": {
+        "window_type": "join",
+        "logic": {
+          "target_event_type": "mfa_approval",
+          "join_key_field": "user_id",
+          "within_ms": 120000
+        }
+      },
+      "generated": {
+        "name": "Login followed by MFA approval",
+        "description": "Detect a successful login event that is followed by an MFA approval event for the same user within 120 seconds.",
+        "severity": "info",
+        "window_type": "sequence",
+        "logic": {
+          "events": [
+            {
+              "type": "login",
+              "condition": {
+                "user_id": "!= null"
+              }
+            },
+            {
+              "type": "mfa_approval",
+              "condition": {
+                "user_id": "== $prev.user_id"
+              },
+              "within_seconds": 120
+            }
+          ],
+          "order": "strict"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776171013-bb3wCJ4JJxmIEpZbRdZ9",
+        "object": "chat.completion",
+        "created": 1776171013,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Login followed by MFA approval\",\n  \"description\": \"Detect a successful login event that is followed by an MFA approval event for the same user within 120 seconds.\",\n  \"severity\": \"info\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"events\": [\n      {\n        \"type\": \"login\",\n        \"condition\": {\n          \"user_id\": \"!= null\"\n        }\n      },\n      {\n        \"type\": \"mfa_approval\",\n        \"condition\": {\n          \"user_id\": \"== $prev.user_id\"\n        },\n        \"within_seconds\": 120\n      }\n    ],\n    \"order\": \"strict\"\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sequence pattern: login then MFA approval within 120 seconds same user_id. window_type sequence. logic likely: \"sequence\": [{\"event\":\"login\",\"condition\":...},{\"event\":\"mfa_approval\",\"condition\":...,\"within\":120}] Also need key matching user_id. Provide JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sequence pattern: login then MFA approval within 120 seconds same user_id. window_type sequence. logic likely: \"sequence\": [{\"event\":\"login\",\"condition\":...},{\"event\":\"mfa_approval\",\"condition\":...,\"within\":120}] Also need key matching user_id. Provide JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 303,
+          "completion_tokens": 215,
+          "total_tokens": 518,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 288,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 67,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "window_type",
+        "target_event_type",
+        "join_key_field",
+        "within_ms"
+      ],
+      "exact_match": false,
+      "structural_match": false
+    },
+    {
+      "id": "join-03",
+      "prompt": "Join shipment with delivery confirmation by tracking_id within 180 seconds",
+      "expected": {
+        "window_type": "join",
+        "logic": {
+          "target_event_type": "delivery_confirmation",
+          "join_key_field": "tracking_id",
+          "within_ms": 180000
+        }
+      },
+      "generated": {
+        "name": "Shipment\u2011Delivery Confirmation Join",
+        "description": "Join a shipment event with its delivery confirmation using the same tracking_id within 180 seconds.",
+        "severity": "info",
+        "window_type": "join",
+        "logic": {
+          "left_event": "shipment",
+          "right_event": "delivery_confirmation",
+          "key": "tracking_id",
+          "within_seconds": 180
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776171024-CW0jK15QkzHzlFB2IDZm",
+        "object": "chat.completion",
+        "created": 1776171024,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Shipment\u2011Delivery Confirmation Join\",\n  \"description\": \"Join a shipment event with its delivery confirmation using the same tracking_id within 180 seconds.\",\n  \"severity\": \"info\",\n  \"window_type\": \"join\",\n  \"logic\": {\n    \"left_event\": \"shipment\",\n    \"right_event\": \"delivery_confirmation\",\n    \"key\": \"tracking_id\",\n    \"within_seconds\": 180\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need JSON for join pattern. window_type join. logic should include left/right event types, key, within time.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need JSON for join pattern. window_type join. logic should include left/right event types, key, within time.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 303,
+          "completion_tokens": 125,
+          "total_tokens": 428,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 288,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 28,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "target_event_type",
+        "join_key_field",
+        "within_ms"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sequence-01",
+      "prompt": "First detect status pending and then status approved within 120 seconds",
+      "expected": {
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "field": "status",
+              "operator": "==",
+              "value": "pending"
+            },
+            {
+              "field": "status",
+              "operator": "==",
+              "value": "approved"
+            }
+          ],
+          "within_seconds": 120
+        }
+      },
+      "generated": {
+        "name": "Pending to Approved within 2 minutes",
+        "description": "Detect when an event with status 'pending' is followed by an event with status 'approved' within 120 seconds",
+        "severity": "warning",
+        "window_type": "sequence",
+        "logic": {
+          "order": [
+            {
+              "event_type": "status_change",
+              "condition": {
+                "status": "== 'pending'"
+              }
+            },
+            {
+              "event_type": "status_change",
+              "condition": {
+                "status": "== 'approved'"
+              },
+              "within_seconds": 120
+            }
+          ]
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776171030-TIk7JCgYnbWxwGklPwuU",
+        "object": "chat.completion",
+        "created": 1776171030,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Pending to Approved within 2 minutes\",\n  \"description\": \"Detect when an event with status 'pending' is followed by an event with status 'approved' within 120 seconds\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"order\": [\n      {\n        \"event_type\": \"status_change\",\n        \"condition\": {\n          \"status\": \"== 'pending'\"\n        }\n      },\n      {\n        \"event_type\": \"status_change\",\n        \"condition\": {\n          \"status\": \"== 'approved'\"\n        },\n        \"within_seconds\": 120\n      }\n    ]\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sequence pattern with time constraint. JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sequence pattern with time constraint. JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 303,
+          "completion_tokens": 159,
+          "total_tokens": 462,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 13,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "steps",
+        "within_seconds"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sequence-02",
+      "prompt": "Detect page_view followed by add_to_cart and then checkout within 300 seconds",
+      "expected": {
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "field": "action",
+              "operator": "==",
+              "value": "page_view"
+            },
+            {
+              "field": "action",
+              "operator": "==",
+              "value": "add_to_cart"
+            },
+            {
+              "field": "action",
+              "operator": "==",
+              "value": "checkout"
+            }
+          ],
+          "within_seconds": 300
+        }
+      },
+      "generated": {
+        "name": "Purchase Funnel Completion",
+        "description": "Detect a user who views a page, then adds an item to cart, and finally checks out within 5 minutes",
+        "severity": "info",
+        "window_type": "sequence",
+        "logic": {
+          "events": [
+            {
+              "name": "page_view",
+              "condition": {}
+            },
+            {
+              "name": "add_to_cart",
+              "condition": {}
+            },
+            {
+              "name": "checkout",
+              "condition": {}
+            }
+          ],
+          "within_seconds": 300,
+          "order": "strict"
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776171035-dUbMIDGRqrlGzvKGyf3O",
+        "object": "chat.completion",
+        "created": 1776171035,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Purchase Funnel Completion\",\n  \"description\": \"Detect a user who views a page, then adds an item to cart, and finally checks out within 5 minutes\",\n  \"severity\": \"info\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"events\": [\n      {\n        \"name\": \"page_view\",\n        \"condition\": {}\n      },\n      {\n        \"name\": \"add_to_cart\",\n        \"condition\": {}\n      },\n      {\n        \"name\": \"checkout\",\n        \"condition\": {}\n      }\n    ],\n    \"within_seconds\": 300,\n    \"order\": \"strict\"\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sequence pattern. Provide logic with events and within time.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sequence pattern. Provide logic with events and within time.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 306,
+          "completion_tokens": 158,
+          "total_tokens": 464,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 288,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 17,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "steps"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    },
+    {
+      "id": "sequence-03",
+      "prompt": "Detect open followed by acknowledge followed by close within 90 seconds",
+      "expected": {
+        "window_type": "sequence",
+        "logic": {
+          "steps": [
+            {
+              "field": "state",
+              "operator": "==",
+              "value": "open"
+            },
+            {
+              "field": "state",
+              "operator": "==",
+              "value": "acknowledge"
+            },
+            {
+              "field": "state",
+              "operator": "==",
+              "value": "close"
+            }
+          ],
+          "within_seconds": 90
+        }
+      },
+      "generated": {
+        "name": "Open\u2011Acknowledge\u2011Close Sequence",
+        "description": "Detects an event flow where an open event is followed by an acknowledge event and then a close event, all occurring within 90 seconds.",
+        "severity": "warning",
+        "window_type": "sequence",
+        "logic": {
+          "events": [
+            {
+              "name": "open",
+              "condition": "type == 'open'"
+            },
+            {
+              "name": "ack",
+              "condition": "type == 'acknowledge'"
+            },
+            {
+              "name": "close",
+              "condition": "type == 'close'"
+            }
+          ],
+          "within_seconds": 90,
+          "order": [
+            "open",
+            "ack",
+            "close"
+          ]
+        }
+      },
+      "raw_response": {
+        "id": "gen-1776171098-dFxWnybCfz6c9X5JYoDh",
+        "object": "chat.completion",
+        "created": 1776171098,
+        "model": "openai/gpt-oss-120b:free",
+        "provider": "OpenInference",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\n  \"name\": \"Open\u2011Acknowledge\u2011Close Sequence\",\n  \"description\": \"Detects an event flow where an open event is followed by an acknowledge event and then a close event, all occurring within 90 seconds.\",\n  \"severity\": \"warning\",\n  \"window_type\": \"sequence\",\n  \"logic\": {\n    \"events\": [\n      { \"name\": \"open\", \"condition\": \"type == 'open'\" },\n      { \"name\": \"ack\", \"condition\": \"type == 'acknowledge'\" },\n      { \"name\": \"close\", \"condition\": \"type == 'close'\" }\n    ],\n    \"within_seconds\": 90,\n    \"order\": [\"open\", \"ack\", \"close\"]\n  }\n}",
+              "refusal": null,
+              "reasoning": "We need sequence pattern with time constraint. JSON.",
+              "reasoning_details": [
+                {
+                  "type": "reasoning.text",
+                  "text": "We need sequence pattern with time constraint. JSON.",
+                  "format": "unknown",
+                  "index": 0
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 303,
+          "completion_tokens": 175,
+          "total_tokens": 478,
+          "cost": 0,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 64,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0,
+            "upstream_inference_prompt_cost": 0,
+            "upstream_inference_completions_cost": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 13,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        }
+      },
+      "mismatches": [
+        "steps"
+      ],
+      "exact_match": false,
+      "structural_match": true
+    }
+  ]
+}
