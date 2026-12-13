@@ -1,10 +1,13 @@
 import json
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
+import patternstudio.engine.matcher as matcher_mod
 from patternstudio.engine.engine import Engine
-from patternstudio.engine.match import Match
+from patternstudio.engine.match import Match, RawMatch
+from patternstudio.engine.matcher import MatchContext
 from patternstudio.ir.models import Rule
 
 
@@ -239,3 +242,151 @@ def test_on_watermark_no_matches_for_event_rules() -> None:
     engine.on_event({"sensor_id": "s1", "temp": 90}, 1)
     assert engine.on_watermark(10_000) == []
     assert engine.stats == {"events": 1, "matches": 1, "late_dropped": 0, "evicted_partitions": 0}
+
+
+# --- fix round 1: non-scalar partition values -------------------------------
+
+
+@pytest.mark.parametrize("value", [["a", "b"], {"z": 1, "a": [1, 2]}])
+def test_non_scalar_partition_value_matches(value: Any) -> None:
+    engine = Engine()
+    engine.add_rule(_rule())
+    engine.add_rule(_rule(id="hot2", name="Hot 2", partition_by=[]))
+    matches = engine.on_event({"sensor_id": value, "temp": 90}, 1000)
+    assert sorted(m.rule_id for m in matches) == ["hot", "hot2"]
+    [m] = [m for m in matches if m.rule_id == "hot"]
+    assert m.partition_key == (json.dumps(value, sort_keys=True, separators=(",", ":")),)
+    # equal values (dict key order irrelevant) land in the same partition
+    engine.on_event({"sensor_id": json.loads(json.dumps(value)), "temp": 90}, 1001)
+    assert len(engine._partitions["hot"]) == 1
+
+
+@pytest.mark.parametrize("value", [["a", "b"], {"z": 1, "a": [1, 2]}])
+def test_non_scalar_partition_value_survives_snapshot(value: Any) -> None:
+    engine = Engine()
+    engine.add_rule(_rule(cooldown_ms=1000))
+    ev = {"sensor_id": value, "temp": 90}
+    engine.on_event(ev, 1000)
+    restored = Engine()
+    restored.restore(json.loads(json.dumps(engine.snapshot())))
+    assert restored.state_size() == 1
+    assert restored.on_event(ev, 1500) == []  # same partition -> cooldown kept
+    [a] = engine.on_event(ev, 2000)
+    [b] = restored.on_event(ev, 2000)
+    assert a.match_id == b.match_id
+    assert a.partition_key == b.partition_key
+
+
+def test_restore_rejects_partitions_of_unknown_rule() -> None:
+    engine = Engine()
+    engine.add_rule(_rule())
+    engine.on_event({"sensor_id": "s1", "temp": 90}, 1)
+    snap = engine.snapshot()
+    snap["rules"] = []
+    with pytest.raises(ValueError, match="unknown rule"):
+        Engine().restore(snap)
+
+
+def test_emitted_match_not_affected_by_caller_mutation() -> None:
+    engine = Engine()
+    engine.add_rule(_rule())
+    ev = {"sensor_id": "s1", "temp": 90}
+    [m] = engine.on_event(ev, 1)
+    ev["temp"] = 0
+    assert m.events["_"][0]["temp"] == 90
+
+
+# --- fix round 1: matcher protocol (context counters, deadlines) ------------
+
+
+@dataclass(frozen=True)
+class _DeadlineMatcher:
+    """Test-only matcher: each event arms a deadline 100 ms later; fires on watermark."""
+
+    @property
+    def streams(self) -> frozenset[str]:
+        return frozenset({"default"})
+
+    def new_state(self) -> dict[str, Any]:
+        return {"deadline": None, "wm_calls": 0}
+
+    def on_event(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        ts_ms: int,
+        stream: str,
+        ctx: MatchContext,
+    ) -> list[RawMatch]:
+        state["deadline"] = ts_ms + 100
+        ctx.incr("test_armed")
+        return []
+
+    def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
+        state["wm_calls"] += 1
+        state["deadline"] = None
+        ctx.incr("test_fired")
+        return [RawMatch(ts_ms=ts_ms, events={}, event_ts={}, details={"absent": True})]
+
+    def next_deadline(self, state: dict[str, Any]) -> int | None:
+        deadline: int | None = state["deadline"]
+        return deadline
+
+    def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        return dict(state)
+
+    def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        return dict(data)
+
+
+@pytest.fixture
+def deadline_engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
+    # monkeypatch restores the real "event" factory after the test: no leaking registration
+    monkeypatch.setitem(matcher_mod._REGISTRY, "event", lambda rule, node: _DeadlineMatcher())
+    engine = Engine()
+    engine.add_rule(_rule())
+    return engine
+
+
+def _wm_calls(engine: Engine) -> int:
+    return sum(slot.state["wm_calls"] for slot in engine._partitions["hot"].values())
+
+
+def test_matcher_counters_go_to_engine_stats(deadline_engine: Engine) -> None:
+    deadline_engine.on_event({"sensor_id": "s1"}, 1000)
+    deadline_engine.on_event({"sensor_id": "s2"}, 1000)
+    assert deadline_engine.stats["test_armed"] == 2
+
+
+def test_on_watermark_only_called_when_deadline_due(deadline_engine: Engine) -> None:
+    engine = deadline_engine
+    engine.on_event({"sensor_id": "s1"}, 1000)  # deadline 1100
+    engine.on_event({"sensor_id": "s2"}, 1050)  # deadline 1150
+    assert engine.on_watermark(1099) == []
+    assert _wm_calls(engine) == 0
+    [m] = engine.on_watermark(1100)  # deadline reached (equal fires)
+    assert m.partition_key == ("s1",)
+    assert m.details == {"absent": True}
+    assert _wm_calls(engine) == 1
+    assert [x.partition_key for x in engine.on_watermark(10_000)] == [("s2",)]
+    assert engine.on_watermark(20_000) == []  # no deadlines left -> no calls
+    assert _wm_calls(engine) == 2
+    assert engine.stats["test_fired"] == 2
+
+
+def test_context_counters_after_restore(deadline_engine: Engine) -> None:
+    deadline_engine.on_event({"sensor_id": "s1"}, 1000)
+    restored = Engine()
+    restored.restore(json.loads(json.dumps(deadline_engine.snapshot())))
+    assert restored.stats["test_armed"] == 1
+    restored.on_event({"sensor_id": "s1"}, 2000)
+    assert restored.stats["test_armed"] == 2
+    assert len(restored.on_watermark(2100)) == 1
+
+
+def test_event_matcher_has_no_deadline() -> None:
+    m = matcher_mod.build_matcher(_rule())
+    state = m.new_state()
+    ctx = MatchContext({})
+    m.on_event(state, {"temp": 90}, 1, "default", ctx)
+    assert m.next_deadline(state) is None

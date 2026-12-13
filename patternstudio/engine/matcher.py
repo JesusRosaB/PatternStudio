@@ -26,6 +26,20 @@ from patternstudio.ir.models import EventNode, PatternNode, Rule
 S = TypeVar("S")
 
 
+@dataclass
+class MatchContext:
+    """Engine services handed to matchers on every call.
+
+    ``stats`` is the engine's own ``stats`` dict (same object), so counters a matcher
+    increments (e.g. ``"runs_evicted"``) show up in ``Engine.stats`` and its snapshot.
+    """
+
+    stats: dict[str, int]
+
+    def incr(self, name: str, n: int = 1) -> None:
+        self.stats[name] = self.stats.get(name, 0) + n
+
+
 class Matcher(Protocol[S]):
     """Per-rule compiled pattern; ``S`` is its per-partition state type."""
 
@@ -36,12 +50,23 @@ class Matcher(Protocol[S]):
 
     def new_state(self) -> S: ...
 
-    def on_event(self, state: S, event: dict[str, Any], ts_ms: int, stream: str) -> list[RawMatch]:
+    def on_event(
+        self, state: S, event: dict[str, Any], ts_ms: int, stream: str, ctx: MatchContext
+    ) -> list[RawMatch]:
         """Feed one event of this partition; mutate ``state``; return completed matches."""
         ...
 
-    def on_watermark(self, state: S, ts_ms: int) -> list[RawMatch]:
-        """Advance time for this partition (timeouts / absence); return matches."""
+    def next_deadline(self, state: S) -> int | None:
+        """Earliest time at which ``on_watermark`` has work to do for ``state``.
+
+        Contract: the engine calls ``on_watermark(state, wm, ctx)`` for a partition **iff**
+        ``next_deadline(state)`` is not ``None`` and ``<= wm``. A matcher that never needs
+        time-driven work returns ``None``. Re-read after every call (state may change).
+        """
+        ...
+
+    def on_watermark(self, state: S, ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
+        """Time reached a deadline of this partition (timeouts / absence); return matches."""
         ...
 
     def snapshot_state(self, state: S) -> dict[str, Any]:
@@ -102,13 +127,22 @@ class EventMatcher:
         return {}
 
     def on_event(
-        self, state: dict[str, Any], event: dict[str, Any], ts_ms: int, stream: str
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        ts_ms: int,
+        stream: str,
+        ctx: MatchContext,
     ) -> list[RawMatch]:
         if stream != self.node.stream or not evaluate(self.node.where, event):
             return []
-        return [RawMatch(ts_ms=ts_ms, events={self.alias: [event]}, event_ts={self.alias: [ts_ms]})]
+        bound = dict(event)  # shallow copy: later caller mutation must not alter the Match
+        return [RawMatch(ts_ms=ts_ms, events={self.alias: [bound]}, event_ts={self.alias: [ts_ms]})]
 
-    def on_watermark(self, state: dict[str, Any], ts_ms: int) -> list[RawMatch]:
+    def next_deadline(self, state: dict[str, Any]) -> int | None:
+        return None
+
+    def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
         return []
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
