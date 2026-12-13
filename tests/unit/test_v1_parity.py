@@ -243,29 +243,12 @@ def test_oracle_uses_real_v1_source() -> None:
     assert not any(m == "pyflink" or m.startswith("pyflink.") for m in sys.modules)
 
 
-@pytest.mark.parametrize(
-    "rule",
-    [
-        simple("exists", "value", "exists", None),
-        window("first", "sliding", "first", ">", 50, 10),
-        window("distinct", "tumbling", "distinct_count", ">=", 1, 10),
-    ],
-)
-def test_v2_only_operators_and_aggregators_are_not_v1(rule: dict[str, Any]) -> None:
-    """Regression (found by this suite): v1 has no ``exists`` operator (``_compare`` returns
-    False) and no ``first``/``last``/``distinct_count`` aggregator (``_calculate_aggregation``
-    returns 0), so these rules never alert in v1. ``compile_v1`` used to compile them to their
-    v2 meaning and v2 alerted; it now rejects them like any other unknown v1 operator."""
-    events = [ev(0, value=60), ev(1, value=70)]
-    assert v1_oracle.run([rule], events) == []
-    with pytest.raises(UnsupportedV1Rule):
-        compile_v1(rule)
-
-
 # ------------------------------------------------------------------ documented deviations
 
 
-@pytest.mark.xfail(strict=True, reason="docs/v1-compat-notes.md D1: per-run `within`")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="docs/v1-compat-notes.md D1: per-run `within`"
+)
 def test_deviation_sequence_within_per_run() -> None:
     rules = [seq("ab", [cond("action", "==", "A"), cond("action", "==", "B")], 10)]
     events = [ev(0, action="A"), ev(8, action="A"), ev(11, action="B")]
@@ -283,7 +266,11 @@ def test_deviation_empty_combined_conditions(ltype: str) -> None:
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
 
-@pytest.mark.xfail(strict=True, reason="docs/v1-compat-notes.md D3: nan/inf ignored in windows")
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="docs/v1-compat-notes.md D3: nan/inf ignored in windows",
+)
 def test_deviation_non_finite_window_values() -> None:
     rules = [window("cnt", "sliding", "count", ">=", 2, 60)]
     events = [ev(0, value=10), ev(1, value="nan"), ev(2, value="inf")]
@@ -291,7 +278,11 @@ def test_deviation_non_finite_window_values() -> None:
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
 
-@pytest.mark.xfail(strict=True, reason="docs/v1-compat-notes.md D4: tumbling keeps 2 buckets")
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="docs/v1-compat-notes.md D4: tumbling keeps 2 buckets",
+)
 def test_deviation_tumbling_out_of_order_older_bucket() -> None:
     rules = [window("tsum", "tumbling", "sum", ">=", 10, 10)]
     events = [ev(0, value=5), ev(25, value=1), ev(3, value=5)]  # out of order
@@ -299,7 +290,9 @@ def test_deviation_tumbling_out_of_order_older_bucket() -> None:
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
 
-@pytest.mark.xfail(strict=True, reason="docs/v1-compat-notes.md D5: v1 start_ts 0 is falsy")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="docs/v1-compat-notes.md D5: v1 start_ts 0 is falsy"
+)
 def test_deviation_sequence_started_at_epoch_zero() -> None:
     rules = [seq("ab", [cond("action", "==", "A"), cond("action", "==", "B")], 10)]
     events = [
@@ -308,6 +301,60 @@ def test_deviation_sequence_started_at_epoch_zero() -> None:
     ]
     assert v1_oracle.run(rules, events) != []
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
+
+
+def ms(t: float) -> int:
+    return int((T0 + t) * 1000)
+
+
+def test_deviation_pins_exact_outputs() -> None:
+    """Positive pins for D1, D3, D4, D5: the exact v1 and v2 outputs, so that a crash or a
+    different wrong v2 output cannot hide behind the strict xfails above."""
+    ab = [seq("ab", [cond("action", "==", "A"), cond("action", "==", "B")], 10)]
+    d1 = [ev(0, action="A"), ev(8, action="A"), ev(11, action="B")]
+    assert v1_oracle.run(ab, d1) == []
+    assert run_v2(ab, d1) == [("ab", ms(11))]
+
+    cnt = [window("cnt", "sliding", "count", ">=", 2, 60)]
+    d3 = [ev(0, value=10), ev(1, value="nan"), ev(2, value="inf")]
+    assert v1_oracle.run(cnt, d3) == [("cnt", ms(1)), ("cnt", ms(2))]
+    assert run_v2(cnt, d3) == []
+
+    tsum = [window("tsum", "tumbling", "sum", ">=", 10, 10)]
+    d4 = [ev(0, value=5), ev(25, value=1), ev(3, value=5)]
+    assert v1_oracle.run(tsum, d4) == [("tsum", ms(3))]
+    assert run_v2(tsum, d4) == []
+
+    d5 = [
+        {"sensor_id": "s1", "timestamp": 0, "action": "A"},
+        {"sensor_id": "s1", "timestamp": 100, "action": "B"},
+    ]
+    assert v1_oracle.run(ab, d5) == [("ab", 100_000)]
+    assert run_v2(ab, d5) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=UnsupportedV1Rule,
+    reason="docs/v1-compat-notes.md D6: unknown v1 operator/aggregator refused",
+)
+@pytest.mark.parametrize(
+    "rule",
+    [
+        window("first_lt", "sliding", "first", "<", 50, 10),
+        window("last_le", "tumbling", "last", "<=", 10, 10),
+        window("distinct_eq", "session", "distinct_count", "==", 0, 10),
+        combined("not_exists", "NOT", [cond("value", "exists", None)]),
+        combined("not_unknown_op", "NOT", [cond("value", "~~", 1)]),
+    ],
+)
+def test_deviation_non_v1_operator_or_aggregator(rule: dict[str, Any]) -> None:
+    """v1 evaluates an unknown aggregator as 0 and an unknown operator as False, so these rules
+    alert on EVERY event in v1 (asserted from the oracle). ``compile_v1`` refuses them."""
+    events = [ev(0, value=60), ev(1, value=70)]
+    v1 = v1_oracle.run([rule], events)
+    assert v1 == [(rule["id"], ms(0)), (rule["id"], ms(1))]
+    assert run_v2([rule], events) == v1
 
 
 # ------------------------------------------------------------------------- random property
@@ -397,28 +444,83 @@ def streams(draw: st.DrawFn) -> list[dict[str, Any]]:
     return events
 
 
-def _compare_seq_short(events: list[dict[str, Any]]) -> None:
-    """Deviation D1 relaxation, limited to rule ``seq_short``.
+def seq_reference(rule: dict[str, Any], sub: list[dict[str, Any]]) -> list[int]:
+    """Brute-force model of the v2 semantics of a compiled v1 sequence (one partition).
 
-    Partitions are independent in both engines, so each sensor's sub-stream is replayed alone.
-    Alerts are compared exactly up to (excluding) the timestamp of the first event at which
-    v1's single cursor timed out; from that event on v2 may legitimately diverge (it keeps one
-    run per start, each with its own ``within``). Each uncompared differing suffix is reported
-    as a Hypothesis ``event`` (visible with ``--hypothesis-show-statistics``).
+    Written from the documented semantics, not from the v2 code: relaxed steps, at most one
+    step per run per event; every event satisfying step 0 starts a run (also when it advanced
+    others); before an event, runs with ``ts - start_ts > within`` are dropped (per run, D1);
+    on the first completion one alert is emitted at that event and all runs are discarded
+    (``skip_past_last``). Step predicates are v1's own (``v1_oracle.v1_condition``). Where v1
+    has no cursor timeout this model must equal v1, which ``_check_sequences`` asserts too.
     """
-    for sensor in sorted({e["sensor_id"] for e in events}):
-        sub = [e for e in events if e["sensor_id"] == sensor]
-        v1_alerts, timeouts = v1_oracle.run_traced([SEQ_SHORT], sub)
-        a = [ts for _, ts in v1_alerts]
-        b = [ts for _, ts in run_v2([SEQ_SHORT], sub)]
-        if timeouts:
-            event("seq_short: v1 cursor timeout occurred")
-            cut = timeouts[0][2]
+    steps = rule["logic"]["steps"]
+    within = rule["logic"]["within_seconds"] * 1000
+    runs: list[list[int]] = []  # [start_ts, next_step]
+    out: list[int] = []
+    for e in sub:
+        ts = int(e["timestamp"] * 1000)
+        hits = [v1_oracle.v1_condition(e, step) for step in steps]
+        runs = [r for r in runs if ts - r[0] <= within]
+        done = False
+        for r in runs:
+            if hits[r[1]]:
+                r[1] += 1
+                done = done or r[1] == len(steps)
+        if hits[0]:
+            runs.append([ts, 1])
+            done = done or len(steps) == 1
+        if done:
+            out.append(ts)
+            runs = []
+    return out
+
+
+FAMILIES = ("simple", "combined", "sliding", "tumbling", "session", "seq_long", "seq_short")
+_FAMILY_PREFIX = {
+    "P-STATIC-": "simple",
+    "s_": "simple",
+    "c_": "combined",
+    "w_slide_": "sliding",
+    "w_tumb_": "tumbling",
+    "w_sess_": "session",
+    "seq_long": "seq_long",
+    "seq_short": "seq_short",
+}
+STATS: dict[str, int] = {}
+
+
+def _family(rule_id: str) -> str:
+    return next(f for p, f in _FAMILY_PREFIX.items() if rule_id.startswith(p))
+
+
+def _check_sequences(events: list[dict[str, Any]]) -> None:
+    """Sequence checks per partition (partitions are independent in both engines).
+
+    * Both sequence rules: v2 must equal ``seq_reference`` on the whole stream, so v2 expiry
+      (``within``) is checked even where v1 cannot be compared.
+    * Without a v1 cursor timeout in the partition, v1 must equal both v2 and the model.
+    * With one (deviation D1, only reachable by ``seq_short``), v1 and v2 are compared exactly
+      for alerts before the first timeout's ts; the remainder is checked by the model only.
+    """
+    for rule in (SEQ_LONG, SEQ_SHORT):
+        for sensor in sorted({e["sensor_id"] for e in events}):
+            sub = [e for e in events if e["sensor_id"] == sensor]
+            v1_alerts, timeouts = v1_oracle.run_traced([rule], sub)
+            a = [ts for _, ts in v1_alerts]
+            b = [ts for _, ts in run_v2([rule], sub)]
+            model = seq_reference(rule, sub)
+            where = f"{rule['id']} partition {sensor!r}: v1={a} v2={b} model={model}"
+            assert b == model, where
+            if not timeouts:
+                assert a == b, where
+                continue
+            STATS[f"{rule['id']}: v1 timeout"] = STATS.get(f"{rule['id']}: v1 timeout", 0) + 1
             if a != b:
-                event("seq_short: suffix after v1 timeout differs (D1, not compared)")
-            a = [t for t in a if t < cut]
-            b = [t for t in b if t < cut]
-        assert b == a, f"seq_short partition {sensor!r}: v1={a} v2={b}"
+                event(f"{rule['id']}: suffix after v1 timeout differs (D1)")
+                STATS["D1 suffix differs"] = STATS.get("D1 suffix differs", 0) + 1
+            cut = timeouts[0][2]
+            assert [t for t in b if t < cut] == [t for t in a if t < cut], where
 
 
 @settings(
@@ -430,15 +532,25 @@ def _compare_seq_short(events: list[dict[str, Any]]) -> None:
     suppress_health_check=[HealthCheck.too_slow],
 )
 @given(streams())
-def test_parity_random(events: list[dict[str, Any]]) -> None:
+def _parity_property(events: list[dict[str, Any]]) -> None:
     v1_all = v1_oracle.run(RULES, events)
     v2_all = run_v2(RULES, events)
     note(f"events={json.dumps(events)}")
     note(f"v1={v1_all}")
     note(f"v2={v2_all}")
-    v1 = [a for a in v1_all if a[0] != "seq_short"]
-    v2 = [a for a in v2_all if a[0] != "seq_short"]
+    STATS["examples"] = STATS.get("examples", 0) + 1
+    for fam in {_family(rid) for rid, _ in v1_all}:
+        STATS[f"fires:{fam}"] = STATS.get(f"fires:{fam}", 0) + 1
+    v1 = [x for x in v1_all if x[0] != "seq_short"]
+    v2 = [x for x in v2_all if x[0] != "seq_short"]
     assert v2 == v1
-    _compare_seq_short(events)
-    if any(a[0] == "seq_long" for a in v1_all):
-        event("seq_long: v1 alert")
+    _check_sequences(events)
+
+
+def test_parity_random() -> None:
+    """Runs the property, then fails if some rule family never produced a v1 alert (vacuity)."""
+    STATS.clear()
+    _parity_property()
+    print(f"parity stats: {dict(sorted(STATS.items()))}")
+    silent = [f for f in FAMILIES if not STATS.get(f"fires:{f}")]
+    assert not silent, f"rule families that never fired in v1: {silent} ({STATS})"

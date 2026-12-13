@@ -140,6 +140,21 @@ def run(
     return run_traced(rules, events, key_field)[0]
 
 
+_COND_ENGINE: Any = None
+
+
+def v1_condition(event: dict[str, Any], condition: dict[str, Any]) -> bool:
+    """Evaluate one v1 condition (simple or AND/OR/NOT) with v1's own ``_eval_simple``."""
+    global _COND_ENGINE
+    if _COND_ENGINE is None:
+        _COND_ENGINE = _engine_class()(None)  # _eval_simple is stateless
+    engine = _COND_ENGINE
+    try:
+        return bool(engine._eval_simple(json.loads(json.dumps(event)), condition))
+    except Exception:  # noqa: BLE001  (an erroring v1 rule never alerts)
+        return False
+
+
 def _sequence_timed_out(states: _KeyedStates, rule: dict[str, Any], current_ts: int) -> bool:
     """Observe (read-only) whether v1's sequence cursor for ``rule`` resets at ``current_ts``.
 
