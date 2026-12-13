@@ -538,3 +538,41 @@ def test_restore_of_valid_foreign_snapshot_still_works() -> None:
     e.add_rule(_seq_rule("live"))
     e.restore(_foreign_snapshot())
     assert [m.rule_id for m in e.on_event({"k": "a", "t": -1}, 10)] == ["s"]
+
+
+# --- final review fix E: last_match_ts never moves backwards ----------------
+
+
+def test_absence_match_does_not_move_last_match_ts_backwards() -> None:
+    def is_t(t: str) -> dict[str, Any]:
+        return {"kind": "cmp", "field": "t", "op": "==", "value": t}
+
+    rule = Rule.model_validate(
+        {
+            "id": "mix",
+            "name": "mix",
+            "pattern": {
+                "kind": "any_of",
+                "items": [
+                    {"kind": "event", "alias": "b", "where": is_t("B")},
+                    {
+                        "kind": "sequence",
+                        "within_ms": 1000,
+                        "steps": [
+                            {"event": {"alias": "a", "where": is_t("A")}},
+                            {"event": {"where": is_t("X")}, "mode": "not"},
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    engine = Engine()
+    engine.add_rule(rule)
+    assert engine.on_event({"t": "A"}, 0) == []  # absence armed: fires at 0 + 1000
+    assert engine.on_event({"t": "A"}, 3000) == []  # second run keeps the slot alive
+    [b] = engine.on_event({"t": "B"}, 5000)
+    [absent] = engine.on_watermark(1000)
+    assert (b.ts_ms, absent.ts_ms) == (5000, 1000)
+    assert engine._partitions["mix"][()].last_match_ts == 5000
+    assert engine.snapshot()["partitions"]["mix"][0]["last_match_ts"] == 5000

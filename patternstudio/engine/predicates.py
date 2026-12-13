@@ -1,4 +1,9 @@
-"""Predicate evaluation (port of v1 ``EnhancedPatternEngine._compare`` semantics)."""
+"""Predicate evaluation (port of v1 ``EnhancedPatternEngine._compare`` semantics).
+
+Numeric operators convert both sides with ``float()``, so booleans compare as numbers
+(``True == 1``, ``False < 0.5``), consistent with partition keys, where ``True``, ``1`` and
+``1.0`` share one partition (``patternstudio.engine.engine.normalize_key_part``).
+"""
 
 from __future__ import annotations
 

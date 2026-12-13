@@ -373,7 +373,7 @@ SEQ_LONG = seq(
     3600,
 )
 # Short `within`: subject to deviation D1 (per-run within). Compared exactly per partition up
-# to the first v1 cursor timeout in that partition, see _compare_seq_short / notes D1.
+# to the first v1 cursor timeout in that partition, see _check_sequences / notes D1.
 SEQ_SHORT = seq("seq_short", [cond("value", ">", 60), cond("value", "<", 40)], 15)
 
 HAND_RULES: list[dict[str, Any]] = [

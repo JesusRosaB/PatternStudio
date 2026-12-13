@@ -27,9 +27,17 @@ Time model (Task 8):
 * **TTL** (``state_ttl_ms``). After the deadlines of ``on_watermark(W)`` have fired, a separate
   pass evicts slots with ``last_seen_ts < W - state_ttl_ms`` (``stats["evicted_partitions"]``),
   except slots with a pending deadline (``next_deadline`` not None: they are evicted only after
-  it fired, so the effective idle bound is ``max(ttl, within_ms)``) or with a cooldown still
-  running at ``W``. Empty per-rule dicts are deleted. Slots of disabled rules are evicted too
-  (their deadlines are not fired while disabled).
+  it fired, so the effective idle bound is ``max(ttl, within_ms + allowed_lateness_ms)`` for
+  event-time rules and ``max(ttl, within_ms)`` for processing-time ones) or with a cooldown
+  still running at ``W``. Empty per-rule dicts are deleted. Slots of a disabled rule follow
+  the same TTL pass, so those **without** a pending deadline are evicted; but deadlines of a
+  disabled rule are not fired, so its slots **with** a pending deadline are never evicted
+  while it stays disabled (they are freed by re-enabling it, i.e. ``add_rule``, which
+  discards the old state, or by ``remove_rule``).
+* **Partition keys** (``partition_key`` / ``normalize_key_part``) compare with Python
+  equality, so values that are equal across types share a partition: ``True``, ``1`` and
+  ``1.0`` are one partition (``match_id`` still differs, it uses ``repr``), and so are the
+  string ``"[1]"`` and the list ``[1]`` (a list becomes its JSON text). See spec section 9.
 
 Error isolation: an exception raised by a matcher call (``on_event``, ``on_watermark``,
 ``next_deadline``, ``is_empty``) is caught per rule and partition and counted in
@@ -65,6 +73,10 @@ def normalize_key_part(value: Any) -> Any:
     canonical JSON text (``sort_keys``, compact separators, ``default=str``), so equal values
     share a partition regardless of dict order, and the key, ``Match.partition_key`` and
     ``match_id`` are identical before and after a JSON snapshot round trip (idempotent).
+
+    Known collisions (Python equality; tracked in spec section 9): ``True``/``1``/``1.0``
+    land in the same partition, and a list ``[1]`` shares the partition of the string
+    ``"[1]"``.
     """
     if value is None or isinstance(value, _SCALARS):
         return value
@@ -299,7 +311,10 @@ class Engine:
                 and r.ts_ms < slot.last_match_ts + rule.cooldown_ms
             ):
                 continue
-            slot.last_match_ts = r.ts_ms
+            # never backwards: an absence match carries ts = start + within, which can be
+            # older than a match already emitted for this slot
+            if slot.last_match_ts is None or r.ts_ms > slot.last_match_ts:
+                slot.last_match_ts = r.ts_ms
             out.append(
                 Match(
                     rule_id=rule.id,
