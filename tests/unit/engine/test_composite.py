@@ -1,0 +1,250 @@
+"""Task 9: all_of / any_of composite patterns."""
+
+import json
+from typing import Any
+
+import pytest
+
+from patternstudio.engine.engine import Engine
+from patternstudio.engine.match import Match
+from patternstudio.ir.models import Rule
+
+
+def _is(t: str) -> dict[str, Any]:
+    return {"kind": "cmp", "field": "t", "op": "==", "value": t}
+
+
+def _ev(t: str, alias: str | None = None, stream: str = "default") -> dict[str, Any]:
+    node: dict[str, Any] = {"kind": "event", "where": _is(t), "stream": stream}
+    if alias is not None:
+        node["alias"] = alias
+    return node
+
+
+def _rule(pattern: dict[str, Any], **extra: Any) -> Rule:
+    data: dict[str, Any] = {
+        "id": "comp",
+        "name": "Comp",
+        "pattern": pattern,
+        "partition_by": ["k"],
+    }
+    data.update(extra)
+    return Rule.model_validate(data)
+
+
+def _all(items: list[dict[str, Any]], within: int | None = None, **extra: Any) -> Rule:
+    return _rule({"kind": "all_of", "items": items, "within_ms": within}, **extra)
+
+
+def _any(items: list[dict[str, Any]], **extra: Any) -> Rule:
+    return _rule({"kind": "any_of", "items": items}, **extra)
+
+
+def _feed(engine: Engine, seq: list[tuple[str, int]], k: str = "x") -> list[Match]:
+    out: list[Match] = []
+    for t, ts in seq:
+        out += engine.on_event({"k": k, "t": t}, ts)
+    return out
+
+
+def _engine(rule: Rule) -> Engine:
+    e = Engine()
+    e.add_rule(rule)
+    return e
+
+
+def test_any_of_either() -> None:
+    e = _engine(_any([_ev("A", "a"), _ev("B", "b")]))
+    [m1] = _feed(e, [("A", 100)])
+    assert set(m1.events) == {"a"} and m1.details["branch"] == 0
+    assert _feed(e, [("C", 150)]) == []
+    [m2] = _feed(e, [("B", 200)])
+    assert set(m2.events) == {"b"} and m2.details["branch"] == 1 and m2.ts_ms == 200
+
+
+def test_any_of_emits_one_match_per_matching_child() -> None:
+    both = {
+        "kind": "event",
+        "alias": "p",
+        "where": {"kind": "cmp", "field": "v", "op": ">", "value": 1},
+    }
+    other = {
+        "kind": "event",
+        "alias": "q",
+        "where": {"kind": "cmp", "field": "v", "op": ">", "value": 5},
+    }
+    e = _engine(_any([both, other]))
+    ms = e.on_event({"k": "x", "v": 9}, 10)
+    assert sorted(m.details["branch"] for m in ms) == [0, 1]
+    assert {a for m in ms for a in m.events} == {"p", "q"}
+
+
+def test_all_of_any_order() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    assert _feed(e, [("B", 100)]) == []
+    [m] = _feed(e, [("A", 400)])
+    assert set(m.events) == {"a", "b"}
+    assert m.ts_ms == 400
+    assert m.details == {"duration_ms": 300, "branches": 2}
+    # memory reset: needs both again
+    assert _feed(e, [("A", 500)]) == []
+    [m2] = _feed(e, [("B", 600)])
+    assert m2.details["duration_ms"] == 100
+
+
+def test_all_of_within_expired() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    assert _feed(e, [("A", 0), ("B", 1001)]) == []
+    # the stale A was discarded, B at 1001 remains; a fresh A completes
+    [m] = _feed(e, [("A", 1500)])
+    assert m.details["duration_ms"] == 499
+    # exactly within_ms is kept
+    e2 = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    assert len(_feed(e2, [("A", 0), ("B", 1000)])) == 1
+
+
+def test_all_of_without_within_has_no_time_bound() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")]))
+    assert _feed(e, [("A", 0)]) == []
+    assert len(_feed(e, [("B", 10_000_000)])) == 1
+
+
+def test_all_of_children_on_different_streams() -> None:
+    e = _engine(_all([_ev("A", "a", stream="s1"), _ev("B", "b", stream="s2")], within=1000))
+    assert e.on_event({"k": "x", "t": "A"}, 10, "s1") == []
+    assert e.on_event({"k": "x", "t": "A"}, 20, "s2") == []  # wrong stream for A
+    [m] = e.on_event({"k": "x", "t": "B"}, 30, "s2")
+    assert set(m.events) == {"a", "b"}
+
+
+def test_nested_sequence_in_all_of() -> None:
+    seq = {
+        "kind": "sequence",
+        "within_ms": 500,
+        "steps": [
+            {"event": _ev("A", "a"), "mode": "match"},
+            {"event": _ev("B", "b"), "mode": "match"},
+        ],
+    }
+    e = _engine(_all([seq, _ev("C", "c")], within=2000))
+    assert _feed(e, [("C", 0), ("A", 100), ("B", 300)]) != []
+    e2 = _engine(_all([seq, _ev("C", "c")], within=2000))
+    assert _feed(e2, [("B", 50), ("A", 100), ("C", 200)]) == []  # sequence not completed
+    [m] = _feed(e2, [("B", 250)])
+    assert set(m.events) == {"a", "b", "c"} and m.ts_ms == 250
+
+
+def test_nested_composites_and_window_child() -> None:
+    inner = {"kind": "any_of", "items": [_ev("A", "a"), _ev("B", "b")]}
+    win = {
+        "kind": "window",
+        "window": {"type": "sliding", "size_ms": 10_000},
+        "field": "v",
+        "agg": "count",
+        "op": ">=",
+        "value": 2,
+    }
+    e = _engine(_all([inner, _ev("C", "c")], within=1000))
+    [m] = _feed(e, [("B", 0), ("C", 5)])
+    assert m.details["branches"] == 2 and set(m.events) == {"b", "c"}
+    e2 = _engine(_all([win, _ev("C", "c")], within=1000))
+    assert e2.on_event({"k": "x", "t": "A", "v": 1}, 0) == []
+    ms = e2.on_event({"k": "x", "t": "C", "v": 1}, 10)
+    assert len(ms) == 1 and "c" in ms[0].events
+
+
+def test_next_deadline_min_propagation() -> None:
+    seq = {
+        "kind": "sequence",
+        "within_ms": 1000,
+        "steps": [
+            {"event": _ev("A", "a"), "mode": "match"},
+            {"event": _ev("X"), "mode": "not"},
+        ],
+    }
+    rule = _all([seq, _ev("C", "c")], within=5000)
+    e = _engine(rule)
+    m = e._matchers["comp"]
+    st = m.new_state()
+    assert m.next_deadline(st) is None and m.is_empty(st)
+    from patternstudio.engine.matcher import MatchContext
+
+    ctx = MatchContext(stats={})
+    assert m.on_event(st, {"k": "x", "t": "C"}, 100, "default", ctx) == []
+    assert m.next_deadline(st) == 5100  # all_of deadline only
+    assert not m.is_empty(st)
+    m.on_event(st, {"k": "x", "t": "A"}, 200, "default", ctx)
+    assert m.next_deadline(st) == 1200  # trailing-not child deadline is earlier
+
+
+def test_absence_child_match_propagates_on_watermark() -> None:
+    seq = {
+        "kind": "sequence",
+        "within_ms": 1000,
+        "steps": [
+            {"event": _ev("A", "a"), "mode": "match"},
+            {"event": _ev("X"), "mode": "not"},
+        ],
+    }
+    e = _engine(_all([seq, _ev("C", "c")], within=5000))
+    assert _feed(e, [("C", 100), ("A", 200)]) == []
+    [m] = e.on_watermark(1200)
+    assert set(m.events) == {"a", "c"} and m.ts_ms == 1200
+    any_rule = _any([seq])
+    e2 = _engine(any_rule)
+    _feed(e2, [("A", 0)])
+    [m2] = e2.on_watermark(1000)
+    assert m2.details["branch"] == 0 and m2.details["absent"] is True
+
+
+def test_all_of_memory_pruned_on_watermark_and_is_empty() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    _feed(e, [("A", 0)])
+    assert e.state_size() == 1
+    assert e.on_watermark(1000) == []
+    assert e.state_size() == 0  # stale child match pruned, slot dropped
+    _feed(e, [("B", 1500)])
+    assert _feed(e, [("A", 1600)]) != []
+    assert e.state_size() == 0  # reset after firing
+
+
+def test_snapshot_round_trip_mid_state() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    _feed(e, [("A", 100)])
+    snap = json.loads(json.dumps(e.snapshot()))
+    e2 = Engine()
+    e2.add_rule(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    e2.restore(snap)
+    [m] = _feed(e2, [("B", 300)])
+    assert set(m.events) == {"a", "b"} and m.details["duration_ms"] == 200
+    [live] = _feed(e, [("B", 300)])
+    assert live.match_id == m.match_id
+
+
+def test_partition_isolation() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    assert _feed(e, [("A", 0)], k="p1") == []
+    assert _feed(e, [("B", 10)], k="p2") == []
+    assert len(_feed(e, [("B", 20)], k="p1")) == 1
+
+
+def test_all_of_through_engine_with_cooldown() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000, cooldown_ms=5000))
+    assert len(_feed(e, [("A", 0), ("B", 10)])) == 1
+    assert _feed(e, [("A", 100), ("B", 110)]) == []  # inside cooldown
+    assert len(_feed(e, [("A", 6000), ("B", 6010)])) == 1
+
+
+def test_empty_items_rejected_by_validation() -> None:
+    with pytest.raises(ValueError):
+        _all([])
+    with pytest.raises(ValueError):
+        _any([])
+
+
+def test_unknown_node_kind_raises_at_add_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    import patternstudio.engine.matcher as matcher_mod
+
+    monkeypatch.delitem(matcher_mod._REGISTRY, "all_of")
+    with pytest.raises(NotImplementedError, match="all_of: planned"):
+        Engine().add_rule(_all([_ev("A", "a")]))

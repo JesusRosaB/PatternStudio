@@ -1,0 +1,178 @@
+"""``any_of`` / ``all_of`` composite patterns, built by composing child matchers.
+
+Children are built with ``build_matcher(rule, child)`` and share the composite's partition
+key. The composite state is ``{"children": [child_state, ...], "last": [None | match, ...]}``
+(``last`` is only used by ``all_of``); it is JSON-serializable through the children's own
+``snapshot_state``.
+
+``any_of``: every child match is re-emitted as a match of the parent rule (same bindings and
+details plus ``details["branch"] = child index``). If several children match on the same
+event, one RawMatch per matching child is emitted, in child order.
+
+``all_of``: the composite fires when every child has produced a match, in any order, within
+``within_ms`` of the first one. Memory holds only each child's LATEST match. Before checking,
+child matches older than ``within_ms`` relative to the incoming child match are discarded.
+With ``within_ms=None`` there is no time bound: memory is kept until the match fires (or the
+engine's state TTL evicts the partition). On firing, the memory resets. The match ts is the
+latest child-match ts; details are ``{"duration_ms": last - first, "branches": n}``.
+Bindings are merged (validation forbids duplicate aliases). Absence children fire from
+``on_watermark`` and are handled exactly like event matches. With a ``within_ms`` the
+all_of also has a deadline (oldest remembered match + within_ms) at which stale memory is
+pruned, so an idle partition becomes empty.
+
+Limitation: child matches are consumed in arrival order; a child match with a ts older than
+one already remembered is not reordered.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from patternstudio.engine.match import RawMatch
+from patternstudio.engine.matcher import MatchContext, Matcher, build_matcher, register_matcher
+from patternstudio.ir.models import AllOf, AnyOf, Rule
+
+
+def _dump(m: RawMatch) -> dict[str, Any]:
+    return {"ts": m.ts_ms, "events": m.events, "event_ts": m.event_ts, "details": m.details}
+
+
+def _load(d: dict[str, Any]) -> RawMatch:
+    return RawMatch(ts_ms=d["ts"], events=d["events"], event_ts=d["event_ts"], details=d["details"])
+
+
+@dataclass(frozen=True)
+class CompositeMatcher:
+    children: tuple[Matcher[Any], ...]
+    all_of: bool
+    within_ms: int | None = None
+
+    @property
+    def streams(self) -> frozenset[str]:
+        out: frozenset[str] = frozenset()
+        for c in self.children:
+            out |= c.streams
+        return out
+
+    def new_state(self) -> dict[str, Any]:
+        return {
+            "children": [c.new_state() for c in self.children],
+            "last": [None] * len(self.children),
+        }
+
+    # ------------------------------------------------------------------ events
+    def on_event(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        ts_ms: int,
+        stream: str,
+        ctx: MatchContext,
+    ) -> list[RawMatch]:
+        found: list[tuple[int, RawMatch]] = []
+        for i, child in enumerate(self.children):
+            if stream in child.streams:
+                for m in child.on_event(state["children"][i], event, ts_ms, stream, ctx):
+                    found.append((i, m))
+        return self._combine(state, found)
+
+    def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
+        found: list[tuple[int, RawMatch]] = []
+        for i, child in enumerate(self.children):
+            d = child.next_deadline(state["children"][i])
+            if d is not None and d <= ts_ms:
+                for m in child.on_watermark(state["children"][i], ts_ms, ctx):
+                    found.append((i, m))
+        out = self._combine(state, found)
+        if self.all_of and self.within_ms is not None:
+            last = state["last"]
+            for i, rec in enumerate(last):
+                if rec is not None and rec["ts"] + self.within_ms <= ts_ms:
+                    last[i] = None  # no later child match can complete it any more
+        return out
+
+    def _combine(self, state: dict[str, Any], found: list[tuple[int, RawMatch]]) -> list[RawMatch]:
+        if not self.all_of:
+            return [
+                RawMatch(m.ts_ms, m.events, m.event_ts, {**m.details, "branch": i})
+                for i, m in found
+            ]
+        out: list[RawMatch] = []
+        last: list[dict[str, Any] | None] = state["last"]
+        for i, m in found:
+            if self.within_ms is not None:
+                for j, rec in enumerate(last):
+                    if j != i and rec is not None and rec["ts"] < m.ts_ms - self.within_ms:
+                        last[j] = None
+            last[i] = _dump(m)
+            if all(rec is not None for rec in last):
+                recs = [r for r in last if r is not None]
+                events: dict[str, Any] = {}
+                event_ts: dict[str, Any] = {}
+                for r in recs:
+                    events.update(r["events"])
+                    event_ts.update(r["event_ts"])
+                first = min(r["ts"] for r in recs)
+                latest = max(r["ts"] for r in recs)
+                out.append(
+                    RawMatch(
+                        latest,
+                        events,
+                        event_ts,
+                        {"duration_ms": latest - first, "branches": len(recs)},
+                    )
+                )
+                state["last"] = last = [None] * len(self.children)
+        return out
+
+    # ------------------------------------------------------------------- time
+    def next_deadline(self, state: dict[str, Any]) -> int | None:
+        ds = [
+            d
+            for i, c in enumerate(self.children)
+            if (d := c.next_deadline(state["children"][i])) is not None
+        ]
+        if self.all_of and self.within_ms is not None:
+            ds += [r["ts"] + self.within_ms for r in state["last"] if r is not None]
+        return min(ds) if ds else None
+
+    def is_empty(self, state: dict[str, Any]) -> bool:
+        return all(r is None for r in state["last"]) and all(
+            c.is_empty(state["children"][i]) for i, c in enumerate(self.children)
+        )
+
+    # --------------------------------------------------------------- snapshot
+    def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "children": [
+                c.snapshot_state(state["children"][i]) for i, c in enumerate(self.children)
+            ],
+            "last": [
+                None if r is None else {**r, "events": r["events"], "event_ts": r["event_ts"]}
+                for r in state["last"]
+            ],
+        }
+
+    def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "children": [c.restore_state(data["children"][i]) for i, c in enumerate(self.children)],
+            "last": [None if r is None else _dump(_load(r)) for r in data["last"]],
+        }
+
+
+def _build(rule: Rule, node: AllOf | AnyOf, all_of: bool) -> CompositeMatcher:
+    if not node.items:
+        raise ValueError("composite pattern must have at least one item")
+    children = tuple(build_matcher(rule, item) for item in node.items)
+    return CompositeMatcher(children, all_of, node.within_ms if isinstance(node, AllOf) else None)
+
+
+@register_matcher("any_of")
+def _build_any_of(rule: Rule, node: AnyOf) -> CompositeMatcher:
+    return _build(rule, node, False)
+
+
+@register_matcher("all_of")
+def _build_all_of(rule: Rule, node: AllOf) -> CompositeMatcher:
+    return _build(rule, node, True)

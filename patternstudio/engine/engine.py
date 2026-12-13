@@ -40,7 +40,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from patternstudio.engine import sequence, window  # noqa: F401  (register their matchers)
+from patternstudio.engine import composite, sequence, window  # noqa: F401  (register their matchers)
 from patternstudio.engine.match import Match, RawMatch, make_match_id
 from patternstudio.engine.matcher import MatchContext, Matcher, build_matcher
 from patternstudio.ir.models import Rule

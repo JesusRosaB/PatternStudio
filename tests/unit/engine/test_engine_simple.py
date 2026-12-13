@@ -159,16 +159,17 @@ def test_match_id_deterministic() -> None:
     assert other.match_id != ids[0]
 
 
-def test_unimplemented_node_kind_raises_at_add_rule() -> None:
-    engine = Engine()
-    composite = _rule(  # all_of is planned for Task 9
+def test_unregistered_node_kind_raises_at_add_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    # every IR kind is implemented now; simulate a kind without a factory
+    monkeypatch.delitem(matcher_mod._REGISTRY, "all_of")
+    composite = _rule(
         pattern={
             "kind": "all_of",
             "items": [{"kind": "event", "alias": "a"}, {"kind": "event", "alias": "b"}],
         }
     )
     with pytest.raises(NotImplementedError, match="all_of: planned"):
-        engine.add_rule(composite)
+        Engine().add_rule(composite)
 
 
 def test_upsert_discards_cooldown_state() -> None:
