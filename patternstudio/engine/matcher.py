@@ -1,0 +1,123 @@
+"""Matcher protocol, matcher registry and the single-event matcher.
+
+A :class:`Matcher` is compiled once per rule (or per pattern node, for composites) and is
+stateless itself: all mutable data lives in per-partition *state* objects created by
+``new_state`` and owned by the engine. Matchers mutate the state in place.
+
+New pattern kinds plug in by registering a factory for their ``kind``::
+
+    @register_matcher("window")
+    def _build_window(rule: Rule, node: WindowNode) -> WindowMatcher: ...
+
+and the module must be imported once (``patternstudio.engine.engine`` imports the
+matcher modules so their registrations run).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Protocol, TypeVar
+
+from patternstudio.engine.match import RawMatch
+from patternstudio.engine.predicates import evaluate
+from patternstudio.ir.models import EventNode, PatternNode, Rule
+
+S = TypeVar("S")
+
+
+class Matcher(Protocol[S]):
+    """Per-rule compiled pattern; ``S`` is its per-partition state type."""
+
+    @property
+    def streams(self) -> frozenset[str]:
+        """Streams this matcher consumes; the engine skips it for other streams."""
+        ...
+
+    def new_state(self) -> S: ...
+
+    def on_event(self, state: S, event: dict[str, Any], ts_ms: int, stream: str) -> list[RawMatch]:
+        """Feed one event of this partition; mutate ``state``; return completed matches."""
+        ...
+
+    def on_watermark(self, state: S, ts_ms: int) -> list[RawMatch]:
+        """Advance time for this partition (timeouts / absence); return matches."""
+        ...
+
+    def snapshot_state(self, state: S) -> dict[str, Any]:
+        """JSON-serializable representation of ``state``."""
+        ...
+
+    def restore_state(self, data: dict[str, Any]) -> S:
+        """Inverse of :meth:`snapshot_state`."""
+        ...
+
+
+MatcherFactory = Callable[[Rule, Any], Matcher[Any]]
+"""``factory(rule, node) -> Matcher``; ``node`` is the concrete PatternNode of its kind."""
+
+_REGISTRY: dict[str, MatcherFactory] = {}
+
+F = TypeVar("F", bound=MatcherFactory)
+
+
+def register_matcher(kind: str) -> Callable[[F], F]:
+    """Register a factory for PatternNode ``kind`` (``"event"``, ``"window"``, ...)."""
+
+    def deco(factory: F) -> F:
+        _REGISTRY[kind] = factory
+        return factory
+
+    return deco
+
+
+def build_matcher(rule: Rule, node: PatternNode | None = None) -> Matcher[Any]:
+    """Build the matcher for ``node`` (default: ``rule.pattern``).
+
+    Composite matchers call this recursively on their children with the same ``rule``.
+    Raises ``NotImplementedError("<kind>: planned")`` for kinds without a factory.
+    """
+    target = rule.pattern if node is None else node
+    factory = _REGISTRY.get(target.kind)
+    if factory is None:
+        raise NotImplementedError(f"{target.kind}: planned")
+    return factory(rule, target)
+
+
+@dataclass(frozen=True)
+class EventMatcher:
+    """Single-event pattern: every event satisfying ``where`` on ``stream`` is a match."""
+
+    node: EventNode
+
+    @property
+    def streams(self) -> frozenset[str]:
+        return frozenset({self.node.stream})
+
+    @property
+    def alias(self) -> str:
+        return self.node.alias or "_"
+
+    def new_state(self) -> dict[str, Any]:
+        return {}
+
+    def on_event(
+        self, state: dict[str, Any], event: dict[str, Any], ts_ms: int, stream: str
+    ) -> list[RawMatch]:
+        if stream != self.node.stream or not evaluate(self.node.where, event):
+            return []
+        return [RawMatch(ts_ms=ts_ms, events={self.alias: [event]}, event_ts={self.alias: [ts_ms]})]
+
+    def on_watermark(self, state: dict[str, Any], ts_ms: int) -> list[RawMatch]:
+        return []
+
+    def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+
+@register_matcher("event")
+def _build_event(rule: Rule, node: EventNode) -> EventMatcher:
+    return EventMatcher(node)
