@@ -195,7 +195,6 @@ def test_remove_rule_frees_cooldown_state() -> None:
     engine.remove_rule("unknown")  # no-op
 
 
-@pytest.mark.xfail(strict=False, reason="needs window matcher (Task 6)")
 def test_upsert_discards_old_state() -> None:
     engine = Engine()
     engine.add_rule(_window_rule())
@@ -205,7 +204,6 @@ def test_upsert_discards_old_state() -> None:
     assert len(engine.on_event({"sensor_id": "s1", "temp": 1}, 3000)) == 1
 
 
-@pytest.mark.xfail(strict=False, reason="needs window matcher (Task 6)")
 def test_remove_rule_frees_state() -> None:
     engine = Engine()
     engine.add_rule(_window_rule())

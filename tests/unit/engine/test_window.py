@@ -1,0 +1,161 @@
+import json
+from typing import Any
+
+from patternstudio.engine.engine import Engine
+from patternstudio.engine.match import Match
+from patternstudio.ir.models import Rule
+
+
+def _rule(
+    window: dict[str, Any], agg: str = "count", op: str = ">=", value: Any = 2, **extra: Any
+) -> Rule:
+    data: dict[str, Any] = {
+        "id": "w",
+        "name": "W",
+        "pattern": {
+            "kind": "window",
+            "window": window,
+            "field": "temp",
+            "agg": agg,
+            "op": op,
+            "value": value,
+            **extra,
+        },
+        "partition_by": ["sensor_id"],
+    }
+    return Rule.model_validate(data)
+
+
+def _feed(engine: Engine, events: list[tuple[int, Any]], sensor: str = "s1") -> list[list[Match]]:
+    return [engine.on_event({"sensor_id": sensor, "temp": v}, ts) for ts, v in events]
+
+
+def test_evaluates_on_every_event_not_on_close() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "tumbling", "size_ms": 10_000}, agg="sum", op=">", value=10))
+    out = _feed(e, [(1000, 6), (2000, 6), (3000, 1)])
+    assert [len(m) for m in out] == [0, 1, 1]
+    m = out[1][0]
+    assert m.details == {"agg": "sum", "value": 12.0, "count": 2}
+    assert m.events["_"][0]["temp"] == 6
+    assert m.ts_ms == 2000
+
+
+def test_tumbling_resets_each_bucket() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "tumbling", "size_ms": 10_000}))
+    out = _feed(e, [(9000, 1), (9500, 1), (10_000, 1), (11_000, 1)])
+    assert [len(m) for m in out] == [0, 1, 0, 1]  # 10_000 starts a fresh bucket
+
+
+def test_tumbling_drops_old_buckets() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "tumbling", "size_ms": 1000}))
+    for i in range(50):
+        _feed(e, [(i * 1000, 1)])
+    snap = e.snapshot()
+    (slot,) = snap["partitions"]["w"]
+    assert len(slot["state"]["buckets"]) <= 2
+
+
+def test_sliding_drops_old_events() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}))
+    out = _feed(e, [(1000, 1), (5000, 1), (11_000, 1), (21_000, 1)])
+    # 11_000: cutoff 1000 exclusive -> {5000, 11000}; 21_000: cutoff 11000 -> {21000}
+    assert [len(m) for m in out] == [0, 1, 1, 0]
+
+
+def test_session_gap_resets() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "session", "gap_ms": 5000}))
+    out = _feed(e, [(1000, 1), (6000, 1), (11_001, 1), (12_000, 1)])
+    # gap exactly 5000 is not a reset; 5001 is
+    assert [len(m) for m in out] == [0, 1, 0, 1]
+
+
+def test_window_where_filters_events() -> None:
+    e = Engine()
+    where = {"kind": "cmp", "field": "temp", "op": ">", "value": 0}
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}, where=where))
+    out = _feed(e, [(1000, 1), (2000, -5), (3000, 1)])
+    assert [len(m) for m in out] == [0, 0, 1]
+
+
+def test_other_stream_ignored() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}, stream="a"))
+    assert e.on_event({"sensor_id": "s", "temp": 1}, 1000, "b") == []
+    assert e.state_size() == 0
+
+
+def test_non_numeric_values_ignored_never_raise() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}, agg="avg", op=">=", value=0))
+    out = _feed(e, [(1000, "abc"), (2000, [1]), (3000, {"a": 1}), (3500, True), (3600, None)])
+    assert all(m == [] for m in out)
+    out = _feed(e, [(4000, 4), (5000, "6")])
+    assert out[0][0].details["value"] == 4.0
+    assert out[1][0].details == {"agg": "avg", "value": 5.0, "count": 2}
+
+
+def test_missing_field_evaluates_existing_history_only() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}, op=">=", value=1))
+    assert e.on_event({"sensor_id": "s1"}, 1000) == []  # empty history
+    assert len(e.on_event({"sensor_id": "s1", "temp": 1}, 2000)) == 1
+    assert len(e.on_event({"sensor_id": "s1"}, 3000)) == 1  # history non-empty
+
+
+def test_rate_counts_non_numeric_timestamps_like_v1() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 100_000}, agg="rate", op=">", value=0))
+    _feed(e, [(0, "x")])
+    out = _feed(e, [(2000, 1), (4000, 1)])
+    # 2 numeric values over history span 0 -> 4000ms = 0.5/s
+    assert out[1][0].details["value"] == 0.5
+
+
+def test_partitions_isolated() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}))
+    _feed(e, [(1000, 1)], "a")
+    assert _feed(e, [(2000, 1)], "b") == [[]]
+
+
+def test_window_has_no_deadline_and_state_is_json() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "session", "gap_ms": 5000}))
+    _feed(e, [(1000, 1)])
+    assert e.on_watermark(10**9) == []
+    json.dumps(e.snapshot())
+
+
+def test_snapshot_roundtrip_with_real_window_state() -> None:
+    def build() -> Engine:
+        eng = Engine()
+        eng.add_rule(_rule({"type": "sliding", "size_ms": 10_000}, agg="avg", op=">", value=5))
+        return eng
+
+    live = build()
+    _feed(live, [(1000, 2), (2000, 4), (3000, "x"), (4000, 8)])
+    snap = json.loads(json.dumps(live.snapshot()))
+    restored = Engine()
+    restored.restore(snap)
+    for ts, v in [(5000, 20), (12_000, 9), (30_000, 1)]:
+        a = live.on_event({"sensor_id": "s1", "temp": v}, ts)
+        b = restored.on_event({"sensor_id": "s1", "temp": v}, ts)
+        assert a == b
+    assert _feed(live, [(31_000, 50)]) == _feed(restored, [(31_000, 50)])
+    assert live.on_event({"sensor_id": "s1", "temp": 6}, 32_000)  # sanity: still matching
+
+
+def test_snapshot_roundtrip_tumbling_and_session() -> None:
+    for window in ({"type": "tumbling", "size_ms": 10_000}, {"type": "session", "gap_ms": 5000}):
+        live = Engine()
+        live.add_rule(_rule(window))
+        _feed(live, [(1000, 1)])
+        restored = Engine()
+        restored.restore(json.loads(json.dumps(live.snapshot())))
+        assert _feed(live, [(2000, 1)]) == _feed(restored, [(2000, 1)])
+        assert len(_feed(restored, [(3000, 1)])[0]) == 1
