@@ -470,3 +470,27 @@ def test_v1_deviation_start_ts_per_run() -> None:
     e = _engine(compile_v1(v1))
     (m,) = _actions(e, [(0, "u", "A"), (8000, "u", "A"), (11_000, "u", "B")])
     assert _ts(m) == [8000, 11_000]
+
+
+# --- final review G: the completing event and step 0 ------------------------
+
+
+def test_completing_event_that_satisfies_step_0_starts_a_new_run() -> None:
+    """``A -> A`` (first and last steps not mutually exclusive) on ``A A A A``.
+
+    Documented order per event: existing runs first, then a new run may start (so the event
+    that completes a match also starts a run). What happens to that run is the skip strategy:
+    ``no_skip`` keeps every run that can continue, so matches overlap and each completing A
+    starts the next one; ``skip_to_next`` drops only runs sharing an emitted match's first
+    event, so the new run (first event = the completing A) survives too; ``skip_past_last``
+    drops every run started at or before the match's last event, including the run just
+    started by the completing event, so matches do not overlap.
+    """
+    steps = [_step("A", alias="first"), _step("A", alias="second")]
+    overlapping = [[0, 1000], [1000, 2000], [2000, 3000]]
+    for skip in ("no_skip", "skip_to_next"):
+        out = _feed(_engine(_rule(steps, skip=skip)), "A A A A")
+        assert [_ts(m) for m in out] == overlapping, skip
+        assert [m.event_ts for m in out][1] == {"first": [1000], "second": [2000]}
+    out = _feed(_engine(_rule(steps, skip="skip_past_last")), "A A A A")
+    assert [_ts(m) for m in out] == [[0, 1000], [2000, 3000]]
