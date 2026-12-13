@@ -21,9 +21,10 @@ from patternstudio.ir.models import (
     WindowSpec,
 )
 
-# v1 runtime operators / aggregators. v2-only ones ("exists"; "first", "last",
-# "distinct_count") are unknown to v1: its _compare returns False for them and its aggregation
-# yields 0, so compiling them to their v2 meaning would change the rule's alerts.
+# v1 runtime operators / aggregators. v1 evaluates an unknown operator as False and an unknown
+# aggregator as 0 (so e.g. `first < 50` alerts on every event in v1). The v1 API never accepts
+# them, so, like other unknown operators, the v2-only ones ("exists"; "first", "last",
+# "distinct_count") are refused (documented deviation D6 in docs/v1-compat-notes.md).
 _OPS = frozenset(get_args(Op)) - {"exists"}
 _AGGS = frozenset(AGGREGATORS) - {"first", "last", "distinct_count"}
 

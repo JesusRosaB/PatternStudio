@@ -8,7 +8,8 @@ random multi-sensor streams.
 
 Everything not listed here is expected to match v1 exactly. Each accepted deviation below is
 pinned by a strict xfail test (`test_deviation_*`), so if v2 ever starts to match v1 on it the
-suite fails and this page must be updated.
+suite fails and this page must be updated; `test_deviation_pins_exact_outputs` also pins the
+exact v2 output for D1, D3, D4 and D5.
 
 ## Accepted deviations
 
@@ -25,10 +26,13 @@ suite fails and this page must be updated.
   v1 emits nothing; v2 emits at 11 s (A@8 -> B@11).
 - **Scope:** only after a v1 cursor timeout. With no timeout, the earliest v2 run is exactly
   the v1 cursor (relaxed steps advance greedily), so the alerts are identical.
-- **Tests:** `test_deviation_sequence_within_per_run`. In `test_parity_random`, rule
-  `seq_long` (within 3600 s, longer than any generated stream) is compared exactly; rule
-  `seq_short` (within 15 s) is compared exactly per partition up to the first v1 cursor
-  timeout, and the suffix after it is not compared (counted as a Hypothesis event).
+- **Tests:** `test_deviation_sequence_within_per_run` (strict xfail) and
+  `test_deviation_pins_exact_outputs` (v1 `[]`, v2 alerts at 11 s). In `test_parity_random`,
+  rule `seq_long` (within 3600 s, longer than any generated stream) is compared exactly with
+  v1; rule `seq_short` (within 15 s) is compared exactly with v1 per partition up to the first
+  v1 cursor timeout. For both rules, v2 must also equal a brute-force reference model of the
+  per-run semantics over the whole stream (`seq_reference`), and that model must equal v1
+  wherever v1 had no timeout, so the part after a timeout is still checked.
 
 ### D2. Empty `AND` / `OR` / `NOT` conditions are rejected
 
@@ -75,14 +79,29 @@ suite fails and this page must be updated.
 - **Tests:** `test_deviation_sequence_started_at_epoch_zero`; random streams start at
   `1_700_000_000 s`.
 
-## Fixed in v2 (found by the parity suite)
+### D6. Unknown v1 operators and aggregators are refused
 
-- **v2-only operator / aggregators in v1 rules.** v1 has no `exists` operator (`_compare`
-  returns false) and no `first` / `last` / `distinct_count` aggregators (the aggregate is 0).
-  `compile_v1` used to compile them to their v2 meaning, so for example `value exists` alerted
-  on every event in v2 and never in v1. `compile_v1` now raises `UnsupportedV1Rule` for them,
-  like for any other unknown v1 operator (the v1 API never accepts them). Regression tests:
-  `test_v2_only_operators_and_aggregators_are_not_v1`, `test_invalid_v1_shapes_raise`.
+- **v1:** an operator `_compare` does not know (`exists`, `~~`, ...) evaluates to false, and
+  an aggregator `_calculate_aggregation` does not know (`first`, `last`, `distinct_count`, ...)
+  evaluates to 0, which is then compared. So such rules can alert: `first < 50`, `last <= 10`
+  and `distinct_count == 0` alert on every event, and `NOT [value exists]` is always true.
+- **v2:** `compile_v1` raises `UnsupportedV1Rule` for any operator outside the v1 set
+  (`> < >= <= == != between regex in contains starts_with ends_with`) and any aggregator outside
+  the v1 set (`avg sum max min count stddev variance p50 p90 p95 p99 rate delta`). The v2-only
+  operator `exists` and aggregators `first`, `last`, `distinct_count` are refused too, rather
+  than compiled to their (different) v2 meaning.
+- **Why:** these rules cannot be created through the v1 API (its `Operator` / `Aggregator`
+  enums reject them), and their v1 behaviour is an accident of fall-through code.
+- **Example:** sliding 10 s `first < 50`, stream `60@0, 70@1`: v1 alerts at 0 s and 1 s; v2
+  refuses the rule.
+- **Tests:** `test_deviation_non_v1_operator_or_aggregator[...]` (asserts the v1 alerts from
+  the oracle, then expects `UnsupportedV1Rule`); `test_invalid_v1_shapes_raise` in
+  `tests/unit/ir/test_compat_v1.py`. Random rules only use v1-API operators and aggregators.
+- **Other rule shapes `compile_v1` refuses** (same `UnsupportedV1Rule`, so no alert
+  comparison is possible): a condition without `field` (v1: false, so true under `NOT`);
+  `window_type: "join"` (supported by v1, planned for v2 Plan 2); window or sequence rules
+  missing a required key (v1 raises on every event, so it never alerts); an unknown
+  `window_type` (v1 never alerts). Plus the empty conditions of D2.
 
 ## Not deviations (checked)
 
