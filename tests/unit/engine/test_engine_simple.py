@@ -248,7 +248,8 @@ def test_on_watermark_no_matches_for_event_rules() -> None:
 @pytest.mark.parametrize("value", [["a", "b"], {"z": 1, "a": [1, 2]}])
 def test_non_scalar_partition_value_matches(value: Any) -> None:
     engine = Engine()
-    engine.add_rule(_rule())
+    # cooldown keeps the slot alive (an event rule's state is empty; Task 8 drops such slots)
+    engine.add_rule(_rule(cooldown_ms=1))
     engine.add_rule(_rule(id="hot2", name="Hot 2", partition_by=[]))
     matches = engine.on_event({"sensor_id": value, "temp": 90}, 1000)
     assert sorted(m.rule_id for m in matches) == ["hot", "hot2"]
@@ -277,9 +278,10 @@ def test_non_scalar_partition_value_survives_snapshot(value: Any) -> None:
 
 def test_restore_rejects_partitions_of_unknown_rule() -> None:
     engine = Engine()
-    engine.add_rule(_rule())
+    engine.add_rule(_rule(cooldown_ms=1000))  # cooldown memory keeps a slot to snapshot
     engine.on_event({"sensor_id": "s1", "temp": 90}, 1)
     snap = engine.snapshot()
+    assert snap["partitions"]["hot"]
     snap["rules"] = []
     with pytest.raises(ValueError, match="unknown rule"):
         Engine().restore(snap)
@@ -329,6 +331,9 @@ class _DeadlineMatcher:
     def next_deadline(self, state: dict[str, Any]) -> int | None:
         deadline: int | None = state["deadline"]
         return deadline
+
+    def is_empty(self, state: dict[str, Any]) -> bool:
+        return False  # keep the slot: tests read wm_calls from it
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return dict(state)

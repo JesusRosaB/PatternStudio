@@ -118,6 +118,11 @@ class WindowMatcher:
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
         return []
 
+    def is_empty(self, state: dict[str, Any]) -> bool:
+        if "buckets" in state:
+            return all(not b[1] for b in state["buckets"])
+        return not state["history"]  # session: last_ts is irrelevant without history
+
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, val in state.items():

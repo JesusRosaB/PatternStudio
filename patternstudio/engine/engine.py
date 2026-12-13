@@ -1,7 +1,37 @@
-"""PatternStudio v2 matching engine (embedded, single-process core)."""
+"""PatternStudio v2 matching engine (embedded, single-process core).
+
+Time model (Task 8):
+
+* **Watermark.** The caller supplies time through ``on_watermark(ts)``; events never advance
+  it. The engine keeps one watermark: the max ever passed (monotonic; a lower value is ignored
+  and returns ``[]``). A watermark ``W`` promises no further events with ``ts <= W``: deadlines
+  ``<= W`` are final (absence fires, ``within`` runs expire). The same watermark drives
+  processing-time rules (the caller passes its clock).
+* **Lateness.** For ``time_semantics="event"`` rules an event with ``ts < W -
+  allowed_lateness_ms`` is dropped for that rule (not offered to its matcher) and counted in
+  ``stats["late_dropped"]`` once per dropping rule. Processing-time rules skip the check.
+  Lateness does not delay deadlines: an accepted late event cannot retract an absence that
+  already fired. Events are matched in arrival order (no reordering buffer).
+* **Deadlines.** Per rule, a min-heap of ``(deadline, tick, key)`` is kept in step with
+  ``matcher.next_deadline`` after every matcher call (lazy invalidation: popped entries are
+  re-checked against the slot's current deadline). It is not snapshotted; ``restore`` rebuilds
+  it from the slots.
+* **Slot retention.** A slot is dropped right after a matcher call that leaves its state empty
+  (``matcher.is_empty``), unless it holds cooldown memory (``cooldown_ms > 0`` and a previous
+  match). So events that leave no trace (e.g. non-matching ones) create no state, and
+  ``state_size`` counts only partitions with real state.
+* **TTL** (``state_ttl_ms``). After the deadlines of ``on_watermark(W)`` have fired, a separate
+  pass evicts slots with ``last_seen_ts < W - state_ttl_ms`` (``stats["evicted_partitions"]``),
+  except slots with a pending deadline (``next_deadline`` not None: they are evicted only after
+  it fired, so the effective idle bound is ``max(ttl, within_ms)``) or with a cooldown still
+  running at ``W``. Empty per-rule dicts are deleted. Slots of disabled rules are evicted too
+  (their deadlines are not fired while disabled).
+"""
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +42,7 @@ from patternstudio.engine.matcher import MatchContext, Matcher, build_matcher
 from patternstudio.ir.models import Rule
 
 PartitionKey = tuple[Any, ...]
+HeapEntry = tuple[int, int, PartitionKey]  # (deadline, unique tick, key): keys never compared
 
 SNAPSHOT_VERSION = 1
 
@@ -45,14 +76,15 @@ class PartitionSlot:
     state: Any
     last_seen_ts: int
     last_match_ts: int | None = None
+    armed: int | None = None  # deadline last pushed on the rule's heap (not snapshotted)
 
 
 class Engine:
-    """Evaluates IR v2 rules over a stream of events.
+    """Evaluates IR v2 rules over a stream of events (see the module docstring for time).
 
     State layout: ``_partitions[rule_id][partition_key] -> PartitionSlot``. A rule's inner
-    dict is created lazily on its first event and dropped by ``add_rule`` (upsert) and
-    ``remove_rule``.
+    dict exists only while it has slots; it is dropped by ``add_rule`` (upsert),
+    ``remove_rule`` and when its last slot goes away.
     """
 
     def __init__(self, state_ttl_ms: int | None = None) -> None:
@@ -60,6 +92,8 @@ class Engine:
         self._rules: dict[str, Rule] = {}
         self._matchers: dict[str, Matcher[Any]] = {}
         self._partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
+        self._deadlines: dict[str, list[HeapEntry]] = {}
+        self._tick = itertools.count()
         self._watermark: int | None = None
         self.stats: dict[str, int] = {
             "events": 0,
@@ -72,17 +106,25 @@ class Engine:
 
     # ------------------------------------------------------------------ rules
     def add_rule(self, rule: Rule) -> None:
-        """Insert or replace ``rule``; any state of a previous version is discarded."""
+        """Insert or replace ``rule``; any state of a previous version is discarded.
+
+        ``rule`` is already semantically valid: ``Rule`` runs ``validate_rule`` in its model
+        validator (``model_validate`` / construction); ``model_construct`` bypasses it.
+        """
         matcher = build_matcher(rule)  # raises before any mutation
         self._rules[rule.id] = rule
         self._matchers[rule.id] = matcher
-        self._partitions.pop(rule.id, None)
+        self._drop_rule_state(rule.id)
 
     def remove_rule(self, rule_id: str) -> None:
         """Remove ``rule_id`` and free all its state (no-op if unknown)."""
         self._rules.pop(rule_id, None)
         self._matchers.pop(rule_id, None)
+        self._drop_rule_state(rule_id)
+
+    def _drop_rule_state(self, rule_id: str) -> None:
         self._partitions.pop(rule_id, None)
+        self._deadlines.pop(rule_id, None)
 
     def state_size(self) -> int:
         """Total number of live partition states across all rules."""
@@ -92,11 +134,19 @@ class Engine:
     def on_event(self, event: dict[str, Any], ts_ms: int, stream: str = "default") -> list[Match]:
         self.stats["events"] += 1
         out: list[Match] = []
+        wm = self._watermark
         for rule_id, rule in self._rules.items():
             if not rule.enabled:
                 continue
             matcher = self._matchers[rule_id]
             if stream not in matcher.streams:
+                continue
+            if (
+                rule.time_semantics == "event"
+                and wm is not None
+                and ts_ms < wm - rule.allowed_lateness_ms
+            ):
+                self.stats["late_dropped"] += 1
                 continue
             key = partition_key(event, rule.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
@@ -107,29 +157,89 @@ class Engine:
                 slot.last_seen_ts = max(slot.last_seen_ts, ts_ms)
             raw = matcher.on_event(slot.state, event, ts_ms, stream, self._ctx)
             out.extend(self._emit(rule, key, slot, raw))
+            self._settle(rule_id, key, slot)
         return out
 
     def on_watermark(self, ts_ms: int) -> list[Match]:
-        """Advance time to ``ts_ms``.
+        """Advance time to ``ts_ms``: fire due deadlines, then evict idle slots (TTL).
 
-        ``matcher.on_watermark`` is called for a slot only when ``matcher.next_deadline``
-        is not None and ``<= ts_ms``. Iterates over copies so eviction (or a matcher-driven
-        change) may mutate ``_partitions`` safely.
+        ``matcher.on_watermark`` is called for a slot only when ``matcher.next_deadline`` is
+        not None and ``<= ts_ms``. Eviction is a separate pass over copies, outside that loop.
         """
-        self._watermark = ts_ms if self._watermark is None else max(self._watermark, ts_ms)
+        if self._watermark is not None and ts_ms < self._watermark:
+            return []  # monotonic: never moves backwards
+        self._watermark = ts_ms
         out: list[Match] = []
-        for rule_id, parts in list(self._partitions.items()):
-            rule = self._rules[rule_id]
-            if not rule.enabled:
-                continue
-            matcher = self._matchers[rule_id]
-            for key, slot in list(parts.items()):
-                deadline = matcher.next_deadline(slot.state)
-                if deadline is None or deadline > ts_ms:
-                    continue
-                raw = matcher.on_watermark(slot.state, ts_ms, self._ctx)
-                out.extend(self._emit(rule, key, slot, raw))
+        for rule_id, rule in list(self._rules.items()):
+            if rule.enabled:
+                out.extend(self._fire_deadlines(rule_id, rule, ts_ms))
+        if self.state_ttl_ms is not None:
+            self._evict(ts_ms)
         return out
+
+    def _fire_deadlines(self, rule_id: str, rule: Rule, ts_ms: int) -> list[Match]:
+        heap = self._deadlines.get(rule_id)
+        parts = self._partitions.get(rule_id)
+        if not heap or parts is None:
+            return []
+        due: dict[PartitionKey, None] = {}  # ordered set, deadline order
+        while heap and heap[0][0] <= ts_ms:
+            due[heapq.heappop(heap)[2]] = None
+        matcher = self._matchers[rule_id]
+        out: list[Match] = []
+        for key in due:
+            slot = parts.get(key)
+            if slot is None:
+                continue  # stale entry: slot dropped or evicted
+            deadline = matcher.next_deadline(slot.state)
+            if deadline is None or deadline > ts_ms:
+                continue  # stale entry: its current deadline has its own heap entry
+            raw = matcher.on_watermark(slot.state, ts_ms, self._ctx)
+            out.extend(self._emit(rule, key, slot, raw))
+            slot.armed = None  # force re-arming even if the deadline did not change
+            self._settle(rule_id, key, slot)
+        return out
+
+    def _settle(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
+        """After a matcher call: drop the slot if it holds nothing, else re-arm its deadline."""
+        rule, matcher = self._rules[rule_id], self._matchers[rule_id]
+        parts = self._partitions[rule_id]
+        cooling = rule.cooldown_ms > 0 and slot.last_match_ts is not None
+        if matcher.is_empty(slot.state) and not cooling:
+            if parts.get(key) is slot:
+                del parts[key]
+            if not parts:
+                self._drop_rule_state(rule_id)
+            return
+        deadline = matcher.next_deadline(slot.state)
+        if deadline is not None and deadline != slot.armed:
+            entry: HeapEntry = (deadline, next(self._tick), key)
+            heapq.heappush(self._deadlines.setdefault(rule_id, []), entry)
+        slot.armed = deadline
+
+    def _evict(self, ts_ms: int) -> None:
+        assert self.state_ttl_ms is not None
+        cutoff = ts_ms - self.state_ttl_ms
+        evicted = 0
+        for rule_id, parts in list(self._partitions.items()):
+            rule, matcher = self._rules[rule_id], self._matchers[rule_id]
+            for key, slot in list(parts.items()):
+                if slot.last_seen_ts >= cutoff:
+                    continue
+                if matcher.next_deadline(slot.state) is not None:
+                    continue  # pending absence/expiry: evicted only after it fired
+                if (
+                    rule.cooldown_ms > 0
+                    and slot.last_match_ts is not None
+                    and slot.last_match_ts + rule.cooldown_ms > ts_ms
+                ):
+                    continue  # cooldown still running
+                del parts[key]
+                evicted += 1
+            if not parts:
+                self._drop_rule_state(rule_id)
+        if evicted:
+            self.stats["evicted_partitions"] += evicted
 
     def _emit(
         self, rule: Rule, key: PartitionKey, slot: PartitionSlot, raw: list[RawMatch]
@@ -161,7 +271,10 @@ class Engine:
 
     # --------------------------------------------------------------- snapshot
     def snapshot(self) -> dict[str, Any]:
-        """JSON-serializable snapshot of rules, partition states, watermark and stats."""
+        """JSON-serializable snapshot of rules, partition states, watermark and stats.
+
+        Pending deadlines live in the matcher states; the heaps are rebuilt on ``restore``.
+        """
         partitions: dict[str, list[dict[str, Any]]] = {}
         for rule_id, parts in self._partitions.items():
             matcher = self._matchers[rule_id]
@@ -207,3 +320,9 @@ class Engine:
         self._watermark = snap["watermark"]
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update({k: int(v) for k, v in snap["stats"].items()})
+        self._deadlines = {}
+        for rule_id, parts in list(self._partitions.items()):
+            if not parts:
+                del self._partitions[rule_id]
+            for key, slot in list(parts.items()):
+                self._settle(rule_id, key, slot)  # rebuild heaps (and drop empty slots)

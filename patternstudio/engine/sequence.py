@@ -1,6 +1,6 @@
 """Sequence matcher: per-partition NFA runs (contiguity, quantifiers, skip, within).
 
-Semantics (Task 7; ``mode="not"`` steps are Task 8):
+Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
 
 * **Runs.** Each partition keeps a list of partial matches ("runs") in start order. A new run
   starts at every event that can be bound by the first takeable step (step 0, or a later one
@@ -32,7 +32,35 @@ Semantics (Task 7; ``mode="not"`` steps are Task 8):
 * **Death.** A run that does not consume an event dies when every transition still open to it
   is ``strict``; otherwise it waits (and is no longer ``fresh``).
 * **within_ms.** Before handling an event, runs with ``ts - start_ts > within_ms`` are dropped
-  (equal is valid). Pruning is lazy, so ``next_deadline`` is ``None``.
+  (equal is valid). Runs also expire on the watermark: ``next_deadline`` is the earliest
+  ``start_ts + within_ms`` and ``on_watermark(wm)`` drops runs with ``start_ts + within_ms <=
+  wm`` (a watermark ``wm`` promises no further events with ``ts <= wm``). Both prunings count
+  in ``stats["runs_expired"]``.
+* **not between steps** (Task 8). ``not`` steps are not NFA positions: they are guards on the
+  gap before the next match step. A guard is active while the run could still take the next
+  match step without binding anything else: at ``(i, 0)`` the guards before step ``i``; and,
+  as soon as step ``i``'s ``min`` is met (also for an optional step, or inside a loop), the
+  guards before step ``i + 1`` (and so on through optional steps). An event that the run does
+  **not** consume and that satisfies an active guard (its stream and ``where``, Refs resolved
+  against the run's bindings) kills the run; for ``any`` contiguity this kills the waiting copy
+  only. An event bound by the run is never "between". Consequence: ``A, B+, not X, C`` dies on
+  ``A B X B C`` (the gap opens with the first B; a loop does not reopen it). A ``not`` step's
+  contiguity and quantifier are ignored. A sequence must start with a match step.
+* **Trailing not** (absence; validation requires ``within_ms``). A run that becomes accepting
+  is not emitted: it turns ``pending`` and binds nothing more (a trailing optional step or
+  loop before the ``not`` closes at the first accepting point). A trailing-guard event with
+  ``last_ts <= ts <= start_ts + within_ms`` cancels it. When the watermark reaches
+  ``start_ts + within_ms`` it emits at that ts with ``details={"duration_ms": within_ms,
+  "absent": True}``. Pending runs are exempt from lazy ``within`` pruning: only the watermark
+  resolves them (an event after the window does not fire them early). Per event, existing runs
+  are handled first, then a new run may start, so an event can cancel a run **and** start a
+  new one (heartbeat: ``[hb, not hb] within 30 s`` keeps one run per device, armed at the last
+  heartbeat). On the watermark the skip strategy applies to the fired runs in start order:
+  ``no_skip`` emits all; ``skip_to_next`` the first per first event; ``skip_past_last`` emits a
+  run and drops every run started at or before its deadline (then emits the next survivor).
+* **Out-of-order input.** Runs advance in arrival order (no reordering buffer). An event whose
+  ts is before the run's last bound event is invisible to that run: it is neither bound nor
+  "between" for a guard, and it does not affect strict contiguity.
 * **Completion.** A run that consumed the event (bind or until) and is now accepting (all
   remaining steps satisfied/optional) emits a match at that event. There is no lookahead: a
   trailing optional step or trailing greedy loop completes at the first opportunity; under
@@ -49,14 +77,16 @@ Semantics (Task 7; ``mode="not"`` steps are Task 8):
   ``stats["runs_evicted"]``.
 
 State (JSON-safe): ``{"seq": int, "runs": [run, ...]}``; ``seq`` numbers this partition's events.
-A run is ``{"start_ts", "start_seq", "step", "count", "fresh", "events": {alias: [event]},
-"ts": {alias: [ts]}}``; the alias of step ``i`` is ``event.alias`` or ``f"step_{i}"``.
+A run is ``{"start_ts", "start_seq", "last_ts", "step", "count", "fresh", "pending",
+"events": {alias: [event]}, "ts": {alias: [ts]}}``; ``step`` indexes the *match* steps only;
+the alias of a step is ``event.alias`` or ``f"step_{i}"`` with ``i`` its index in
+``node.steps`` (``not`` steps included).
 """
 
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.engine.match import RawMatch
@@ -84,23 +114,64 @@ class SequenceMatcher:
     node: SequenceNode
     skip: str
     max_runs: int = MAX_RUNS
+    # derived in __post_init__: match steps, their index in node.steps, and the guards
+    # (``not`` steps) before each match step; ``guards[len(steps)]`` are the trailing ones
+    steps: list[Step] = field(init=False, repr=False, compare=False)
+    orig: list[int] = field(init=False, repr=False, compare=False)
+    guards: list[list[Step]] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        steps: list[Step] = []
+        orig: list[int] = []
+        guards: list[list[Step]] = [[]]
+        for i, step in enumerate(self.node.steps):
+            if step.mode == "not":
+                guards[-1].append(step)
+            else:
+                steps.append(step)
+                orig.append(i)
+                guards.append([])
+        object.__setattr__(self, "steps", steps)
+        object.__setattr__(self, "orig", orig)
+        object.__setattr__(self, "guards", guards)
 
     @property
     def streams(self) -> frozenset[str]:
         return frozenset(s.event.stream for s in self.node.steps)
 
     def _alias(self, i: int) -> str:
-        return self.node.steps[i].event.alias or f"step_{i}"
+        return self.steps[i].event.alias or f"step_{self.orig[i]}"
+
+    # ------------------------------------------------------------- guards
+    def _active_guards(self, i: int, c: int) -> list[Step]:
+        """``not`` steps guarding the gap(s) a run at ``(i, c)`` could close next."""
+        steps = self.steps
+        active = list(self.guards[i]) if c == 0 else []
+        while i < len(steps) and c >= _bounds(steps[i])[0]:
+            i, c = i + 1, 0
+            active.extend(self.guards[i])
+        return active
+
+    @staticmethod
+    def _hits(guards: list[Step], event: dict[str, Any], stream: str, run: Run) -> bool:
+        return any(
+            stream == g.event.stream and evaluate(g.event.where, event, run["events"])
+            for g in guards
+        )
+
+    def _blocked(self, run: Run, event: dict[str, Any], stream: str) -> bool:
+        guards = self._active_guards(run["step"], run["count"])
+        return bool(guards) and self._hits(guards, event, stream, run)
 
     # ------------------------------------------------------------- positions
     def _normalize(self, i: int, c: int) -> tuple[int, int]:
-        steps = self.node.steps
+        steps = self.steps
         while i < len(steps) and not _below_max(c, _bounds(steps[i])[1]):
             i, c = i + 1, 0
         return i, c
 
     def _accepting(self, i: int, c: int) -> bool:
-        steps = self.node.steps
+        steps = self.steps
         if i >= len(steps):
             return True
         if c < _bounds(steps[i])[0]:
@@ -109,7 +180,7 @@ class SequenceMatcher:
 
     def _can_wait(self, i: int, c: int) -> bool:
         """True if some transition still open to ``(i, c)`` is not strict."""
-        steps = self.node.steps
+        steps = self.steps
         while i < len(steps):
             mn, mx = _bounds(steps[i])
             if _below_max(c, mx) and steps[i].contiguity != "strict":
@@ -123,7 +194,7 @@ class SequenceMatcher:
         self, i: int, c: int, event: dict[str, Any], stream: str, binds: Run, fresh: bool
     ) -> Option | None:
         """Preferred transition binding ``event`` from ``(i, c)``, or None."""
-        steps = self.node.steps
+        steps = self.steps
         if i >= len(steps):
             return None
         step = steps[i]
@@ -149,9 +220,9 @@ class SequenceMatcher:
     def _until(self, run: Run, event: dict[str, Any]) -> bool | None:
         """None: no until fired; True: loop closed; False: closed before min (run dies)."""
         i, c = run["step"], run["count"]
-        if i >= len(self.node.steps) or c == 0:
+        if i >= len(self.steps) or c == 0:
             return None
-        step = self.node.steps[i]
+        step = self.steps[i]
         q = step.quantifier
         if q is None or q.until is None:
             return None
@@ -178,12 +249,23 @@ class SequenceMatcher:
         new["ts"].setdefault(alias, []).append(ts_ms)
         new["step"], new["count"] = self._normalize(j, count)
         new["fresh"] = True
+        new["last_ts"] = ts_ms
         return new
 
     def _advance(
         self, run: Run, event: dict[str, Any], ts_ms: int, stream: str
     ) -> list[tuple[Run, bool]]:
         """Successors of ``run`` for ``event`` as ``(run, consumed_event)`` pairs."""
+        last_ts: int = run["last_ts"] if "last_ts" in run else run["start_ts"]  # Task 7 states
+        if ts_ms < last_ts:
+            return [(run, False)]  # out of order: before the run's last binding, invisible
+        if run.get("pending"):
+            within: int = self.node.within_ms or 0
+            if ts_ms - run["start_ts"] <= within and self._hits(
+                self.guards[-1], event, stream, run
+            ):
+                return []  # absence violated: cancelled
+            return [(run, False)]
         closed = self._until(run, event)
         if closed is not None:
             if not closed:
@@ -198,12 +280,12 @@ class SequenceMatcher:
             return [(new, True)]
         opt = self._option(run["step"], run["count"], event, stream, run["events"], run["fresh"])
         if opt is None:
-            if not self._can_wait(run["step"], run["count"]):
+            if not self._can_wait(run["step"], run["count"]) or self._blocked(run, event, stream):
                 return []
             run["fresh"] = False
             return [(run, False)]
         out = [(self._bind(run, opt, event, ts_ms), True)]
-        if opt[2] == "any":
+        if opt[2] == "any" and not self._blocked(run, event, stream):
             run["fresh"] = False
             out.append((run, False))
         return out
@@ -213,23 +295,32 @@ class SequenceMatcher:
         if opt is None:
             return None
         empty: Run = {"start_ts": ts_ms, "start_seq": seq, "step": 0, "count": 0}
-        empty.update({"fresh": True, "events": {}, "ts": {}})
+        empty.update({"fresh": True, "pending": False, "events": {}, "ts": {}})
         return self._bind(empty, opt, event, ts_ms)
 
-    def _match(self, run: Run, ts_ms: int) -> RawMatch:
+    def _match(self, run: Run, ts_ms: int, absent: bool = False) -> RawMatch:
+        details: dict[str, Any] = {"duration_ms": ts_ms - run["start_ts"]}
+        if absent:
+            details["absent"] = True
         return RawMatch(
             ts_ms=ts_ms,
             events={a: [dict(e) for e in evs] for a, evs in run["events"].items()},
             event_ts={a: list(ts) for a, ts in run["ts"].items()},
-            details={"duration_ms": ts_ms - run["start_ts"]},
+            details=details,
         )
 
     def _apply_skip(
         self, succ: list[tuple[Run, bool]], ts_ms: int, seq: int
     ) -> tuple[list[RawMatch], list[Run]]:
-        n = len(self.node.steps)
-        done = [r for r, consumed in succ if consumed and self._accepting(r["step"], r["count"])]
-        alive = [r for r, _ in succ if r["step"] < n]
+        n = len(self.steps)
+        done: list[Run] = []
+        for r, consumed in succ:
+            if consumed and self._accepting(r["step"], r["count"]):
+                if self.guards[-1]:
+                    r["pending"] = True  # trailing not: wait for the watermark
+                else:
+                    done.append(r)
+        alive = [r for r, _ in succ if r.get("pending") or r["step"] < n]
         if not done:
             return [], alive
         if self.skip == "skip_past_last":
@@ -263,7 +354,10 @@ class SequenceMatcher:
         runs: list[Run] = state["runs"]
         within = self.node.within_ms
         if within is not None:
-            runs = [r for r in runs if ts_ms - r["start_ts"] <= within]
+            kept = [r for r in runs if r.get("pending") or ts_ms - r["start_ts"] <= within]
+            if len(kept) < len(runs):
+                ctx.incr("runs_expired", len(runs) - len(kept))
+            runs = kept
         succ: list[tuple[Run, bool]] = []
         for run in runs:
             succ.extend(self._advance(run, event, ts_ms, stream))
@@ -279,10 +373,47 @@ class SequenceMatcher:
         return matches
 
     def next_deadline(self, state: dict[str, Any]) -> int | None:
-        return None  # within is pruned lazily; Task 8 adds deadlines for trailing `not`
+        """Earliest ``start_ts + within_ms`` (absence to fire or run to expire), or None."""
+        within = self.node.within_ms
+        runs: list[Run] = state["runs"]
+        if within is None or not runs:
+            return None
+        earliest: int = min(r["start_ts"] for r in runs)
+        return earliest + within
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
-        return []
+        within = self.node.within_ms
+        if within is None:
+            return []
+        runs: list[Run] = state["runs"]
+        due = [r for r in runs if r["start_ts"] + within <= ts_ms]
+        rest = [r for r in runs if r["start_ts"] + within > ts_ms]
+        fired = [r for r in due if r.get("pending")]
+        if len(due) > len(fired):
+            ctx.incr("runs_expired", len(due) - len(fired))
+        emitted: list[Run] = []
+        if self.skip == "no_skip":
+            emitted = fired
+        elif self.skip == "skip_to_next":
+            starts: set[int] = set()
+            for r in fired:
+                if r["start_seq"] not in starts:
+                    starts.add(r["start_seq"])
+                    emitted.append(r)
+            rest = [r for r in rest if r["start_seq"] not in starts]
+        else:  # skip_past_last: drop every run started at or before the match's end
+            cutoff: int | None = None
+            for r in fired:
+                if cutoff is None or r["start_ts"] > cutoff:
+                    emitted.append(r)
+                    cutoff = r["start_ts"] + within
+            if cutoff is not None:
+                rest = [r for r in rest if r["start_ts"] > cutoff]
+        state["runs"] = rest
+        return [self._match(r, r["start_ts"] + within, absent=True) for r in emitted]
+
+    def is_empty(self, state: dict[str, Any]) -> bool:
+        return not state["runs"]
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {"seq": state["seq"], "runs": copy.deepcopy(state["runs"])}
@@ -293,6 +424,6 @@ class SequenceMatcher:
 
 @register_matcher("sequence")
 def _build_sequence(rule: Rule, node: SequenceNode) -> SequenceMatcher:
-    if any(s.mode == "not" for s in node.steps):
-        raise NotImplementedError("not step: planned for Task 8")
+    if node.steps[0].mode == "not":
+        raise ValueError("a sequence must start with a 'match' step")
     return SequenceMatcher(node, rule.skip, MAX_RUNS)

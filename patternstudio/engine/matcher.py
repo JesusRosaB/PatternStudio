@@ -69,6 +69,14 @@ class Matcher(Protocol[S]):
         """Time reached a deadline of this partition (timeouts / absence); return matches."""
         ...
 
+    def is_empty(self, state: S) -> bool:
+        """True if ``state`` holds nothing that a fresh ``new_state()`` would not.
+
+        The engine then drops the partition slot (unless it still needs it for cooldown), so
+        events that leave no trace do not create state. Must imply ``next_deadline is None``.
+        """
+        ...
+
     def snapshot_state(self, state: S) -> dict[str, Any]:
         """JSON-serializable representation of ``state``."""
         ...
@@ -144,6 +152,9 @@ class EventMatcher:
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
         return []
+
+    def is_empty(self, state: dict[str, Any]) -> bool:
+        return True  # stateless: only cooldown memory (engine-owned) can keep a slot alive
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {}

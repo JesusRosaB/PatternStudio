@@ -382,9 +382,10 @@ def test_partition_isolation() -> None:
     assert m.event_ts == {"step_0": [0], "step_1": [3]}
 
 
-def test_not_step_is_planned() -> None:
-    rule = _rule([_step("A"), _step("X", mode="not"), _step("B")])
-    with pytest.raises(NotImplementedError, match="not step: planned for Task 8"):
+def test_leading_not_step_rejected() -> None:
+    # `not` steps are Task 8 (test_absence_time.py); a sequence must start with a match step
+    rule = _rule([_step("X", mode="not"), _step("B")])
+    with pytest.raises(ValueError, match="must start with a 'match' step"):
         Engine().add_rule(rule)
 
 
