@@ -156,3 +156,9 @@ Exact IR field names and Pydantic modeling; NFA data structures; embedded state 
 - Flink removed from 2.0; at-least-once (not exactly-once) recovery; compacted Kafka topic for rule distribution.
 - Hypothesis for property tests; GitHub Actions for CI.
 - `.env`-like files with API keys excluded; templates `env.*.example` committed.
+
+## 9. Known limitations / follow-ups (engine, from Plan 1 Task 8)
+- **No event-time reorder buffer.** Event-time rules match in arrival order. `allowed_lateness` only decides which events are dropped; it does not reorder them. So a true `A(1000) -> B(2000)` that arrives as `B, A` is missed. The fix is a per-rule buffer that releases events sorted by ts as the watermark passes; it is deferred to a later plan. The current behaviour is pinned by `test_event_time_out_of_order_arrival_is_not_reordered_known_limitation`.
+- **`not` after a loop closes the gap at the loop minimum.** In `A, B+, not X, C`, the gap opens as soon as B's `min` is met, and later loop iterations do not reopen it. So `A B X B C` does not match.
+- **Absence fires at deadline + allowed lateness.** In event-time rules, an absence (or a `within` expiry) is resolved when the watermark reaches `start_ts + within_ms + allowed_lateness_ms`. The match still carries `ts_ms = start_ts + within_ms`. Alerts are therefore delayed by the lateness allowance.
+- **Time-driven work is O(state).** The TTL pass is O(slots) per watermark, and a sequence's `next_deadline` is O(runs) per call. A timer wheel or an idle-ordered index is a later optimization.

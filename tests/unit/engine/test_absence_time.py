@@ -198,6 +198,55 @@ def test_order_created_without_payment() -> None:
         assert m.details == {"duration_ms": ten_min, "absent": True}
 
 
+def _orders_rule(**extra: Any) -> Rule:
+    return _seq([_step("oc", alias="o"), _step("pay", mode="not")], within=600_000, **extra)
+
+
+def test_skip_past_last_absence_keeps_runs_started_after_fired_run() -> None:
+    # fix round 1 (I1): the skip cut is the fired run's last bound event, not its deadline
+    e = _engine(_orders_rule())  # unpartitioned, default skip_past_last
+    for i, ts in enumerate([0, 1000, 500_000], start=1):
+        e.on_event({"t": "oc", "n": i}, ts)
+    out = e.on_watermark(2_000_000)
+    assert [m.events["o"][0]["n"] for m in out] == [1, 2, 3]
+    assert [m.ts_ms for m in out] == [600_000, 601_000, 1_100_000]
+    # same, with a run that is not yet due when the others fire: it must survive the cut
+    e = _engine(_orders_rule())
+    for i, ts in enumerate([0, 1000, 500_000], start=1):
+        e.on_event({"t": "oc", "n": i}, ts)
+    assert [m.events["o"][0]["n"] for m in e.on_watermark(700_000)] == [1, 2]
+    assert [m.events["o"][0]["n"] for m in e.on_watermark(1_100_000)] == [3]
+
+
+def test_skip_past_last_absence_drops_runs_started_before_last_event() -> None:
+    # A1 A2 B: both runs are pending; the first fires and ends at B, so the run started at A2
+    # (before B) overlaps it and is dropped under skip_past_last, kept under no_skip
+    steps = [_step("A", alias="a"), _step("B", alias="b"), _step("X", mode="not")]
+    for skip, expected in (("skip_past_last", [[0]]), ("no_skip", [[0], [1000]])):
+        e = _engine(_seq(steps, within=10_000, skip=skip))
+        _feed(e, [(0, "A"), (1000, "A"), (2000, "B")])
+        out = e.on_watermark(100_000)
+        assert [m.event_ts["a"] for m in out] == expected
+
+
+def test_event_time_absence_waits_for_allowed_lateness() -> None:
+    # fix round 1 (I2): event time fires at start + within + allowed_lateness
+    rule = _orders_rule(time_semantics="event", allowed_lateness_ms=400_000)
+    e = _engine(rule)
+    e.on_event({"t": "oc"}, 0)
+    assert e.on_watermark(601_000) == []  # deadline passed, lateness not yet
+    assert e.on_event({"t": "pay"}, 300_000) == []  # late but accepted: cancels
+    assert e.on_watermark(2_000_000) == []
+    assert e.state_size() == 0
+
+    e = _engine(rule)
+    e.on_event({"t": "oc"}, 0)
+    assert e.on_watermark(999_999) == []
+    (m,) = e.on_watermark(1_000_000)
+    assert m.ts_ms == 600_000  # the absence's own deadline, not the firing time
+    assert m.details == {"duration_ms": 600_000, "absent": True}
+
+
 # ------------------------------------------------------------ event time
 def test_late_event_dropped() -> None:
     e = Engine()
@@ -248,6 +297,32 @@ def test_out_of_order_event_time_sequence() -> None:
     assert m.details == {"duration_ms": 500}
     assert e.on_event({"t": "A"}, 4999) == []  # beyond lateness: dropped
     assert e.stats["late_dropped"] == 1
+
+
+def test_event_time_out_of_order_arrival_is_not_reordered_known_limitation() -> None:
+    # KNOWN LIMITATION (spec section 9): event-time rules match in arrival order;
+    # allowed_lateness only bounds dropping, it does not reorder. A true A(1000) -> B(2000)
+    # arriving as B then A is missed. A reorder buffer must change this test deliberately.
+    rule = _seq(
+        [_step("A"), _step("B")], within=10_000, time_semantics="event", allowed_lateness_ms=5000
+    )
+    e = _engine(rule)
+    assert e.on_event({"t": "B"}, 2000) == []
+    assert e.on_event({"t": "A"}, 1000) == []
+    assert e.on_watermark(100_000) == []
+    assert e.stats["matches"] == 0
+
+
+def test_deadline_heap_bounded_without_watermarks() -> None:
+    # fix round 1 (M4): each heartbeat moves the deadline; stale heap entries are compacted
+    rule = _seq([_step("hb", alias="hb"), _step("hb", mode="not")], within=30_000)
+    e = _engine(rule)
+    for i in range(1000):
+        e.on_event({"t": "hb"}, i * 1000)
+    assert len(e._deadlines["seq"]) <= 2 * e.state_size() + 64 + 1
+    assert e.on_watermark(1_028_999) == []
+    (m,) = e.on_watermark(1_029_000)
+    assert m.event_ts == {"hb": [999_000]}
 
 
 def test_non_monotonic_watermark_ignored() -> None:

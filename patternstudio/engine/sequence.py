@@ -32,10 +32,12 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
 * **Death.** A run that does not consume an event dies when every transition still open to it
   is ``strict``; otherwise it waits (and is no longer ``fresh``).
 * **within_ms.** Before handling an event, runs with ``ts - start_ts > within_ms`` are dropped
-  (equal is valid). Runs also expire on the watermark: ``next_deadline`` is the earliest
-  ``start_ts + within_ms`` and ``on_watermark(wm)`` drops runs with ``start_ts + within_ms <=
-  wm`` (a watermark ``wm`` promises no further events with ``ts <= wm``). Both prunings count
-  in ``stats["runs_expired"]``.
+  (equal is valid). Runs also expire on the watermark: a run's deadline is ``start_ts +
+  within_ms + grace`` (``grace`` = ``allowed_lateness_ms`` for event-time rules, else 0, so
+  every event the lateness filter still accepts has had its chance); ``next_deadline`` is the
+  earliest one and ``on_watermark(wm)`` resolves runs whose deadline is ``<= wm`` (a watermark
+  ``wm`` promises no further events with ``ts <= wm``). Both prunings count in
+  ``stats["runs_expired"]``.
 * **not between steps** (Task 8). ``not`` steps are not NFA positions: they are guards on the
   gap before the next match step. A guard is active while the run could still take the next
   match step without binding anything else: at ``(i, 0)`` the guards before step ``i``; and,
@@ -49,18 +51,25 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
 * **Trailing not** (absence; validation requires ``within_ms``). A run that becomes accepting
   is not emitted: it turns ``pending`` and binds nothing more (a trailing optional step or
   loop before the ``not`` closes at the first accepting point). A trailing-guard event with
-  ``last_ts <= ts <= start_ts + within_ms`` cancels it. When the watermark reaches
-  ``start_ts + within_ms`` it emits at that ts with ``details={"duration_ms": within_ms,
-  "absent": True}``. Pending runs are exempt from lazy ``within`` pruning: only the watermark
-  resolves them (an event after the window does not fire them early). Per event, existing runs
-  are handled first, then a new run may start, so an event can cancel a run **and** start a
-  new one (heartbeat: ``[hb, not hb] within 30 s`` keeps one run per device, armed at the last
-  heartbeat). On the watermark the skip strategy applies to the fired runs in start order:
-  ``no_skip`` emits all; ``skip_to_next`` the first per first event; ``skip_past_last`` emits a
-  run and drops every run started at or before its deadline (then emits the next survivor).
-* **Out-of-order input.** Runs advance in arrival order (no reordering buffer). An event whose
-  ts is before the run's last bound event is invisible to that run: it is neither bound nor
-  "between" for a guard, and it does not affect strict contiguity.
+  ``last_ts <= ts <= start_ts + within_ms`` cancels it. When the watermark reaches its deadline
+  (``start_ts + within_ms + grace``) it emits a match whose ``ts_ms`` is ``start_ts +
+  within_ms`` (when the absence became true, not when it was confirmed) with
+  ``details={"duration_ms": within_ms, "absent": True}``. Pending runs are exempt from lazy
+  ``within`` pruning: only the watermark resolves them (an event after the window does not
+  fire them early). Per event, existing runs are handled first, then a new run may start, so
+  an event can cancel a run **and** start a new one (heartbeat: ``[hb, not hb] within 30 s``
+  keeps one run per device, armed at the last heartbeat). On the watermark the skip strategy
+  applies to the fired runs in start order: ``no_skip`` emits all; ``skip_to_next`` the first
+  per first event (dropping runs that share it); ``skip_past_last`` emits a run and drops
+  every run that started at or before that run's **last bound event** (``start_seq <=
+  last_seq``, as on the event path); runs started later survive and fire on their own
+  deadlines.
+* **Out-of-order input — KNOWN LIMITATION.** Event-time rules match in **arrival order**;
+  ``allowed_lateness_ms`` only bounds dropping, it does not reorder (no reorder buffer: a true
+  ``A(1000) -> B(2000)`` arriving as ``B, A`` is missed; see spec section 9). To avoid
+  backwards matches, an event whose ts is before the run's last bound event is invisible to
+  that run: it is neither bound nor "between" for a guard, and it does not affect strict
+  contiguity.
 * **Completion.** A run that consumed the event (bind or until) and is now accepting (all
   remaining steps satisfied/optional) emits a match at that event. There is no lookahead: a
   trailing optional step or trailing greedy loop completes at the first opportunity; under
@@ -77,9 +86,9 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
   ``stats["runs_evicted"]``.
 
 State (JSON-safe): ``{"seq": int, "runs": [run, ...]}``; ``seq`` numbers this partition's events.
-A run is ``{"start_ts", "start_seq", "last_ts", "step", "count", "fresh", "pending",
-"events": {alias: [event]}, "ts": {alias: [ts]}}``; ``step`` indexes the *match* steps only;
-the alias of a step is ``event.alias`` or ``f"step_{i}"`` with ``i`` its index in
+A run is ``{"start_ts", "start_seq", "last_ts", "last_seq", "step", "count", "fresh",
+"pending", "events": {alias: [event]}, "ts": {alias: [ts]}}``; ``step`` indexes the *match*
+steps only; the alias of a step is ``event.alias`` or ``f"step_{i}"`` with ``i`` its index in
 ``node.steps`` (``not`` steps included).
 """
 
@@ -114,6 +123,7 @@ class SequenceMatcher:
     node: SequenceNode
     skip: str
     max_runs: int = MAX_RUNS
+    grace: int = 0  # allowed_lateness_ms for event-time rules, added to every deadline
     # derived in __post_init__: match steps, their index in node.steps, and the guards
     # (``not`` steps) before each match step; ``guards[len(steps)]`` are the trailing ones
     steps: list[Step] = field(init=False, repr=False, compare=False)
@@ -315,6 +325,8 @@ class SequenceMatcher:
         n = len(self.steps)
         done: list[Run] = []
         for r, consumed in succ:
+            if consumed:
+                r["last_seq"] = seq  # consumed runs are fresh copies
             if consumed and self._accepting(r["step"], r["count"]):
                 if self.guards[-1]:
                     r["pending"] = True  # trailing not: wait for the watermark
@@ -373,21 +385,22 @@ class SequenceMatcher:
         return matches
 
     def next_deadline(self, state: dict[str, Any]) -> int | None:
-        """Earliest ``start_ts + within_ms`` (absence to fire or run to expire), or None."""
+        """Earliest ``start_ts + within_ms + grace`` (absence to fire / run to expire), or None."""
         within = self.node.within_ms
         runs: list[Run] = state["runs"]
         if within is None or not runs:
             return None
         earliest: int = min(r["start_ts"] for r in runs)
-        return earliest + within
+        return earliest + within + self.grace
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
         within = self.node.within_ms
         if within is None:
             return []
         runs: list[Run] = state["runs"]
-        due = [r for r in runs if r["start_ts"] + within <= ts_ms]
-        rest = [r for r in runs if r["start_ts"] + within > ts_ms]
+        horizon = ts_ms - within - self.grace  # runs with start_ts <= horizon are due
+        due = [r for r in runs if r["start_ts"] <= horizon]
+        rest = [r for r in runs if r["start_ts"] > horizon]
         fired = [r for r in due if r.get("pending")]
         if len(due) > len(fired):
             ctx.incr("runs_expired", len(due) - len(fired))
@@ -401,14 +414,14 @@ class SequenceMatcher:
                     starts.add(r["start_seq"])
                     emitted.append(r)
             rest = [r for r in rest if r["start_seq"] not in starts]
-        else:  # skip_past_last: drop every run started at or before the match's end
-            cutoff: int | None = None
+        else:  # skip_past_last: drop runs started at or before the match's last bound event
+            cutoff = 0  # seq numbers start at 1
             for r in fired:
-                if cutoff is None or r["start_ts"] > cutoff:
+                if r["start_seq"] > cutoff:
                     emitted.append(r)
-                    cutoff = r["start_ts"] + within
-            if cutoff is not None:
-                rest = [r for r in rest if r["start_ts"] > cutoff]
+                    last: int = r["last_seq"] if "last_seq" in r else r["start_seq"]
+                    cutoff = max(cutoff, last)
+            rest = [r for r in rest if r["start_seq"] > cutoff]
         state["runs"] = rest
         return [self._match(r, r["start_ts"] + within, absent=True) for r in emitted]
 
@@ -426,4 +439,5 @@ class SequenceMatcher:
 def _build_sequence(rule: Rule, node: SequenceNode) -> SequenceMatcher:
     if node.steps[0].mode == "not":
         raise ValueError("a sequence must start with a 'match' step")
-    return SequenceMatcher(node, rule.skip, MAX_RUNS)
+    grace = rule.allowed_lateness_ms if rule.time_semantics == "event" else 0
+    return SequenceMatcher(node, rule.skip, MAX_RUNS, grace)

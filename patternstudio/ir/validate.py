@@ -71,6 +71,8 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
         raise RuleValidationError("sequence must have at least one step")
     if node.within_ms is not None and node.within_ms <= 0:
         raise RuleValidationError("within_ms must be positive")
+    if node.steps[0].mode == "not":
+        raise RuleValidationError("a sequence must start with a 'match' step, not a 'not' step")
     for step in node.steps:
         ev = step.event
         if step.mode == "not" and ev.alias is not None:

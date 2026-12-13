@@ -7,7 +7,7 @@ from patternstudio.engine import sequence
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
 from patternstudio.ir.compat_v1 import compile_v1
-from patternstudio.ir.models import Rule
+from patternstudio.ir.models import Rule, SequenceNode
 
 
 def _is(t: str) -> dict[str, Any]:
@@ -383,8 +383,14 @@ def test_partition_isolation() -> None:
 
 
 def test_leading_not_step_rejected() -> None:
-    # `not` steps are Task 8 (test_absence_time.py); a sequence must start with a match step
-    rule = _rule([_step("X", mode="not"), _step("B")])
+    # validation rejects it (tests/unit/ir); the factory guard is defensive, so bypass the
+    # model validator with model_copy(update=...) to reach it
+    with pytest.raises(ValueError, match="must start with a 'match' step"):
+        _rule([_step("X", mode="not"), _step("B")])
+    bad_node = SequenceNode.model_validate(
+        {"steps": [_step("X", mode="not"), _step("B")], "within_ms": None}
+    )
+    rule = _rule([_step("B")]).model_copy(update={"pattern": bad_node})
     with pytest.raises(ValueError, match="must start with a 'match' step"):
         Engine().add_rule(rule)
 

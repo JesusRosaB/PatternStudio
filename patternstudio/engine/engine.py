@@ -10,11 +10,15 @@ Time model (Task 8):
 * **Lateness.** For ``time_semantics="event"`` rules an event with ``ts < W -
   allowed_lateness_ms`` is dropped for that rule (not offered to its matcher) and counted in
   ``stats["late_dropped"]`` once per dropping rule. Processing-time rules skip the check.
-  Lateness does not delay deadlines: an accepted late event cannot retract an absence that
-  already fired. Events are matched in arrival order (no reordering buffer).
+  For event-time sequence rules every deadline (absence, ``within`` expiry) is extended by
+  ``allowed_lateness_ms`` so an accepted late event can still cancel an absence.
+  **Known limitation:** event-time rules match in arrival order; ``allowed_lateness_ms`` only
+  bounds dropping, it does not reorder (no reorder buffer; see spec section 9).
 * **Deadlines.** Per rule, a min-heap of ``(deadline, tick, key)`` is kept in step with
   ``matcher.next_deadline`` after every matcher call (lazy invalidation: popped entries are
-  re-checked against the slot's current deadline). It is not snapshotted; ``restore`` rebuilds
+  re-checked against the slot's current deadline). Stale entries are compacted away when a
+  heap exceeds ``2 * slots + 64`` (bounded even if no watermark ever comes). It is not
+  snapshotted; ``restore`` rebuilds
   it from the slots.
 * **Slot retention.** A slot is dropped right after a matcher call that leaves its state empty
   (``matcher.is_empty``), unless it holds cooldown memory (``cooldown_ms > 0`` and a previous
@@ -212,10 +216,24 @@ class Engine:
                 self._drop_rule_state(rule_id)
             return
         deadline = matcher.next_deadline(slot.state)
-        if deadline is not None and deadline != slot.armed:
-            entry: HeapEntry = (deadline, next(self._tick), key)
-            heapq.heappush(self._deadlines.setdefault(rule_id, []), entry)
+        push = deadline is not None and deadline != slot.armed
         slot.armed = deadline
+        if push:
+            assert deadline is not None
+            heap = self._deadlines.setdefault(rule_id, [])
+            heapq.heappush(heap, (deadline, next(self._tick), key))
+            if len(heap) > 2 * len(parts) + 64:
+                self._rebuild_heap(rule_id)  # caller never advances the watermark
+
+    def _rebuild_heap(self, rule_id: str) -> None:
+        """Replace the rule's heap with one live entry per armed slot (drops stale entries)."""
+        heap: list[HeapEntry] = [
+            (slot.armed, next(self._tick), key)
+            for key, slot in self._partitions[rule_id].items()
+            if slot.armed is not None
+        ]
+        heapq.heapify(heap)
+        self._deadlines[rule_id] = heap
 
     def _evict(self, ts_ms: int) -> None:
         assert self.state_ttl_ms is not None

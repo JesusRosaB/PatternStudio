@@ -91,9 +91,17 @@ def test_rejects_trailing_not_without_within() -> None:
     rule(SequenceNode(steps=steps, within_ms=500))
 
 
+def test_rejects_leading_not_step() -> None:
+    steps = [Step(event=ev(), mode="not"), Step(event=ev("b"))]
+    with pytest.raises(INVALID, match="must start with a 'match' step"):
+        rule(SequenceNode(steps=steps, within_ms=5))
+
+
 def test_rejects_alias_on_not_step() -> None:
     with pytest.raises(INVALID):
-        rule(SequenceNode(steps=[Step(event=ev("a")), Step(event=ev("b"), mode="not")], within_ms=5))
+        rule(
+            SequenceNode(steps=[Step(event=ev("a")), Step(event=ev("b"), mode="not")], within_ms=5)
+        )
 
 
 def test_rejects_unknown_alias_ref() -> None:
