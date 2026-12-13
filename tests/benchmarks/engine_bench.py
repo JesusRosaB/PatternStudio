@@ -66,7 +66,7 @@ COLUMNS = [
     "scenario",
     "rules",
     "events",
-    "repeat_median",
+    "repeat_median",  # number of repetitions the medians are taken over (not a median)
     "events_per_s",
     "p50_us",
     "p95_us",

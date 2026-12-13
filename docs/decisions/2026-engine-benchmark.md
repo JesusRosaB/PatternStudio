@@ -4,6 +4,7 @@ Date: 2026-12-13. Status: **gate FAILED** on the absolute-throughput condition; 
 
 Reproduce: `python tests/benchmarks/engine_bench.py --rules 10,50,100,250 --events 10000 --out tests/benchmarks/results/engine_bench.csv`
 (`--repeat 3` is the default, `--sensors 20`, `--seed 42`). Raw numbers: `tests/benchmarks/results/engine_bench.csv`; environment: `tests/benchmarks/results/engine_bench.env.json`.
+In the CSV, the `repeat_median` column holds the **number of repetitions** the row's median was taken over (3), not a median value.
 Profile: `python tests/benchmarks/engine_bench.py --profile --rules 250 --events 10000`.
 
 ## Environment
@@ -52,7 +53,7 @@ Per-`on_event` latency, microseconds (pass 1; includes about 0.1 us timer cost):
 | 100 | 700.2 / 814.3 / 1 064.3 | 50.6 / 59.0 / 67.5 | n/a |
 | 250 | 1 776.9 / 2 021.7 / 2 538.5 | 125.5 / 132.8 / 211.1 | n/a |
 
-Cost is linear in rules (v2 about 7 us per rule per event; lean about 0.5 us; oracle about 5 us) as expected from a loop over all rules with no indexing. Note that about 59% of rule evaluations alert in this workload (the thresholds are loose), which is much higher than a realistic alerting load.
+Cost is linear in rules (v2 about 7 us per rule per event; lean about 0.5 us; oracle about 5 us) as expected from a loop over all rules with no indexing. Note that 56.4% of rule evaluations alert in this workload (1 410 000 alerts / (10 000 measured events x 250 rules); warm-up events are not measured; the same 56.4% holds at every rule count), because the thresholds are loose. That is much higher than a realistic alerting load.
 
 ### Scenario b: mixed rules (v2 only)
 
@@ -73,6 +74,7 @@ What `tests/benchmarks/benchmark_results_paper.csv` columns are (read from `benc
 * `latency_*_ms` = alert arrival time at a Kafka consumer minus the producer-side `timestamp` of the event that triggered the alert. It therefore includes Kafka produce and consume, the network, the queue backlog (the whole 10 000-event burst is sent in about 0.2 s, so events wait behind each other), JVM to Python (PyFlink) hops, the Flink scheduler, and alert serialization. Medians are 2.3 s (10 rules) to 14.4 s (250 rules).
 * `processing_rate` = alerts / injection duration, again dominated by the injection time.
 * Each scenario is a single repetition, with a 100-sensor key space, in a multi-container stack.
+* `alerts_received` is far below what the workload implies: the paper's value formula (`10 + i % 50`) and thresholds imply the same 56.4% alert rate as scenario (a), i.e. about 56 400 alerts at 10 rules and about 1.41 M at 250 rules, but the paper run received 35 400 and 469 539. So the paper latency columns describe only the alerts that arrived (a subset), one more reason the comparison below is not like-for-like.
 
 So there is no honest "v2 is N times faster than Flink". Per-event latencies of 70 us to 2.5 ms in-process and 2-14 s end to end measure different things (and the 1.0 number is mostly queueing of a burst). The one inference that can be made, labelled as such: because the burst was injected in 0.2 s, the maximum alert latency is roughly the time Flink took to drain the 10 000-event backlog (4.6 s, 17.3 s, 27.1 s, 26.5 s for 10, 50, 100, 250 rules), i.e. an *implied* drain rate of very roughly 2 200 / 580 / 370 / 380 events/s. That is the same order of magnitude as what in-process v2 sustains on one core (14 328 / 2 873 / 1 424 / 573 ev/s). This is a back-of-envelope reading of a single noisy run, not a measurement of Flink capacity, and it says nothing about scaling out Flink parallelism, which is the thing Flink is for.
 
@@ -98,7 +100,7 @@ Evidence-based hypotheses for the next plan (**not implemented here**):
 
 1. **Rule indexing by stream/field** (and, for simple threshold rules, by predicate) avoids the 2.5 M iterations of the generic path: only rules whose field is present or whose predicate can match need evaluation.
 2. **Stateless fast path:** single-event rules create a `PartitionSlot` + matcher state, evaluate, then `_settle`/`_drop_rule_state` delete it again for every non-match. Evaluating a stateless rule without allocating a slot removes `_settle`, `_drop_rule_state` and part of `partition_key` (about 15% cumulative).
-3. **Cheaper emission:** `_emit` + `make_match_id` are about 26% cumulative; a lazy `match_id`, avoiding the per-alert copies, would cut it. This matters most here because this workload alerts on about half of all evaluations; with realistic alert rates it would shrink.
+3. **Cheaper emission:** `_emit` + `make_match_id` are about 26% cumulative; a lazy `match_id`, avoiding the per-alert copies, would cut it. This matters most here because this workload alerts on 56.4% of all evaluations (about 141 alerts per event at 250 rules); with realistic alert rates it would shrink.
 4. Precomputing per-rule constants (`rule.enabled`, `time_semantics`, `partition_by` tuple) and avoiding repeated `isinstance` dispatch in predicates.
 
 Hypotheses 2 and 3 are pure-Python and might give a small multiple; reaching 5 000 ev/s at 250 rules from 573 needs about 9x, which is more than micro-optimisations on the current design are likely to deliver without indexing (1) or a native core. That is a judgement from the profile, not a measurement.
@@ -117,7 +119,7 @@ At least one condition fails, so the gate outcome is: **do not go straight to th
 Reading the two conditions together, honestly:
 
 * The relative condition passes only because the oracle is deliberately slow (it deep-copies every rule per event to mimic Flink serialization). Against a lean evaluation of the real v1 logic, v2 is about 13.7x slower (573 vs 7 837 ev/s). So v2 is not a regression versus the v1 oracle, but it is far from competitive with v1's bare evaluation loop on this workload, and the extra cost is mostly v2's generality (partition slots, `Match` objects) that simple rules do not need.
-* The workload is a stress case: every rule evaluated for every event, no indexing, and about 59% of evaluations alert (so 5.6 alerts per event materialised as `Match` objects at 250 rules). A realistic alerting rate would be lower and help v2 more than the baselines.
+* The workload is a stress case: every rule evaluated for every event, no indexing, and 56.4% of evaluations alert (so about 141 alerts per event materialised as `Match` objects at 250 rules; 5.6 per event at 10 rules). A realistic alerting rate would be lower and help v2 more than the baselines.
 * Scenario b at 250 rules is 268 ev/s (p99 6.4 ms), which is far from "good enough on edge/near-edge" for a 250-rule set unless rules are indexed or partitioned across cores. At 10 to 50 rules v2 runs at 1 400 to 14 000 ev/s, so small deployments are fine.
 * Caveat: one machine, Python 3.14, no CPU pinning, 3 repetitions. The 8.7x shortfall is well outside run-to-run noise (an earlier 1-repetition, 2 000-event smoke run gave 581 ev/s at 250 rules, consistent with the 573 median), but the decision that matters is the direction, not the exact figure.
 
