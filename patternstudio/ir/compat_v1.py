@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, cast, get_args
 
 from patternstudio.ir.models import (
+    AGGREGATORS,
     And,
     Cmp,
     EventNode,
@@ -20,7 +21,11 @@ from patternstudio.ir.models import (
     WindowSpec,
 )
 
-_OPS = frozenset(get_args(Op))
+# v1 runtime operators / aggregators. v2-only ones ("exists"; "first", "last",
+# "distinct_count") are unknown to v1: its _compare returns False for them and its aggregation
+# yields 0, so compiling them to their v2 meaning would change the rule's alerts.
+_OPS = frozenset(get_args(Op)) - {"exists"}
+_AGGS = frozenset(AGGREGATORS) - {"first", "last", "distinct_count"}
 
 
 class UnsupportedV1Rule(ValueError):
@@ -50,16 +55,17 @@ def _window(wtype: str, logic: dict[str, Any]) -> WindowNode:
     if wtype == "session":
         spec = WindowSpec(type="session", gap_ms=int(logic["session_gap_seconds"]) * 1000)
     else:
-        spec = WindowSpec(
-            type=cast(Any, wtype), size_ms=int(logic["window_seconds"]) * 1000
-        )
+        spec = WindowSpec(type=cast(Any, wtype), size_ms=int(logic["window_seconds"]) * 1000)
     op = logic["operator"]
     if op not in _OPS:
         raise UnsupportedV1Rule(f"unknown operator: {op!r}")
+    agg = logic["aggregator"]
+    if agg not in _AGGS:
+        raise UnsupportedV1Rule(f"unknown aggregator: {agg!r}")
     return WindowNode(
         window=spec,
         field=logic["field"],
-        agg=logic["aggregator"],
+        agg=agg,
         op=cast(Op, op),
         value=logic["value"],
     )

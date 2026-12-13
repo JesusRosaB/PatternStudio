@@ -120,6 +120,22 @@ def test_join_unsupported():
         ("simple", {"type": "AND", "conditions": []}),
         ("simple", {"operator": ">", "value": 1}),
         ("simple", {"field": "a", "operator": "~~", "value": 1}),
+        ("simple", {"field": "a", "operator": "exists", "value": None}),  # v2-only operator
+        ("simple", {"type": "NOT", "conditions": [{"field": "a", "operator": "exists"}]}),
+        (
+            "sliding",
+            {"field": "a", "window_seconds": 5, "aggregator": "last", "operator": ">", "value": 1},
+        ),
+        (
+            "session",
+            {
+                "field": "a",
+                "session_gap_seconds": 5,
+                "aggregator": "avg",
+                "operator": "exists",
+                "value": 1,
+            },
+        ),
         ("bogus", {}),
     ],
 )
