@@ -13,21 +13,33 @@ Semantics (Task 7; ``mode="not"`` steps are Task 8):
   the run's previous event; "immediately" counts every event this matcher receives for the
   partition, on any of its streams (the ``fresh`` flag records whether the run consumed the
   previous event). ``relaxed`` skips non-matching events and binds the first match (no
-  branching). ``any`` forks: one copy binds the event, the original keeps waiting.
+  branching). ``any`` forks: one copy binds the event, the original keeps waiting. Forks
+  multiply: an ``any`` loop can double the runs of one start on every matching event (2^k),
+  so growth is exponential and only contained by ``MAX_RUNS``; under ``no_skip`` one event can
+  then emit up to ~``MAX_RUNS`` matches.
 * **Choice.** At most one transition is taken per run and event. When the event could both
   loop on the current step and enter a later one, a greedy quantifier (default) loops, a
-  reluctant one (``greedy=False``) moves on. Only an ``any`` transition forks.
+  reluctant one (``greedy=False``) moves on. Only an ``any`` transition forks. Hence a greedy
+  unbounded loop whose predicate also accepts the next step's events (e.g. ``A, (t exists)
+  {1,inf}, C``) starves the next step forever: use ``until`` or a reluctant quantifier.
 * **until** is checked first while a run is inside a loop (``count >= 1``), under the loop's
-  contiguity, on any stream. It closes the loop: the until event is consumed as terminator
-  and **not bound**; the run moves to the next step (if ``count < min`` the run dies).
+  contiguity, on any stream. It closes the loop and is **never bound to the loop** (if
+  ``count < min`` the run dies). The run moves to the next step and the until event is then
+  offered to it as a fresh move (same option resolution, so optional steps may be skipped):
+  if it binds there it is bound to that step (``B+ until C, C`` matches ``A B C``), otherwise
+  it is consumed as an unbound terminator. Closing via ``until`` never leaves a waiting fork,
+  even under ``any`` contiguity.
 * **Death.** A run that does not consume an event dies when every transition still open to it
   is ``strict``; otherwise it waits (and is no longer ``fresh``).
 * **within_ms.** Before handling an event, runs with ``ts - start_ts > within_ms`` are dropped
   (equal is valid). Pruning is lazy, so ``next_deadline`` is ``None``.
 * **Completion.** A run that consumed the event (bind or until) and is now accepting (all
   remaining steps satisfied/optional) emits a match at that event. There is no lookahead: a
-  trailing loop or optional step emits as soon as it is satisfiable; under ``no_skip`` the run
-  keeps going and may emit again later.
+  trailing optional step or trailing greedy loop completes at the first opportunity; under
+  ``skip_past_last``/``skip_to_next`` later iterations are not bound (``A B?`` on ``A B``
+  emits ``{step_0: [A]}``; ``A B+`` on ``A B B B`` emits ``b=[B@1]``). Use ``no_skip`` (the run
+  keeps going and emits again), or end the pattern with a non-optional terminator step.
+  A deadline-based close for trailing loops is left for later (Task 8 machinery).
 * **Skip** (after the matches of one event, in run start order): ``no_skip`` emits every
   completion and keeps all runs that can continue. ``skip_past_last`` emits only the
   earliest-started completion and drops every run that started at or before the match's last
@@ -179,6 +191,10 @@ class SequenceMatcher:
             new = self._copy(run)
             new["step"], new["count"] = self._normalize(run["step"] + 1, 0)
             new["fresh"] = True
+            # the until event is offered to the next step(s) as a fresh move
+            nxt = self._option(new["step"], 0, event, stream, new["events"], True)
+            if nxt is not None:
+                new = self._bind(new, nxt, event, ts_ms)
             return [(new, True)]
         opt = self._option(run["step"], run["count"], event, stream, run["events"], run["fresh"])
         if opt is None:

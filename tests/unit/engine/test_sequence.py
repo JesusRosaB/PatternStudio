@@ -177,6 +177,38 @@ def test_until_can_complete_trailing_loop() -> None:
     assert out[-1].event_ts["b"] == [1000, 2000]
 
 
+def test_until_event_offered_to_next_step() -> None:
+    q = {"min": 1, "max": None, "until": _is("C")}
+    rule = _rule([_step("A"), _step("B", alias="b", quantifier=q), _step("C", alias="c")])
+    (m,) = _feed(_engine(rule), "A B C")
+    assert m.events == {"step_0": [{"t": "A"}], "b": [{"t": "B"}], "c": [{"t": "C"}]}
+    assert m.event_ts == {"step_0": [0], "b": [1000], "c": [2000]}
+
+
+def test_until_event_not_matching_next_step_is_unbound_terminator() -> None:
+    q = {"min": 1, "max": None, "until": _is("U")}
+    rule = _rule([_step("A"), _step("B", alias="b", quantifier=q), _step("C", alias="c")])
+    e = _engine(rule)
+    assert _feed(e, "A B U") == []
+    (m,) = e.on_event({"t": "C"}, 5000)
+    assert m.event_ts == {"step_0": [0], "b": [1000], "c": [5000]}  # U bound nowhere
+
+
+# Pinned limitation (no lookahead): trailing optional / greedy loop completes at the first
+# opportunity under skip_past_last. Changing this must be a deliberate decision.
+def test_trailing_optional_completes_early_under_skip_past_last() -> None:
+    rule = _rule([_step("A"), _step("B", quantifier={"min": 0, "max": 1})])
+    (m,) = _feed(_engine(rule), "A B")
+    assert m.events == {"step_0": [{"t": "A"}]}
+    assert m.ts_ms == 0
+
+
+def test_trailing_greedy_loop_completes_early_under_skip_past_last() -> None:
+    rule = _rule([_step("A"), _step("B", alias="b", quantifier={"min": 1, "max": None})])
+    (m,) = _feed(_engine(rule), "A B B B")
+    assert m.event_ts == {"step_0": [0], "b": [1000]}
+
+
 # --------------------------------------------------------------- within
 def test_within_boundary() -> None:
     rule = _rule([_step("A"), _step("B")], within=10_000)
