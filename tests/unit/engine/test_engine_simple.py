@@ -240,7 +240,13 @@ def test_on_watermark_no_matches_for_event_rules() -> None:
     engine.add_rule(_rule())
     engine.on_event({"sensor_id": "s1", "temp": 90}, 1)
     assert engine.on_watermark(10_000) == []
-    assert engine.stats == {"events": 1, "matches": 1, "late_dropped": 0, "evicted_partitions": 0}
+    assert engine.stats == {
+        "events": 1,
+        "matches": 1,
+        "late_dropped": 0,
+        "evicted_partitions": 0,
+        "rule_errors": 0,
+    }
 
 
 # --- fix round 1: non-scalar partition values -------------------------------
@@ -394,3 +400,37 @@ def test_event_matcher_has_no_deadline() -> None:
     ctx = MatchContext({})
     m.on_event(state, {"temp": 90}, 1, "default", ctx)
     assert m.next_deadline(state) is None
+
+
+# --- final review fix A: per-rule exception isolation ------------------------
+
+
+@dataclass(frozen=True)
+class _RaisingMatcher(_DeadlineMatcher):
+    """Test-only matcher whose ``on_event`` always raises."""
+
+    def on_event(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        ts_ms: int,
+        stream: str,
+        ctx: MatchContext,
+    ) -> list[RawMatch]:
+        raise RuntimeError("boom")
+
+
+def test_raising_matcher_does_not_break_other_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = Engine()
+    monkeypatch.setitem(matcher_mod._REGISTRY, "event", lambda rule, node: _RaisingMatcher())
+    engine.add_rule(_rule(id="broken"))  # built with the raising matcher
+    monkeypatch.undo()  # real event matcher for the next rule
+    engine.add_rule(_rule(id="ok"))
+    for ts in (1, 2):
+        [m] = engine.on_event({"sensor_id": "s1", "temp": 90}, ts)
+        assert m.rule_id == "ok"
+    assert engine.stats["rule_errors"] == 2
+    assert engine.stats["matches"] == 2
+    # the broken rule's slot was settled (kept: is_empty is False), not left half-processed
+    assert list(engine._partitions["broken"]) == [("s1",)]
+    assert engine.on_watermark(10_000) == []  # nothing armed by the failed calls

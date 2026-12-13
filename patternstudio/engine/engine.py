@@ -30,6 +30,11 @@ Time model (Task 8):
   it fired, so the effective idle bound is ``max(ttl, within_ms)``) or with a cooldown still
   running at ``W``. Empty per-rule dicts are deleted. Slots of disabled rules are evicted too
   (their deadlines are not fired while disabled).
+
+Error isolation: an exception raised by a matcher call (``on_event``, ``on_watermark``,
+``next_deadline``, ``is_empty``) is caught per rule and partition and counted in
+``stats["rule_errors"]``; that call yields no matches and the other rules still see the event.
+If the matcher cannot even inspect the slot's state afterwards, the slot is dropped.
 """
 
 from __future__ import annotations
@@ -104,6 +109,7 @@ class Engine:
             "matches": 0,
             "late_dropped": 0,
             "evicted_partitions": 0,
+            "rule_errors": 0,
         }
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
         self._ctx = MatchContext(self.stats)
@@ -159,9 +165,13 @@ class Engine:
                 slot = parts[key] = PartitionSlot(matcher.new_state(), ts_ms)
             else:
                 slot.last_seen_ts = max(slot.last_seen_ts, ts_ms)
-            raw = matcher.on_event(slot.state, event, ts_ms, stream, self._ctx)
+            try:
+                raw = matcher.on_event(slot.state, event, ts_ms, stream, self._ctx)
+            except Exception:  # noqa: BLE001  (isolate: a faulty rule must not break the others)
+                self._ctx.incr("rule_errors")
+                raw = []
             out.extend(self._emit(rule, key, slot, raw))
-            self._settle(rule_id, key, slot)
+            self._settle_safe(rule_id, key, slot)
         return out
 
     def on_watermark(self, ts_ms: int) -> list[Match]:
@@ -195,14 +205,33 @@ class Engine:
             slot = parts.get(key)
             if slot is None:
                 continue  # stale entry: slot dropped or evicted
-            deadline = matcher.next_deadline(slot.state)
-            if deadline is None or deadline > ts_ms:
-                continue  # stale entry: its current deadline has its own heap entry
-            raw = matcher.on_watermark(slot.state, ts_ms, self._ctx)
+            try:
+                deadline = matcher.next_deadline(slot.state)
+                if deadline is None or deadline > ts_ms:
+                    continue  # stale entry: its current deadline has its own heap entry
+                raw = matcher.on_watermark(slot.state, ts_ms, self._ctx)
+            except Exception:  # noqa: BLE001  (isolate, as in on_event)
+                self._ctx.incr("rule_errors")
+                raw = []
             out.extend(self._emit(rule, key, slot, raw))
             slot.armed = None  # force re-arming even if the deadline did not change
-            self._settle(rule_id, key, slot)
+            self._settle_safe(rule_id, key, slot)
         return out
+
+    def _settle_safe(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
+        """``_settle`` that never raises: a slot whose state the matcher cannot inspect any
+        more (``is_empty`` / ``next_deadline`` raise) is dropped and counted in
+        ``stats["rule_errors"]``."""
+        try:
+            self._settle(rule_id, key, slot)
+        except Exception:  # noqa: BLE001  (counted, never swallowed silently)
+            self._ctx.incr("rule_errors")
+            parts = self._partitions.get(rule_id)
+            if parts is not None:
+                if parts.get(key) is slot:
+                    del parts[key]
+                if not parts:
+                    self._drop_rule_state(rule_id)
 
     def _settle(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
         """After a matcher call: drop the slot if it holds nothing, else re-arm its deadline."""

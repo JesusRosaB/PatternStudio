@@ -9,6 +9,12 @@ recorded (so ``rate`` spans first to last entry, non-numeric ones included), but
 with a number feed the aggregate. v1 numeric rule: ``float(str(value))`` succeeds; booleans,
 lists, dicts and non-numeric strings are ignored. Deviation: non-finite results (nan/inf) are
 ignored too, to keep the state JSON-safe.
+
+An aggregate that cannot be computed on finite inputs (``OverflowError`` in ``fmean`` /
+``variance`` on values near ``1e308``, ...) or whose result is not finite (``sum`` overflowing
+to ``inf``) is treated as **no match** for that event: no exception escapes and ``details``
+never carry ``inf``/``nan`` (strict JSON). The event stays in the history (it is a valid
+value); later events are evaluated normally and match again once the aggregate is finite.
 """
 
 from __future__ import annotations
@@ -100,8 +106,11 @@ class WindowMatcher:
         values = [h[1] for h in history if h[1] is not None]
         if not values:
             return []
-        result = aggregate(node.agg, values, [h[0] for h in history])
-        if not compare(result, node.op, node.value):
+        try:
+            result = aggregate(node.agg, values, [h[0] for h in history])
+        except (OverflowError, ValueError, ZeroDivisionError):
+            return []  # e.g. fsum/variance overflow on huge finite values: no match
+        if not math.isfinite(result) or not compare(result, node.op, node.value):
             return []
         return [
             RawMatch(

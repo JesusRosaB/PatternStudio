@@ -159,3 +159,30 @@ def test_snapshot_roundtrip_tumbling_and_session() -> None:
         restored.restore(json.loads(json.dumps(live.snapshot())))
         assert _feed(live, [(2000, 1)]) == _feed(restored, [(2000, 1)])
         assert len(_feed(restored, [(3000, 1)])[0]) == 1
+
+
+# --- final review fix A: aggregate overflow on finite input -------------------
+
+
+def test_aggregate_overflow_is_no_match_and_partition_keeps_working() -> None:
+    for agg, values in (("avg", [1e308, 1e308]), ("variance", [1e308, 1e308, -1e308])):
+        e = Engine()
+        e.add_rule(_rule({"type": "sliding", "size_ms": 60_000}, agg=agg, op=">", value=0))
+        count = _rule({"type": "sliding", "size_ms": 60_000}, agg="count", value=1)
+        e.add_rule(count.model_copy(update={"id": "c"}))
+        out = _feed(e, [(i, v) for i, v in enumerate(values)])
+        # the overflowing aggregate never raises nor matches; the other rule is unaffected
+        assert [m.rule_id for m in out[-1]] == ["c"]
+        assert e.stats["rule_errors"] == 0
+        # once the huge values left the window, the same partition matches again
+        later = _feed(e, [(100_000, 1), (100_001, 3)])
+        assert [m.rule_id for m in later[-1]] == ["w", "c"]
+        json.dumps(e.snapshot(), allow_nan=False)
+
+
+def test_sum_overflow_to_inf_is_no_match() -> None:
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 60_000}, agg="sum", op=">", value=0))
+    out = _feed(e, [(0, 1e308), (1, 1e308)])
+    assert [m.details["value"] for m in out[0]] == [1e308]
+    assert out[1] == []  # sum is inf: never emitted (details must stay strict JSON)
