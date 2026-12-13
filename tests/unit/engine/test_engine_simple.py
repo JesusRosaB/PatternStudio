@@ -161,14 +161,14 @@ def test_match_id_deterministic() -> None:
 
 def test_unimplemented_node_kind_raises_at_add_rule() -> None:
     engine = Engine()
-    seq = _rule(
+    composite = _rule(  # all_of is planned for Task 9
         pattern={
-            "kind": "sequence",
-            "steps": [{"event": {"alias": "a"}}, {"event": {"alias": "b"}}],
+            "kind": "all_of",
+            "items": [{"kind": "event", "alias": "a"}, {"kind": "event", "alias": "b"}],
         }
     )
-    with pytest.raises(NotImplementedError, match="sequence: planned"):
-        engine.add_rule(seq)
+    with pytest.raises(NotImplementedError, match="all_of: planned"):
+        engine.add_rule(composite)
 
 
 def test_upsert_discards_cooldown_state() -> None:
