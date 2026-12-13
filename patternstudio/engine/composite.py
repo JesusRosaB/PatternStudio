@@ -17,8 +17,16 @@ engine's state TTL evicts the partition). On firing, the memory resets. The matc
 latest child-match ts; details are ``{"duration_ms": last - first, "branches": n}``.
 Bindings are merged (validation forbids duplicate aliases). Absence children fire from
 ``on_watermark`` and are handled exactly like event matches. With a ``within_ms`` the
-all_of also has a deadline (oldest remembered match + within_ms) at which stale memory is
-pruned, so an idle partition becomes empty.
+all_of also has a deadline (oldest remembered match + within_ms + grace + 1) at which stale
+memory is pruned, so an idle partition becomes empty. ``grace`` is ``allowed_lateness_ms`` for
+event-time rules (else 0), as in sequences: every event the lateness filter still accepts has
+had its chance. Boundaries are non-strict: a pair exactly ``within_ms`` apart matches, and
+memory is pruned only when the watermark is strictly beyond ``ts + within_ms + grace``. The
+bound is symmetric: a late child match more than ``within_ms`` older than a remembered one is
+ignored, so a fired match never has ``duration_ms > within_ms``.
+
+Aliases: two UNALIASED event children both bind under ``"_"``; the later overwrites the
+earlier in the merged bindings. Give every all_of child an alias.
 
 Limitation: child matches are consumed in arrival order; a child match with a ts older than
 one already remembered is not reordered.
@@ -26,6 +34,7 @@ one already remembered is not reordered.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +56,7 @@ class CompositeMatcher:
     children: tuple[Matcher[Any], ...]
     all_of: bool
     within_ms: int | None = None
+    grace: int = 0  # allowed_lateness_ms for event-time rules, added to the all_of deadline
 
     @property
     def streams(self) -> frozenset[str]:
@@ -88,7 +98,7 @@ class CompositeMatcher:
         if self.all_of and self.within_ms is not None:
             last = state["last"]
             for i, rec in enumerate(last):
-                if rec is not None and rec["ts"] + self.within_ms <= ts_ms:
+                if rec is not None and ts_ms > rec["ts"] + self.within_ms + self.grace:
                     last[i] = None  # no later child match can complete it any more
         return out
 
@@ -105,9 +115,19 @@ class CompositeMatcher:
                 for j, rec in enumerate(last):
                     if j != i and rec is not None and rec["ts"] < m.ts_ms - self.within_ms:
                         last[j] = None
+                if any(
+                    j != i and rec is not None and rec["ts"] > m.ts_ms + self.within_ms
+                    for j, rec in enumerate(last)
+                ):
+                    continue  # too early to combine with a remembered match: ignored
             last[i] = _dump(m)
             if all(rec is not None for rec in last):
                 recs = [r for r in last if r is not None]
+                if (
+                    self.within_ms is not None
+                    and max(r["ts"] for r in recs) - min(r["ts"] for r in recs) > self.within_ms
+                ):
+                    continue
                 events: dict[str, Any] = {}
                 event_ts: dict[str, Any] = {}
                 for r in recs:
@@ -134,7 +154,9 @@ class CompositeMatcher:
             if (d := c.next_deadline(state["children"][i])) is not None
         ]
         if self.all_of and self.within_ms is not None:
-            ds += [r["ts"] + self.within_ms for r in state["last"] if r is not None]
+            ds += [
+                r["ts"] + self.within_ms + self.grace + 1 for r in state["last"] if r is not None
+            ]
         return min(ds) if ds else None
 
     def is_empty(self, state: dict[str, Any]) -> bool:
@@ -148,10 +170,7 @@ class CompositeMatcher:
             "children": [
                 c.snapshot_state(state["children"][i]) for i, c in enumerate(self.children)
             ],
-            "last": [
-                None if r is None else {**r, "events": r["events"], "event_ts": r["event_ts"]}
-                for r in state["last"]
-            ],
+            "last": copy.deepcopy(state["last"]),
         }
 
     def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -165,7 +184,9 @@ def _build(rule: Rule, node: AllOf | AnyOf, all_of: bool) -> CompositeMatcher:
     if not node.items:
         raise ValueError("composite pattern must have at least one item")
     children = tuple(build_matcher(rule, item) for item in node.items)
-    return CompositeMatcher(children, all_of, node.within_ms if isinstance(node, AllOf) else None)
+    within = node.within_ms if isinstance(node, AllOf) else None
+    grace = rule.allowed_lateness_ms if rule.time_semantics == "event" else 0
+    return CompositeMatcher(children, all_of, within, grace)
 
 
 @register_matcher("any_of")

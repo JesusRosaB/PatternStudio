@@ -171,7 +171,9 @@ def test_next_deadline_min_propagation() -> None:
 
     ctx = MatchContext(stats={})
     assert m.on_event(st, {"k": "x", "t": "C"}, 100, "default", ctx) == []
-    assert m.next_deadline(st) == 5100  # all_of deadline only
+    assert (
+        m.next_deadline(st) == 5101
+    )  # all_of deadline only (+1: prune when wm is strictly beyond)
     assert not m.is_empty(st)
     m.on_event(st, {"k": "x", "t": "A"}, 200, "default", ctx)
     assert m.next_deadline(st) == 1200  # trailing-not child deadline is earlier
@@ -202,6 +204,8 @@ def test_all_of_memory_pruned_on_watermark_and_is_empty() -> None:
     _feed(e, [("A", 0)])
     assert e.state_size() == 1
     assert e.on_watermark(1000) == []
+    assert e.state_size() == 1  # B at exactly +within could still arrive
+    assert e.on_watermark(1001) == []
     assert e.state_size() == 0  # stale child match pruned, slot dropped
     _feed(e, [("B", 1500)])
     assert _feed(e, [("A", 1600)]) != []
@@ -248,3 +252,75 @@ def test_unknown_node_kind_raises_at_add_rule(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delitem(matcher_mod._REGISTRY, "all_of")
     with pytest.raises(NotImplementedError, match="all_of: planned"):
         Engine().add_rule(_all([_ev("A", "a")]))
+
+
+def test_all_of_event_time_grace_accepts_late_child() -> None:
+    e = _engine(
+        _all(
+            [_ev("A", "a"), _ev("B", "b")],
+            within=1000,
+            allowed_lateness_ms=500,
+            time_semantics="event",
+        )
+    )
+    _feed(e, [("A", 0)])
+    assert e.on_watermark(1000) == []
+    assert e.state_size() == 1  # kept through the grace period
+    [m] = _feed(e, [("B", 900)])  # late but accepted (900 >= 1000 - 500)
+    assert m.details["duration_ms"] == 900
+    e.on_watermark(5000)
+    assert e.state_size() == 0
+
+
+def test_all_of_event_time_memory_pruned_after_grace() -> None:
+    e = _engine(
+        _all(
+            [_ev("A", "a"), _ev("B", "b")],
+            within=1000,
+            allowed_lateness_ms=500,
+            time_semantics="event",
+        )
+    )
+    _feed(e, [("A", 0)])
+    e.on_watermark(1500)
+    assert e.state_size() == 1
+    e.on_watermark(1501)
+    assert e.state_size() == 0
+
+
+def test_all_of_processing_time_has_no_grace() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000, allowed_lateness_ms=500))
+    _feed(e, [("A", 0)])
+    e.on_watermark(1001)
+    assert e.state_size() == 0
+
+
+def test_all_of_watermark_boundary_keeps_valid_pair() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000, time_semantics="event"))
+    _feed(e, [("A", 0)])
+    e.on_watermark(1000)
+    [m] = _feed(e, [("B", 1000)])
+    assert m.details["duration_ms"] == 1000
+
+
+def test_all_of_late_match_beyond_within_is_ignored() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    _feed(e, [("A", 5000)])
+    assert _feed(e, [("B", 3000)]) == []  # 2000 earlier than A: must not fire
+    [m] = _feed(e, [("B", 5500)])
+    assert m.details["duration_ms"] == 500
+
+
+def test_snapshot_is_deep_copied() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")], within=1000))
+    _feed(e, [("A", 100)])
+    m = e._matchers["comp"]
+    state = m.new_state()
+    from patternstudio.engine.matcher import MatchContext
+
+    m.on_event(state, {"k": "x", "t": "A"}, 100, "default", MatchContext(stats={}))
+    snap = m.snapshot_state(state)
+    snap["last"][0]["events"]["a"][0]["t"] = "MUTATED"
+    snap["last"][0]["ts"] = -1
+    assert state["last"][0]["events"]["a"][0]["t"] == "A"
+    assert state["last"][0]["ts"] == 100
