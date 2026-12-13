@@ -434,3 +434,107 @@ def test_raising_matcher_does_not_break_other_rules(monkeypatch: pytest.MonkeyPa
     # the broken rule's slot was settled (kept: is_empty is False), not left half-processed
     assert list(engine._partitions["broken"]) == [("s1",)]
     assert engine.on_watermark(10_000) == []  # nothing armed by the failed calls
+
+
+# --- final review fix B: atomic, validating restore --------------------------
+
+
+def _seq_rule(rule_id: str) -> Rule:
+    return Rule.model_validate(
+        {
+            "id": rule_id,
+            "name": rule_id,
+            "pattern": {
+                "kind": "sequence",
+                "within_ms": 1000,
+                "steps": [
+                    {
+                        "event": {
+                            "alias": "a",
+                            "where": {"kind": "cmp", "field": "t", "op": ">", "value": 1},
+                        }
+                    },
+                    {
+                        "event": {
+                            "alias": "b",
+                            "where": {"kind": "cmp", "field": "t", "op": "<", "value": 0},
+                        }
+                    },
+                ],
+            },
+            "partition_by": ["k"],
+        }
+    )
+
+
+def _foreign_snapshot() -> dict[str, Any]:
+    other = Engine()
+    other.add_rule(_seq_rule("s"))
+    other.on_event({"k": "a", "t": 5}, 0)
+    snap: dict[str, Any] = json.loads(json.dumps(other.snapshot()))
+    return snap
+
+
+def _corrupt(path: str) -> dict[str, Any]:
+    snap = _foreign_snapshot()
+    part = snap["partitions"]["s"][0]
+    if path == "stats":
+        snap["stats"]["events"] = "x"
+    elif path == "stats_bool":
+        snap["stats"]["events"] = True
+    elif path == "run_missing_start_ts":
+        part["state"]["runs"][0].pop("start_ts")
+    elif path == "runs_str":
+        part["state"]["runs"] = "abc"
+    elif path == "watermark":
+        snap["watermark"] = "x"
+    elif path == "last_seen_ts":
+        part["last_seen_ts"] = "x"
+    elif path == "last_match_ts":
+        part["last_match_ts"] = 1.5
+    elif path == "duplicate_rule":
+        snap["rules"].append(snap["rules"][0])
+    elif path == "missing_stats":
+        del snap["stats"]
+    return snap
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "stats",
+        "stats_bool",
+        "run_missing_start_ts",
+        "runs_str",
+        "watermark",
+        "last_seen_ts",
+        "last_match_ts",
+        "duplicate_rule",
+        "missing_stats",
+    ],
+)
+def test_failed_restore_leaves_engine_unchanged(path: str) -> None:
+    live = Engine()
+    live.add_rule(_seq_rule("live"))
+    live.on_event({"k": "z", "t": 5}, 0)
+    live.on_watermark(10)
+    before = live.snapshot()
+    twin = Engine()
+    twin.restore(json.loads(json.dumps(before)))
+    with pytest.raises(ValueError, match="invalid snapshot"):
+        live.restore(_corrupt(path))
+    assert live.snapshot() == before
+    # behaviour unchanged too: same match, same deadlines as an untouched copy
+    [m] = live.on_event({"k": "z", "t": -1}, 20)
+    assert m.rule_id == "live"
+    assert live.on_event({"k": "y", "t": 5}, 30) == twin.on_event({"k": "y", "t": 5}, 30) == []
+    assert [x.match_id for x in twin.on_event({"k": "z", "t": -1}, 20)] == [m.match_id]
+    assert live.on_watermark(5000) == twin.on_watermark(5000)
+    assert live.snapshot() == twin.snapshot()
+
+
+def test_restore_of_valid_foreign_snapshot_still_works() -> None:
+    e = Engine()
+    e.add_rule(_seq_rule("live"))
+    e.restore(_foreign_snapshot())
+    assert [m.rule_id for m in e.on_event({"k": "a", "t": -1}, 10)] == ["s"]

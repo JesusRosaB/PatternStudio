@@ -343,33 +343,107 @@ class Engine:
         }
 
     def restore(self, snap: dict[str, Any]) -> None:
-        """Replace this engine's rules and state with those of ``snap``."""
-        if snap.get("version") != SNAPSHOT_VERSION:
-            raise ValueError(f"unsupported snapshot version: {snap.get('version')!r}")
-        rules = [Rule.model_validate(r) for r in snap["rules"]]
-        matchers = {rule.id: build_matcher(rule) for rule in rules}
-        partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
-        for rule_id, entries in snap["partitions"].items():
-            matcher = matchers.get(rule_id)
-            if matcher is None:
-                raise ValueError(f"snapshot has partitions for unknown rule {rule_id!r}")
-            partitions[rule_id] = {
-                tuple(normalize_key_part(p) for p in e["key"]): PartitionSlot(
-                    state=matcher.restore_state(e["state"]),
-                    last_seen_ts=e["last_seen_ts"],
-                    last_match_ts=e["last_match_ts"],
-                )
-                for e in entries
-            }
-        self._rules = {rule.id: rule for rule in rules}
+        """Replace this engine's rules and state with those of ``snap`` (atomically).
+
+        Everything is rebuilt and validated into locals first (rules, matchers, partition
+        states, stats, watermark, deadline heaps); only then are the engine's fields swapped
+        in one block. On any error (``ValueError``; pydantic's ``ValidationError`` for an
+        invalid rule; ``ValueError("invalid snapshot: ...")`` for malformed data) the engine
+        is left exactly as it was.
+        """
+        try:
+            built = _build_restore(snap)
+        except ValueError:
+            raise
+        except Exception as exc:  # malformed snapshot data of any shape
+            raise ValueError(f"invalid snapshot: {type(exc).__name__}: {exc}") from exc
+        rules, matchers, partitions, deadlines, tick, watermark, stats = built
+        self._rules = rules
         self._matchers = matchers
         self._partitions = partitions
-        self._watermark = snap["watermark"]
+        self._deadlines = deadlines
+        self._tick = tick
+        self._watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
-        self.stats.update({k: int(v) for k, v in snap["stats"].items()})
-        self._deadlines = {}
-        for rule_id, parts in list(self._partitions.items()):
-            if not parts:
-                del self._partitions[rule_id]
-            for key, slot in list(parts.items()):
-                self._settle(rule_id, key, slot)  # rebuild heaps (and drop empty slots)
+        self.stats.update(stats)
+
+
+_Restored = tuple[
+    dict[str, Rule],
+    dict[str, Matcher[Any]],
+    dict[str, dict[PartitionKey, PartitionSlot]],
+    dict[str, list[HeapEntry]],
+    "itertools.count[int]",
+    int | None,
+    dict[str, int],
+]
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_int(value: Any, what: str, optional: bool = False) -> None:
+    if optional and value is None:
+        return
+    if not _is_int(value):
+        kind = "an int or None" if optional else "an int"
+        raise ValueError(f"invalid snapshot: {what} must be {kind}, got {value!r}")
+
+
+def _build_restore(snap: dict[str, Any]) -> _Restored:
+    """Rebuild and validate the content of ``snap`` without touching any engine."""
+    if not isinstance(snap, dict) or snap.get("version") != SNAPSHOT_VERSION:
+        version = snap.get("version") if isinstance(snap, dict) else None
+        raise ValueError(f"unsupported snapshot version: {version!r}")
+    watermark = snap["watermark"]
+    _check_int(watermark, "watermark", optional=True)
+    stats: dict[str, int] = {}
+    for name, value in snap["stats"].items():
+        _check_int(value, f"stats[{name!r}]")
+        stats[str(name)] = value
+    rules: dict[str, Rule] = {}
+    for data in snap["rules"]:
+        rule = Rule.model_validate(data)
+        if rule.id in rules:
+            raise ValueError(f"invalid snapshot: duplicate rule id {rule.id!r}")
+        rules[rule.id] = rule
+    matchers = {rule_id: build_matcher(rule) for rule_id, rule in rules.items()}
+    partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
+    deadlines: dict[str, list[HeapEntry]] = {}
+    tick = itertools.count()
+    for rule_id, entries in snap["partitions"].items():
+        matcher = matchers.get(rule_id)
+        if matcher is None:
+            raise ValueError(f"snapshot has partitions for unknown rule {rule_id!r}")
+        rule = rules[rule_id]
+        parts: dict[PartitionKey, PartitionSlot] = {}
+        heap: list[HeapEntry] = []
+        for e in entries:
+            if not isinstance(e["key"], list):
+                msg = f"invalid snapshot: partition key must be a list, got {e['key']!r}"
+                raise ValueError(msg)  # noqa: TRY004  (restore reports bad data as ValueError)
+            _check_int(e["last_seen_ts"], "last_seen_ts")
+            _check_int(e["last_match_ts"], "last_match_ts", optional=True)
+            key = tuple(normalize_key_part(p) for p in e["key"])
+            slot = PartitionSlot(
+                state=matcher.restore_state(e["state"]),
+                last_seen_ts=e["last_seen_ts"],
+                last_match_ts=e["last_match_ts"],
+            )
+            # same decision as Engine._settle: drop empty slots, arm pending deadlines
+            cooling = rule.cooldown_ms > 0 and slot.last_match_ts is not None
+            if matcher.is_empty(slot.state) and not cooling:
+                continue
+            deadline = matcher.next_deadline(slot.state)
+            if deadline is not None:
+                _check_int(deadline, f"deadline of a {rule_id!r} partition")
+                slot.armed = deadline
+                heap.append((deadline, next(tick), key))
+            parts[key] = slot
+        if parts:
+            partitions[rule_id] = parts
+        if heap:
+            heapq.heapify(heap)
+            deadlines[rule_id] = heap
+    return rules, matchers, partitions, deadlines, tick, watermark, stats
