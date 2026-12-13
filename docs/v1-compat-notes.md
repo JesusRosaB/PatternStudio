@@ -1,0 +1,94 @@
+# v1 compatibility notes
+
+PatternStudio 2.0 runs v1 rule dicts through `patternstudio.ir.compat_v1.compile_v1` and the
+v2 `Engine`. `tests/unit/test_v1_parity.py` compares the alerts `(rule_id, ts_ms)` with the
+**real** v1 evaluator (`flink_job/job.py` at tag `v1.0.0`, run without Flink by
+`tests/legacy/v1_oracle.py`): fixed scenarios per v1 rule type and a Hypothesis property over
+random multi-sensor streams.
+
+Everything not listed here is expected to match v1 exactly. Each accepted deviation below is
+pinned by a strict xfail test (`test_deviation_*`), so if v2 ever starts to match v1 on it the
+suite fails and this page must be updated.
+
+## Accepted deviations
+
+### D1. Sequence `within` is tracked per run, not per rule cursor
+
+- **v1:** one cursor per rule and key. The cursor's `start_ts` is the first matching event.
+  When an event arrives more than `within` after it, the cursor is reset and the same event is
+  re-evaluated against step 0 only. Events matching step 0 while the cursor waits are ignored.
+- **v2:** one run per start event (NFA, `skip_past_last`). Each run has its own `start_ts`, so
+  a later start can still complete after the earliest run expired.
+- **Why:** this is the standard CEP semantic (Flink CEP, SASE). The v1 behaviour misses real
+  occurrences of the pattern that fit inside the window.
+- **Example:** steps `action == A`, `action == B`, `within 10 s`. Stream `A@0, A@8, B@11`:
+  v1 emits nothing; v2 emits at 11 s (A@8 -> B@11).
+- **Scope:** only after a v1 cursor timeout. With no timeout, the earliest v2 run is exactly
+  the v1 cursor (relaxed steps advance greedily), so the alerts are identical.
+- **Tests:** `test_deviation_sequence_within_per_run`. In `test_parity_random`, rule
+  `seq_long` (within 3600 s, longer than any generated stream) is compared exactly; rule
+  `seq_short` (within 15 s) is compared exactly per partition up to the first v1 cursor
+  timeout, and the suffix after it is not compared (counted as a Hypothesis event).
+
+### D2. Empty `AND` / `OR` / `NOT` conditions are rejected
+
+- **v1:** `AND []` is always true (`all([])`), `OR []` and `NOT []` are always false.
+- **v2:** `compile_v1` raises `UnsupportedV1Rule` ("AND without conditions", ...).
+- **Why:** an `AND []` rule fires on every event of every key, which is never intended; the v1
+  API does not prevent it. Rejecting it at compile time is safer than reproducing it.
+- **Example:** `{"type": "AND", "conditions": []}` with any event: v1 alerts, v2 refuses the
+  rule.
+- **Tests:** `test_deviation_empty_combined_conditions[AND|OR|NOT]`; random rules never use
+  empty conditions.
+
+### D3. Non-finite values (`"nan"`, `"inf"`) are ignored by windows
+
+- **v1:** history stores `str(value)` and any `float()`-parsable string counts, including
+  `"nan"`, `"inf"`, `"-inf"`, so they enter `count`, `avg`, `max`...
+- **v2:** a value is numeric only if `float(str(value))` is finite. Non-finite values are
+  recorded for `rate` like other non-numeric values but do not feed aggregates.
+- **Why:** keeps window state JSON-safe (snapshots) and avoids aggregates poisoned by `nan`.
+- **Example:** sliding `count >= 2` over 60 s, stream `10@0, "nan"@1, "inf"@2`: v1 alerts at 1 s
+  and 2 s; v2 never (count is 1).
+- **Tests:** `test_deviation_non_finite_window_values`; the random generator draws no
+  non-finite strings.
+
+### D4. Tumbling windows keep only the current and previous bucket
+
+- **v1:** one buffer entry per bucket, kept forever, so an out-of-order event can join any old
+  bucket.
+- **v2:** keeps the bucket of the newest event and the one before it. An event older than that
+  opens a fresh bucket.
+- **Why:** v1 state grows without bound per key. Only out-of-order input is affected.
+- **Example:** tumbling 10 s, `sum >= 10`, stream `5@0, 1@25, 5@3`: v1 alerts at 3 s (bucket
+  0 holds 5 + 5); v2 does not.
+- **Tests:** `test_deviation_tumbling_out_of_order_older_bucket`; random timestamps are
+  non-decreasing.
+
+### D5. v1 never expires a sequence started at timestamp 0
+
+- **v1:** the timeout check is `if seq['start_ts'] and ...`, so a cursor started at
+  `ts_ms == 0` (epoch 0) never times out.
+- **v2:** `within` applies to every run.
+- **Why:** v1 bug (falsy zero). Real event timestamps are not 0.
+- **Example:** `A@0 s, B@100 s`, within 10 s: v1 alerts at 100 s; v2 does not.
+- **Tests:** `test_deviation_sequence_started_at_epoch_zero`; random streams start at
+  `1_700_000_000 s`.
+
+## Fixed in v2 (found by the parity suite)
+
+- **v2-only operator / aggregators in v1 rules.** v1 has no `exists` operator (`_compare`
+  returns false) and no `first` / `last` / `distinct_count` aggregators (the aggregate is 0).
+  `compile_v1` used to compile them to their v2 meaning, so for example `value exists` alerted
+  on every event in v2 and never in v1. `compile_v1` now raises `UnsupportedV1Rule` for them,
+  like for any other unknown v1 operator (the v1 API never accepts them). Regression tests:
+  `test_v2_only_operators_and_aggregators_are_not_v1`, `test_invalid_v1_shapes_raise`.
+
+## Not deviations (checked)
+
+- Session reset is `ts - last_ts > gap` (strict) and is skipped while `last_ts == 0`, in both.
+- `rate` spans the first to last history entry including non-numeric entries, in both.
+- An event without the window field still evaluates the window (sliding/session/tumbling) and
+  can alert, in both.
+- Invalid regex: v1 raises inside the rule (swallowed, no alert); v2 returns false.
+- Equal timestamps and missing `status`/`value` fields are covered by the random generator.
