@@ -18,20 +18,26 @@ from patternstudio.runtime.memory import (
     MemorySource,
     partition_for_key,
 )
+from patternstudio.runtime.partition import PartitionRuntime
+from patternstudio.runtime.snapshot import FileSnapshotStore, MemorySnapshotStore, SnapshotStore
 
 __all__ = [
     "Clock",
     "CommitFailedError",
+    "FileSnapshotStore",
     "ManualClock",
     "MemoryBroker",
     "MemoryRuleFeed",
     "MemorySink",
+    "MemorySnapshotStore",
     "MemorySource",
+    "PartitionRuntime",
     "RebalanceCallback",
     "Record",
     "RuleFeed",
     "RuleUpdate",
     "Sink",
+    "SnapshotStore",
     "Source",
     "SystemClock",
     "TopicPartition",

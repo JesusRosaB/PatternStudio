@@ -1,0 +1,449 @@
+"""Task 2 (Plan 3): per-partition engine runtime and snapshot stores."""
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from patternstudio.engine.match import Match
+from patternstudio.ir.models import Rule
+from patternstudio.runtime import (
+    FileSnapshotStore,
+    MemorySnapshotStore,
+    PartitionRuntime,
+    RuleUpdate,
+    SnapshotStore,
+)
+
+TOPIC = "t"
+PART = 3
+
+
+# ------------------------------------------------------------------ rules
+def _is(t: str) -> dict[str, Any]:
+    return {"kind": "cmp", "field": "t", "op": "==", "value": t}
+
+
+def _step(t: str, mode: str = "match") -> dict[str, Any]:
+    return {"event": {"kind": "event", "where": _is(t)}, "mode": mode}
+
+
+def _seq_rule(rule_id: str = "seq", within: int = 5000) -> Rule:
+    return Rule.model_validate(
+        {
+            "id": rule_id,
+            "name": rule_id,
+            "pattern": {
+                "kind": "sequence",
+                "steps": [_step("A"), _step("B")],
+                "within_ms": within,
+            },
+            "partition_by": ["k"],
+        }
+    )
+
+
+def _absent_rule() -> Rule:
+    return Rule.model_validate(
+        {
+            "id": "absent",
+            "name": "absent",
+            "pattern": {
+                "kind": "sequence",
+                "steps": [_step("A"), _step("B", mode="not")],
+                "within_ms": 3000,
+            },
+            "partition_by": ["k"],
+        }
+    )
+
+
+def _window_rule() -> Rule:
+    return Rule.model_validate(
+        {
+            "id": "win",
+            "name": "win",
+            "pattern": {
+                "kind": "window",
+                "window": {"type": "sliding", "size_ms": 2000},
+                "field": "v",
+                "agg": "avg",
+                "op": ">",
+                "value": 0.5,
+            },
+            "partition_by": ["k"],
+        }
+    )
+
+
+def _hot_rule(rule_id: str = "hot", threshold: float = 0.9) -> Rule:
+    return Rule.model_validate(
+        {
+            "id": rule_id,
+            "name": rule_id,
+            "pattern": {
+                "kind": "event",
+                "where": {"kind": "cmp", "field": "v", "op": ">", "value": threshold},
+            },
+            "partition_by": ["k"],
+        }
+    )
+
+
+def _all_rules() -> dict[str, Rule]:
+    rules = [_seq_rule(), _absent_rule(), _window_rule(), _hot_rule()]
+    return {r.id: r for r in rules}
+
+
+# ------------------------------------------------------------------ driving
+Item = tuple[str, int, dict[str, Any]]  # ("event"|"wm", ts, event)
+
+
+def _drive(rt: PartitionRuntime, items: list[Item]) -> list[Match]:
+    out: list[Match] = []
+    for kind, ts, event in items:
+        if kind == "wm":
+            out.extend(rt.engine.on_watermark(ts))
+            continue
+        event_id = f"{rt.topic}:{rt.partition}:{rt.next_offset}"
+        out.extend(rt.engine.on_event(event, ts, "default", event_id=event_id))
+        rt.next_offset += 1
+    return out
+
+
+def _view(matches: list[Match]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            m.match_id,
+            m.rule_id,
+            m.ts_ms,
+            m.partition_key,
+            m.event_ids,
+            json.dumps(m.events, sort_keys=True),
+            json.dumps(m.details, sort_keys=True),
+        )
+        for m in matches
+    ]
+
+
+def _json_roundtrip(data: dict[str, Any]) -> Any:
+    return json.loads(json.dumps(data, allow_nan=False))
+
+
+# ------------------------------------------------------------------ partition runtime
+def test_snapshot_roundtrip_preserves_open_sequence_run_and_next_offset() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"seq": _seq_rule()}, None)
+    assert _drive(rt, [("event", 1000, {"t": "A", "k": "x"})]) == []
+    assert rt.next_offset == 1
+    snap = _json_roundtrip(rt.snapshot())
+    assert snap["v"] == 1
+    assert (snap["topic"], snap["partition"], snap["next_offset"]) == (TOPIC, PART, 1)
+    assert snap["rules_version"] == {"seq": 0}
+
+    restored = PartitionRuntime.restore(snap, {"seq": _seq_rule()}, None)
+    assert (restored.topic, restored.partition, restored.next_offset) == (TOPIC, PART, 1)
+    assert restored.engine.state_size() == 1  # the open A run survived
+    a = _drive(rt, [("event", 2000, {"t": "B", "k": "x"})])
+    b = _drive(restored, [("event", 2000, {"t": "B", "k": "x"})])
+    assert len(a) == 1
+    assert _view(a) == _view(b)
+    assert b[0].event_ids == (f"{TOPIC}:{PART}:0", f"{TOPIC}:{PART}:1")
+
+
+_events = st.lists(
+    st.one_of(
+        st.tuples(
+            st.just("event"),
+            st.integers(0, 1500),
+            st.fixed_dictionaries(
+                {
+                    "t": st.sampled_from(["A", "B", "C"]),
+                    "k": st.sampled_from(["x", "y"]),
+                    "v": st.floats(0, 1, allow_nan=False, allow_infinity=False),
+                }
+            ),
+        ),
+        st.tuples(st.just("wm"), st.integers(0, 4000), st.just({})),
+    ),
+    max_size=40,
+)
+
+
+def _absolute(items: list[tuple[str, int, dict[str, Any]]]) -> list[Item]:
+    """Turn ``(kind, delta, event)`` into increasing absolute timestamps."""
+    ts = 0
+    out: list[Item] = []
+    for kind, delta, event in items:
+        ts += delta
+        out.append((kind, ts, event))
+    return out
+
+
+@settings(max_examples=150, deadline=None)
+@given(items=_events, split=st.integers(0, 40), ttl=st.sampled_from([None, 2500]))
+def test_restore_then_continue_equals_uninterrupted_run(
+    items: list[tuple[str, int, dict[str, Any]]], split: int, ttl: int | None
+) -> None:
+    stream = _absolute(items)
+    split = min(split, len(stream))
+    versions = {"seq": 2, "absent": 1, "win": 7, "hot": 0}
+    tail: list[Item] = [("wm", (stream[-1][1] if stream else 0) + 10_000, {})]
+
+    live = PartitionRuntime(TOPIC, PART, _all_rules(), ttl, versions=versions)
+    expected = _drive(live, stream + tail)
+
+    first = PartitionRuntime(TOPIC, PART, _all_rules(), ttl, versions=versions)
+    got = _drive(first, stream[:split])
+    snap = _json_roundtrip(first.snapshot())
+    second = PartitionRuntime.restore(snap, _all_rules(), ttl, versions=versions)
+    assert second.next_offset == sum(kind == "event" for kind, _, _ in stream[:split])
+    got += _drive(second, stream[split:] + tail)
+
+    assert _view(got) == _view(expected)
+    assert second.engine.stats == live.engine.stats
+    assert second.snapshot() == live.snapshot()
+
+
+def test_old_version_update_ignored() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {}, None)
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=5000), version=5))
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x"})])
+    # replays of the same or an older version do not touch the rule nor its state
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=5000), version=5))
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=99), version=4))
+    assert rt.engine.state_size() == 1
+    assert rt.rules_version == {"seq": 5}
+    (m,) = _drive(rt, [("event", 2000, {"t": "B", "k": "x"})])
+    assert m.rule_id == "seq"
+    # an older tombstone is ignored too
+    rt.apply_rule(RuleUpdate("seq", None, version=3))
+    assert [r["id"] for r in rt.snapshot()["engine"]["rules"]] == ["seq"]
+    # a newer tombstone deletes and a stale upsert cannot resurrect the rule
+    rt.apply_rule(RuleUpdate("seq", None, version=6))
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(), version=5))
+    assert rt.snapshot()["engine"]["rules"] == []
+    assert rt.rules_version == {"seq": 6}
+    # a newer upsert brings it back
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(), version=7))
+    assert [r["id"] for r in rt.snapshot()["engine"]["rules"]] == ["seq"]
+
+
+def test_newer_version_replaces_rule_and_discards_its_state() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"seq": _seq_rule()}, None, versions={"seq": 1})
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x"})])
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=6000), version=2))
+    assert rt.engine.state_size() == 0
+    assert rt.rules_version == {"seq": 2}
+
+
+def test_delete_unknown_rule_is_noop() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"hot": _hot_rule()}, None)
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x", "v": 0.1})])
+    before = rt.snapshot()["engine"]
+    rt.apply_rule(RuleUpdate("nope", None, version=1))
+    assert rt.snapshot()["engine"] == before
+    # the tombstone is remembered so that a stale upsert cannot create the rule later
+    rt.apply_rule(RuleUpdate("nope", _hot_rule("nope"), version=1))
+    assert [r["id"] for r in rt.snapshot()["engine"]["rules"]] == ["hot"]
+
+
+def test_restore_reconciles_with_current_rules_by_version() -> None:
+    rt = PartitionRuntime(
+        TOPIC, PART, {"seq": _seq_rule(), "hot": _hot_rule()}, None, versions={"seq": 2, "hot": 1}
+    )
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x"})])
+    snap = _json_roundtrip(rt.snapshot())
+
+    # same versions: open runs kept; newer: replaced; rule unknown to the feed: kept;
+    # new rule: added; tombstone newer than the snapshot: deleted
+    same = PartitionRuntime.restore(snap, {"seq": _seq_rule()}, None, versions={"seq": 2})
+    assert same.engine.state_size() == 1
+    assert same.rules_version == {"seq": 2, "hot": 1}
+
+    newer = PartitionRuntime.restore(
+        snap,
+        {"seq": _seq_rule(within=9000), "extra": _hot_rule("extra")},
+        None,
+        versions={"seq": 3, "extra": 1, "hot": 4},  # "hot" absent from rules: tombstone
+    )
+    assert newer.engine.state_size() == 0
+    assert newer.rules_version == {"seq": 3, "hot": 4, "extra": 1}
+    ids = [r["id"] for r in newer.snapshot()["engine"]["rules"]]
+    assert sorted(ids) == ["extra", "seq"]
+    assert newer.snapshot()["engine"]["rules"][ids.index("seq")]["pattern"]["within_ms"] == 9000
+
+    older = PartitionRuntime.restore(snap, {"seq": _seq_rule(within=1)}, None, versions={"seq": 1})
+    assert older.engine.state_size() == 1  # the snapshot's newer rule wins
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: s.update(v=2),
+        lambda s: s.pop("next_offset"),
+        lambda s: s.update(next_offset=-1),
+        lambda s: s.update(next_offset=True),
+        lambda s: s.update(partition="3"),
+        lambda s: s.update(topic=None),
+        lambda s: s.update(rules_version={"seq": "1"}),
+        lambda s: s.update(rules_version={}),  # engine rule without a version
+        lambda s: s.update(engine={"version": 99}),
+        lambda s: s.update(engine=[]),
+    ],
+)
+def test_restore_rejects_malformed_snapshot(mutate: Any) -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"seq": _seq_rule()}, None)
+    snap = _json_roundtrip(rt.snapshot())
+    mutate(snap)
+    with pytest.raises(ValueError):
+        PartitionRuntime.restore(snap, {}, None)
+
+
+def test_restore_rejects_non_mapping() -> None:
+    with pytest.raises(ValueError):
+        PartitionRuntime.restore([], {}, None)  # type: ignore[arg-type]
+
+
+def test_snapshot_is_json_serialisable_strict() -> None:
+    rt = PartitionRuntime(TOPIC, PART, _all_rules(), 10_000)
+    items: list[Item] = [
+        ("event", 1000, {"t": "A", "k": "x", "v": 0.75}),
+        ("event", 1100, {"t": "C", "k": "y", "v": 1e300, "nested": {"f": [1.5, None, True]}}),
+        ("event", 1200, {"t": "C", "k": "x", "v": 0.95}),
+        ("wm", 1300, {}),
+    ]
+    _drive(rt, items)
+    text = json.dumps(rt.snapshot(), allow_nan=False)
+    assert json.loads(text)["next_offset"] == 3
+
+
+def test_save_rejects_non_finite_floats_and_keeps_previous_snapshot(tmp_path: Path) -> None:
+    for store in (MemorySnapshotStore(), FileSnapshotStore(tmp_path)):
+        store.save(TOPIC, PART, {"x": 1.0})
+        with pytest.raises(ValueError):
+            store.save(TOPIC, PART, {"x": float("nan")})
+        assert store.load(TOPIC, PART) == {"x": 1.0}
+
+
+# ------------------------------------------------------------------ snapshot stores
+@pytest.fixture(params=["memory", "file"])
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> SnapshotStore:
+    if request.param == "memory":
+        return MemorySnapshotStore()
+    return FileSnapshotStore(tmp_path)
+
+
+def test_store_roundtrip_delete_and_isolation(store: SnapshotStore) -> None:
+    assert isinstance(store, SnapshotStore)
+    assert store.load(TOPIC, PART) is None
+    data: dict[str, Any] = {"a": [1, 2.5, None, "x"], "b": {"c": True}}
+    store.save(TOPIC, PART, data)
+    data["a"].append(99)  # mutating the saved mapping does not change the stored copy
+    assert store.load(TOPIC, PART) == {"a": [1, 2.5, None, "x"], "b": {"c": True}}
+    loaded = store.load(TOPIC, PART)
+    assert loaded is not None
+    loaded["b"] = 0
+    assert store.load(TOPIC, PART) == {"a": [1, 2.5, None, "x"], "b": {"c": True}}
+    assert store.load(TOPIC, PART + 1) is None
+    store.save(TOPIC, PART, {"v": 2})
+    assert store.load(TOPIC, PART) == {"v": 2}
+    store.delete(TOPIC, PART)
+    assert store.load(TOPIC, PART) is None
+    store.delete(TOPIC, PART)  # deleting a missing snapshot is a no-op
+
+
+def test_store_keeps_partition_runtime_snapshot(store: SnapshotStore) -> None:
+    rt = PartitionRuntime(TOPIC, PART, _all_rules(), None)
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x", "v": 0.7})])
+    store.save(TOPIC, PART, rt.snapshot())
+    loaded = store.load(TOPIC, PART)
+    assert loaded is not None
+    restored = PartitionRuntime.restore(loaded, _all_rules(), None)
+    assert restored.snapshot() == _json_roundtrip(rt.snapshot())
+
+
+def test_file_store_topic_names_are_filesystem_safe_and_distinct(tmp_path: Path) -> None:
+    store = FileSnapshotStore(tmp_path)
+    topics = ["a/b", "a\\b", "..", "A", "a", "con", "a:b*?<>|", "é", "a-1", "x" * 249]
+    for i, topic in enumerate(topics):
+        store.save(topic, 1, {"i": i})
+    store.save("a", 11, {"i": "a11"})
+    for i, topic in enumerate(topics):
+        assert store.load(topic, 1) == {"i": i}
+    assert store.load("a", 11) == {"i": "a11"}
+    assert store.load("a-1", 1) == {"i": topics.index("a-1")}
+    # everything stays directly under root
+    assert all(p.parent == tmp_path for p in tmp_path.rglob("*"))
+
+
+def test_file_store_atomic_write_survives_crash_between_temp_and_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FileSnapshotStore(tmp_path)
+    store.save(TOPIC, PART, {"gen": 1})
+
+    def crash(src: Any, dst: Any) -> None:
+        raise OSError("simulated crash before replace")
+
+    monkeypatch.setattr(os, "replace", crash)
+    with pytest.raises(OSError, match="simulated crash"):
+        store.save(TOPIC, PART, {"gen": 2})
+    monkeypatch.undo()
+
+    # simulate a process killed mid-write: a partial temp file is left in the directory
+    leftover = tmp_path / f".{store.file_name(TOPIC, PART)}.crash.tmp"
+    leftover.write_bytes(b'{"format": "patternstudio.snap')
+
+    fresh = FileSnapshotStore(tmp_path)  # a restarted process
+    assert fresh.load(TOPIC, PART) == {"gen": 1}
+    assert fresh.corrupt_count == 0
+    fresh.save(TOPIC, PART, {"gen": 3})
+    assert fresh.load(TOPIC, PART) == {"gen": 3}
+
+    # a temp file alone is never taken for a snapshot
+    assert fresh.load("other", 0) is None
+    (tmp_path / f".{store.file_name('other', 0)}.x.tmp").write_text('{"gen": 9}')
+    assert fresh.load("other", 0) is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b'{"format": "patternstudio.snapshot", "topic": "t", "parti',
+        b"\xff\xfe\x00garbage",
+        b"[1, 2, 3]",
+        b'{"format": "patternstudio.snapshot", "topic": "t", "partition": 3, "data": [1]}',
+        b'{"format": "patternstudio.snapshot", "topic": "u", "partition": 3, "data": {}}',
+        b'{"format": "patternstudio.snapshot", "topic": "t", "partition": 4, "data": {}}',
+        b'{"format": "other", "topic": "t", "partition": 3, "data": {}}',
+        b'{"format": "patternstudio.snapshot", "topic": "t", "partition": 3, "data": {"x": NaN}}',
+        b"[" * 100_000,
+    ],
+)
+def test_corrupt_snapshot_file_returns_none_and_is_counted(tmp_path: Path, content: bytes) -> None:
+    store = FileSnapshotStore(tmp_path)
+    store.save(TOPIC, PART, {"ok": True})
+    (tmp_path / store.file_name(TOPIC, PART)).write_bytes(content)
+    assert store.corrupt_count == 0
+    assert store.load(TOPIC, PART) is None
+    assert store.corrupt_count == 1
+    assert store.load(TOPIC, PART) is None
+    assert store.corrupt_count == 2
+    store.save(TOPIC, PART, {"ok": 2})  # a later save replaces the corrupt file
+    assert store.load(TOPIC, PART) == {"ok": 2}
+    assert store.corrupt_count == 2
+
+
+def test_runtime_package_has_no_transport_imports() -> None:
+    from patternstudio.runtime import partition, snapshot
+
+    for mod in (partition, snapshot):
+        source = Path(str(mod.__file__)).read_text(encoding="utf-8")
+        for banned in ("kafka", "confluent", "fastapi", "requests"):
+            assert f"import {banned}" not in source
+            assert f"from {banned}" not in source
