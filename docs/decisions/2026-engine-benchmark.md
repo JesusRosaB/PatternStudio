@@ -94,10 +94,14 @@ Measured alert rate of a2_real (alerts / (events x rules)) is exactly 2.00% at e
 | b_mixed | 100 | 197 | 4 712 | 10 160 | n/a | 424 807 |
 | b_mixed | 250 | 68 | 21 078 | 62 525 | n/a | 1 050 870 |
 
-Caveat: this run was made on a loaded machine over a long session, so the absolute scenario a and b
-figures are lower than the table in Results above (for example a_simple at 10 rules, 3 680 against
-14 328 ev/s). Gate comparisons in Plan 2 must be made against this file, re-run under comparable
-conditions, not against the earlier table.
+**PROVISIONAL.** The whole baseline (a, a2, b and c) was taken on a loaded machine over a long
+session, so the absolute figures are lower than the table in Results above (for example a_simple at
+10 rules, 3 680 against 14 328 ev/s). It is not a reference as committed. The Plan 2 gate (Task 7)
+must use a quiet re-run of the Task-1 commit 3435b19, executed back-to-back with the new code on the
+same machine, and compare against that.
+
+Note: at 1000 rules the `c_1000` rules repeat heavily (the `>`, `<`, `>=`, `<=` rules use only 4
+distinct thresholds, so 800 of the 1000 rules are duplicates of those 4; `==` has 50 distinct values).
 
 ## Comparison with the 1.0 Flink numbers (not like-for-like)
 

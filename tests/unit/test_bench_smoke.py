@@ -38,17 +38,35 @@ def test_bench_smoke(tmp_path: Path) -> None:
         assert float(r["events_per_s"]) > 0
 
 
-def test_bench_a2_realistic_alert_rate(tmp_path: Path) -> None:
-    out = tmp_path / "a2.csv"
+def _run_a2(out: Path, seed: int = 42) -> list[dict[str, str]]:
     engine_bench.main(
-        ["--scenarios", "a2", "--rules", "5", "--events", "200", "--repeat", "1", "--out", str(out)]
-    )
+        [
+            "--scenarios", "a2", "--rules", "5", "--events", "200", "--repeat", "1",
+            "--seed", str(seed), "--out", str(out),
+        ]
+    )  # fmt: skip
     with out.open(newline="", encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
+        return list(csv.DictReader(fh))
+
+
+def test_bench_a2_realistic_alert_rate(tmp_path: Path) -> None:
+    rows = _run_a2(tmp_path / "a2.csv")
     assert rows and {r["scenario"] for r in rows} == {"a2_real"}
+    n_events = 200
+    # the engine sees n_events + WARMUP events; warm-up is min(WARMUP, total // 2) and not counted
+    total = n_events + engine_bench.WARMUP
+    measured = total - min(engine_bench.WARMUP, total // 2)
     for r in rows:
-        rate = int(r["alerts"]) / (int(r["events"]) * int(r["rules"]))
+        rate = int(r["alerts"]) / (measured * int(r["rules"]))
         assert rate < 0.10, rate
+
+
+def test_bench_a2_alerts_deterministic(tmp_path: Path) -> None:
+    first = _run_a2(tmp_path / "x.csv")
+    second = _run_a2(tmp_path / "y.csv")
+    assert [(r["engine"], r["alerts"]) for r in first] == [
+        (r["engine"], r["alerts"]) for r in second
+    ]
 
 
 def test_bench_c_and_unknown_scenario(tmp_path: Path) -> None:

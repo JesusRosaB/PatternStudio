@@ -16,7 +16,7 @@ Scenarios
             objects; value uniform in 10..59 (seeded); ``on_watermark`` every 100 events.
   a2_real   same rule shape and paper events as ``a`` but every simple rule is calibrated to match
             exactly 2 of the 50 values 10..59 (a 2% alert rate per rule evaluation, instead of the
-            ~22% of ``a``). Engines: v2 and v1_lean.
+            ~56% of ``a``). Engines: v2 and v1_lean.
   c_1000    1000 simple rules (fixed count, ignores --rules), same calibration as a2. Engines: v2
             and v1_lean.
 
