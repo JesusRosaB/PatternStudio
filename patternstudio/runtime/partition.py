@@ -134,6 +134,35 @@ class PartitionRuntime:
             if rule_id not in rules:
                 self.apply_rule(RuleUpdate(rule_id, None, version))
 
+    def reconcile(
+        self,
+        rules: Mapping[str, Rule],
+        versions: Mapping[str, int] | None = None,
+        *,
+        authoritative: bool = False,
+    ) -> list[str]:
+        """Bring the runtime in line with the caller's rule set; returns the removed ids.
+
+        ``rules`` / ``versions`` are applied with :meth:`apply_rule` semantics (the higher
+        version wins, as in :meth:`restore`). With ``authoritative=True`` the caller states
+        that its rule set is **complete** (e.g. its rule feed has caught up): every rule id
+        it does not know at all (neither in ``rules`` nor in ``versions``) is removed from the
+        engine (its state discarded) and forgotten (its remembered version dropped). That is
+        the "zombie rule" case: a rule restored from an old snapshot whose delete tombstone
+        was later dropped by log compaction, so no update will ever remove it.
+        """
+        self._apply_rule_set(rules, versions)
+        if not authoritative:
+            return []
+        known = set(rules) | set(versions or ())
+        removed = sorted(rule_id for rule_id in self._applied if rule_id not in known)
+        for rule_id in removed:
+            self.engine.remove_rule(rule_id)
+            del self._applied[rule_id]
+        for rule_id in [r for r in self._versions if r not in known]:
+            del self._versions[rule_id]
+        return removed
+
     def snapshot(self) -> dict[str, Any]:
         """``{"v", "topic", "partition", "next_offset", "engine", "rules_version"}``."""
         return {

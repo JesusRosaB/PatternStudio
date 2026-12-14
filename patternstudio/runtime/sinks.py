@@ -49,3 +49,9 @@ class DedupSink:
         seen[match_id] = None
         if len(seen) > self.capacity:
             seen.popitem(last=False)
+
+    def flush(self) -> None:
+        """Flush ``inner`` if it has a ``flush`` method (optional ``Sink`` method)."""
+        flush = getattr(self.inner, "flush", None)
+        if callable(flush):
+            flush()

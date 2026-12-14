@@ -320,6 +320,8 @@ class MemoryRuleFeed:
 
     A fresh feed replays the compacted log from the beginning: the last update per
     ``rule_id`` (tombstones included), in log order. Later polls return only newer updates.
+    It implements the optional :meth:`caught_up` (see ``RuleFeed``): after one poll it is
+    caught up unless a rule was published since.
     """
 
     def __init__(self, broker: MemoryBroker) -> None:
@@ -329,6 +331,11 @@ class MemoryRuleFeed:
     def poll(self) -> list[RuleUpdate]:
         updates, self._offset = self._broker._rules_from(self._offset)
         return updates
+
+    def caught_up(self) -> bool:
+        """True when every update published so far has been returned by :meth:`poll`
+        (the read offset reached the end of the rules log)."""
+        return self._offset >= self._broker._rules_end
 
 
 class MemorySink:

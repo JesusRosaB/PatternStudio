@@ -4,18 +4,22 @@ Each :meth:`Worker.step`:
 
 1. polls the rule feed and applies every update, in feed order, to the worker's rule set
    **and** to every partition runtime, so an upsert/delete takes effect for the next event on
-   all partitions (Plan 3 review focus 3);
-2. polls the source (rebalance callbacks run inside the poll: an assigned partition gets a
-   fresh :class:`PartitionRuntime` built from the full current rule set and versions, a revoked
-   one is dropped);
-3. routes every record: ``record.topic`` maps to a stream name through
+   all partitions (Plan 3 review focus 3); until the feed has caught up the step stops here;
+2. retries the assignment of owned partitions whose (re)assignment failed;
+3. polls the source (rebalance callbacks run inside the poll: an assigned partition gets a
+   :class:`PartitionRuntime` restored from its snapshot, or a fresh one built from the full
+   current rule set and versions, and the source is sought to its ``next_offset``; a revoked
+   one is checkpointed, then dropped);
+4. routes every record: ``record.topic`` maps to a stream name through
    :attr:`WorkerConfig.topics` (records of other topics are counted in
    ``metrics["unknown_topic"]`` and skipped), the value is decoded by :func:`decode_record`
    (a :class:`DecodeError` is counted in ``metrics["dead_lettered"]`` and handed to the
    optional dead-letter sink), and the event goes to the partition's engine with
    ``event_id = "<topic>:<partition>:<offset>"``; matches go to the sink in engine order.
    Every record, skipped or poisonous ones included, is consumed: the partition's
-   ``next_offset`` moves past it.
+   ``next_offset`` moves past it. A partition reaching ``snapshot_every_events`` is
+   checkpointed right after that record;
+5. checkpoints the partitions whose ``snapshot_every_ms`` elapsed.
 
 **Rule versions.** The worker mirrors :meth:`PartitionRuntime.apply_rule`: an update older
 than the remembered version of its ``rule_id`` is ignored, and so is a same-version tombstone
@@ -25,12 +29,60 @@ beginning therefore converges to the same rule set. An update with an invalid ve
 int ``>= 0``) or a rule the engine cannot compile is rejected (``metrics["rule_rejected"]``)
 and changes nothing.
 
-Not yet: snapshots, offset commits and recovery (Task 4), watermarks (Task 5), the complete
-dead-letter path and metrics export (Task 6).
+**Rule feed catch-up.** No event is read before the rule set is complete: until the feed is
+caught up, :meth:`Worker.step` only polls the feed (and returns 0). A feed with the optional
+``caught_up()`` method (``MemoryRuleFeed``: its read offset reached the end of the rules log)
+is polled once per step until it reports true; a feed without it is polled (up to 100 times
+per step) until a poll returns no update. At that moment the rule set is **authoritative**:
+every partition runtime is reconciled with :meth:`PartitionRuntime.reconcile` and rules
+restored from a snapshot that the feed does not know at all are removed ("zombie" rules whose
+delete tombstone was dropped by log compaction; ``metrics["rules_reconciled"]``). Runtimes
+restored later are reconciled the same way.
+
+**Checkpoints (at-least-once).** A partition of a configured topic is checkpointed after
+``snapshot_every_events`` records since its last checkpoint attempt, when ``snapshot_every_ms``
+of clock time passed since that attempt and records were processed since the last successful
+checkpoint, on revoke, and on :meth:`Worker.stop` (and at the end of :meth:`Worker.run`). The
+order is fixed: (1) ``sink.flush()`` if the sink has one, (2) ``store.save`` of the partition
+snapshot (which holds ``next_offset``), (3) ``source.commit({tp: next_offset})`` with the
+runtime's ``next_offset`` (never the source position, which may be further ahead inside a
+batch). A failing flush or save (any ``Exception``) abandons the checkpoint: nothing is
+committed, ``metrics["checkpoint_failures"]`` counts it, the worker keeps running and retries
+at the next trigger. A failing commit (``CommitFailedError`` after a revoke/fencing, or any
+other ``Exception``) is counted in ``metrics["commit_failures"]``: the saved snapshot is still
+the restore point. Partitions of unconfigured topics, and partitions the source no longer
+reports as owned, are never saved nor committed (``metrics["checkpoint_skipped"]``).
+
+**Assignment and recovery.** On assignment the worker loads the partition's snapshot and
+seeks the source to the restored ``next_offset`` (the store is the authority, even when that
+is behind the committed offset); without a snapshot it starts a fresh runtime at the committed
+offset (or 0) and seeks there. An exception from ``store.load`` (an ``OSError`` such as a
+locked file) fails the assignment: the partition is **not** started empty, its records are
+discarded until a retry at the start of each following step succeeds
+(``metrics["assign_failures"]``). A corrupt snapshot (the store's ``corrupt_count`` grew, a
+document for another ``(topic, partition)``, a document ``PartitionRuntime.restore`` rejects,
+or a ``next_offset`` past the log end when the source has an ``end_offset(topic, partition)``
+method) is counted in ``metrics["snapshot_corrupt"]`` and the partition restarts from the
+committed offset with a fresh runtime: this **loses the open runs** of that partition (the
+events before the committed offset are not replayed). An assignment of a partition that
+already has a runtime keeps that runtime (it holds the processed state) and seeks the source
+to its ``next_offset`` (``metrics["assign_existing"]``). On revoke the partition is
+checkpointed, then its runtime is dropped.
+
+**Partition reset.** If processing a record raises (sink ``emit``, engine strict mode, dead
+letter sink...), the engine may have absorbed the record while ``next_offset`` did not move:
+the runtime is inconsistent. It is dropped without checkpoint, rebuilt like an assignment
+(last good snapshot, or committed offset) and the source is sought there
+(``metrics["partition_resets"]``); the rest of that partition's records in the current batch
+are discarded (``metrics["records_discarded"]``) since the source redelivers them. A sink
+that always fails therefore makes the partition replay forever (no backoff here).
+
+Not yet: watermarks (Task 5), the complete dead-letter path and metrics export (Task 6).
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -54,6 +106,8 @@ from patternstudio.runtime.sinks import DeadLetterSink
 from patternstudio.runtime.snapshot import SnapshotStore
 from patternstudio.runtime.watermark import WatermarkPolicy
 
+logger = logging.getLogger(__name__)
+
 METRIC_NAMES = (
     "records",
     "events",
@@ -61,12 +115,26 @@ METRIC_NAMES = (
     "rule_updates",
     "rule_rejected",
     "rule_errors",
+    "rules_reconciled",
     "dead_lettered",
     "unknown_topic",
     "partitions_assigned",
     "partitions_revoked",
+    "assign_failures",
+    "assign_existing",
+    "snapshots_restored",
+    "snapshot_corrupt",
+    "partition_resets",
+    "records_discarded",
+    "checkpoints",
+    "checkpoint_failures",
+    "checkpoint_skipped",
+    "commit_failures",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
+
+_MAX_FEED_POLLS = 100
+"""Polls per step of a feed without ``caught_up()`` while waiting for an empty poll."""
 
 
 def _positive_int(name: str, value: Any) -> None:
@@ -112,8 +180,11 @@ class WorkerConfig:
 class Worker:
     """Consumes ``source``, runs one engine per assigned partition, emits matches to ``sink``.
 
-    ``store`` and ``clock`` are kept for checkpointing and timers (Tasks 4 and 5). Rebalance
-    callbacks are registered on ``source`` here; partitions already assigned get a runtime now.
+    ``store`` holds the partition snapshots, ``clock`` drives the time-based checkpoint
+    cadence (and the timers of Task 5). Rebalance callbacks are registered on ``source`` here;
+    partitions already assigned get a runtime now (restored before the rule feed is polled,
+    they are reconciled once it has caught up). See the module doc for checkpoints, recovery
+    and partition resets.
     """
 
     def __init__(
@@ -136,8 +207,13 @@ class Worker:
         self.metrics: dict[str, int] = dict.fromkeys(METRIC_NAMES, 0)
         self._rules: dict[str, Rule] = {}
         self._versions: dict[str, int] = {}
+        self._rules_ready = False
         self._runtimes: dict[TopicPartition, PartitionRuntime] = {}
         self._rule_errors_seen: dict[TopicPartition, int] = {}
+        self._pending: set[TopicPartition] = set()  # owned, runtime missing: retried each step
+        self._since: dict[TopicPartition, int] = {}  # records since the last checkpoint attempt
+        self._last_ckpt_ms: dict[TopicPartition, int] = {}  # clock of that attempt
+        self._dirty: set[TopicPartition] = set()  # records since the last successful save
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -154,6 +230,11 @@ class Worker:
         return dict(self._versions)
 
     @property
+    def rules_ready(self) -> bool:
+        """True once the rule feed has caught up (events are processed from then on)."""
+        return self._rules_ready
+
+    @property
     def partition_runtimes(self) -> Mapping[TopicPartition, PartitionRuntime]:
         """Read-only view of the runtimes of the currently owned partitions."""
         return MappingProxyType(self._runtimes)
@@ -168,15 +249,91 @@ class Worker:
         for tp in sorted(tps):
             self._revoke(tp)
 
-    def _assign(self, tp: TopicPartition) -> PartitionRuntime:
-        """Create the runtime of a newly owned partition from the current rule set.
+    def _assign(self, tp: TopicPartition) -> PartitionRuntime | None:
+        """Handle the assignment of ``tp``: keep an existing runtime, else build one."""
+        self.metrics["partitions_assigned"] += 1
+        rt = self._runtimes.get(tp)
+        if rt is None:
+            return self._install(tp)
+        # already owned (a source re-announcing it): the runtime holds the processed state,
+        # so keep it and make the source resume right after it
+        self.metrics["assign_existing"] += 1
+        logger.warning("partition %s assigned again; keeping its runtime", tp)
+        try:
+            self.source.seek(rt.topic, rt.partition, rt.next_offset)
+        except Exception:
+            logger.exception("seek of re-assigned partition %s failed", tp)
+            self._drop(tp)
+            self._pending.add(tp)
+            self.metrics["assign_failures"] += 1
+            return None
+        return rt
 
-        It starts at the source's committed offset (or 0), which is where the source resumes
-        reading, so no seek is needed yet; Task 4 restores snapshots here and seeks.
+    def _install(self, tp: TopicPartition) -> PartitionRuntime | None:
+        """Build the runtime of ``tp`` (snapshot or committed offset), seek, register it.
+
+        On failure (store or source error) the partition stays without runtime and is
+        retried at the next step; ``None`` is returned.
         """
+        try:
+            rt = self._load_runtime(tp)
+            self.source.seek(rt.topic, rt.partition, rt.next_offset)
+        except Exception:
+            logger.exception("assignment of partition %s failed; retrying next step", tp)
+            self._pending.add(tp)
+            self.metrics["assign_failures"] += 1
+            return None
+        self._pending.discard(tp)
+        self._runtimes[tp] = rt
+        self._rule_errors_seen[tp] = rt.engine.stats["rule_errors"]
+        self._since[tp] = 0
+        self._last_ckpt_ms[tp] = self.clock.now_ms()
+        self._dirty.discard(tp)
+        return rt
+
+    def _load_runtime(self, tp: TopicPartition) -> PartitionRuntime:
+        """The restored runtime of ``tp``, or a fresh one at the committed offset.
+
+        Raises what ``store.load`` raises (the assignment then fails)."""
+        topic, partition = tp
+        if topic not in self.config.topics:
+            return self._fresh_runtime(tp)  # never checkpointed: nothing to restore
+        corrupt_before = getattr(self.store, "corrupt_count", None)
+        data = self.store.load(topic, partition)
+        corrupt_after = getattr(self.store, "corrupt_count", None)
+        if data is None:
+            if (
+                isinstance(corrupt_before, int)
+                and isinstance(corrupt_after, int)
+                and corrupt_after > corrupt_before
+            ):
+                self._corrupt(tp, "unreadable snapshot")
+            return self._fresh_runtime(tp)
+        if data.get("topic") != topic or data.get("partition") != partition:
+            self._corrupt(tp, "snapshot of another partition")
+            return self._fresh_runtime(tp)
+        try:
+            rt = PartitionRuntime.restore(
+                data, self._rules, self.config.state_ttl_ms, versions=self._versions
+            )
+        except Exception as exc:  # noqa: BLE001  (any restore failure: corrupt snapshot)
+            self._corrupt(tp, f"invalid snapshot: {exc}")
+            return self._fresh_runtime(tp)
+        end_offset = getattr(self.source, "end_offset", None)
+        if callable(end_offset):
+            end = end_offset(topic, partition)
+            if isinstance(end, int) and rt.next_offset > end:
+                self._corrupt(tp, f"snapshot next_offset {rt.next_offset} past log end {end}")
+                return self._fresh_runtime(tp)
+        self.metrics["snapshots_restored"] += 1
+        if self._rules_ready:
+            self._reconcile(rt)
+        return rt
+
+    def _fresh_runtime(self, tp: TopicPartition) -> PartitionRuntime:
         topic, partition = tp
         committed = self.source.committed(topic, partition)
-        rt = PartitionRuntime(
+        return PartitionRuntime(
             topic,
             partition,
             self._rules,
@@ -184,16 +341,97 @@ class Worker:
             versions=self._versions,
             next_offset=0 if committed is None else committed,
         )
-        self._runtimes[tp] = rt
-        self._rule_errors_seen[tp] = rt.engine.stats["rule_errors"]
-        self.metrics["partitions_assigned"] += 1
-        return rt
+
+    def _corrupt(self, tp: TopicPartition, why: str) -> None:
+        self.metrics["snapshot_corrupt"] += 1
+        logger.warning(
+            "%s for partition %s: restarting from the committed offset, open runs are lost",
+            why,
+            tp,
+        )
 
     def _revoke(self, tp: TopicPartition) -> None:
-        """Drop the runtime of a partition no longer owned (Task 4 checkpoints it first)."""
-        if self._runtimes.pop(tp, None) is not None:
+        """Checkpoint a partition no longer owned, then drop its runtime."""
+        if tp in self._runtimes:
+            self._checkpoint(tp)
             self.metrics["partitions_revoked"] += 1
+        self._drop(tp)
+
+    def _drop(self, tp: TopicPartition) -> None:
+        self._runtimes.pop(tp, None)
         self._rule_errors_seen.pop(tp, None)
+        self._since.pop(tp, None)
+        self._last_ckpt_ms.pop(tp, None)
+        self._dirty.discard(tp)
+        self._pending.discard(tp)
+
+    def _reset(self, tp: TopicPartition) -> None:
+        """Processing of a record of ``tp`` failed: rebuild its runtime from the last
+        good snapshot (or the committed offset) and seek there; never checkpoint it."""
+        self.metrics["partition_resets"] += 1
+        self._drop(tp)
+        self._install(tp)
+
+    def _recover_pending(self) -> None:
+        if not self._pending:
+            return
+        owned = self.source.assign()
+        for tp in sorted(self._pending):
+            if tp in owned:
+                self._install(tp)
+            else:
+                self._pending.discard(tp)
+
+    # -- checkpoints ------------------------------------------------------------------------
+
+    def _checkpoint(self, tp: TopicPartition) -> bool:
+        """Flush the sink, save the snapshot of ``tp``, commit its ``next_offset``.
+
+        Returns whether the snapshot was saved (see the module doc for failures)."""
+        rt = self._runtimes.get(tp)
+        if rt is None:
+            return False
+        if rt.topic not in self.config.topics or tp not in self.source.assign():
+            self.metrics["checkpoint_skipped"] += 1
+            return False
+        self._since[tp] = 0
+        self._last_ckpt_ms[tp] = self.clock.now_ms()
+        try:
+            flush = getattr(self.sink, "flush", None)
+            if callable(flush):
+                flush()
+            self.store.save(rt.topic, rt.partition, rt.snapshot())
+        except Exception:
+            self.metrics["checkpoint_failures"] += 1
+            logger.exception("checkpoint of partition %s failed; offset not committed", tp)
+            return False
+        self._dirty.discard(tp)
+        self.metrics["checkpoints"] += 1
+        try:
+            self.source.commit({tp: rt.next_offset})
+        except Exception:  # CommitFailedError after a revoke/fencing included
+            self.metrics["commit_failures"] += 1
+            logger.warning("commit of partition %s failed", tp, exc_info=True)
+        return True
+
+    def _checkpoint_due(self) -> None:
+        if not self._dirty:
+            return
+        now = self.clock.now_ms()
+        every = self.config.snapshot_every_ms
+        for tp in sorted(self._dirty):
+            last = self._last_ckpt_ms.get(tp, now)
+            if now < last:  # the clock jumped backwards: restart the interval
+                self._last_ckpt_ms[tp] = now
+            elif now - last >= every:
+                self._checkpoint(tp)
+
+    def stop(self) -> None:
+        """Clean stop: checkpoint every owned partition (flush, save, commit).
+
+        The worker stays usable; closing the source is the caller's job."""
+        for tp in sorted(self._runtimes):
+            self._checkpoint(tp)
 
     # -- rules ------------------------------------------------------------------------------
 
@@ -221,33 +459,94 @@ class Worker:
             rt.apply_rule(update)
         self.metrics["rule_updates"] += 1
 
+    def _poll_rules(self) -> bool:
+        """Poll the rule feed; returns whether the rule set is complete (caught up)."""
+        feed = self.rule_feed
+        if self._rules_ready:
+            for update in feed.poll():
+                self._apply_rule_update(update)
+            return True
+        caught_up = getattr(feed, "caught_up", None)
+        if callable(caught_up):
+            for update in feed.poll():
+                self._apply_rule_update(update)
+            if not caught_up():
+                return False
+        else:
+            for _ in range(_MAX_FEED_POLLS):
+                updates = feed.poll()
+                for update in updates:
+                    self._apply_rule_update(update)
+                if not updates:
+                    break
+            else:
+                return False
+        self._rules_ready = True
+        for tp in sorted(self._runtimes):
+            self._reconcile(self._runtimes[tp])
+        return True
+
+    def _reconcile(self, rt: PartitionRuntime) -> None:
+        removed = rt.reconcile(self._rules, self._versions, authoritative=True)
+        if removed:
+            self.metrics["rules_reconciled"] += len(removed)
+            logger.warning(
+                "partition %s: removed rules unknown to the rule feed: %s",
+                (rt.topic, rt.partition),
+                removed,
+            )
+
     # -- processing -------------------------------------------------------------------------
 
     def step(self) -> int:
-        """Apply pending rule updates, poll once and process; returns records consumed."""
-        for update in self.rule_feed.poll():
-            self._apply_rule_update(update)
+        """Poll the rule feed, recover failed partitions, poll the source once and process.
+
+        Returns the number of records polled (0 while the rule feed has not caught up)."""
+        if not self._poll_rules():
+            return 0
+        self._recover_pending()
         records = self.source.poll(self.config.poll_max)
         if records:
             self._process(records)
+        self._checkpoint_due()
         return len(records)
 
     def _process(self, records: list[Record]) -> None:
         topics = self.config.topics
         runtimes = self._runtimes
         emit = self.sink.emit
-        n_records = n_events = n_matches = n_unknown = 0
+        every = self.config.snapshot_every_events
+        since = self._since
+        dirty = self._dirty
+        n_records = n_events = n_matches = n_unknown = n_discarded = 0
         touched: set[TopicPartition] = set()
+        skip: set[TopicPartition] = set()  # partitions reset/sought in this batch
         try:
             for rec in records:
                 tp = (rec.topic, rec.partition)
+                if tp in skip:
+                    n_discarded += 1
+                    continue
                 rt = runtimes.get(tp)
-                if rt is None:  # defensive: the source delivers assignments before records
-                    rt = self._assign(tp)
+                if rt is None:
+                    # no runtime: its assignment failed (retried each step), or the source
+                    # delivered records before the assignment; once installed, the source is
+                    # sought to the restore point and redelivers these records
+                    n_discarded += 1
+                    skip.add(tp)
+                    if tp not in self._pending:
+                        self._install(tp)
+                    continue
+                if rec.offset < rt.next_offset:  # already processed: never feed it twice
+                    n_discarded += 1
+                    continue
                 stream = topics.get(rec.topic)
                 if stream is None:
                     n_unknown += 1
-                else:
+                    rt.next_offset = rec.offset + 1
+                    n_records += 1
+                    continue
+                try:
                     try:
                         event, ts_ms = decode_record(rec)
                     except DecodeError as exc:
@@ -260,14 +559,25 @@ class Worker:
                         for m in matches:
                             emit(m)
                             n_matches += 1
+                except Exception:
+                    logger.exception("processing %s offset %d failed; resetting", tp, rec.offset)
+                    skip.add(tp)
+                    self._reset(tp)
+                    continue
                 rt.next_offset = rec.offset + 1
                 n_records += 1
-        finally:  # counters stay exact if the sink raises mid-batch
+                dirty.add(tp)
+                n = since.get(tp, 0) + 1
+                since[tp] = n
+                if n >= every:
+                    self._checkpoint(tp)
+        finally:  # counters stay exact if a crash (BaseException) escapes mid-batch
             metrics = self.metrics
             metrics["records"] += n_records
             metrics["events"] += n_events
             metrics["matches"] += n_matches
             metrics["unknown_topic"] += n_unknown
+            metrics["records_discarded"] += n_discarded
             self._collect_rule_errors(touched)
 
     def _collect_rule_errors(self, tps: set[TopicPartition]) -> None:
@@ -289,8 +599,10 @@ class Worker:
         stop: Callable[[], bool],
         idle_sleep: Callable[[float], None] | None = None,
     ) -> None:
-        """Call :meth:`step` until ``stop()`` is true; sleep ``0.01`` s after an empty step."""
+        """Call :meth:`step` until ``stop()`` is true (sleeping ``0.01`` s after an empty
+        step), then checkpoint every partition (:meth:`Worker.stop`)."""
         sleep = time.sleep if idle_sleep is None else idle_sleep
         while not stop():
             if self.step() == 0:
                 sleep(0.01)
+        self.stop()

@@ -84,13 +84,24 @@ class Source(Protocol):
 
 @runtime_checkable
 class RuleFeed(Protocol):
-    """Compacted rule log; a fresh feed replays it from the beginning."""
+    """Compacted rule log; a fresh feed replays it from the beginning.
+
+    Optional method ``caught_up() -> bool`` (not part of the protocol, looked up with
+    ``getattr``): true when the feed has returned everything published so far. The worker
+    uses it to decide when its rule set is complete; a feed without it is considered caught
+    up after a poll that returns no update.
+    """
 
     def poll(self) -> list[RuleUpdate]: ...
 
 
 @runtime_checkable
 class Sink(Protocol):
-    """Destination of matches."""
+    """Destination of matches.
+
+    Optional method ``flush() -> None`` (looked up with ``getattr``): make every match
+    emitted so far durable. The worker calls it first in each checkpoint, before saving the
+    snapshot and committing the offset; if it raises, the checkpoint is abandoned.
+    """
 
     def emit(self, match: Match) -> None: ...
