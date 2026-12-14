@@ -122,6 +122,7 @@ class WindowMatcher:
                 events={"_": [dict(event)]},
                 event_ts={"_": [ts_ms]},
                 details={"agg": node.agg, "value": float(result), "count": len(values)},
+                event_ids={} if ctx.event_id is None else {"_": [ctx.event_id]},
             )
         ]
 

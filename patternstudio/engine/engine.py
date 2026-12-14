@@ -36,8 +36,15 @@ Time model (Task 8):
   discards the old state, or by ``remove_rule``).
 * **Partition keys** (``partition_key`` / ``normalize_key_part``) compare with Python
   equality, so values that are equal across types share a partition: ``True``, ``1`` and
-  ``1.0`` are one partition (``match_id`` still differs, it uses ``repr``), and so are the
-  string ``"[1]"`` and the list ``[1]`` (a list becomes its JSON text). See spec section 9.
+  ``1.0`` are one partition (``match_id`` hashes ``1`` and ``1.0`` equally but still tells
+  ``True`` apart, see ``make_match_id``), and so are the string ``"[1]"`` and the list ``[1]``
+  (a list becomes its JSON text). See spec section 9.
+* **Event identity** (``on_event(..., event_id=...)``). The caller may give each event an id
+  (``str`` or ``int``, e.g. a Kafka ``topic:partition:offset``). ``Match.event_ids`` carries
+  the id of every bound event (``None`` where none was given) and ``match_id`` hashes the ids
+  when all are given, else the bound events' timestamps: without ids, two matches of one rule
+  and partition over same-millisecond events share a ``match_id``. ``match_id`` is computed
+  lazily, on first read.
 
 Error isolation: an exception raised by a matcher call (``on_event``, ``on_watermark``,
 ``next_deadline``, ``is_empty``) is caught per rule and partition and counted in
@@ -56,7 +63,7 @@ from typing import Any, cast
 
 from patternstudio.engine import composite, sequence, window  # noqa: F401  (register matchers)
 from patternstudio.engine import threshold_index as _threshold_index
-from patternstudio.engine.match import Match, RawMatch, make_match_id
+from patternstudio.engine.match import EventId, Match, RawMatch, flat_event_ids
 from patternstudio.engine.matcher import (
     EventMatcher,
     MatchContext,
@@ -378,8 +385,24 @@ class Engine:
         return sum(len(parts) for parts in self._partitions.values())
 
     # ------------------------------------------------------------------ input
-    def on_event(self, event: dict[str, Any], ts_ms: int, stream: str = "default") -> list[Match]:
+    def on_event(
+        self,
+        event: dict[str, Any],
+        ts_ms: int,
+        stream: str = "default",
+        event_id: EventId = None,
+    ) -> list[Match]:
+        """Offer one event of ``stream`` at ``ts_ms``; return the matches it completes.
+
+        ``event_id`` (optional, ``str`` or ``int``) identifies the event, e.g. a Kafka
+        ``topic:partition:offset``. It is recorded in ``Match.event_ids`` (also for events a
+        sequence or ``all_of`` keeps in its state, and through ``snapshot``/``restore``) and,
+        when every bound event of a match has one, ``match_id`` is derived from the ids
+        instead of the timestamps. Callers that deduplicate by ``match_id`` must pass it:
+        without ids, distinct same-millisecond events of one partition give the same id.
+        """
         self.stats["events"] += 1
+        self._ctx.event_id = event_id
         table = self._table
         if table is None:
             table = self._tables()
@@ -398,10 +421,10 @@ class Engine:
                 self.stats["late_dropped"] += n  # once per dropping rule
                 continue
             if isinstance(step, PredicateGroup):
-                self._run_group(step, event, ts_ms, hits)
+                self._run_group(step, event, ts_ms, event_id, hits)
                 continue
             if isinstance(step, ThresholdGroup):
-                self._run_index(step, event, ts_ms, hits)
+                self._run_index(step, event, ts_ms, event_id, hits)
                 continue
             entry = step
             rule_id, rule, matcher = entry.rule_id, entry.rule, entry.matcher
@@ -413,7 +436,7 @@ class Engine:
                     continue
                 if raw:
                     key = partition_key(event, entry.partition_by)  # only when matched
-                    hits.append((pos, self._emit_stateless(rule, key, raw)))
+                    hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
                 continue
             key = partition_key(event, entry.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
@@ -443,6 +466,7 @@ class Engine:
         group: PredicateGroup,
         event: dict[str, Any],
         ts_ms: int,
+        event_id: EventId,
         hits: list[tuple[int, list[Match]]],
     ) -> None:
         """Evaluate a group's shared predicate once; bind and emit one match per member."""
@@ -460,13 +484,14 @@ class Engine:
             except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
                 self._ctx.incr("rule_errors")
                 continue
-            hits.append((pos, self._emit_stateless(rule, key, raw)))
+            hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
 
     def _run_index(
         self,
         group: ThresholdGroup,
         event: dict[str, Any],
         ts_ms: int,
+        event_id: EventId,
         hits: list[tuple[int, list[Match]]],
     ) -> None:
         """Convert the event value once, find the satisfied members by bisect, bind each.
@@ -494,7 +519,7 @@ class Engine:
             except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
                 self._ctx.incr("rule_errors")
                 continue
-            hits.append((pos, self._emit_stateless(rule, key, raw)))
+            hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
 
     def on_watermark(self, ts_ms: int) -> list[Match]:
         """Advance time to ``ts_ms``: fire due deadlines, then evict idle slots (TTL).
@@ -505,6 +530,7 @@ class Engine:
         if self._watermark is not None and ts_ms < self._watermark:
             return []  # monotonic: never moves backwards
         self._watermark = ts_ms
+        self._ctx.event_id = None  # no event is being offered
         out: list[Match] = []
         for entry in self._enabled:  # immutable tuple: safe to iterate while firing
             if not entry.stateless:  # stateless rules never hold deadlines
@@ -625,13 +651,20 @@ class Engine:
             # older than a match already emitted for this slot
             if slot.last_match_ts is None or r.ts_ms > slot.last_match_ts:
                 slot.last_match_ts = r.ts_ms
-            out.append(_make_match(rule, key, r))
+            out.append(_make_match(rule, key, r, flat_event_ids(r.event_ts, r.event_ids)))
         self.stats["matches"] += len(out)
         return out
 
-    def _emit_stateless(self, rule: Rule, key: PartitionKey, raw: list[RawMatch]) -> list[Match]:
-        """``_emit`` for a stateless rule: no cooldown (``cooldown_ms == 0``), no slot."""
-        out = [_make_match(rule, key, r) for r in raw]
+    def _emit_stateless(
+        self, rule: Rule, key: PartitionKey, raw: list[RawMatch], event_id: EventId
+    ) -> list[Match]:
+        """``_emit`` for a stateless rule: no cooldown (``cooldown_ms == 0``), no slot.
+
+        A stateless match binds only the current event, so each of its ids is ``event_id``.
+        """
+        out = [
+            _make_match(rule, key, r, (event_id,) * sum(map(len, r.event_ts.values()))) for r in raw
+        ]
         self.stats["matches"] += len(out)
         return out
 
@@ -696,7 +729,10 @@ def _position(hit: tuple[int, list[Match]]) -> int:
     return hit[0]
 
 
-def _make_match(rule: Rule, key: PartitionKey, r: RawMatch) -> Match:
+def _make_match(
+    rule: Rule, key: PartitionKey, r: RawMatch, event_ids: tuple[EventId, ...]
+) -> Match:
+    """``match_id`` is not computed here: ``Match`` derives it on first read."""
     return Match(
         rule_id=rule.id,
         rule_name=rule.name,
@@ -705,8 +741,8 @@ def _make_match(rule: Rule, key: PartitionKey, r: RawMatch) -> Match:
         partition_key=key,
         events=r.events,
         details=r.details,
-        match_id=make_match_id(rule.id, key, r.event_ts),
         event_ts=r.event_ts,
+        event_ids=event_ids,
     )
 
 

@@ -15,19 +15,17 @@ comparisons (``bisect`` only uses ``<``): ties follow ``>``/``>=`` exactly, ``-0
 from __future__ import annotations
 
 import math
-import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from typing import Any
 
+from patternstudio.engine.predicates import _CAUGHT  # what ``compare`` swallows
 from patternstudio.ir.models import Cmp, Predicate
 
 INDEX_ENABLED = True
 """Read by ``Engine()`` at construction; ``False`` gives the plain Task 4 dispatch."""
 
 INDEX_OPS = frozenset({">", ">=", "<", "<="})
-
-_CAUGHT = (ValueError, TypeError, OverflowError, re.error)  # what ``compare`` swallows
 
 
 def index_term(pred: Predicate | None) -> tuple[str, str, float] | None:

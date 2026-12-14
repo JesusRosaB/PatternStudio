@@ -87,9 +87,12 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
 
 State (JSON-safe): ``{"seq": int, "runs": [run, ...]}``; ``seq`` numbers this partition's events.
 A run is ``{"start_ts", "start_seq", "last_ts", "last_seq", "step", "count", "fresh",
-"pending", "events": {alias: [event]}, "ts": {alias: [ts]}}``; ``step`` indexes the *match*
-steps only; the alias of a step is ``event.alias`` or ``f"step_{i}"`` with ``i`` its index in
-``node.steps`` (``not`` steps included).
+"pending", "events": {alias: [event]}, "ts": {alias: [ts]}, "ids": {alias: [event_id]}}``;
+``step`` indexes the *match* steps only; the alias of a step is ``event.alias`` or
+``f"step_{i}"`` with ``i`` its index in ``node.steps`` (``not`` steps included). ``ids`` holds
+the caller-given ``event_id`` of each bound event (``MatchContext.event_id``), parallel to
+``ts``; a list may be shorter than its ``ts`` list (or the alias, or ``ids`` itself, missing, as
+in snapshots taken before Plan 2 Task 6): the missing positions are ``None``.
 """
 
 from __future__ import annotations
@@ -98,7 +101,7 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any
 
-from patternstudio.engine.match import RawMatch
+from patternstudio.engine.match import EventId, RawMatch
 from patternstudio.engine.matcher import MatchContext, register_matcher
 from patternstudio.engine.predicates import Compiled, compile_predicate
 from patternstudio.ir.models import Rule, SequenceNode, Step
@@ -260,21 +263,29 @@ class SequenceMatcher:
         new = dict(run)
         new["events"] = {a: list(evs) for a, evs in run["events"].items()}
         new["ts"] = {a: list(ts) for a, ts in run["ts"].items()}
+        new["ids"] = {a: list(ids) for a, ids in run.get("ids", {}).items()}
         return new
 
-    def _bind(self, run: Run, opt: Option, event: dict[str, Any], ts_ms: int) -> Run:
+    def _bind(
+        self, run: Run, opt: Option, event: dict[str, Any], ts_ms: int, event_id: EventId
+    ) -> Run:
         j, count, _ = opt
         new = self._copy(run)
         alias = self._alias(j)
         new["events"].setdefault(alias, []).append(dict(event))
-        new["ts"].setdefault(alias, []).append(ts_ms)
+        ts_list: list[int] = new["ts"].setdefault(alias, [])
+        ts_list.append(ts_ms)
+        if event_id is not None:  # a missing trailing id means None: pad, then append
+            ids: list[EventId] = new["ids"].setdefault(alias, [])
+            ids.extend([None] * (len(ts_list) - 1 - len(ids)))
+            ids.append(event_id)
         new["step"], new["count"] = self._normalize(j, count)
         new["fresh"] = True
         new["last_ts"] = ts_ms
         return new
 
     def _advance(
-        self, run: Run, event: dict[str, Any], ts_ms: int, stream: str
+        self, run: Run, event: dict[str, Any], ts_ms: int, stream: str, event_id: EventId
     ) -> list[tuple[Run, bool]]:
         """Successors of ``run`` for ``event`` as ``(run, consumed_event)`` pairs."""
         last_ts: int = run["last_ts"] if "last_ts" in run else run["start_ts"]  # Task 7 states
@@ -297,7 +308,7 @@ class SequenceMatcher:
             # the until event is offered to the next step(s) as a fresh move
             nxt = self._option(new["step"], 0, event, stream, new["events"], True)
             if nxt is not None:
-                new = self._bind(new, nxt, event, ts_ms)
+                new = self._bind(new, nxt, event, ts_ms, event_id)
             return [(new, True)]
         opt = self._option(run["step"], run["count"], event, stream, run["events"], run["fresh"])
         if opt is None:
@@ -305,19 +316,21 @@ class SequenceMatcher:
                 return []
             run["fresh"] = False
             return [(run, False)]
-        out = [(self._bind(run, opt, event, ts_ms), True)]
+        out = [(self._bind(run, opt, event, ts_ms, event_id), True)]
         if opt[2] == "any" and not self._blocked(run, event, stream):
             run["fresh"] = False
             out.append((run, False))
         return out
 
-    def _start(self, event: dict[str, Any], ts_ms: int, stream: str, seq: int) -> Run | None:
+    def _start(
+        self, event: dict[str, Any], ts_ms: int, stream: str, seq: int, event_id: EventId
+    ) -> Run | None:
         opt = self._option(0, 0, event, stream, {}, True)
         if opt is None:
             return None
         empty: Run = {"start_ts": ts_ms, "start_seq": seq, "step": 0, "count": 0}
-        empty.update({"fresh": True, "pending": False, "events": {}, "ts": {}})
-        return self._bind(empty, opt, event, ts_ms)
+        empty.update({"fresh": True, "pending": False, "events": {}, "ts": {}, "ids": {}})
+        return self._bind(empty, opt, event, ts_ms, event_id)
 
     def _match(self, run: Run, ts_ms: int, absent: bool = False) -> RawMatch:
         details: dict[str, Any] = {"duration_ms": ts_ms - run["start_ts"]}
@@ -328,6 +341,7 @@ class SequenceMatcher:
             events={a: [dict(e) for e in evs] for a, evs in run["events"].items()},
             event_ts={a: list(ts) for a, ts in run["ts"].items()},
             details=details,
+            event_ids={a: list(ids) for a, ids in run.get("ids", {}).items()},
         )
 
     def _apply_skip(
@@ -382,9 +396,10 @@ class SequenceMatcher:
                 ctx.incr("runs_expired", len(runs) - len(kept))
             runs = kept
         succ: list[tuple[Run, bool]] = []
+        event_id = ctx.event_id
         for run in runs:
-            succ.extend(self._advance(run, event, ts_ms, stream))
-        started = self._start(event, ts_ms, stream, seq)
+            succ.extend(self._advance(run, event, ts_ms, stream, event_id))
+        started = self._start(event, ts_ms, stream, seq, event_id)
         if started is not None:
             succ.append((started, True))
         matches, alive = self._apply_skip(succ, ts_ms, seq)

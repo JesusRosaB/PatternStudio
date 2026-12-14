@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, TypeVar
 
-from patternstudio.engine.match import RawMatch
+from patternstudio.engine.match import EventId, EventIds, RawMatch
 from patternstudio.engine.predicates import Compiled, compile_predicate, predicate_key
 from patternstudio.engine.threshold_index import index_term
 from patternstudio.ir.models import EventNode, PatternNode, Rule
@@ -33,9 +33,15 @@ class MatchContext:
 
     ``stats`` is the engine's own ``stats`` dict (same object), so counters a matcher
     increments (e.g. ``"runs_evicted"``) show up in ``Engine.stats`` and its snapshot.
+
+    ``event_id`` is the caller-given id of the event being offered to ``on_event`` (``None``
+    when the caller gave none, and outside ``on_event``). A matcher that binds the event
+    records it in ``RawMatch.event_ids`` (parallel to ``event_ts``); one that keeps bound
+    events in its state must keep their ids too (and snapshot/restore them).
     """
 
     stats: dict[str, int]
+    event_id: EventId = None
 
     def incr(self, name: str, n: int = 1) -> None:
         self.stats[name] = self.stats.get(name, 0) + n
@@ -94,7 +100,9 @@ class StatelessMatcher(Protocol):
     The engine then calls ``match_stateless`` instead of ``new_state``/``on_event``/``settle``
     for rules with ``cooldown_ms == 0`` (no partition slot is ever created); rules with a
     cooldown keep the stateful path, because the cooldown memory is per-partition state.
-    It must return exactly what ``on_event`` on a fresh state would return.
+    It must return exactly what ``on_event`` on a fresh state would return. Without state,
+    every event it binds is the current one, so the engine sets every entry of the match's
+    ``event_ids`` to the current ``event_id`` itself (``match_stateless`` gets no id).
     """
 
     stateless: ClassVar[bool]
@@ -174,18 +182,23 @@ class EventMatcher:
         stream: str,
         ctx: MatchContext,
     ) -> list[RawMatch]:
-        return self.match_stateless(event, ts_ms, stream)
+        if stream != self.node.stream or not self.where(event, None):
+            return []
+        return self.bind(event, ts_ms, ctx.event_id)
 
     def match_stateless(self, event: dict[str, Any], ts_ms: int, stream: str) -> list[RawMatch]:
         if stream != self.node.stream or not self.where(event, None):
             return []
         return self.bind(event, ts_ms)
 
-    def bind(self, event: dict[str, Any], ts_ms: int) -> list[RawMatch]:
+    def bind(self, event: dict[str, Any], ts_ms: int, event_id: EventId = None) -> list[RawMatch]:
         """The match for an ``event`` of ``node.stream`` that satisfied ``where``."""
         bound = dict(event)  # shallow copy: later caller mutation must not alter the Match
         alias = self.alias
-        return [RawMatch(ts_ms=ts_ms, events={alias: [bound]}, event_ts={alias: [ts_ms]})]
+        ids: EventIds = {} if event_id is None else {alias: [event_id]}
+        return [
+            RawMatch(ts_ms=ts_ms, events={alias: [bound]}, event_ts={alias: [ts_ms]}, event_ids=ids)
+        ]
 
     def next_deadline(self, state: dict[str, Any]) -> int | None:
         return None

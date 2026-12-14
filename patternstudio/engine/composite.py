@@ -3,7 +3,8 @@
 Children are built with ``build_matcher(rule, child)`` and share the composite's partition
 key. The composite state is ``{"children": [child_state, ...], "last": [None | match, ...]}``
 (``last`` is only used by ``all_of``); it is JSON-serializable through the children's own
-``snapshot_state``.
+``snapshot_state``. A remembered match keeps its ``event_ids`` (absent in snapshots taken
+before Plan 2 Task 6: restored as ``{}``, i.e. ``None`` ids).
 
 ``any_of``: every child match is re-emitted as a match of the parent rule (same bindings and
 details plus ``details["branch"] = child index``). If several children match on the same
@@ -44,11 +45,23 @@ from patternstudio.ir.models import AllOf, AnyOf, Rule
 
 
 def _dump(m: RawMatch) -> dict[str, Any]:
-    return {"ts": m.ts_ms, "events": m.events, "event_ts": m.event_ts, "details": m.details}
+    return {
+        "ts": m.ts_ms,
+        "events": m.events,
+        "event_ts": m.event_ts,
+        "details": m.details,
+        "event_ids": m.event_ids,
+    }
 
 
 def _load(d: dict[str, Any]) -> RawMatch:
-    return RawMatch(ts_ms=d["ts"], events=d["events"], event_ts=d["event_ts"], details=d["details"])
+    return RawMatch(
+        ts_ms=d["ts"],
+        events=d["events"],
+        event_ts=d["event_ts"],
+        details=d["details"],
+        event_ids=d.get("event_ids", {}),  # absent in snapshots taken before Plan 2 Task 6
+    )
 
 
 @dataclass(frozen=True)
@@ -105,7 +118,7 @@ class CompositeMatcher:
     def _combine(self, state: dict[str, Any], found: list[tuple[int, RawMatch]]) -> list[RawMatch]:
         if not self.all_of:
             return [
-                RawMatch(m.ts_ms, m.events, m.event_ts, {**m.details, "branch": i})
+                RawMatch(m.ts_ms, m.events, m.event_ts, {**m.details, "branch": i}, m.event_ids)
                 for i, m in found
             ]
         out: list[RawMatch] = []
@@ -130,9 +143,14 @@ class CompositeMatcher:
                     continue
                 events: dict[str, Any] = {}
                 event_ts: dict[str, Any] = {}
+                event_ids: dict[str, Any] = {}
                 for r in recs:
                     events.update(r["events"])
                     event_ts.update(r["event_ts"])
+                    # keep ids aligned with event_ts when a later child rebinds an alias
+                    for alias in r["event_ts"]:
+                        event_ids.pop(alias, None)
+                    event_ids.update(r.get("event_ids", {}))
                 first = min(r["ts"] for r in recs)
                 latest = max(r["ts"] for r in recs)
                 out.append(
@@ -141,6 +159,7 @@ class CompositeMatcher:
                         events,
                         event_ts,
                         {"duration_ms": latest - first, "branches": len(recs)},
+                        event_ids,
                     )
                 )
                 state["last"] = last = [None] * len(self.children)

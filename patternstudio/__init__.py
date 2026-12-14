@@ -16,8 +16,11 @@ Quickstart::
     })
     engine = Engine()
     engine.add_rule(rule)
-    [match] = engine.on_event({"sensor_id": "s1", "temp": 91}, ts_ms=1_000)
+    # event_id is optional; pass one (e.g. Kafka "topic:partition:offset") if you dedup by
+    # match_id: without it, same-millisecond events of one partition share a match_id
+    [match] = engine.on_event({"sensor_id": "s1", "temp": 91}, ts_ms=1_000, event_id="t:0:42")
     assert (match.rule_id, match.partition_key) == ("hot", ("s1",))
+    assert match.event_ids == ("t:0:42",)  # match.match_id is computed on first read
     engine.on_watermark(2_000)  # advance time: fires absences / expiries of sequence rules
 
 v1 rules (``logic`` dicts) are compiled with ``compile_v1(v1_rule)``; the IR node and
