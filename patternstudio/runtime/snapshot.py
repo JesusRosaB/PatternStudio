@@ -35,23 +35,33 @@ def _reject_constant(name: str) -> NoReturn:
 
 
 def _check_keys(data: Any) -> None:
-    """Raise ``ValueError`` if any dict inside ``data`` has a key that is not a ``str``."""
+    """Raise ``ValueError`` if any dict inside ``data`` has a key that is not a ``str``.
+
+    Each container is visited once (by ``id``), so a cycle does not loop here and shared
+    sub-objects are not re-walked; ``json.dumps`` then reports a cycle as ``ValueError``.
+    """
     stack = [data]
+    seen: set[int] = set()
     while stack:
         node = stack.pop()
+        if not isinstance(node, (dict, list, tuple)):
+            continue
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
         if isinstance(node, dict):
             for key, value in node.items():
                 if not isinstance(key, str):
                     msg = f"snapshot object key must be a str, got {key!r}"
                     raise ValueError(msg)  # noqa: TRY004  (stores report bad data as ValueError)
                 stack.append(value)
-        elif isinstance(node, (list, tuple)):
+        else:
             stack.extend(node)
 
 
 def _dumps(data: Any) -> str:
-    """Strict JSON text of ``data``: ``ValueError`` on NaN/inf or a non-``str`` key,
-    ``TypeError`` on other non-JSON values."""
+    """Strict JSON text of ``data``: ``ValueError`` on NaN/inf, a non-``str`` key or a
+    reference cycle, ``TypeError`` on other non-JSON values."""
     _check_keys(data)
     return json.dumps(data, allow_nan=False, separators=(",", ":"))
 

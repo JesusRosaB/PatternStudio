@@ -107,14 +107,13 @@ class PartitionRuntime:
         if not _is_int(version) or version < 0:
             raise ValueError(f"rule update version must be an int >= 0, got {version!r}")
         applied = self._versions.get(rule_id)
+        if applied is not None and version < applied:
+            return
         dumped = None if rule is None else _rule_json(rule)
-        if applied is not None:
-            if version < applied:
-                return
-            if version == applied:
-                current = self._applied.get(rule_id)
-                if dumped is None or current is None or dumped == current:
-                    return  # replay, or same-version tombstone/upsert after a tombstone
+        if version == applied:
+            current = self._applied.get(rule_id)
+            if dumped is None or current is None or dumped == current:
+                return  # replay, or same-version tombstone/upsert after a tombstone
         if rule is None:
             self.engine.remove_rule(rule_id)
             self._applied.pop(rule_id, None)
@@ -177,8 +176,9 @@ class PartitionRuntime:
 
         Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
         keys, bad types, ``partition``/``next_offset`` outside ``0..2**63-1``, a negative or
-        non-int version, an engine rule without a version, an invalid engine snapshot) raises ``ValueError`` and no runtime is built. Do not mutate ``data``
-        afterwards: restored matcher states may keep references to its event objects.
+        non-int version, an engine rule without a version, an invalid engine snapshot)
+        raises ``ValueError`` and no runtime is built. Do not mutate ``data`` afterwards:
+        restored matcher states may keep references to its event objects.
         """
         if not isinstance(data, Mapping):
             raise _invalid(f"expected a mapping, got {type(data).__name__}")

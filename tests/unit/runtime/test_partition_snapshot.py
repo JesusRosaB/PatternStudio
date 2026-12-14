@@ -415,6 +415,42 @@ def test_store_rejects_non_str_keys(store: SnapshotStore, bad: dict[Any, Any]) -
     assert store.load(TOPIC, PART) == {"gen": 1}
 
 
+def test_store_rejects_cycles_promptly(store: SnapshotStore) -> None:
+    store.save(TOPIC, PART, {"gen": 1})
+    cyclic_dict: dict[str, Any] = {"a": 1}
+    cyclic_dict["self"] = cyclic_dict
+    cyclic_list: list[Any] = [1]
+    cyclic_list.append(cyclic_list)
+    for bad in (cyclic_dict, {"x": {"l": cyclic_list}}):
+        with pytest.raises(ValueError):
+            store.save(TOPIC, PART, bad)
+    assert store.load(TOPIC, PART) == {"gen": 1}
+
+
+def test_store_key_check_does_not_rewalk_shared_objects(store: SnapshotStore) -> None:
+    import time
+
+    # a DAG whose unfolded tree has 2**40 nodes: the key check must visit each object once
+    node: Any = {"leaf": 1}
+    for _ in range(40):
+        node = {"l": node, "r": node}
+    from patternstudio.runtime import snapshot
+
+    start = time.perf_counter()
+    snapshot._check_keys({"root": node})
+    assert time.perf_counter() - start < 1.0
+    bad: Any = {1: "x"}
+    for _ in range(40):
+        bad = {"l": bad, "r": bad}
+    with pytest.raises(ValueError, match="key must be a str"):
+        store.save(TOPIC, PART, {"root": bad})
+    # many shared references to one object serialise fine
+    shared = {"v": [1, 2, 3]}
+    store.save(TOPIC, PART, {"refs": [shared] * 5000})
+    loaded = store.load(TOPIC, PART)
+    assert loaded is not None and len(loaded["refs"]) == 5000
+
+
 def test_store_roundtrip_delete_and_isolation(store: SnapshotStore) -> None:
     assert isinstance(store, SnapshotStore)
     assert store.load(TOPIC, PART) is None
