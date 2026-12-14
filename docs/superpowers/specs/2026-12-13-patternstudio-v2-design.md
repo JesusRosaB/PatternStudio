@@ -107,6 +107,13 @@ One process type, `worker`, run as one or many instances (same image):
 - **Sources**: Kafka (default), HTTP/WebSocket ingestion endpoint, MQTT later. **Sinks**: Kafka alerts topic, webhook, SSE/WebSocket to the UI.
 - **Embedded mode**: `from patternstudio import Engine` runs the same core in-process with no Kafka, for tests and for apps that embed it.
 
+**Status after Plan 3** (details: `docs/runtime.md`, `docs/decisions/2026-runtime-throughput.md`):
+- **Delivered**: distribution (one worker type, consumer groups, eager rebalance), hot deploy through the compacted rules topic (version = topic offset), snapshots plus offset commit (flush, save, commit) with recovery, timers driven by processing-time or event-time watermarks, Kafka source/rule feed/sink, and the embedded in-memory mode.
+- **Decision, snapshot per partition**: one `Engine` per assigned partition, one snapshot per `(topic, partition)` holding `next_offset`, engine state, rule versions and watermark; a rebalance moves state by snapshot and offset, never by key migration. Workers share one state directory.
+- **Limit, co-partitioning**: the worker does not repartition; a rule is only correct if the producer keys events by (a superset of) its `partition_by`. Not detected at runtime.
+- **Not delivered**: exactly-once (non-goal), repartitioning, MQTT; the HTTP/WebSocket source and the webhook/SSE sinks are left for the API plan.
+- **Not verified**: the Kafka adapter, integration test, compose stack and image build have never run against a real broker.
+
 ### 5.4b API-first
 - REST (OpenAPI generated from the Pydantic models): rules CRUD with versions, enable/disable, validate, explain (IR → NL), `ai-generate` (NL → IR), dry-run/replay against sample events, event ingestion (single and batch), alert query/stream, streams/schemas/reference tables, health and metrics.
 - The UI is just a client of this API; no UI-only functionality.
@@ -186,3 +193,12 @@ These were found by the final whole-branch review of Plan 1. They are recorded h
   - *`EventMatcher.on_event` duplicates `match_stateless`.* The stateful-path `on_event` of the single-event matcher repeats the body of `match_stateless` (used by the stateless fast path); factor it so the two cannot drift.
   - *Matcher errors look like missing matches.* A rule whose matcher raises only increments `stats["rule_errors"]` and yields no match, which downstream is indistinguishable from "no alert". The runtime must export and alert on `rule_errors` (per rule, ideally); consider a strict/debug engine flag that re-raises instead of isolating.
   - *A slot whose `on_watermark` keeps raising is re-armed forever.* After a failing `matcher.on_watermark` the slot is settled and its deadline re-armed, so it fails again on every later watermark (one `rule_errors` per watermark, forever). Plan 3: quarantine (drop or park) a slot after N consecutive failures and report it.
+
+### 9.2 Closed or carried out of Plan 3 (runtime)
+- **Closed in Plan 3:** a failing slot is no longer re-armed forever (quarantine after repeated failures), the engine has a strict flag (`WorkerConfig.strict`), and the runtime exports `rule_errors` and the quarantine counters (`docs/runtime.md`, Metrics). Event shape, timestamp type and JSON nesting depth are validated at ingestion (`runtime/decode.py`), which closes the nesting-depth item for runtime-fed events.
+- **Open, processing-time determinism:** the default processing-time watermark follows the wall clock, so the match set of a replay can differ from the original and event-time rules are unsafe under it (the worker warns and counts `semantics_mismatch`). Also open: holding the processing-time watermark while the worker lags.
+- **Open, same-deadline firing order after restore** (see the restore item in 9.1): not addressed; callers must not rely on the order of equal-deadline matches across a restore.
+- **Open, `match_id` cost:** with ids read through `DedupSink` and snapshots every 1 000 events, a2@250 sustains 19 207 ev/s (gate 10 000, passes) but a@250 sustains 1 395 ev/s (gate 2 000, fails; 2 405 without id reads). Follow-up "per-match emission cost" (cheaper versioned id, cheaper emission and dedup) is defined in `docs/decisions/2026-runtime-throughput.md`; no id value changed in Plan 3.
+- **Open, real-Kafka verification:** integration test, compose stack and image build never run; the risks (seek in the assignment callback, `on_lost`, `max.poll.interval.ms`, forced eager assignor) are listed in `docs/runtime.md`.
+- **Left for the API plan:** HTTP/WebSocket ingestion source, webhook and SSE sinks.
+- **Still open, unchanged:** regex ReDoS, partition-key canonicalisation of `True`/`1`, event-time reorder buffer.

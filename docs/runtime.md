@@ -1,0 +1,273 @@
+# PatternStudio v2 runtime guide
+
+The runtime (`patternstudio/runtime/`) runs the v2 engine over a partitioned event log: a
+`worker` consumes events, applies rules deployed through a compacted topic, snapshots its state,
+commits offsets after the snapshot and emits matches to a sink. Design background:
+`docs/superpowers/specs/2026-12-13-patternstudio-v2-design.md` section 5.4. Throughput numbers:
+`docs/decisions/2026-runtime-throughput.md`.
+
+## What is NOT verified
+
+**The Kafka path has never run against a real broker.** The Kafka adapter
+(`patternstudio/runtime/kafka.py`) is unit-tested only against fake clients shaped like
+`confluent_kafka.Consumer`/`Producer`. The integration test (`tests/integration/test_kafka_worker.py`),
+the compose stack (`docker-compose.runtime.yml`) and the image build (`Dockerfile.runtime`) were
+written without a Docker daemon and **have never been run**. Expect to debug them on first use. All
+behaviour described below is verified against the in-memory broker (`MemoryBroker`), which models
+the parts of Kafka the worker relies on, not Kafka itself.
+
+Known real-Kafka risks to check first:
+
+- **`seek` in `on_assign`.** confluent-kafka rejects `Consumer.seek` inside the assignment
+  callback. The adapter records the seek and installs it with `Consumer.assign`; a seek outside the
+  callback that fails is retried at each poll. The worker's seek gap detection (`seek_gaps` metric)
+  is the safety net. Whether a real consumer ever delivers a record before the seek applies is
+  unverified.
+- **`on_lost`.** A lost partition (session timeout, fencing) is removed from the owned set before
+  the worker's revoke callback so it is never saved or committed (`checkpoint_skipped`). The exact
+  callback order of a real broker, and that `commit` is refused after loss, are unverified.
+- **`max.poll.interval.ms`.** A worker that spends longer than this between polls (a slow sink flush,
+  a long snapshot, a big batch of expensive rules) is evicted from the group. The CLI catches the
+  rule feed up before creating the event consumer to avoid the startup case; the steady-state case
+  depends on `--poll-max`, snapshot and flush time, and was not exercised.
+- **Eager assignor forced.** The consumer sets `partition.assignment.strategy=range` and refuses
+  `cooperative-sticky`, because the worker assumes every revoke happens before any assign and that an
+  assignment callback carries the full assignment. This has not been checked against broker behaviour
+  during real rebalances.
+
+**Not done (out of scope of Plan 3):**
+
+- **Exactly-once.** Non-goal: delivery is at-least-once.
+- **Repartitioning.** The worker never repartitions; see the co-partitioning limit.
+- **Event-time reorder buffer.** Event-time rules match in arrival order; `allowed_lateness_ms` only
+  decides which events are dropped as late, it does not reorder (spec section 9).
+- **Holding the processing-time watermark while the worker lags.** The processing-time watermark
+  follows the wall clock even when the consumer is behind.
+- **MQTT, HTTP/WebSocket sources, webhook and SSE sinks.** The HTTP/WebSocket source and the webhook
+  and SSE sinks belong to the API plan.
+
+## Worker model
+
+One process type, `Worker` (`patternstudio/runtime/worker.py`), built from five small contracts
+(`contracts.py`): `Source` (polls records, seeks, commits), `RuleFeed` (rule updates), `Sink`
+(matches), `SnapshotStore` and `Clock`. Implementations: in-memory (`memory.py`) for tests and
+embedded use, Kafka (`kafka.py`, optional extra `kafka` = `confluent-kafka`), file/memory snapshot
+stores (`snapshot.py`).
+
+- **One `Engine` per assigned partition** (`PartitionRuntime`). State is isolated per
+  `(topic, partition)`, so a rebalance moves state by snapshot and offset, never by key migration.
+  Snapshot-per-partition is a design decision: a partition's snapshot holds its `next_offset`, its
+  engine state, its rules with their versions and its watermark.
+- `Worker.step()` is the single entry point: it polls the rule feed (until caught up, only that),
+  polls the source, decodes and routes each record (`event_id = "<topic>:<partition>:<offset>"`,
+  stream from `WorkerConfig.topics`), emits matches to the sink in engine order, advances watermarks
+  and checkpoints partitions that are due. `Worker.run(stop)` loops `step` and checkpoints on stop.
+- Events are UTF-8 strict-JSON objects (no `NaN`/`Infinity`, nesting at most 64 levels). The event
+  timestamp is the `timestamp` field (int or float, **epoch milliseconds**) or, if absent, the
+  record timestamp.
+- The worker is single threaded. The metrics endpoint runs in a separate daemon thread but only
+  serves a string the worker thread published.
+
+## Delivery guarantees
+
+**At-least-once. Exactly-once is not provided.** A crash never loses a match for an event whose
+offset was committed; the same match may be emitted more than once.
+
+- **Duplicates.** After a crash the worker restarts from the last saved snapshot (`next_offset`) and
+  re-processes the events after it, re-emitting their matches. A duplicate is **the same match with
+  the same `match_id`**, because the id derives from the rule id, the canonical partition key and the
+  `event_id`s of the bound events (`<topic>:<partition>:<offset>`), never from the wall clock or the
+  firing watermark.
+- **Deduplication.** `DedupSink` wraps a sink and forwards each `match_id` once while it is remembered
+  (an LRU of the most recent `capacity` ids, default 100 000; an id evicted from the LRU is
+  forwarded again if it reappears; it is per process and not persisted). The CLI wraps the Kafka
+  sink in it. Downstream consumers that need a stronger guarantee must deduplicate by `match_id`
+  themselves; the Kafka alerts topic uses `match_id` as the message key.
+- **Same-millisecond collision.** Ids need `event_id`; the worker always passes it. Without it (an
+  embedded `Engine` call without `event_id`) distinct events of one partition in the same
+  millisecond collide.
+- **Processing-time match sets are not replay-deterministic** (see Watermarks): the replayed set of
+  matches can differ from the original, only each match's id is stable.
+
+## Checkpoint order
+
+For each partition: **flush the sink, then save the snapshot, then commit the offset.**
+`sink.flush()` (if the sink has one), `store.save(snapshot)` (which holds `next_offset`), then
+`source.commit({tp: next_offset})` with the runtime's `next_offset`, never the source position.
+Triggers: `snapshot_every_events` records (default 1000), `snapshot_every_ms` of clock time (default
+5000) with unsaved work, revoke, `stop`. If the flush or the save fails the checkpoint is abandoned
+(`checkpoint_failures`), nothing is committed and it is retried at the next trigger; a failed flush
+also resets every partition processed since its last good checkpoint so their matches are replayed. A
+failed commit is counted (`commit_failures`); the saved snapshot remains the restore point. On
+assignment the store is the authority: the partition resumes from the snapshot's `next_offset` even
+if the committed offset is ahead.
+
+## Rebalance (eager)
+
+Rebalancing is eager: on a join, leave or loss, every member's partitions are revoked first and then
+a new assignment is delivered. On **revoke** the partition is checkpointed (flush, save, commit) and
+its runtime dropped. On **assign** the runtime is restored from the partition's snapshot (rules
+included, then reconciled with the rule feed), or started fresh at the committed offset; open runs and
+pending deadlines survive and fire once. Snapshots are files: all workers must share **one state
+directory** (the compose stack mounts one volume) so the new owner finds the previous owner's
+snapshot. With separate directories a moved partition restarts from the committed offset without its
+open runs. Partition ownership lost without a callback (`on_lost`) is never saved or committed.
+
+## Rule hot deploy (compacted rules topic)
+
+Rules live in a compacted topic (default `patternstudio.rules`, one partition recommended). Key =
+`rule_id`, value = rule JSON (an IR v2 document with `ir_version` 2, or a v1 rule compiled by
+`compile_v1`); an empty value is a delete tombstone. Every worker reads the topic from the beginning
+and applies upserts and deletes in order, so an update takes effect for the next event on every
+partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
+authoritative and rules restored from a snapshot that the feed does not know ("zombie" rules whose
+tombstone was compacted away) are removed (`rules_reconciled`). Invalid messages are logged and
+skipped (the previous version of the rule stays active); a rejected update is counted
+(`rule_rejected`, see `Worker.rejected_rules()`).
+
+**Version = the message offset** in the rules topic. A partition ignores an update older than the
+version it has applied for that rule id, which makes replay idempotent. Consequently **after
+recreating (or moving) the rules topic, whose offsets restart at 0, stop every worker, clear the
+state directory (snapshots), and restart**; otherwise restored partitions ignore the re-published
+rules. Partitions added to the rules topic later are not read (restart the workers). If the rules
+topic does not exist the worker runs with an empty rule set (no alerts) and logs a warning.
+
+## Watermarks and timers
+
+`WorkerConfig.watermark` is a policy prototype (a private deep copy per owned partition); after each
+step a result greater than the partition's last watermark goes to `engine.on_watermark`, where
+deadlines (absence, `within`) fire and state TTL eviction runs. It never moves backwards.
+
+- **Processing time** (`ProcessingTimeWatermark`, the **default**): the watermark is the worker
+  clock, at most once per `tick_ms` (1000). **It is unsafe for event-time rules**
+  (`time_semantics="event"`): such rules drop as late every event older than the clock minus
+  `allowed_lateness_ms`, and their deadlines fire by wall clock; the worker warns and counts
+  `semantics_mismatch` once per such rule. Its **match sets are not replay-deterministic**: they depend
+  on the wall clock and batching, so a replay after a crash may produce a different set (ids of a
+  given match stay stable).
+- **Event time** (`EventTimeWatermark`, CLI `--event-time`): watermark = greatest event timestamp seen
+  in the partition minus `--max-out-of-orderness-ms` minus 1; it moves only when events arrive. Use it
+  for event-time rules and when replays must reproduce the same matches. `--idle-timeout-ms` lets an
+  idle partition's watermark follow the clock, but **it is hazardous for backfill or lag**: a lagging
+  partition can look idle, its watermark jumps to "now" and the queued old events are dropped as
+  late. Leave it unset for backfills and whenever lag can exceed the timeout.
+- Event-time rules match in arrival order (no reorder buffer).
+
+## Failure handling
+
+- **Backoff.** Each partition has one consecutive-failure count fed by record processing, watermark
+  advance, sink flush and snapshot load. The first failure rebuilds the partition at once, the `n`-th
+  waits `min(backoff_max_ms, backoff_base_ms * 2^(n-2))` of clock time (defaults 100 ms and 30 s;
+  `partition_backoffs`). A rebuilt partition resumes from its last good snapshot; the source
+  partition is paused meanwhile when the source supports it.
+- **Poison records: only engine errors.** A record on which the engine raised (in practice with
+  `--strict`, as the lenient engine isolates rule errors and counts `rule_errors`) is quarantined to the
+  dead letter after `quarantine_after_resets` (5) failures at the same offset, and skipped on
+  replay. Quarantined offsets are remembered in memory only: a restarted worker re-learns them.
+- **A sink outage never dead-letters.** A sink `emit` or `flush` failure is never poison: the
+  partition is reset with backoff and every match is delivered once the sink recovers. A
+  `FatalSinkError` (for example a fatal Kafka producer error) is the exception: it propagates out of
+  `step`/`run` without a checkpoint and the process must restart (CLI exit 4).
+- **Dead letter.** Undecodable records (not UTF-8, not strict JSON, not an object, bad `timestamp`,
+  nesting too deep, Kafka tombstones on the events topic) and poison records go to the optional
+  `DeadLetterSink.put(record, reason)` and are counted (`dead_lettered`); the record is consumed
+  either way. A failing `put` is counted (`dead_letter_failures`) and the record is still consumed.
+  The shipped implementation is the in-memory `MemoryDeadLetter`; **the CLI does not configure a
+  dead-letter sink**, so under the CLI bad records are only counted and logged, not stored.
+- **Corrupt snapshots.** A corrupt snapshot (unreadable, wrong partition, rejected restore, or
+  `next_offset` past the log end) is counted (`snapshot_corrupt`) and by default the partition
+  restarts fresh from the committed offset, **losing its open runs**. With
+  `fail_on_corrupt_snapshot=True` (fail closed) the assignment fails and is retried with backoff so an
+  operator can repair or delete the file; the partition processes nothing meanwhile. The Python API
+  exposes this flag; the CLI has no option for it.
+- **Rule errors** are isolated by the engine (`rule_errors`) and a slot that keeps failing is
+  quarantined (`engine_quarantined_slots`).
+
+## Co-partitioning limit
+
+Events are partitioned by the **producer's** key, and the worker does not repartition. A rule is only
+guaranteed correct if the producer keys events by (a superset of) the rule's `partition_by` fields;
+otherwise the events of one logical partition key may be spread over several Kafka partitions, each with
+its own engine state, and sequences, windows and absences over that key are silently wrong. Producers
+must be configured with this in mind; nothing in the runtime detects a violation.
+
+## CLI
+
+```
+python -m patternstudio.runtime worker --bootstrap kafka:9092 \
+    --events sensors=default --events alarms=alarms --state-dir /state \
+    --event-time --max-out-of-orderness-ms 2000 --metrics-port 9100
+```
+
+Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. Common options:
+`--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
+(`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`,
+`--state-ttl-ms`, `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
+`--strict`, `--metrics-port`/`--metrics-host`/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
+(0 = wait forever), `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
+librdkafka properties), `--log-level`. `--lateness-ms` is a deprecated alias of
+`--max-out-of-orderness-ms`.
+
+Startup: the metrics endpoint comes up first (`/healthz` is `503 starting` until the worker exists),
+the rule feed is caught up **before** the event consumer joins its group, then the worker runs until
+SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the group. A new
+`--group` or a group without committed offsets reads the topic from the **earliest** offset
+(`auto.offset.reset=earliest`) and replays the whole history, re-alerting it; pass
+`--consumer-config auto.offset.reset=latest` to start at the end.
+
+| Exit code | Meaning |
+|---:|---|
+| 0 | clean stop (signal) |
+| 1 | runtime failure (fatal or unknown consumer error, rules topic unavailable for 60 s) |
+| 2 | invalid arguments |
+| 3 | the `kafka` extra is missing (`pip install patternstudio[kafka]`) |
+| 4 | fatal alerts producer error (`FatalSinkError`) |
+| 5 | rule feed catch-up timeout (`--rules-catchup-timeout-s`) |
+
+## Metrics
+
+`GET /metrics` (Prometheus text 0.0.4) and `/healthz` on `--metrics-port`, refreshed every
+`--metrics-interval-ms`. Counters are named `patternstudio_<name>_total`, gauges
+`patternstudio_<name>`.
+
+- Counters: `records`, `events`, `matches`, `rule_updates`, `rule_rejected`, `rule_errors`,
+  `rules_reconciled`, `dead_lettered`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
+  `partitions_assigned`, `partitions_revoked`, `assign_failures`, `assign_existing`,
+  `snapshots_restored`, `snapshot_corrupt`, `partition_resets`, `partition_backoffs`,
+  `records_discarded`, `checkpoints`, `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
+  `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
+  `metrics_publish_failures`, `metrics_publish_timeouts`.
+- Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
+  `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
+  `engine_quarantined_slots`, `engine_state_size`, per partition `partition_next_offset` and
+  `partition_lag` (labels `topic`, `partition`), `sink_*` and `rule_feed_*` from the components.
+- **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost),
+  `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
+  `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
+  `dead_letter_failures` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
+  rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
+  `semantics_mismatch`, and a growing `partition_lag` (the worker falls behind).
+
+## Docker compose
+
+`docker-compose.runtime.yml`: single-broker Kafka (KRaft), topic creation (`patternstudio.events`
+with 3 partitions, `patternstudio.rules` compacted with 1, `patternstudio.alerts` with 3) and two
+workers sharing one state volume.
+
+```
+docker compose -f docker-compose.runtime.yml up -d --build
+# rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
+# events: topic patternstudio.events, stream "default"; key events by the rules' partition_by
+# alerts: topic patternstudio.alerts, key = match_id
+# metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
+```
+
+**This stack and the image build have never been run** (see "What is NOT verified"). The integration
+test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
+`PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration`.
+
+## Embedded use
+
+The same core runs without Kafka: `MemoryBroker`, `MemorySource`, `MemoryRuleFeed`, `MemorySink`,
+`MemorySnapshotStore`/`FileSnapshotStore` and `ManualClock` are the in-process implementations used by
+the tests and the benchmark (`tests/benchmarks/runtime_bench.py`).
