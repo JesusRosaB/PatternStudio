@@ -11,6 +11,7 @@ from patternstudio.runtime.contracts import (
     Source,
     TopicPartition,
 )
+from patternstudio.runtime.decode import DecodeError, decode_record
 from patternstudio.runtime.memory import (
     MemoryBroker,
     MemoryRuleFeed,
@@ -19,11 +20,17 @@ from patternstudio.runtime.memory import (
     partition_for_key,
 )
 from patternstudio.runtime.partition import PartitionRuntime
+from patternstudio.runtime.sinks import DeadLetterSink, DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, MemorySnapshotStore, SnapshotStore
+from patternstudio.runtime.watermark import WatermarkPolicy
+from patternstudio.runtime.worker import Worker, WorkerConfig
 
 __all__ = [
     "Clock",
     "CommitFailedError",
+    "DeadLetterSink",
+    "DecodeError",
+    "DedupSink",
     "FileSnapshotStore",
     "ManualClock",
     "MemoryBroker",
@@ -41,5 +48,9 @@ __all__ = [
     "Source",
     "SystemClock",
     "TopicPartition",
+    "WatermarkPolicy",
+    "Worker",
+    "WorkerConfig",
+    "decode_record",
     "partition_for_key",
 ]

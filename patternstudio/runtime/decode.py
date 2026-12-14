@@ -1,0 +1,77 @@
+"""Decoding of log records into engine events.
+
+A record value must be a UTF-8 encoded JSON **object** in strict JSON: ``NaN``, ``Infinity``
+and ``-Infinity`` literals are rejected, and so are numbers that only parse to a non-finite
+float (``1e400``), so every decoded event can later be written to a strict-JSON snapshot.
+The event timestamp is ``event["timestamp"]`` when the field is present: it must then be an
+``int`` or ``float`` of epoch milliseconds (not ``bool``) within the int64 range; a float is
+truncated toward zero. Without the field the record's ``ts_ms`` is used.
+
+Anything else raises :class:`DecodeError`, whose ``reason`` is a short, stack-trace-free
+description suitable for a dead-letter sink.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Any, NoReturn
+
+from patternstudio.runtime.contracts import Record
+
+TIMESTAMP_FIELD = "timestamp"
+
+_MIN_TS = -(2**63)
+_MAX_TS = 2**63 - 1
+
+
+class DecodeError(ValueError):
+    """A record value is not a valid event; ``reason`` says why."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _NonFinite(ValueError):
+    pass
+
+
+def _reject_constant(name: str) -> NoReturn:
+    raise _NonFinite(f"non-finite number {name}")
+
+
+def _parse_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise _NonFinite(f"number {text[:32]} is out of float range")
+    return value
+
+
+def _timestamp(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DecodeError(f"{TIMESTAMP_FIELD!r} must be a number, got {type(value).__name__}")
+    if not (_MIN_TS <= value <= _MAX_TS):  # floats are finite here (parse rejects others)
+        raise DecodeError(f"{TIMESTAMP_FIELD!r} {value!r} is outside the int64 range")
+    return int(value)
+
+
+def decode_record(rec: Record) -> tuple[dict[str, Any], int]:
+    """``(event, ts_ms)`` of ``rec``; raises :class:`DecodeError` for any invalid value."""
+    try:
+        text = rec.value.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DecodeError(f"value is not UTF-8: {exc.reason} at byte {exc.start}") from None
+    try:
+        event = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float)
+    except _NonFinite as exc:
+        raise DecodeError(str(exc)) from None
+    except RecursionError:
+        raise DecodeError("value is nested too deeply") from None
+    except ValueError as exc:  # JSONDecodeError, int digit limit
+        raise DecodeError(f"value is not JSON: {str(exc)[:200]}") from None
+    if not isinstance(event, dict):
+        raise DecodeError(f"value must be a JSON object, got {type(event).__name__}")
+    if TIMESTAMP_FIELD in event:
+        return event, _timestamp(event[TIMESTAMP_FIELD])
+    return event, rec.ts_ms
