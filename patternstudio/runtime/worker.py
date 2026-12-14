@@ -74,7 +74,7 @@ def _positive_int(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a positive int, got {value!r}")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)  # identity eq/hash: ``topics`` is an unhashable mapping
 class WorkerConfig:
     """Static configuration of a :class:`Worker`.
 

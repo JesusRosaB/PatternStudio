@@ -5,7 +5,10 @@ and ``-Infinity`` literals are rejected, and so are numbers that only parse to a
 float (``1e400``), so every decoded event can later be written to a strict-JSON snapshot.
 The event timestamp is ``event["timestamp"]`` when the field is present: it must then be an
 ``int`` or ``float`` of epoch milliseconds (not ``bool``) within the int64 range; a float is
-truncated toward zero. Without the field the record's ``ts_ms`` is used.
+truncated toward zero. Without the field the record's ``ts_ms`` is used. The value must be
+``bytes``, and dict/list nesting may not exceed :data:`MAX_DEPTH` levels (the top-level object
+counts as 1), so later recursive code (snapshots, key normalisation) stays far from the
+interpreter's recursion limit.
 
 Anything else raises :class:`DecodeError`, whose ``reason`` is a short, stack-trace-free
 description suitable for a dead-letter sink.
@@ -20,6 +23,9 @@ from typing import Any, NoReturn
 from patternstudio.runtime.contracts import Record
 
 TIMESTAMP_FIELD = "timestamp"
+
+MAX_DEPTH = 64
+"""Deepest accepted dict/list nesting; the top-level object is depth 1."""
 
 _MIN_TS = -(2**63)
 _MAX_TS = 2**63 - 1
@@ -56,10 +62,24 @@ def _timestamp(value: Any) -> int:
     return int(value)
 
 
+def _check_depth(event: dict[str, Any]) -> None:
+    """Reject containers nested deeper than :data:`MAX_DEPTH` (iterative, no recursion)."""
+    stack: list[tuple[Any, int]] = [(event, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            raise DecodeError("value is nested too deeply")
+        children = value.values() if isinstance(value, dict) else value
+        stack.extend((c, depth + 1) for c in children if isinstance(c, (dict, list)))
+
+
 def decode_record(rec: Record) -> tuple[dict[str, Any], int]:
     """``(event, ts_ms)`` of ``rec``; raises :class:`DecodeError` for any invalid value."""
+    raw: Any = rec.value
+    if not isinstance(raw, (bytes, bytearray)):
+        raise DecodeError(f"value must be bytes, got {type(raw).__name__}")
     try:
-        text = rec.value.decode("utf-8")
+        text = bytes(raw).decode("utf-8")
     except UnicodeDecodeError as exc:
         raise DecodeError(f"value is not UTF-8: {exc.reason} at byte {exc.start}") from None
     try:
@@ -72,6 +92,7 @@ def decode_record(rec: Record) -> tuple[dict[str, Any], int]:
         raise DecodeError(f"value is not JSON: {str(exc)[:200]}") from None
     if not isinstance(event, dict):
         raise DecodeError(f"value must be a JSON object, got {type(event).__name__}")
+    _check_depth(event)
     if TIMESTAMP_FIELD in event:
         return event, _timestamp(event[TIMESTAMP_FIELD])
     return event, rec.ts_ms

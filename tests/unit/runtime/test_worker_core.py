@@ -274,6 +274,8 @@ def test_worker_config_validation() -> None:
         WorkerConfig(topics={"t": ""})
     cfg = WorkerConfig(topics={"t": "s"}, state_ttl_ms=10)
     assert cfg.watermark is None
+    assert hash(cfg) == hash(cfg)
+    assert {cfg: 1}[cfg] == 1
 
 
 # ------------------------------------------------------------------ dedup sink
@@ -369,3 +371,31 @@ def test_decode_rejects_poison(value: bytes) -> None:
 def test_decode_accepts_utf8_and_nested_values() -> None:
     value = json.dumps({"name": "café", "nested": {"x": [1, 2.5]}}).encode()
     assert decode_record(_rec(value, ts_ms=5)) == ({"name": "café", "nested": {"x": [1, 2.5]}}, 5)
+
+
+def _nested(depth: int) -> bytes:
+    """An object whose dict/list nesting is ``depth`` levels (top-level object = 1)."""
+    inner: Any = 1
+    for i in range(depth - 1):
+        inner = [inner] if i % 2 else {"a": inner}
+    return json.dumps({"x": inner, "timestamp": 3}).encode()
+
+
+def test_decode_nesting_depth_limit() -> None:
+    event, ts = decode_record(_rec(_nested(64)))
+    assert event["timestamp"] == 3
+    assert ts == 3
+    for depth in (65, 600):
+        with pytest.raises(DecodeError) as exc:
+            decode_record(_rec(_nested(depth)))
+        assert exc.value.reason == "value is nested too deeply"
+    with pytest.raises(DecodeError, match="nested too deeply"):
+        decode_record(_rec(b"[" * 100_000))  # json.loads RecursionError
+
+
+@pytest.mark.parametrize("value", [None, "{}", 42])
+def test_decode_rejects_non_bytes_value(value: Any) -> None:
+    rec = Record("t", 0, 0, None, value, 1)
+    with pytest.raises(DecodeError, match="must be bytes"):
+        decode_record(rec)
+    assert decode_record(Record("t", 0, 0, None, bytearray(b"{}"), 1)) == ({}, 1)
