@@ -79,3 +79,17 @@ def test_bench_c_and_unknown_scenario(tmp_path: Path) -> None:
     assert {(r["scenario"], r["rules"]) for r in rows} == {("c_1000", "1000")}
     with pytest.raises(SystemExit):
         engine_bench.main(["--scenarios", "zzz", "--out", str(out)])
+
+
+def test_bench_d_distinct_thresholds(tmp_path: Path) -> None:
+    out = tmp_path / "d.csv"
+    engine_bench.main(
+        ["--scenarios", "d", "--rules", "5", "--events", "100", "--repeat", "1", "--out", str(out)]
+    )
+    with out.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert {(r["scenario"], r["rules"]) for r in rows} == {("d_distinct_1000", "1000")}
+    v2 = next(r for r in rows if r["engine"] == "v2")
+    lean = next(r for r in rows if r["engine"] == "v1_lean")
+    assert v2["alerts"] == lean["alerts"]
+    assert len(engine_bench.distinct_threshold_rules(1000, "d")) == 1000

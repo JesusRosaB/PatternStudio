@@ -100,6 +100,11 @@ session, so the absolute figures are lower than the table in Results above (for 
 must use a quiet re-run of the Task-1 commit 3435b19, executed back-to-back with the new code on the
 same machine, and compare against that.
 
+**Replaced.** The provisional table above was superseded by a quiet re-run of `3435b19` done
+back-to-back with the Plan 2 code; `engine_bench_baseline.csv` now holds that quiet baseline.
+See `docs/decisions/2026-engine-performance-gate.md` for the numbers, the gate verdict and the
+profiles.
+
 Note: at 1000 rules the `c_1000` rules repeat heavily (the `>`, `<`, `>=`, `<=` rules use only 4
 distinct thresholds, so 800 of the 1000 rules are duplicates of those 4; `==` has 50 distinct values).
 

@@ -19,6 +19,9 @@ Scenarios
             ~56% of ``a``). Engines: v2 and v1_lean.
   c_1000    1000 simple rules (fixed count, ignores --rules), same calibration as a2. Engines: v2
             and v1_lean.
+  d_distinct_1000
+            1000 ``value > t`` rules with 1000 DISTINCT thresholds (2% alerts); makes the numeric
+            threshold index measurable. Fixed count, ignores --rules. Engines: v2 and v1_lean.
 
 Per (scenario, rules, engine) and per repeat, with a fresh engine each time:
   * warm-up: the first WARMUP events go through the same engine and are not measured;
@@ -86,8 +89,9 @@ WARMUP = 500
 WATERMARK_EVERY = 100
 EVENT_STEP_S = 0.05  # 20 events/s overall of synthetic event time
 KEY = "sensor_id"
-SCENARIOS = ("a", "a2", "b", "c")
+SCENARIOS = ("a", "a2", "b", "c", "d")
 C_RULES = 1000
+D_RULES = 1000
 
 
 # --------------------------------------------------------------------------- environment
@@ -183,6 +187,28 @@ def calibrated_rules(n: int, prefix: str) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def distinct_threshold_rules(n: int, prefix: str) -> list[dict[str, Any]]:
+    """v1 simple rules ``value > 58 + i/n``: ``n`` DISTINCT thresholds on one field.
+
+    Paper values are integers 10..59, so each rule fires only on 59 (2% alert rate), but no two
+    rules share a threshold (unlike ``calibrated_rules``, which has 4 distinct ones), which is
+    the case the numeric threshold index is built for. Deterministic.
+    """
+    return [
+        {
+            "id": f"{prefix}-{i:04d}",
+            "name": f"{prefix}-{i}",
+            "description": f"Distinct threshold rule {i}",
+            "severity": "info",
+            "window_type": "simple",
+            "logic": {"field": "value", "operator": ">", "value": 58 + i / n},
+            "enabled": True,
+            "tags": ["benchmark", prefix],
+        }
+        for i in range(n)
+    ]
 
 
 def _rule(rid: str, pattern: Any) -> Rule:
@@ -464,6 +490,8 @@ def run_all(
 
     if "c" in scenarios:
         add_simple("c_1000", C_RULES, calibrated_rules(C_RULES, "c"))
+    if "d" in scenarios:
+        add_simple("d_distinct_1000", D_RULES, distinct_threshold_rules(D_RULES, "d"))
     for n_rules in rule_counts:
         if "a2" in scenarios:
             add_simple("a2_real", n_rules, calibrated_rules(n_rules, "a2"))
@@ -518,7 +546,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--scenarios",
         default=",".join(SCENARIOS),
-        help="comma separated subset of a (paper), a2 (2%% alerts), b (mixed), c (1000 rules)",
+        help=(
+            "comma separated subset of a (paper), a2 (2%% alerts), b (mixed), c (1000 rules), "
+            "d (1000 distinct thresholds)"
+        ),
     )
     p.add_argument("--events", type=int, default=10_000)
     p.add_argument("--repeat", type=int, default=3, help="repetitions; the median is reported")
