@@ -240,7 +240,8 @@ class PartitionRuntime:
 
         * same version and same rule as the snapshot: the rule **and its state** are kept;
         * same version but a different rule: replaced (its state discarded);
-        * newer in ``rules``: the rule is replaced (its state discarded);
+        * newer in ``rules`` and changed: the rule is replaced (its state discarded); newer but
+          identical content only bumps the version and keeps the state;
         * older in ``rules`` (the caller's feed lags behind the snapshot's writer): ignored;
         * a tombstone in ``versions`` newer than the snapshot's version: the rule is removed;
         * a snapshot rule the caller does not know at all: kept (a lagging feed will deliver

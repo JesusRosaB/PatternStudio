@@ -278,10 +278,10 @@ _MAX_REJECTED = 1024
 """Rule ids whose last rejection reason is kept (oldest forgotten first)."""
 
 _MAX_REASON = 500
+"""Longest dead-letter reason / rejection reason kept."""
 
 _MAX_MISMATCH_WARNED = 10_000
 """Rule ids remembered as already warned about a semantics mismatch."""
-"""Longest dead-letter reason / rejection reason kept."""
 
 
 @dataclass
