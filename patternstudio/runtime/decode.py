@@ -10,6 +10,8 @@ truncated toward zero. Without the field the record's ``ts_ms`` is used. The val
 counts as 1), so later recursive code (snapshots, key normalisation) stays far from the
 interpreter's recursion limit.
 
+A JSON object with a duplicated key keeps the **last** value (``json`` default; no error).
+
 Anything else raises :class:`DecodeError`, whose ``reason`` is a short, stack-trace-free
 description suitable for a dead-letter sink.
 """

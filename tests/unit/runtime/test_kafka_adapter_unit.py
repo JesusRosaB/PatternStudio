@@ -23,6 +23,7 @@ from patternstudio.ir.models import Rule
 from patternstudio.runtime import (
     CommitFailedError,
     DedupSink,
+    FatalSinkError,
     ManualClock,
     MemoryDeadLetter,
     MemorySnapshotStore,
@@ -33,6 +34,8 @@ from patternstudio.runtime import (
     match_to_dict,
 )
 from patternstudio.runtime.kafka import (
+    CONSUMER_TOLERATED,
+    KAFKA_ERROR_CODES,
     OFFSET_BEGINNING,
     OFFSET_STORED,
     KafkaRuleFeed,
@@ -155,6 +158,8 @@ class FakeConsumer:
         self.watermark_calls: list[bool] = []
         self.eof_sent: set[tuple[str, int]] = set()
         self.fail_seek = 0
+        self.metadata_error: FakeError | None = None
+        self.resumed: list[list[tuple[str, int]]] = []
         self.closed = False
         self.rr = 0
 
@@ -262,15 +267,18 @@ class FakeConsumer:
         return (0, len(log))
 
     def list_topics(self, topic: str | None = None, timeout: float = -1) -> _Meta:
+        if self.metadata_error is not None:
+            return _Meta({str(topic): _TMeta({}, error=self.metadata_error)})
         parts = sorted(p for t, p in self.cluster.logs if t == topic)
-        if not parts:
-            return _Meta({})
+        if not parts:  # what a broker without auto-create answers for a missing topic
+            return _Meta({str(topic): _TMeta({}, error=FakeError(3, "UNKNOWN_TOPIC_OR_PART"))})
         return _Meta({str(topic): _TMeta(dict.fromkeys(parts))})
 
     def pause(self, partitions: list[Any]) -> None:
         self.paused |= {(p.topic, p.partition) for p in partitions}
 
     def resume(self, partitions: list[Any]) -> None:
+        self.resumed.append([(p.topic, p.partition) for p in partitions])
         self.paused -= {(p.topic, p.partition) for p in partitions}
 
     def close(self) -> None:
@@ -279,10 +287,16 @@ class FakeConsumer:
 
 class FakeProducer:
     """Queues messages; ``poll``/``flush`` serve delivery reports (``fail_next`` of them
-    fail); ``stuck`` makes ``flush`` leave messages queued; ``capacity`` bounds the queue."""
+    fail with ``fail_code``); ``stuck`` makes ``flush`` leave messages queued; ``capacity``
+    bounds the queue; values longer than ``max_bytes`` fail delivery with MSG_SIZE_TOO_LARGE
+    (or raise in ``produce`` with ``size_check_in_produce``). ``conf["error_cb"]`` is the
+    adapter's error callback (``fire_error``)."""
 
     def __init__(self, conf: dict[str, Any]) -> None:
         self.conf = conf
+        self.fail_code = -192
+        self.max_bytes: int | None = None
+        self.size_check_in_produce = False
         self.queue: list[tuple[str, bytes, bytes, Any]] = []
         self.delivered: list[tuple[str, bytes, bytes]] = []
         self.capacity = 1000
@@ -294,17 +308,29 @@ class FakeProducer:
     def produce(self, topic: str, key: bytes, value: bytes, on_delivery: Any) -> None:
         if self.full_forever or len(self.queue) >= self.capacity:
             raise BufferError("Local: Queue full")
+        too_large = self.max_bytes is not None and len(value) > self.max_bytes
+        if too_large and self.size_check_in_produce:
+            raise FakeKafkaException(FakeError(10, "MSG_SIZE_TOO_LARGE"))
         self.queue.append((topic, key, value, on_delivery))
 
+    def fire_error(self, err: FakeError) -> None:
+        self.conf["error_cb"](err)
+
     def _serve(self) -> None:
-        queue, self.queue = self.queue, []
-        for topic, key, value, cb in queue:
-            if self.fail_next:
-                self.fail_next -= 1
-                cb(FakeError(-192, "_MSG_TIMED_OUT"), None)
-            else:
-                self.delivered.append((topic, key, value))
-                cb(None, FakeMessage(topic, 0, len(self.delivered) - 1, key, value))
+        while self.queue:  # callbacks may produce again (flush waits for those too)
+            queue, self.queue = self.queue, []
+            for item in queue:
+                self._deliver(*item)
+
+    def _deliver(self, topic: str, key: bytes, value: bytes, cb: Any) -> None:
+        if self.max_bytes is not None and len(value) > self.max_bytes:
+            cb(FakeError(10, "MSG_SIZE_TOO_LARGE"), None)
+        elif self.fail_next:
+            self.fail_next -= 1
+            cb(FakeError(self.fail_code, "DELIVERY_FAILED"), None)
+        else:
+            self.delivered.append((topic, key, value))
+            cb(None, FakeMessage(topic, 0, len(self.delivered) - 1, key, value))
 
     def poll(self, timeout: float = 0) -> int:
         self.polls.append(timeout)
@@ -539,6 +565,19 @@ def test_seek_inside_assign_callback_installs_start_offsets() -> None:
     assert consumer.seeks == []  # Consumer.seek is never called inside the callback
     assert consumer.assign_calls == [[("t", 0, 3), ("t", 1, OFFSET_STORED)]]
     assert sorted((r.partition, r.offset) for r in recs) == [(0, 3), (0, 4), (0, 5), (1, 4), (1, 5)]
+    assert consumer.resumed == [[("t", 0), ("t", 1)]]  # a stale pause never survives
+
+
+def test_assignment_without_seek_is_installed_at_committed_offsets_and_resumed() -> None:
+    cluster = FakeCluster()
+    for i in range(3):
+        cluster.produce("t", 0, None, _ev(n=i))
+    cluster.committed["g"] = {("t", 0): 1}
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert [r.offset for r in src.poll(10)] == [1, 2]
+    assert consumer.assign_calls == [[("t", 0, OFFSET_STORED)]]
+    assert consumer.resumed == [[("t", 0)]]
 
 
 def test_seek_outside_callback_uses_consumer_seek_and_defers_on_failure() -> None:
@@ -575,21 +614,60 @@ def test_poll_values_timestamps_and_tombstones() -> None:
     ]
 
 
-def test_poll_errors_eof_transient_and_fatal() -> None:
+TOLERATED_NAMES = (
+    "_TRANSPORT",
+    "_RESOLVE",
+    "_ALL_BROKERS_DOWN",
+    "_TIMED_OUT",
+    "_MAX_POLL_EXCEEDED",
+    "UNKNOWN_TOPIC_OR_PART",
+    "LEADER_NOT_AVAILABLE",
+    "NOT_LEADER_FOR_PARTITION",
+    "REQUEST_TIMED_OUT",
+    "NETWORK_EXCEPTION",
+)
+
+
+def test_error_code_table_matches_confluent_kafka_when_installed() -> None:
+    try:
+        import confluent_kafka
+    except ImportError:
+        pytest.skip("confluent_kafka not installed")
+    for name, code in KAFKA_ERROR_CODES.items():
+        assert getattr(confluent_kafka.KafkaError, name) == code, name
+
+
+@pytest.mark.parametrize("name", TOLERATED_NAMES)
+def test_each_tolerated_consumer_error_is_counted_not_raised(name: str) -> None:
+    code = KAFKA_ERROR_CODES[name]
+    assert code in CONSUMER_TOLERATED
+    cluster = FakeCluster({("t", 0): []})
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    for _ in range(3):  # confluent sets retriable()/fatal() false on consumer errors
+        consumer.errors.append(FakeMessage("t", 0, 0, _error=FakeError(code, name)))
+    assert src.poll(10) == []
+    assert src.error_counts == {code: 3}
+    assert src.transient_errors == 3
+    assert src.metrics()["consumer_errors"] == 3
+
+
+def test_poll_errors_eof_ignored_fatal_and_unknown_codes_raise() -> None:
     cluster = FakeCluster({("t", 0): []})
     src, consumer = _source(cluster)
     consumer.rebalance("assign", [("t", 0)])
     consumer.errors.append(FakeMessage("t", 0, 0, _error=FakeError(-191, "_PARTITION_EOF")))
-    consumer.errors.append(FakeMessage("t", 0, 0, _error=FakeError(-195, "_TRANSPORT")))
-    consumer.errors.append(FakeMessage("t", 0, 0, _error=FakeError(7, "X", _retriable=True)))
     assert src.poll(10) == []
-    assert src.transient_errors == 2
-    consumer.errors.append(FakeMessage("t", 0, 0, _error=FakeError(3, "UNKNOWN_TOPIC_OR_PART")))
-    with pytest.raises(SourceError, match="UNKNOWN_TOPIC_OR_PART"):
-        src.poll(10)
-    consumer.errors.append(FakeMessage("t", 0, 0, _error=FakeError(-195, "_FATAL", _fatal=True)))
-    with pytest.raises(SourceError):
-        src.poll(10)
+    assert src.transient_errors == 0
+    for err in (
+        FakeError(29, "TOPIC_AUTHORIZATION_FAILED"),
+        FakeError(999, "SOMETHING_NEW", _retriable=True),  # retriable() is not trusted
+        FakeError(-195, "_TRANSPORT", _fatal=True),  # fatal() wins over the table
+        FakeError(-150, "_FATAL"),
+    ):
+        consumer.errors.append(FakeMessage("t", 0, 0, _error=err))
+        with pytest.raises(SourceError, match=err.name()):
+            src.poll(10)
 
 
 def test_records_of_partitions_revoked_inside_the_poll_are_dropped() -> None:
@@ -621,6 +699,8 @@ def test_end_offset_queries_broker_and_unknown_is_none() -> None:
     assert src.end_offset("t", 0) == 4
     assert src.end_offset("t", 5) is None  # -1001
     assert consumer.watermark_calls == [False, False]
+    assert src.cached_end_offset("t", 0) == 4
+    assert consumer.watermark_calls == [False, False, True]
 
     def _boom(*a: Any, **k: Any) -> Any:
         raise FakeKafkaException("timeout")
@@ -922,15 +1002,60 @@ def test_rule_feed_empty_and_missing_topic_are_caught_up() -> None:
     feed, _ = _feed(cluster)
     assert feed.poll() == []
     assert feed.caught_up()
+    assert not feed.topic_missing
     now = [0.0]
     missing, consumer = _feed(FakeCluster(), monotonic=lambda: now[0], retry_s=5.0)
     assert missing.poll() == []
-    assert missing.caught_up()
+    assert missing.caught_up()  # UNKNOWN_TOPIC_OR_PART: empty rule set, latched
+    assert missing.topic_missing
+    assert missing.metrics()["topic_missing"] == 1
     missing.poll()
     assert consumer.assign_calls == []
     consumer.cluster.produce("rules", 0, b"a", _rule_json("a"))
     now[0] = 6.0
     assert [u.rule_id for u in missing.poll()] == ["a"]  # topic created later: assigned
+    assert not missing.topic_missing
+
+
+@pytest.mark.parametrize(
+    "error",
+    [FakeError(29, "TOPIC_AUTHORIZATION_FAILED"), FakeError(5, "LEADER_NOT_AVAILABLE"), None],
+)
+def test_rule_feed_other_metadata_failures_retry_then_raise(error: FakeError | None) -> None:
+    cluster = FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    now = [0.0]
+    feed, consumer = _feed(cluster, monotonic=lambda: now[0], retry_s=5.0, fail_after_s=60.0)
+    if error is not None:
+        consumer.metadata_error = error
+    else:
+
+        def _timeout(topic: str | None = None, timeout: float = -1) -> Any:
+            raise FakeKafkaException(FakeError(-185, "_TIMED_OUT"))
+
+        consumer.list_topics = _timeout  # type: ignore[method-assign]
+    for t in (0.0, 5.0, 30.0, 55.0):
+        now[0] = t
+        assert feed.poll() == []
+        assert not feed.caught_up()  # never latched with no rules
+        assert not feed.topic_missing
+    now[0] = 61.0
+    with pytest.raises(SourceError, match="unavailable"):
+        feed.poll()
+    assert feed.errors == 5
+
+
+def test_rule_feed_failure_clock_resets_after_a_success() -> None:
+    cluster = FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    now = [0.0]
+    feed, consumer = _feed(cluster, monotonic=lambda: now[0], retry_s=5.0, fail_after_s=10.0)
+    consumer.metadata_error = FakeError(5, "LEADER_NOT_AVAILABLE")
+    assert feed.poll() == []
+    consumer.metadata_error = None
+    now[0] = 9.0
+    assert [u.rule_id for u in feed.poll()] == ["a"]
+    assert feed.caught_up()
 
 
 def test_rule_feed_errors_never_raise() -> None:
@@ -1063,3 +1188,124 @@ def test_sink_produce_error_is_transient() -> None:
     producer.produce = _boom  # type: ignore[method-assign]
     with pytest.raises(TransientSinkError, match="MSG_SIZE_TOO_LARGE"):
         sink.emit(_match())
+
+
+# ------------------------------------------------------------------------------ sink: fatal / permanent / size
+def test_sink_registers_error_cb_and_fatal_error_blocks_emit_and_flush() -> None:
+    sink, producer = _sink()
+    assert callable(producer.conf["error_cb"])
+    producer.fire_error(FakeError(-195, "_TRANSPORT"))  # informational: nothing changes
+    sink.emit(_match(n=1))
+    sink.flush()
+    producer.fire_error(FakeError(-150, "_FATAL", _fatal=True))
+    with pytest.raises(FatalSinkError, match="_FATAL"):
+        sink.emit(_match(n=2))
+    with pytest.raises(FatalSinkError):
+        sink.flush()
+    sink.on_flush_failed()  # a fatal error is not cleared by a replay
+    with pytest.raises(FatalSinkError):
+        sink.flush()
+    assert sink.metrics()["fatal"] == 1
+
+
+def test_sink_fatal_delivery_report_is_fatal() -> None:
+    sink, producer = _sink()
+    producer.fail_next = 1
+    producer.fail_code = -150  # _FATAL
+    sink.emit(_match(n=1))
+    with pytest.raises(FatalSinkError):
+        sink.flush()
+
+
+def test_sink_message_too_large_on_delivery_is_replaced_by_truncated_alert() -> None:
+    sink, producer = _sink()
+    big = _match(blob="x" * 5000)
+    producer.max_bytes = 2000
+    sink.emit(big)
+    sink.flush()  # the truncated alert produced inside the delivery callback is flushed too
+    ((_, key, value),) = producer.delivered
+    assert key == big.match_id.encode()
+    doc = json.loads(value)
+    assert doc["truncated"] is True
+    assert doc["match_id"] == big.match_id
+    assert doc["event_ids"] == ["t:0:5"]
+    assert "events" not in doc and "details" not in doc
+    assert sink.metrics()["truncated"] == 1
+    assert sink.delivery_failures == 0
+
+
+def test_sink_message_too_large_raised_by_produce_is_replaced_once() -> None:
+    sink, producer = _sink()
+    producer.max_bytes = 2000
+    producer.size_check_in_produce = True
+    big = _match(blob="x" * 5000)
+    sink.emit(big)
+    sink.flush()
+    assert json.loads(producer.delivered[0][2])["truncated"] is True
+    producer.max_bytes = 10  # even the truncated alert is too large: an ordinary failure
+    with pytest.raises(TransientSinkError, match="produce failed"):
+        sink.emit(big)
+
+
+def test_sink_truncated_alert_failing_too_is_a_delivery_failure() -> None:
+    sink, producer = _sink()
+    producer.max_bytes = 10
+    sink.emit(_match(n=1))
+    with pytest.raises(TransientSinkError, match="failed delivery"):
+        sink.flush()
+    assert sink.metrics()["truncated"] == 1
+
+
+@pytest.mark.parametrize("code", [3, -188, 29, 31])
+def test_sink_unknown_topic_or_authorization_counts_permanent_errors(
+    code: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    sink, producer = _sink()
+    producer.fail_next = 2
+    producer.fail_code = code
+    sink.emit(_match(n=1))
+    sink.emit(_match(n=2))
+    with pytest.raises(TransientSinkError):
+        sink.flush()
+    assert sink.permanent_errors == 2
+    assert sink.metrics()["permanent_errors"] == 2
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1  # logged at ERROR once
+
+
+def test_dedup_sink_exposes_inner_metrics() -> None:
+    kafka, _ = _sink()
+    sink = DedupSink(kafka)
+    m = _match(n=1)
+    sink.emit(m)
+    sink.emit(m)
+    metrics = sink.metrics()
+    assert metrics["dedup_suppressed"] == 1
+    assert metrics["delivered"] == 0  # not flushed yet
+    sink.flush()
+    assert sink.metrics()["delivered"] == 1
+
+
+def test_worker_propagates_fatal_sink_error_without_checkpoint() -> None:
+    cluster = FakeCluster()
+    feed_cluster = FakeCluster()
+    feed_cluster.produce("rules", 0, b"a", _rule_json("a"))
+    for i in range(3):
+        cluster.produce("t", 0, b"k", _ev(t="A", n=i))
+    src, consumer = _source(cluster)
+    feed, _ = _feed(feed_cluster)
+    kafka, producer = _sink()
+    store = MemorySnapshotStore()
+    worker = _kafka_worker(src, feed, DedupSink(kafka), store, snapshot_every_events=2)
+    consumer.rebalance("assign", [("t", 0)])
+    producer.fire_error(FakeError(-150, "_FATAL", _fatal=True))
+    with pytest.raises(FatalSinkError):
+        for _ in range(5):
+            worker.step()
+    assert consumer.commits == []
+    assert store.load("t", 0) is None
+    steps = iter(range(10))
+    with pytest.raises(FatalSinkError):  # run's final checkpoint flush raises too
+        worker.run(lambda: next(steps) >= 3, idle_sleep=lambda s: None)
+    assert consumer.commits == []
+    assert store.load("t", 0) is None

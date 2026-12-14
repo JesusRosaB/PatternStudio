@@ -8,7 +8,8 @@ only ever done on the worker thread; a scrape costs a string copy, and the expor
 are at most one publication interval old.
 
 Paths: ``/metrics`` (and ``/``) -> ``200`` with ``text/plain; version=0.0.4``;
-``/healthz`` -> ``200 ok``; anything else ``404``.
+``/healthz`` -> ``200 ok`` when ``health()`` returns ``"ok"`` (the default without a
+``health`` callable), else ``503`` with that text (e.g. ``starting``); anything else ``404``.
 """
 
 from __future__ import annotations
@@ -26,8 +27,16 @@ CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 class MetricsServer:
     """Serves ``text()`` over HTTP from a daemon thread; :meth:`start` / :meth:`stop`."""
 
-    def __init__(self, text: Callable[[], str], host: str = "0.0.0.0", port: int = 0) -> None:
+    def __init__(
+        self,
+        text: Callable[[], str],
+        host: str = "0.0.0.0",
+        port: int = 0,
+        *,
+        health: Callable[[], str] | None = None,
+    ) -> None:
         self._text = text
+        self._health = health
         self._host = host
         self._requested_port = port
         self._server: ThreadingHTTPServer | None = None
@@ -42,6 +51,7 @@ class MetricsServer:
 
     def start(self) -> None:
         text = self._text
+        health = self._health
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -55,7 +65,13 @@ class MetricsServer:
                         return
                     self._reply(200, CONTENT_TYPE, body)
                 elif path == "/healthz":
-                    self._reply(200, "text/plain; charset=utf-8", b"ok\n")
+                    try:
+                        state = "ok" if health is None else str(health())
+                    except Exception:
+                        logger.exception("health state unavailable")
+                        state = "error"
+                    status = 200 if state == "ok" else 503
+                    self._reply(status, "text/plain; charset=utf-8", (state + "\n").encode())
                 else:
                     self.send_error(404)
 

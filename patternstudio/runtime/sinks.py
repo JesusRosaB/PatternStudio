@@ -74,6 +74,14 @@ class DedupSink:
         if callable(hook):
             hook()
 
+    def metrics(self) -> dict[str, int]:
+        """``inner``'s ``metrics()`` (if any) plus ``dedup_suppressed`` and ``dedup_ids``."""
+        inner = getattr(self.inner, "metrics", None)
+        out: dict[str, int] = dict(inner()) if callable(inner) else {}
+        out["dedup_suppressed"] = self.suppressed
+        out["dedup_ids"] = len(self._seen)
+        return out
+
     def _forget_unflushed(self) -> None:
         seen = self._seen
         for match_id in self._unflushed:

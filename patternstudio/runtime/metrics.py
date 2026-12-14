@@ -21,11 +21,15 @@ job of the deployment layer (Plan 3 Task 7).
 * gauges summed over the engines of the currently owned partitions (they follow the
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_state_size``;
+* ``sink_<name>`` / ``rule_feed_<name>`` gauges from the optional ``metrics()`` method of
+  the worker's sink / rule feed (e.g. ``sink_permanent_errors``, ``sink_fatal``,
+  ``sink_dedup_suppressed``, ``rule_feed_topic_missing``);
 * ``partitions_owned``, ``partitions_pending`` (owned, runtime missing: failed assignment or
   backoff), ``partitions_backing_off``, ``rules``, ``rules_rejected``;
 * per partition (labels ``topic``, ``partition``): ``partition_next_offset`` (partitions with
   a runtime) and, when the source has an ``end_offset(topic, partition)`` method,
-  ``partition_lag`` = log end offset minus ``next_offset`` (the committed offset for an owned
+  ``partition_lag`` = log end offset (the source's optional ``cached_end_offset``, else
+  ``end_offset``) minus ``next_offset`` (the committed offset for an owned
   partition without runtime: failed assignment or backoff); omitted otherwise, and for a
   partition whose ``end_offset`` fails or is negative (unknown).
 
@@ -40,6 +44,7 @@ faulty), ``assign_failures`` (snapshot store unreachable), ``rule_rejected`` (se
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Mapping
@@ -50,6 +55,8 @@ if TYPE_CHECKING:
 
 Number = int | float
 Labels = tuple[tuple[str, str], ...]
+
+logger = logging.getLogger(__name__)
 
 PREFIX = "patternstudio"
 
@@ -192,6 +199,18 @@ class Metrics:
         m.set_gauge("partitions_backing_off", len(worker.backing_off()))
         m.set_gauge("rules", len(worker.rules))
         m.set_gauge("rules_rejected", len(worker.rejected_rules()))
+        for attr, prefix_ in (("sink", "sink_"), ("rule_feed", "rule_feed_")):
+            component_metrics = getattr(getattr(worker, attr), "metrics", None)
+            if not callable(component_metrics):
+                continue
+            try:
+                values = component_metrics()
+            except Exception:  # a component's metrics never break the export
+                logger.debug("%s metrics unavailable", attr, exc_info=True)
+                continue
+            for key, value in sorted(values.items()):
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    m.set_gauge(prefix_ + key, value)
         lag = worker.partition_lag()
         for tp in sorted(runtimes):
             labels = {"topic": tp[0], "partition": tp[1]}

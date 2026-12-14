@@ -1,5 +1,9 @@
 # PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers.
 #
+# NOT YET RUN: this stack, the image build (Dockerfile.runtime) and the integration test
+# have never been run against a real broker (no Docker daemon was available when they were
+# written). Expect to debug them on first use.
+#
 #   docker compose -f docker-compose.runtime.yml up -d --build
 #   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
 #   # events: topic patternstudio.events (3 partitions), stream "default"

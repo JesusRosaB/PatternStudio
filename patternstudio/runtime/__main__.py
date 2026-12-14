@@ -11,13 +11,26 @@ It builds a :class:`~patternstudio.runtime.kafka.KafkaSource` (group ``--group``
 :class:`~patternstudio.runtime.kafka.KafkaSink` wrapped in a
 :class:`~patternstudio.runtime.sinks.DedupSink` and a
 :class:`~patternstudio.runtime.snapshot.FileSnapshotStore` in ``--state-dir``, then runs a
-:class:`~patternstudio.runtime.worker.Worker` until SIGINT or SIGTERM, after which it
-checkpoints every owned partition (flush, save, commit) and leaves the group.
+:class:`~patternstudio.runtime.worker.Worker` until SIGINT, SIGTERM (or SIGBREAK on Windows),
+after which it checkpoints every owned partition (flush, save, commit) and leaves the group.
+Extra librdkafka properties (security, SASL, timeouts) go through ``--consumer-config``
+(events), ``--rules-config`` (rule feed) and ``--producer-config`` (alerts), ``KEY=VALUE``.
 
-The rule feed is caught up **before** the event consumer is created, so the consumer joins
-its group only when the worker is ready to poll it (no ``max.poll.interval.ms`` risk while
-the rules are read). ``--lateness-ms`` is an alias of ``--max-out-of-orderness-ms`` (the
-event-time watermark bound; per-rule ``allowed_lateness_ms`` lives in the rules).
+**Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503
+starting`` until the worker exists, then ``200 ok``. The rule feed is then caught up
+**before** the event consumer is created, so the consumer joins its group only when the
+worker is ready to poll it (no ``max.poll.interval.ms`` risk while the rules are read).
+``--rules-catchup-timeout-s`` bounds that wait (default 0: wait forever; on timeout the
+process exits 5). Metrics are rendered on the worker thread every ``--metrics-interval-ms``
+only when ``--metrics-port`` is given.
+
+**Event time.** ``--max-out-of-orderness-ms`` is the bound of the worker's event-time
+watermark (``EventTimeWatermark``): how far behind the greatest seen event timestamp the
+watermark trails, i.e. when absences/``within`` deadlines of a partition may fire. It is not
+the per-rule ``allowed_lateness_ms`` (a rule field: how far behind the watermark an event may
+still be accepted by that rule). ``--lateness-ms`` is a **deprecated** alias of
+``--max-out-of-orderness-ms`` (a warning is logged when it is used).
+
 **``--idle-timeout-ms`` hazard (backfill / lag):** with it, a partition that delivered no
 event for that much wall-clock time gets a watermark derived from the clock (``now - idle -
 bound - 1``). If the worker lags (a large backlog, a backfill of historical data, other
@@ -25,12 +38,23 @@ partitions filling every poll), a partition may look idle while old events are s
 once its watermark has jumped to "now", those events are dropped as late. Leave it unset for
 backfills and whenever consumer lag can exceed the timeout.
 
+**Backfill hazard (``auto.offset.reset=earliest``).** A partition without committed offset and
+snapshot is read from the start of the retained log (see :mod:`patternstudio.runtime.kafka`):
+a new ``--group`` replays the whole event history and re-alerts it; under processing-time
+semantics the old events meet a wall-clock watermark, so the result differs from live
+processing. Pass ``--consumer-config auto.offset.reset=latest`` to start at the end.
+
+**Rules topic.** Rule versions are rules-topic offsets: after recreating the rules topic, stop
+every worker and clear ``--state-dir`` before restarting (see :mod:`patternstudio.runtime.kafka`).
+
 Snapshots are local files: give every worker the **same** (shared) state directory so a
 partition's new owner finds the previous owner's snapshot (see ``docker-compose.runtime.yml``).
 
-Exit codes: ``0`` clean stop (signal), ``1`` runtime failure (e.g. a fatal consumer error,
-see the log), ``2`` invalid arguments, ``3`` the ``kafka`` extra is missing
-(``pip install patternstudio[kafka]``).
+Exit codes: ``0`` clean stop (signal), ``1`` runtime failure (e.g. a fatal or unknown consumer
+error, rules topic unavailable for 60 s; see the log), ``2`` invalid arguments, ``3`` the
+``kafka`` extra is missing (``pip install patternstudio[kafka]``), ``4`` fatal alerts
+producer error (:class:`~patternstudio.runtime.contracts.FatalSinkError`), ``5`` rule feed
+catch-up timeout.
 """
 
 from __future__ import annotations
@@ -45,7 +69,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from patternstudio.runtime.clock import Clock, SystemClock
-from patternstudio.runtime.contracts import RuleUpdate
+from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.metrics_http import MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore
@@ -58,6 +82,10 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_NO_KAFKA = 3
+EXIT_SINK_FATAL = 4
+EXIT_RULES_TIMEOUT = 5
+
+STARTING_TEXT = "# patternstudio worker starting (rule feed catch-up)\n"
 
 
 def parse_events(values: Sequence[str]) -> dict[str, str]:
@@ -100,6 +128,13 @@ def _positive(text: str) -> int:
     return value
 
 
+def _non_negative_float(text: str) -> float:
+    value = float(text)
+    if not value >= 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {text}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m patternstudio.runtime")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -116,12 +151,25 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--group", default="patternstudio-worker", help="consumer group id")
     w.add_argument("--rules-topic", default="patternstudio.rules")
     w.add_argument("--alerts-topic", default="patternstudio.alerts")
+    w.add_argument(
+        "--rules-catchup-timeout-s",
+        type=_non_negative_float,
+        default=0.0,
+        help="give up (exit 5) if the rule feed is not caught up after this long; 0 = never",
+    )
     w.add_argument("--event-time", action="store_true", help="event-time watermark")
     w.add_argument(
-        "--max-out-of-orderness-ms", type=_non_negative, default=None, help="event-time bound"
+        "--max-out-of-orderness-ms",
+        type=_non_negative,
+        default=None,
+        help="event-time watermark bound: the watermark trails the greatest event timestamp "
+        "seen by this much (not the per-rule allowed_lateness_ms)",
     )
     w.add_argument(
-        "--lateness-ms", type=_non_negative, default=None, help="alias of the previous option"
+        "--lateness-ms",
+        type=_non_negative,
+        default=None,
+        help="DEPRECATED alias of --max-out-of-orderness-ms",
     )
     w.add_argument(
         "--idle-timeout-ms",
@@ -137,18 +185,17 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--metrics-port", type=_non_negative, default=None)
     w.add_argument("--metrics-host", default="0.0.0.0")
     w.add_argument("--metrics-interval-ms", type=_positive, default=5000)
-    w.add_argument(
-        "--consumer-config",
-        action="append",
-        metavar="KEY=VALUE",
-        help="extra librdkafka property of the event consumer (repeatable)",
-    )
-    w.add_argument(
-        "--producer-config",
-        action="append",
-        metavar="KEY=VALUE",
-        help="extra librdkafka property of the alerts producer (repeatable)",
-    )
+    for flag, what in (
+        ("--consumer-config", "the event consumer"),
+        ("--rules-config", "the rule feed consumer (e.g. security/SASL)"),
+        ("--producer-config", "the alerts producer"),
+    ):
+        w.add_argument(
+            flag,
+            action="append",
+            metavar="KEY=VALUE",
+            help=f"extra librdkafka property of {what} (repeatable)",
+        )
     w.add_argument("--log-level", default="INFO")
     return parser
 
@@ -158,6 +205,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
     topics = parse_events(args.events)
     bound = args.max_out_of_orderness_ms
     if args.lateness_ms is not None:
+        logger.warning("--lateness-ms is deprecated: use --max-out-of-orderness-ms")
         if bound is not None and bound != args.lateness_ms:
             raise ValueError("--lateness-ms and --max-out-of-orderness-ms disagree")
         bound = args.lateness_ms
@@ -179,7 +227,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         snapshot_every_ms=args.snapshot_every_ms,
         poll_max=args.poll_max,
         strict=args.strict,
-        metrics_interval_ms=args.metrics_interval_ms,
+        metrics_interval_ms=args.metrics_interval_ms if args.metrics_port is not None else None,
         **kwargs,
     )
 
@@ -198,6 +246,10 @@ class _PrefetchedFeed:
     def caught_up(self) -> bool:
         return not self._buffer and bool(self._feed.caught_up())
 
+    def metrics(self) -> dict[str, int]:
+        metrics = getattr(self._feed, "metrics", None)
+        return dict(metrics()) if callable(metrics) else {}
+
 
 def run(
     args: argparse.Namespace,
@@ -207,12 +259,14 @@ def run(
     producer_factory: Any = None,
     clock: Clock | None = None,
     idle_sleep: Callable[[float], None] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int:
     """Run the ``worker`` command until ``stop()``; returns the exit code (see module doc).
     The factories replace the confluent-kafka clients (tests)."""
     try:
         config = build_config(args)
         consumer_config = parse_key_values(args.consumer_config, "--consumer-config")
+        rules_config = parse_key_values(args.rules_config, "--rules-config")
         producer_config = parse_key_values(args.producer_config, "--producer-config")
     except (ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -226,7 +280,12 @@ def run(
 
     sleep = time.sleep if idle_sleep is None else idle_sleep
     try:
-        feed = KafkaRuleFeed(args.bootstrap, args.rules_topic, consumer_factory=consumer_factory)
+        feed = KafkaRuleFeed(
+            args.bootstrap,
+            args.rules_topic,
+            config=rules_config,
+            consumer_factory=consumer_factory,
+        )
         kafka_sink = KafkaSink(
             args.bootstrap,
             args.alerts_topic,
@@ -242,17 +301,42 @@ def run(
     store = FileSnapshotStore(args.state_dir)
     source: Any = None
     server: MetricsServer | None = None
-    worker: Worker | None = None
+    # what the endpoint serves: swapped (atomic reference) once the worker exists
+    endpoint: dict[str, Callable[[], str]] = {
+        "text": lambda: STARTING_TEXT,
+        "health": lambda: "starting",
+    }
     code = EXIT_OK
     try:
+        if args.metrics_port is not None:
+            server = MetricsServer(
+                lambda: endpoint["text"](),
+                args.metrics_host,
+                args.metrics_port,
+                health=lambda: endpoint["health"](),
+            )
+            server.start()
+            logger.info("metrics on http://%s:%d/metrics", args.metrics_host, server.port)
         prefetched: list[RuleUpdate] = []
-        while not stop():
+        deadline = (
+            None
+            if args.rules_catchup_timeout_s <= 0
+            else monotonic() + args.rules_catchup_timeout_s
+        )
+        while True:
+            if stop():
+                return EXIT_OK
             prefetched.extend(feed.poll())
             if feed.caught_up():
                 break
+            if deadline is not None and monotonic() >= deadline:
+                logger.error(
+                    "rule feed (topic %r) not caught up after %.0f s: giving up",
+                    args.rules_topic,
+                    args.rules_catchup_timeout_s,
+                )
+                return EXIT_RULES_TIMEOUT
             sleep(0.05)
-        else:
-            return EXIT_OK
         logger.info("rule feed caught up (%d updates); joining group %r", len(prefetched), args.group)  # fmt: skip
         source = KafkaSource(
             args.bootstrap,
@@ -269,19 +353,24 @@ def run(
             SystemClock() if clock is None else clock,
             config,
         )
-        if args.metrics_port is not None:
+        if server is not None:
             worker.publish_metrics()
-            w = worker
-            server = MetricsServer(lambda: w.metrics_text, args.metrics_host, args.metrics_port)
-            server.start()
-            logger.info("metrics on http://%s:%d/metrics", args.metrics_host, server.port)
+            endpoint["text"] = lambda: worker.metrics_text
+            endpoint["health"] = lambda: "ok"
         worker.run(stop, idle_sleep=idle_sleep)  # checkpoints every partition at the end
+    except FatalSinkError:
+        logger.exception(
+            "the alerts producer failed fatally: stopping without checkpoint (restart the "
+            "process; partitions replay from their last snapshot)"
+        )
+        code = EXIT_SINK_FATAL
     except Exception:
         logger.exception("worker failed")
         code = EXIT_FAILURE
-        if source is not None:  # no checkpoint of possibly inconsistent state on close
-            source.on_rebalance(lambda tps: None, lambda tps: None)
     finally:
+        if code != EXIT_OK and source is not None:
+            # no checkpoint of possibly inconsistent state in the revoke of close()
+            source.on_rebalance(lambda tps: None, lambda tps: None)
         if server is not None:
             server.stop()
         for close in (
@@ -312,7 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("signal %d: stopping after the current step", signum)
         stopping.set()
 
-    for name in ("SIGINT", "SIGTERM"):
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # SIGBREAK: Ctrl+Break on Windows
         sig = getattr(signal, name, None)
         if sig is not None:
             signal.signal(sig, _on_signal)

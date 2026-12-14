@@ -428,3 +428,97 @@ def test_failing_metrics_publication_never_breaks_a_step(monkeypatch: pytest.Mon
 def test_metrics_interval_is_validated() -> None:
     with pytest.raises(ValueError, match="metrics_interval_ms"):
         WorkerConfig(topics={"t": "s"}, metrics_interval_ms=0)
+
+
+# ------------------------------------------------------------------ lag budget, resume order
+class _SlowCachedEnd:
+    """``cached_end_offset`` takes 1.5 s of (fake) wall time per call; ``end_offset`` must
+    not be used for lag."""
+
+    def __init__(self, inner: MemorySource, broker: MemoryBroker, now: list[float]) -> None:
+        self._inner = inner
+        self._broker = broker
+        self._now = now
+        self.calls = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def cached_end_offset(self, topic: str, partition: int) -> int:
+        self.calls += 1
+        self._now[0] += 1.5
+        return self._broker.end_offset(topic, partition)
+
+    def end_offset(self, topic: str, partition: int) -> int:
+        return self._broker.end_offset(topic, partition)
+
+
+def test_partition_lag_prefers_cached_end_offset_and_respects_the_time_budget() -> None:
+    broker = MemoryBroker({"t": 3})
+    for i in range(3):
+        broker.produce("t", None, _val(t="A", n=i))
+    now = [0.0]
+    source = _SlowCachedEnd(broker.join("g", "w1"), broker, now)
+    worker = _worker(source, broker, metrics_lag_budget_ms=2000, metrics_interval_ms=10)
+    worker._monotonic = lambda: now[0]
+    _drain(worker)
+    calls = source.calls
+    lag = worker.partition_lag()
+    assert len(lag) == 2  # 0 s, 1.5 s: asked; 3.0 s > 2 s budget: the third is left out
+    assert source.calls == calls + 2
+    assert worker.metrics["metrics_publish_timeouts"] >= 1
+    text = worker.publish_metrics()
+    assert "patternstudio_metrics_publish_timeouts_total" in text
+
+
+def test_metrics_lag_budget_is_validated() -> None:
+    with pytest.raises(ValueError, match="metrics_lag_budget_ms"):
+        WorkerConfig(topics={"t": "s"}, metrics_lag_budget_ms=0)
+
+
+def test_rebuilt_partition_is_resumed_before_the_seek() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("a", _event_rule(), 1))
+    broker.produce("t", None, _val(t="A"))
+    inner = broker.join("g", "w1")
+    calls: list[str] = []
+
+    class _Recording:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(inner, name)
+
+        def seek(self, topic: str, partition: int, offset: int) -> None:
+            calls.append("seek")
+            inner.seek(topic, partition, offset)
+
+        def resume(self, topic: str, partition: int) -> None:
+            calls.append("resume")
+            inner.resume(topic, partition)
+
+        def pause(self, topic: str, partition: int) -> None:
+            calls.append("pause")
+            inner.pause(topic, partition)
+
+    sink = _OutageSink()
+    clock = ManualClock(0)
+    worker = _worker(_Recording(), broker, sink=sink, clock=clock)
+    worker.step()
+    worker.step()  # second failure: paused while backing off
+    assert calls[-1] == "pause"
+    calls.clear()
+    sink.down = False
+    clock.advance(10_000)
+    worker.step()
+    assert calls[:2] == ["resume", "seek"]
+
+
+def test_component_metrics_exported_as_gauges() -> None:
+    class _SinkWithMetrics(MemorySink):
+        def metrics(self) -> dict[str, int]:
+            return {"permanent_errors": 2, "fatal": 0}
+
+    broker = MemoryBroker({"t": 1})
+    worker = _worker(broker.join("g", "w1"), broker, sink=_SinkWithMetrics())
+    snap = Metrics.from_worker(worker).snapshot()
+    assert snap["sink_permanent_errors"] == 2
+    assert snap["sink_fatal"] == 0

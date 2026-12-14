@@ -1,10 +1,16 @@
 """Kafka adapters of the runtime contracts (``confluent-kafka``, optional extra ``kafka``).
 
+**Verification status.** These adapters are unit-tested against fake clients shaped like
+``confluent_kafka.Consumer`` / ``Producer`` only. The integration test
+(``tests/integration/test_kafka_worker.py``), the compose stack
+(``docker-compose.runtime.yml``) and the image build (``Dockerfile.runtime``) have **never
+been run against a real broker**. The error codes below were checked against the
+``confluent_kafka.KafkaError`` constants of the library, not against broker behaviour.
+
 ``confluent_kafka`` is imported **lazily**, inside the constructors, only when no client
-factory is injected: ``import patternstudio.runtime.kafka`` works without the extra, and the
-classes are unit-tested against fake clients shaped like ``confluent_kafka.Consumer`` /
-``Producer``. Without the extra a constructor raises :class:`KafkaUnavailableError` (an
-``ImportError``) pointing to ``pip install patternstudio[kafka]``.
+factory is injected: ``import patternstudio.runtime.kafka`` works without the extra. Without
+it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) pointing to
+``pip install patternstudio[kafka]``.
 
 :class:`KafkaSource` (``Source``), consumer group member
     * ``enable.auto.commit=false`` and ``enable.auto.offset.store=false``: offsets move only
@@ -14,6 +20,13 @@ classes are unit-tested against fake clients shaped like ``confluent_kafka.Consu
       ``cooperative-sticky`` strategy is refused): the worker assumes every revoke of a
       rebalance happens before any assign, and that an assignment callback carries the full
       new assignment.
+    * ``auto.offset.reset=earliest``: a partition without committed offset and without
+      snapshot is read from the start of the log. **Backfill hazard:** a new group (or a
+      wiped state directory plus reset offsets) replays the whole retained event topic; under
+      processing-time semantics those old events meet a wall-clock watermark, so windows and
+      absences do not behave like they did live, and the alerts of the whole history are
+      emitted again (with new ``match_id``\\ s only where the offsets differ). Use a fresh
+      group deliberately, or set ``auto.offset.reset=latest`` via ``config``.
     * Ownership (:meth:`KafkaSource.assign`) is tracked here, from the callbacks: a revoked
       partition is still owned **during** its ``on_revoke`` callback (so the worker's revoke
       checkpoint may commit it) and removed right after; a **lost** partition (``on_lost``:
@@ -21,66 +34,102 @@ classes are unit-tested against fake clients shaped like ``confluent_kafka.Consu
       the worker never saves nor commits it (it counts ``checkpoint_skipped``; its snapshot
       stays the restore point of the next owner) and :meth:`KafkaSource.commit` refuses it
       with :class:`CommitFailedError`.
-    * :meth:`KafkaSource.seek` inside the assignment callback (where confluent-kafka rejects
-      ``Consumer.seek``) is recorded, and after the worker's callback the new assignment is
-      installed with those start offsets through ``Consumer.assign`` (other partitions start
-      at their committed offset). Outside the callback it calls ``Consumer.seek``; if that
-      fails (a partition whose fetcher has not started yet) the seek is retried at the start
-      of every following :meth:`KafkaSource.poll` until it succeeds. The worker's seek gap
-      detection is the safety net for a seek that still did not apply.
+    * The assignment callback always installs the new assignment itself with
+      ``Consumer.assign`` (start offset = the worker's seek, else the committed offset) and
+      then ``Consumer.resume``\\ s those partitions (a pause must not survive a
+      reassignment). :meth:`KafkaSource.seek` inside the callback (where confluent-kafka
+      rejects ``Consumer.seek``) is only recorded for that ``assign``. Outside the callback it
+      calls ``Consumer.seek``; if that fails (a partition whose fetcher has not started yet)
+      the seek is retried at the start of every following :meth:`KafkaSource.poll` until it
+      succeeds. The worker's seek gap detection is the safety net.
     * :meth:`KafkaSource.poll` calls ``Consumer.poll`` once with ``poll_timeout_s``, then with
       timeout 0 until ``max_records`` messages or an empty poll. A tombstone (``value`` None)
       becomes ``b""`` (the worker dead-letters it as undecodable). Records of a partition no
       longer owned at the end of the poll (revoked by a callback inside it) are dropped.
-      Errors: partition EOF is ignored; transient errors (``_TRANSPORT``,
-      ``_ALL_BROKERS_DOWN``, ``_TIMED_OUT``, or ``retriable()``, unless ``fatal()``) are
-      logged and counted (:attr:`KafkaSource.transient_errors`), librdkafka recovers by itself;
-      any other error raises :class:`SourceError` (``Worker.run`` ends: restart the process).
-    * ``end_offset`` queries the broker (``get_watermark_offsets(cached=False)``): a cached
-      high watermark may be stale and lower than a valid snapshot written by another member,
-      which the worker would reject as past the log end. Unknown or negative -> ``None``.
-      Each metrics publication therefore costs one request per owned partition.
-    * ``pause`` / ``resume`` map to ``Consumer.pause`` / ``resume``; a new assignment starts
-      unpaused.
+    * **Consumer errors** are classified by an explicit code table
+      (:data:`CONSUMER_TOLERATED`): confluent-kafka builds consumer message errors with
+      ``retriable()`` and ``fatal()`` false, so those flags cannot be relied upon. Partition
+      EOF is ignored; a tolerated code (transport, resolve, all brokers down, timeouts,
+      ``_MAX_POLL_EXCEEDED``, unknown topic/partition, leader changes) is counted per code
+      (:attr:`KafkaSource.error_counts`) and logged (first occurrence of each code, then
+      every 100th): librdkafka keeps retrying by itself. An error whose ``fatal()`` is true,
+      ``_FATAL``, or any code not in the table raises :class:`SourceError` (``Worker.run``
+      ends; the CLI exits 1). A tolerated ``UNKNOWN_TOPIC_OR_PART`` for a misspelt events
+      topic therefore does not stop the worker: watch the log and the counter.
+    * :meth:`KafkaSource.end_offset` asks the broker (``get_watermark_offsets(cached=False)``,
+      ``request_timeout_s``): the worker uses it once per restore to reject a snapshot past
+      the end of the log, where a stale cached value could wrongly reject a valid snapshot.
+      :meth:`KafkaSource.cached_end_offset` (``cached=True``, no network) is what the worker
+      uses for lag metrics. Unknown or negative -> ``None``.
+    * ``pause`` / ``resume`` map to ``Consumer.pause`` / ``resume``.
 
 :class:`KafkaRuleFeed` (``RuleFeed``), compacted rules topic
     It uses ``Consumer.assign`` (no group membership, a unique ``group.id`` that never
     commits), so it never rebalances and ``max.poll.interval.ms`` does not apply to it. At its
-    first poll it reads the topic's partitions and their high watermarks, then reads every
-    partition from the beginning. Message key = ``rule_id`` (UTF-8), empty or ``None`` value
-    = delete tombstone, otherwise the rule JSON: a document with ``ir_version`` 2 (or without
-    ``ir_version`` but with a ``pattern``) is an IR v2 rule, anything else a v1 rule compiled
-    by :func:`patternstudio.ir.compile_v1` (partition field ``v1_key_field``). The update
-    version is the message **offset**: monotonic per partition, so per ``rule_id`` as long as
-    producers key messages by ``rule_id``; a single-partition rules topic is recommended
-    (the compose stack creates it so). JSON is strict (``NaN``/``Infinity`` rejected);
-    duplicate object keys keep the last value (``json`` default). An invalid message (no
-    key, bad UTF-8/JSON, invalid rule, key not equal to the rule's ``id``) is logged and
-    skipped (:attr:`KafkaRuleFeed.invalid`): the previous version of that rule stays active.
+    first successful assignment it reads the topic's partitions and their high watermarks,
+    then reads every partition from the beginning. **Partitions added to the rules topic later
+    are not read** (restart the workers). Message key = ``rule_id`` (UTF-8), empty or
+    ``None`` value = delete tombstone, otherwise the rule JSON: a document with
+    ``ir_version`` 2 (or without ``ir_version`` but with a ``pattern``) is an IR v2 rule,
+    ``ir_version`` 1 or anything else a v1 rule compiled by
+    :func:`patternstudio.ir.compile_v1` (partition field ``v1_key_field``). JSON is strict
+    (``NaN``/``Infinity`` rejected); duplicate object keys keep the last value. An invalid
+    message (no key, bad UTF-8/JSON, invalid rule, key not equal to the rule's ``id``) is
+    logged and skipped (``invalid``): the previous version of that rule stays active.
+
+    **Version = message offset.** Monotonic per partition, hence per ``rule_id`` as long as
+    producers key messages by ``rule_id`` (one partition recommended; the compose stack
+    creates it so). Partition snapshots remember the version of every rule, and a restored
+    partition ignores an update with a lower version. **Recreating or moving the rules topic
+    restarts its offsets at 0**, so restored partitions would ignore the re-published rules:
+    when recreating the rules topic, stop every worker, clear the state directory (snapshots)
+    and restart; the partitions then restart from their committed offsets without open runs.
+
     ``caught_up()`` becomes true once every partition's position reached the high watermark
-    read at the first poll (``enable.partition.eof`` events count, so transaction markers
-    and compaction at the tail cannot hold it back) and then **stays true** (latched): the
-    worker only uses it to know that its startup rule set is complete; later updates are
-    returned by later polls. A missing rules topic counts as empty (caught up); its
-    assignment is retried every ``retry_s`` seconds.
+    read at assignment (``enable.partition.eof`` events count, so transaction markers and
+    compaction at the tail cannot hold it back) and then **stays true** (latched): the worker
+    only uses it to know that its startup rule set is complete. Metadata failures:
+
+    * only ``UNKNOWN_TOPIC_OR_PART`` means "the topic does not exist": ``caught_up()``
+      latches with **no rules** (``topic_missing``; logged at WARNING) and the worker then
+      runs with an **empty rule set** (no alert) until the topic is created and rules arrive;
+      the assignment is retried every ``retry_s`` seconds;
+    * any other failure (authorization, leader not available, timeouts, an exception) is
+      retried every ``retry_s`` seconds **without** latching; once failures have lasted
+      ``fail_after_s`` (default 60 s) without a success, :meth:`KafkaRuleFeed.poll` raises
+      :class:`SourceError` (the CLI exits non-zero instead of silently running without
+      rules).
 
 :class:`KafkaSink` (``Sink``), alerts topic
     One message per match: key ``match_id`` (ASCII), value
-    :func:`~patternstudio.runtime.serialize.match_to_json`. Producer defaults:
-    ``acks=all``, ``enable.idempotence=true``. :meth:`KafkaSink.emit` produces, then serves
-    delivery reports with ``poll(0)``; a full local queue (``BufferError``) is retried after
-    ``poll(buffer_wait_s)`` up to ``buffer_retries`` times, then (or for any other produce
-    error) :class:`TransientSinkError` is raised: the worker never treats a sink failure as
-    poison, it resets the partition with backoff and re-emits once the sink recovers.
-    :meth:`KafkaSink.flush` waits for every queued message (``flush(flush_timeout_s)``) and
-    raises :class:`TransientSinkError` when messages remain **or** a delivery report failed
-    since the last successful flush (the ``Sink.flush`` contract: never report success over
-    a dropped match). :meth:`KafkaSink.on_flush_failed` clears the failure state (the worker
-    replays the affected partitions). A permanent produce error (e.g. a message larger than
-    ``message.max.bytes``) is reported the same way and blocks the partition until fixed.
+    :func:`~patternstudio.runtime.serialize.match_to_json`. Producer defaults: ``acks=all``,
+    ``enable.idempotence=true``; an ``error_cb`` is always registered.
 
-**Not verified against a real broker in this repository's unit tests** (fakes only); see
-``tests/integration/test_kafka_worker.py`` for the end-to-end scenario.
+    * :meth:`KafkaSink.emit` produces, then serves delivery reports with ``poll(0)``; a full
+      local queue (``BufferError``) is retried after ``poll(buffer_wait_s)`` up to
+      ``buffer_retries`` times, then (or for another produce error)
+      :class:`TransientSinkError` is raised: the worker never treats a sink failure as
+      poison, it resets the partition with backoff and re-emits once the sink recovers.
+    * :meth:`KafkaSink.flush` waits for every queued message (``flush(flush_timeout_s)``) and
+      raises :class:`TransientSinkError` when messages remain **or** a delivery report failed
+      since the last successful flush (the ``Sink.flush`` contract). ``on_flush_failed``
+      clears that state (the worker replays the affected partitions).
+    * **Fatal producer error** (``error_cb`` or a delivery report with ``fatal()`` true or
+      code ``_FATAL``, e.g. an idempotence/fencing failure): every later ``emit``/``flush``
+      raises :class:`FatalSinkError`; the worker lets it propagate out of ``step``/``run``
+      without checkpointing and the CLI exits 4. Restart the process.
+    * **``MSG_SIZE_TOO_LARGE``** (raised by ``produce`` or reported by delivery): the alert is
+      replaced **once** by a truncated document
+      (:func:`~patternstudio.runtime.serialize.match_to_truncated_json`: ids, rule, partition
+      key, timestamp, ``"truncated": true``, no events/details; ``truncated``). If that fails
+      too, it is an ordinary delivery failure.
+    * Unknown topic / authorization errors on delivery (``UNKNOWN_TOPIC_OR_PART``,
+      ``_UNKNOWN_TOPIC``, ``TOPIC_AUTHORIZATION_FAILED``, ``CLUSTER_AUTHORIZATION_FAILED``)
+      count in ``permanent_errors`` (logged at ERROR once) and otherwise behave like a
+      transient failure: the partition blocks with backoff until an operator fixes it.
+
+Every adapter has a ``metrics() -> dict[str, int]`` method; ``Metrics.from_worker`` exports
+the sink's and the rule feed's as ``sink_*`` / ``rule_feed_*`` gauges.
 """
 
 from __future__ import annotations
@@ -98,6 +147,7 @@ from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.contracts import (
     CommitFailedError,
+    FatalSinkError,
     RebalanceCallback,
     Record,
     RuleUpdate,
@@ -105,11 +155,13 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
     TransientSinkError,
 )
-from patternstudio.runtime.serialize import match_to_json
+from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "CONSUMER_TOLERATED",
+    "KAFKA_ERROR_CODES",
     "KAFKA_INSTALL_HINT",
     "KafkaRuleFeed",
     "KafkaSink",
@@ -124,8 +176,63 @@ OFFSET_BEGINNING = -2
 OFFSET_STORED = -1000
 OFFSET_INVALID = -1001
 
-ERR_PARTITION_EOF = -191
-_TRANSIENT_CODES = frozenset({-195, -187, -185})  # _TRANSPORT, _ALL_BROKERS_DOWN, _TIMED_OUT
+KAFKA_ERROR_CODES: dict[str, int] = {
+    # verified against confluent_kafka.KafkaError (2.16.2 here; 2.6.1 by the reviewer)
+    "_FATAL": -150,
+    "_MAX_POLL_EXCEEDED": -147,
+    "_TRANSPORT": -195,
+    "_RESOLVE": -193,
+    "_MSG_TIMED_OUT": -192,
+    "_PARTITION_EOF": -191,
+    "_UNKNOWN_PARTITION": -190,
+    "_UNKNOWN_TOPIC": -188,
+    "_ALL_BROKERS_DOWN": -187,
+    "_TIMED_OUT": -185,
+    "UNKNOWN_TOPIC_OR_PART": 3,
+    "LEADER_NOT_AVAILABLE": 5,
+    "NOT_LEADER_FOR_PARTITION": 6,
+    "REQUEST_TIMED_OUT": 7,
+    "MSG_SIZE_TOO_LARGE": 10,
+    "NETWORK_EXCEPTION": 13,
+    "TOPIC_AUTHORIZATION_FAILED": 29,
+    "CLUSTER_AUTHORIZATION_FAILED": 31,
+}
+"""librdkafka error codes used here (name -> ``KafkaError`` code)."""
+
+_E = KAFKA_ERROR_CODES
+ERR_PARTITION_EOF = _E["_PARTITION_EOF"]
+ERR_FATAL = _E["_FATAL"]
+ERR_UNKNOWN_TOPIC_OR_PART = _E["UNKNOWN_TOPIC_OR_PART"]
+ERR_MSG_SIZE_TOO_LARGE = _E["MSG_SIZE_TOO_LARGE"]
+
+CONSUMER_TOLERATED: frozenset[int] = frozenset(
+    _E[name]
+    for name in (
+        "_TRANSPORT",
+        "_RESOLVE",
+        "_ALL_BROKERS_DOWN",
+        "_TIMED_OUT",
+        "_MAX_POLL_EXCEEDED",
+        "UNKNOWN_TOPIC_OR_PART",
+        "LEADER_NOT_AVAILABLE",
+        "NOT_LEADER_FOR_PARTITION",
+        "REQUEST_TIMED_OUT",
+        "NETWORK_EXCEPTION",
+    )
+)
+"""Consumer error codes counted and logged instead of raised (librdkafka recovers)."""
+
+SINK_PERMANENT: frozenset[int] = frozenset(
+    _E[name]
+    for name in (
+        "UNKNOWN_TOPIC_OR_PART",
+        "_UNKNOWN_TOPIC",
+        "TOPIC_AUTHORIZATION_FAILED",
+        "CLUSTER_AUTHORIZATION_FAILED",
+    )
+)
+"""Delivery error codes that need an operator (counted in ``permanent_errors``)."""
+
 _TIMESTAMP_NOT_AVAILABLE = 0
 
 ClientFactory = Callable[[dict[str, Any]], Any]
@@ -184,6 +291,27 @@ def _flag(err: Any, method: str) -> bool:
     return bool(fn()) if callable(fn) else False
 
 
+def _code(err: Any) -> int | None:
+    fn = getattr(err, "code", None)
+    if not callable(fn):
+        return None
+    code = fn()
+    return code if isinstance(code, int) else None
+
+
+def _exc_code(exc: BaseException) -> int | None:
+    """Code of a ``KafkaException`` (its first argument is the ``KafkaError``)."""
+    for arg in getattr(exc, "args", ()):
+        code = _code(arg)
+        if code is not None:
+            return code
+    return None
+
+
+def _is_fatal(err: Any) -> bool:
+    return _flag(err, "fatal") or _code(err) == ERR_FATAL
+
+
 # --------------------------------------------------------------------------------- source
 
 
@@ -233,7 +361,7 @@ class KafkaSource:
         self.config = conf
         self.poll_timeout_s = poll_timeout_s
         self.request_timeout_s = request_timeout_s
-        self.transient_errors = 0
+        self.error_counts: dict[int, int] = {}  # tolerated consumer errors by code
         self.lost_partitions = 0
         self._owned: set[TopicPartition] = set()
         self._paused: set[TopicPartition] = set()
@@ -250,6 +378,11 @@ class KafkaSource:
             on_revoke=self._on_revoke,
             on_lost=self._on_lost,
         )
+
+    @property
+    def transient_errors(self) -> int:
+        """Tolerated consumer errors so far (all codes)."""
+        return sum(self.error_counts.values())
 
     def _tp(self, topic: str, partition: int, offset: int | None = None) -> Any:
         if offset is None:
@@ -273,10 +406,15 @@ class KafkaSource:
         finally:
             self._in_assign = False
             seeks, self._assign_seeks = self._assign_seeks, {}
-            if seeks:  # start offsets of the new assignment (seek is refused in here)
-                self._consumer.assign(
-                    [self._tp(t, p, seeks.get((t, p), OFFSET_STORED)) for t, p in tps]
-                )
+            # install the assignment with the start offsets (seek is refused in here)
+            self._consumer.assign(
+                [self._tp(t, p, seeks.get((t, p), OFFSET_STORED)) for t, p in tps]
+            )
+            if tps:
+                try:  # librdkafka may keep a pause flag across a reassignment
+                    self._consumer.resume([self._tp(t, p) for t, p in tps])
+                except Exception:
+                    logger.debug("resume of new assignment failed", exc_info=True)
 
     def _on_revoke(self, consumer: Any, partitions: list[Any]) -> None:
         tps = {(p.topic, p.partition) for p in partitions}
@@ -344,19 +482,20 @@ class KafkaSource:
         return [r for r in out if (r.topic, r.partition) in owned]
 
     def _handle_error(self, err: Any) -> None:
-        code = err.code()
+        code = _code(err)
         if code == ERR_PARTITION_EOF:
             return
-        if not _flag(err, "fatal") and (code in _TRANSIENT_CODES or _flag(err, "retriable")):
-            self.transient_errors += 1
-            if self.transient_errors == 1 or self.transient_errors % 100 == 0:
-                logger.warning(
-                    "transient Kafka consumer error (%d so far): %s",
-                    self.transient_errors,
-                    _error_text(err),
-                )
-            return
-        raise SourceError(f"Kafka consumer error {code}: {_error_text(err)}")
+        if _is_fatal(err) or code not in CONSUMER_TOLERATED:
+            raise SourceError(f"Kafka consumer error {code}: {_error_text(err)}")
+        n = self.error_counts.get(code, 0) + 1
+        self.error_counts[code] = n
+        if n == 1 or n % 100 == 0:
+            logger.warning(
+                "tolerated Kafka consumer error (code %s, %d so far): %s",
+                code,
+                n,
+                _error_text(err),
+            )
 
     def seek(self, topic: str, partition: int, offset: int) -> None:
         tp = self._owned_tp(topic, partition)
@@ -367,7 +506,7 @@ class KafkaSource:
             return
         try:
             self._consumer.seek(self._tp(topic, partition, offset))
-        except Exception as exc:  # noqa: BLE001  (e.g. fetcher not started: retried)
+        except Exception as exc:  # noqa: BLE001  (fetcher not started: retried at poll)
             logger.info("seek of %s to %d deferred: %s", tp, offset, exc)
             self._deferred_seeks[tp] = offset
             return
@@ -415,16 +554,23 @@ class KafkaSource:
         offset = part.offset
         return offset if isinstance(offset, int) and offset >= 0 else None
 
-    def end_offset(self, topic: str, partition: int) -> int | None:
-        """High watermark from the broker; ``None`` when unknown (see the module doc)."""
+    def _watermark(self, topic: str, partition: int, cached: bool) -> int | None:
         try:
             _low, high = self._consumer.get_watermark_offsets(
-                self._tp(topic, partition), timeout=self.request_timeout_s, cached=False
+                self._tp(topic, partition), timeout=self.request_timeout_s, cached=cached
             )
         except Exception:
             logger.debug("end offset of %s unavailable", (topic, partition), exc_info=True)
             return None
         return high if type(high) is int and high >= 0 else None
+
+    def end_offset(self, topic: str, partition: int) -> int | None:
+        """High watermark asked from the broker (restore check); ``None`` when unknown."""
+        return self._watermark(topic, partition, cached=False)
+
+    def cached_end_offset(self, topic: str, partition: int) -> int | None:
+        """High watermark of the last fetch response, no network (lag metrics)."""
+        return self._watermark(topic, partition, cached=True)
 
     def pause(self, topic: str, partition: int) -> None:
         tp = self._owned_tp(topic, partition)
@@ -441,6 +587,9 @@ class KafkaSource:
 
     def paused(self) -> set[TopicPartition]:
         return set(self._paused)
+
+    def metrics(self) -> dict[str, int]:
+        return {"consumer_errors": self.transient_errors, "lost_partitions": self.lost_partitions}
 
     def close(self) -> None:
         """Leave the group (a final ``on_revoke`` may run) and close the consumer."""
@@ -491,6 +640,7 @@ class KafkaRuleFeed:
         request_timeout_s: float = 10.0,
         max_messages: int = 1000,
         retry_s: float = 5.0,
+        fail_after_s: float = 60.0,
         v1_key_field: str = "sensor_id",
         consumer_factory: ClientFactory | None = None,
         topic_partition: TopicPartitionFactory | None = None,
@@ -514,18 +664,23 @@ class KafkaRuleFeed:
         self.request_timeout_s = request_timeout_s
         self.max_messages = max_messages
         self.retry_s = retry_s
+        self.fail_after_s = fail_after_s
         self.v1_key_field = v1_key_field
         self.invalid = 0
         self.errors = 0
+        self.topic_missing = False
         self._monotonic = monotonic
         self._targets: dict[int, int] | None = None  # partition -> high watermark at start
         self._pos: dict[int, int] = {}
         self._caught_up = False
         self._next_try = 0.0
+        self._failing_since: float | None = None
         self._consumer = factory(conf)
 
     def _assign(self) -> bool:
-        """Assign every partition from the beginning; returns whether it is assigned."""
+        """Assign every partition from the beginning; returns whether it is assigned.
+
+        Raises :class:`SourceError` once metadata failures lasted ``fail_after_s``."""
         now = self._monotonic()
         if now < self._next_try:
             return False
@@ -533,15 +688,25 @@ class KafkaRuleFeed:
         try:
             meta = self._consumer.list_topics(self.topic, timeout=self.request_timeout_s)
             tmeta = meta.topics.get(self.topic)
-            if tmeta is None or getattr(tmeta, "error", None) is not None or not tmeta.partitions:
-                if not self._caught_up:
-                    logger.warning(
-                        "rules topic %r not found: starting with no rules (retrying every %.0f s)",
-                        self.topic,
-                        self.retry_s,
-                    )
-                self._caught_up = True  # no topic: no rules
-                return False
+        except Exception as exc:  # noqa: BLE001  (counted, retried, raised after fail_after_s)
+            return self._assign_failed(now, f"metadata request failed: {exc}")
+        err = None if tmeta is None else getattr(tmeta, "error", None)
+        if err is not None and _code(err) == ERR_UNKNOWN_TOPIC_OR_PART:
+            self._failing_since = None
+            if not self.topic_missing:
+                logger.warning(
+                    "rules topic %r does not exist: the worker runs with an EMPTY rule set "
+                    "(no alerts) until it is created and rules arrive (retrying every %.0f s)",
+                    self.topic,
+                    self.retry_s,
+                )
+            self.topic_missing = True
+            self._caught_up = True  # no topic: no rules
+            return False
+        if tmeta is None or err is not None or not tmeta.partitions:
+            why = "not in metadata" if tmeta is None else _error_text(err) or "no partitions"
+            return self._assign_failed(now, why)
+        try:
             parts = sorted(tmeta.partitions)
             targets: dict[int, int] = {}
             for p in parts:
@@ -552,17 +717,35 @@ class KafkaRuleFeed:
             self._consumer.assign(
                 [self._tp_factory(self.topic, p, OFFSET_BEGINNING) for p in parts]
             )
-        except Exception:
-            self.errors += 1
-            logger.warning("rules topic %r: assignment failed; retrying", self.topic, exc_info=True)
-            return False
+        except Exception as exc:  # noqa: BLE001  (counted, retried, raised after fail_after_s)
+            return self._assign_failed(now, f"assignment failed: {exc}")
+        self._failing_since = None
+        if self.topic_missing:
+            logger.warning("rules topic %r now exists: reading it", self.topic)
+        self.topic_missing = False
         self._targets = targets
         self._pos = dict.fromkeys(parts, 0)
         self._check_caught_up()
         return True
 
+    def _assign_failed(self, now: float, why: str) -> bool:
+        self.errors += 1
+        if self._failing_since is None:
+            self._failing_since = now
+        elapsed = now - self._failing_since
+        logger.warning(
+            "rules topic %r unavailable (%s); retrying for %.0f s more",
+            self.topic,
+            why,
+            max(0.0, self.fail_after_s - elapsed),
+        )
+        if elapsed >= self.fail_after_s:
+            raise SourceError(f"rules topic {self.topic!r} unavailable for {elapsed:.0f} s: {why}")
+        return False
+
     def poll(self) -> list[RuleUpdate]:
-        """Updates read since the last poll (never raises for bad messages or errors)."""
+        """Updates read since the last poll. Bad messages and consumer errors never raise;
+        only a rules topic unavailable for ``fail_after_s`` raises :class:`SourceError`."""
         if self._targets is None and not self._assign():
             return []
         updates: list[RuleUpdate] = []
@@ -579,7 +762,7 @@ class KafkaRuleFeed:
                 break
             err = msg.error()
             if err is not None:
-                if err.code() == ERR_PARTITION_EOF:
+                if _code(err) == ERR_PARTITION_EOF:
                     p = msg.partition()
                     self._pos[p] = max(self._pos.get(p, 0), msg.offset())
                 else:
@@ -601,8 +784,17 @@ class KafkaRuleFeed:
             self._caught_up = True
 
     def caught_up(self) -> bool:
-        """True once the rules present at the first poll were all read (latched)."""
+        """True once the rules present at assignment were all read, or the topic does not
+        exist (latched)."""
         return self._caught_up
+
+    def metrics(self) -> dict[str, int]:
+        return {
+            "invalid": self.invalid,
+            "errors": self.errors,
+            "topic_missing": int(self.topic_missing),
+            "caught_up": int(self._caught_up),
+        }
 
     def _invalid(self, msg: Any, why: str) -> None:
         self.invalid += 1
@@ -668,6 +860,7 @@ class KafkaSink:
             {"bootstrap.servers": bootstrap, "acks": "all", "enable.idempotence": True},
             config,
         )
+        conf["error_cb"] = self._on_error
         factory, _ = _clients(producer_factory, None, "Producer")
         self.topic = topic
         self.config = conf
@@ -676,38 +869,113 @@ class KafkaSink:
         self.buffer_wait_s = buffer_wait_s
         self.delivered = 0
         self.delivery_failures = 0  # since the last successful flush / on_flush_failed
+        self.delivery_failures_total = 0
+        self.permanent_errors = 0
+        self.truncated = 0
+        self.fatal_error: str | None = None
+        self._permanent_logged = False
         self._last_error: str | None = None
         self._producer = factory(conf)
 
-    def _on_delivery(self, err: Any, msg: Any) -> None:
-        if err is not None:
-            self.delivery_failures += 1
-            self._last_error = _error_text(err)
-        else:
-            self.delivered += 1
+    # -- callbacks (served inside produce/poll/flush on the calling thread) -------------------
 
-    def emit(self, match: Match) -> None:
-        key = match.match_id.encode("ascii")
-        value = match_to_json(match)
-        producer = self._producer
-        for attempt in range(self.buffer_retries + 1):
+    def _on_error(self, err: Any) -> None:
+        if _is_fatal(err):
+            if self.fatal_error is None:
+                logger.error("fatal Kafka producer error: %s", _error_text(err))
+            self.fatal_error = _error_text(err)
+        else:
+            logger.warning("Kafka producer error (librdkafka retries): %s", _error_text(err))
+
+    def _on_delivery(self, err: Any, match: Match, truncated: bool) -> None:
+        if err is None:
+            self.delivered += 1
+            return
+        code = _code(err)
+        if code == ERR_MSG_SIZE_TOO_LARGE and not truncated:
             try:
-                producer.produce(self.topic, key=key, value=value, on_delivery=self._on_delivery)
+                self._produce_truncated(match)
+                return
+            except Exception:
+                logger.exception("truncated alert of %s could not be produced", match.match_id)
+        if _is_fatal(err):
+            self._on_error(err)
+        if code in SINK_PERMANENT:
+            self.permanent_errors += 1
+            if not self._permanent_logged:
+                self._permanent_logged = True
+                logger.error(
+                    "alerts topic %r rejects deliveries (%s): an operator must fix the topic "
+                    "or its ACLs; the partitions block and retry with backoff meanwhile",
+                    self.topic,
+                    _error_text(err),
+                )
+        self.delivery_failures += 1
+        self.delivery_failures_total += 1
+        self._last_error = _error_text(err)
+
+    # -- produce ----------------------------------------------------------------------------
+
+    def _check_fatal(self) -> None:
+        if self.fatal_error is not None:
+            raise FatalSinkError(f"Kafka producer failed fatally: {self.fatal_error}")
+
+    def _produce(self, key: bytes, value: bytes, match: Match, *, truncated: bool, retries: int) -> None:  # fmt: skip
+        producer = self._producer
+
+        def on_delivery(err: Any, msg: Any) -> None:
+            self._on_delivery(err, match, truncated)
+
+        for attempt in range(retries + 1):
+            try:
+                producer.produce(self.topic, key=key, value=value, on_delivery=on_delivery)
             except BufferError as exc:
-                if attempt >= self.buffer_retries:
+                if attempt >= retries:
                     raise TransientSinkError(
                         f"producer queue still full after {attempt + 1} attempts"
                     ) from exc
                 producer.poll(self.buffer_wait_s)  # serve delivery reports: frees the queue
+                self._check_fatal()
                 continue
             except Exception as exc:
+                if _exc_code(exc) == ERR_MSG_SIZE_TOO_LARGE and not truncated:
+                    self._produce_truncated(match)
+                    return
                 raise TransientSinkError(f"produce failed: {exc}") from exc
-            break
-        producer.poll(0)
+            return
+
+    def _produce_truncated(self, match: Match) -> None:
+        self.truncated += 1
+        logger.warning(
+            "alert %s (rule %s) is too large: producing a truncated alert instead",
+            match.match_id,
+            match.rule_id,
+        )
+        self._produce(
+            match.match_id.encode("ascii"),
+            match_to_truncated_json(match),
+            match,
+            truncated=True,
+            retries=0,
+        )
+
+    def emit(self, match: Match) -> None:
+        self._check_fatal()
+        self._produce(
+            match.match_id.encode("ascii"),
+            match_to_json(match),
+            match,
+            truncated=False,
+            retries=self.buffer_retries,
+        )
+        self._producer.poll(0)
+        self._check_fatal()
 
     def flush(self) -> None:
         """Wait for every emitted match; raise unless all were delivered (see module doc)."""
+        self._check_fatal()
         remaining = self._producer.flush(self.flush_timeout_s)
+        self._check_fatal()
         if remaining:
             raise TransientSinkError(
                 f"{remaining} matches not delivered within {self.flush_timeout_s} s"
@@ -719,9 +987,19 @@ class KafkaSink:
             )
 
     def on_flush_failed(self) -> None:
-        """The worker replays every match that may be lost: clear the failure state."""
+        """The worker replays every match that may be lost: clear the failure state (a fatal
+        error stays)."""
         self.delivery_failures = 0
         self._last_error = None
+
+    def metrics(self) -> dict[str, int]:
+        return {
+            "delivered": self.delivered,
+            "delivery_failures": self.delivery_failures_total,
+            "permanent_errors": self.permanent_errors,
+            "truncated": self.truncated,
+            "fatal": int(self.fatal_error is not None),
+        }
 
     def close(self) -> None:
         """Flush what is queued (best effort)."""

@@ -31,7 +31,7 @@ from typing import Any
 
 from patternstudio.engine.match import Match
 
-__all__ = ["match_to_dict", "match_to_json", "to_jsonable"]
+__all__ = ["match_to_dict", "match_to_json", "match_to_truncated_json", "to_jsonable"]
 
 
 def to_jsonable(value: Any) -> Any:
@@ -67,6 +67,22 @@ def match_to_dict(match: Match) -> dict[str, Any]:
         "event_ids": to_jsonable(match.event_ids),
         "details": to_jsonable(match.details),
     }
+
+
+def match_to_truncated_json(match: Match) -> bytes:
+    """A small fallback alert for a match too large for the sink: identity, rule, partition
+    key, time and event ids, ``"truncated": true``; no ``events``, ``event_ts``, ``details``."""
+    doc = {
+        "match_id": match.match_id,
+        "rule_id": match.rule_id,
+        "rule_name": match.rule_name,
+        "severity": match.severity,
+        "ts_ms": match.ts_ms,
+        "partition_key": to_jsonable(match.partition_key),
+        "event_ids": to_jsonable(match.event_ids),
+        "truncated": True,
+    }
+    return json.dumps(doc, allow_nan=False, ensure_ascii=True, separators=(",", ":")).encode()
 
 
 def match_to_json(match: Match) -> bytes:

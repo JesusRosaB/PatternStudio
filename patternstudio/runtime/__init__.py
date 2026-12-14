@@ -6,6 +6,7 @@ the optional ``kafka`` extra only when instantiated)."""
 from patternstudio.runtime.clock import Clock, ManualClock, SystemClock
 from patternstudio.runtime.contracts import (
     CommitFailedError,
+    FatalSinkError,
     RebalanceCallback,
     Record,
     RuleFeed,
@@ -44,6 +45,7 @@ __all__ = [
     "DecodeError",
     "DedupSink",
     "EventTimeWatermark",
+    "FatalSinkError",
     "FileSnapshotStore",
     "ManualClock",
     "MemoryBroker",

@@ -1,0 +1,21 @@
+# keep the runtime image build context small and free of local state
+.git
+.gitignore
+.superpowers
+.venv
+venv
+**/venv*
+**/.venv*
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+node_modules
+**/node_modules
+frontend
+tests/benchmarks/results
+.env
+.env.*
+*.log

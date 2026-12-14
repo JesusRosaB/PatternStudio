@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import socket
 import subprocess
 import sys
 import threading
@@ -27,6 +29,8 @@ from patternstudio.runtime import (
 from patternstudio.runtime.__main__ import (
     EXIT_NO_KAFKA,
     EXIT_OK,
+    EXIT_RULES_TIMEOUT,
+    EXIT_SINK_FATAL,
     EXIT_USAGE,
     build_config,
     build_parser,
@@ -40,6 +44,7 @@ from patternstudio.runtime.metrics_http import CONTENT_TYPE, MetricsServer
 from tests.unit.runtime.test_kafka_adapter_unit import (
     FakeCluster,
     FakeConsumer,
+    FakeError,
     FakeProducer,
     _ev,
     _rule_json,
@@ -60,7 +65,9 @@ def test_cli_parses_events_mapping() -> None:
     config = build_config(args)
     assert dict(config.topics) == {"sensors": "default", "alarms": "alarm_stream"}
     assert isinstance(config.watermark, ProcessingTimeWatermark)
-    assert config.metrics_interval_ms == 5000
+    assert config.metrics_interval_ms is None  # no --metrics-port: never rendered
+    with_port = build_config(_args("--events", "t=s", "--metrics-port", "9100"))
+    assert with_port.metrics_interval_ms == 5000
     assert args.group == "patternstudio-worker"
     assert args.rules_topic == "patternstudio.rules"
     assert args.alerts_topic == "patternstudio.alerts"
@@ -69,7 +76,10 @@ def test_cli_parses_events_mapping() -> None:
         with pytest.raises(ValueError):
             parse_events(bad)
     extra = _args("--events", "t=s", "--consumer-config", "session.timeout.ms=6000",
-                  "--producer-config", "linger.ms = 5")  # fmt: skip
+                  "--producer-config", "linger.ms = 5",
+                  "--rules-config", "security.protocol=SASL_SSL")  # fmt: skip
+    assert parse_key_values(extra.rules_config, "r") == {"security.protocol": "SASL_SSL"}
+    assert args.rules_catchup_timeout_s == 0.0
     assert parse_key_values(extra.consumer_config, "c") == {"session.timeout.ms": "6000"}
     assert parse_key_values(extra.producer_config, "p") == {"linger.ms": "5"}
     assert parse_key_values(None, "c") == {}
@@ -100,6 +110,23 @@ def test_cli_event_time_and_cadence_options() -> None:
         )  # fmt: skip
     with pytest.raises(ValueError, match="--event-time"):
         build_config(_args("--events", "t=s", "--lateness-ms", "1"))
+
+
+def test_cli_lateness_ms_is_deprecated(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["worker", "--help"])
+    assert "DEPRECATED alias of --max-out-of-orderness-ms" in " ".join(
+        capsys.readouterr().out.split()
+    )
+    with caplog.at_level(logging.WARNING):
+        build_config(_args("--events", "t=s", "--event-time", "--lateness-ms", "5"))
+    assert "deprecated" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        build_config(_args("--events", "t=s", "--event-time", "--max-out-of-orderness-ms", "5"))
+    assert "deprecated" not in caplog.text
 
 
 def test_cli_usage_errors_exit_2(capsys: pytest.CaptureFixture[str]) -> None:
@@ -163,7 +190,8 @@ def test_cli_run_with_fake_clients_processes_and_checkpoints_on_stop(tmp_path: P
         ["worker", "--bootstrap", "b:1", "--state-dir", str(tmp_path), "--events", "t=default",
          "--group", "g1", "--snapshot-every-events", "1000", "--metrics-port", "0",
          "--rules-topic", "rules", "--metrics-host", "127.0.0.1",
-         "--consumer-config", "session.timeout.ms=6000", "--producer-config", "linger.ms=1"]
+         "--consumer-config", "session.timeout.ms=6000", "--producer-config", "linger.ms=1",
+         "--rules-config", "client.id=rules-reader"]
     )  # fmt: skip
     code = run(
         args,
@@ -176,6 +204,8 @@ def test_cli_run_with_fake_clients_processes_and_checkpoints_on_stop(tmp_path: P
     assert code == EXIT_OK
     feed_consumer, event_consumer = consumers
     assert event_consumer.conf["session.timeout.ms"] == "6000"
+    assert feed_consumer.conf["client.id"] == "rules-reader"
+    assert "client.id" not in event_consumer.conf
     assert producers[0].conf["linger.ms"] == "1"
     assert feed_consumer.subscribed == []
     assert event_consumer.subscribed == ["t"]
@@ -247,3 +277,115 @@ def test_metrics_endpoint_never_renders_on_the_http_thread(
     finally:
         server.stop()
     assert threads == [threading.current_thread().name]  # one render, on the worker thread
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _factories(cluster: FakeCluster, group: str = "g1") -> tuple[Any, Any, list[FakeConsumer], list[FakeProducer]]:  # fmt: skip
+    consumers: list[FakeConsumer] = []
+    producers: list[FakeProducer] = []
+
+    def consumer_factory(conf: dict[str, Any]) -> FakeConsumer:
+        consumers.append(FakeConsumer(conf, cluster))
+        if conf["group.id"] == group:
+            consumers[-1].rebalance("assign", [("t", 0)])
+        return consumers[-1]
+
+    def producer_factory(conf: dict[str, Any]) -> FakeProducer:
+        producers.append(FakeProducer(conf))
+        return producers[-1]
+
+    return consumer_factory, producer_factory, consumers, producers
+
+
+def test_cli_rule_catchup_timeout_exits_5_and_health_says_starting(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    consumer_factory, producer_factory, consumers, _ = _factories(cluster)
+    port = _free_port()
+    seen: list[tuple[int, str]] = []
+    now = [0.0]
+
+    def _sleep(seconds: float) -> None:
+        if not seen:
+            try:
+                _get(f"http://127.0.0.1:{port}/healthz")
+            except urllib.error.HTTPError as exc:
+                seen.append((exc.code, exc.read().decode()))
+            seen.append((0, _get(f"http://127.0.0.1:{port}/metrics")[2]))
+        now[0] += 1.0
+
+    args = build_parser().parse_args(
+        ["worker", "--bootstrap", "b:1", "--state-dir", str(tmp_path), "--events", "t=default",
+         "--rules-topic", "rules", "--metrics-port", str(port), "--metrics-host", "127.0.0.1",
+         "--rules-catchup-timeout-s", "3"]
+    )  # fmt: skip
+
+    def _never_caught_up(conf: dict[str, Any]) -> FakeConsumer:
+        consumer = consumer_factory(conf)
+        consumer.metadata_error = FakeError(5, "LEADER_NOT_AVAILABLE")
+        return consumer
+
+    code = run(
+        args,
+        lambda: False,
+        consumer_factory=_never_caught_up,
+        producer_factory=producer_factory,
+        clock=ManualClock(0),
+        idle_sleep=_sleep,
+        monotonic=lambda: now[0],
+    )
+    assert code == EXIT_RULES_TIMEOUT
+    assert seen[0] == (503, "starting\n")
+    assert seen[1][1].startswith("# patternstudio worker starting")
+    assert len(consumers) == 1  # the event consumer was never created
+    assert consumers[0].closed
+
+
+def test_cli_exits_4_on_fatal_producer_error(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    for i in range(3):
+        cluster.produce("t", 0, b"k", _ev(t="A", n=i))
+    consumer_factory, producer_factory, consumers, _producers = _factories(cluster)
+
+    def _fatal_producer(conf: dict[str, Any]) -> FakeProducer:
+        producer = producer_factory(conf)
+        producer.fire_error(FakeError(-150, "_FATAL", _fatal=True))
+        return producer
+
+    args = build_parser().parse_args(
+        ["worker", "--bootstrap", "b:1", "--state-dir", str(tmp_path), "--events", "t=default",
+         "--group", "g1", "--rules-topic", "rules"]
+    )  # fmt: skip
+    code = run(
+        args,
+        lambda: False,
+        consumer_factory=consumer_factory,
+        producer_factory=_fatal_producer,
+        clock=ManualClock(0),
+        idle_sleep=lambda s: None,
+    )
+    assert code == EXIT_SINK_FATAL
+    assert "g1" not in cluster.committed  # nothing committed, no checkpoint on close
+    assert not [f for f in tmp_path.iterdir() if f.suffix == ".json"]
+    assert consumers[1].closed
+
+
+def test_metrics_endpoint_health_callable() -> None:
+    state = ["starting"]
+    server = MetricsServer(lambda: "x\n", host="127.0.0.1", port=0, health=lambda: state[0])
+    server.start()
+    try:
+        url = f"http://127.0.0.1:{server.port}/healthz"
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _get(url)
+        assert exc.value.code == 503
+        state[0] = "ok"
+        assert _get(url)[0] == 200
+    finally:
+        server.stop()

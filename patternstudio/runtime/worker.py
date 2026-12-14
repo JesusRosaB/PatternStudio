@@ -138,6 +138,12 @@ it). Remembered offsets live in memory only (dropped once a checkpoint saved a
 ``next_offset`` past them, or when the partition is revoked): a restarted worker re-learns a
 poison record (``quarantine_after_resets`` more failures).
 
+**Fatal sink errors.** A :class:`~patternstudio.runtime.contracts.FatalSinkError` raised by
+the sink's ``emit`` or ``flush`` is the one sink failure the worker does not absorb: it
+propagates out of :meth:`Worker.step` (and :meth:`Worker.run`, which then does **not**
+checkpoint). Nothing is saved or committed after it, so a restarted process replays from the
+last good snapshots.
+
 **Strict mode** (``WorkerConfig.strict``) is meant for tests: engine errors reach the worker
 as partition resets, then poison quarantine, instead of being counted in
 ``metrics["rule_errors"]``. :meth:`Worker.step` never raises them.
@@ -172,7 +178,11 @@ already processed, as always, and leave the check armed.
 
 **Metrics.** ``worker.metrics`` is a plain dict of counters (``METRIC_NAMES``);
 :meth:`patternstudio.runtime.metrics.Metrics.from_worker` exports them with the engine
-aggregates and per-partition gauges (lag) as a snapshot or Prometheus text. It reads worker
+aggregates and per-partition gauges (lag) as a snapshot or Prometheus text. Lag uses the
+source's optional ``cached_end_offset`` (no network) when present, else ``end_offset``, and
+:meth:`Worker.partition_lag` stops asking once ``WorkerConfig.metrics_lag_budget_ms`` of wall
+time is spent (the remaining partitions are left out, ``metrics["metrics_publish_timeouts"]``),
+so a publication cannot stall the worker on a slow broker. It reads worker
 internals, so it must run on the worker's thread: :meth:`Worker.publish_metrics` renders the
 Prometheus text there and stores it as an immutable ``str`` (:attr:`Worker.metrics_text`),
 which another thread (an HTTP endpoint) may read at any time. With
@@ -195,6 +205,7 @@ from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import Clock
 from patternstudio.runtime.contracts import (
+    FatalSinkError,
     Record,
     RuleFeed,
     RuleUpdate,
@@ -241,6 +252,7 @@ METRIC_NAMES = (
     "seek_gaps",
     "seek_gaps_accepted",
     "metrics_publish_failures",
+    "metrics_publish_timeouts",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
 
@@ -324,6 +336,7 @@ class WorkerConfig:
     backoff_max_ms: int = 30_000
     fail_on_corrupt_snapshot: bool = False
     metrics_interval_ms: int | None = None
+    metrics_lag_budget_ms: int = 2000
 
     def __post_init__(self) -> None:
         if not isinstance(self.topics, Mapping):
@@ -349,6 +362,7 @@ class WorkerConfig:
         _positive_int("backoff_max_ms", self.backoff_max_ms)
         if self.metrics_interval_ms is not None:
             _positive_int("metrics_interval_ms", self.metrics_interval_ms)
+        _positive_int("metrics_lag_budget_ms", self.metrics_lag_budget_ms)
         if self.backoff_max_ms < self.backoff_base_ms:
             raise ValueError(
                 f"backoff_max_ms ({self.backoff_max_ms}) must be >= backoff_base_ms "
@@ -424,6 +438,7 @@ class Worker:
         # value: whether the worker already re-sought it because of a gap
         self._seek_check: dict[TopicPartition, bool] = {}
         self._metrics_text = ""
+        self._monotonic: Callable[[], float] = time.monotonic  # lag time budget (wall time)
         self._metrics_published_ms: int | None = None
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
@@ -471,14 +486,23 @@ class Worker:
     def partition_lag(self) -> dict[TopicPartition, int]:
         """``partition -> log end offset - next offset`` for the owned partitions: the
         runtime's ``next_offset``, or for a partition without runtime (failed assignment,
-        backoff) the committed offset (0 if none). Empty when the source has no
-        ``end_offset(topic, partition)`` method; a partition whose ``end_offset`` raises or
+        backoff) the committed offset (0 if none). Uses the source's ``cached_end_offset``
+        if it has one, else ``end_offset``; empty when it has neither. Stops after
+        ``metrics_lag_budget_ms`` of wall time (see the module doc); a partition whose ``end_offset`` raises or
         is not an int ``>= 0`` (unknown) is left out."""
-        end_offset = getattr(self.source, "end_offset", None)
+        end_offset = getattr(self.source, "cached_end_offset", None)
+        if not callable(end_offset):
+            end_offset = getattr(self.source, "end_offset", None)
         if not callable(end_offset):
             return {}
         out: dict[TopicPartition, int] = {}
+        budget_s = self.config.metrics_lag_budget_ms / 1000.0
+        start = self._monotonic()
         for tp in sorted(set(self._runtimes) | self._pending):
+            if self._monotonic() - start > budget_s:
+                self.metrics["metrics_publish_timeouts"] += 1
+                logger.warning("partition lag: time budget exhausted; %s and later left out", tp)
+                break
             try:
                 end = end_offset(*tp)
                 rt = self._runtimes.get(tp)
@@ -539,6 +563,7 @@ class Worker:
             if self.config.watermark is not None:
                 policy = copy.deepcopy(self.config.watermark)
             rt = self._load_runtime(tp)
+            self._resume(tp)  # before the seek: a paused partition must fetch from there
             self.source.seek(rt.topic, rt.partition, rt.next_offset)
         except Exception:
             n = self._note_failure(tp, "load").count
@@ -555,7 +580,6 @@ class Worker:
         self._retry_at.pop(tp, None)
         self._pending.discard(tp)
         self._seek_check[tp] = False
-        self._resume(tp)
         self._lost.discard(tp)
         self._runtimes[tp] = rt
         if policy is not None:
@@ -838,6 +862,8 @@ class Worker:
         if callable(flush):
             try:
                 flush()
+            except FatalSinkError:
+                raise
             except Exception:
                 self.metrics["checkpoint_failures"] += 1
                 logger.exception("sink flush failed; replaying every dirty partition")
@@ -1084,6 +1110,8 @@ class Worker:
                     for m in matches:
                         emit(m)
                         n_matches += 1
+                except FatalSinkError:
+                    raise
                 except Exception as exc:
                     logger.exception("watermark %d of partition %s failed; resetting", wm, tp)
                     self._failed(tp, None, exc, poisonable=False)
@@ -1194,6 +1222,8 @@ class Worker:
                             for m in matches:
                                 emit(m)
                                 n_matches += 1
+                        except FatalSinkError:
+                            raise
                         except Exception as exc:  # sink error: never poison
                             logger.exception(
                                 "sink emit failed for %s offset %d; resetting", tp, rec.offset

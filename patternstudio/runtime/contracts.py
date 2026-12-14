@@ -32,6 +32,13 @@ class TransientSinkError(RuntimeError):
     match is emitted again once the sink recovers."""
 
 
+class FatalSinkError(RuntimeError):
+    """The sink can never deliver again without a restart (e.g. a fatal Kafka producer error:
+    idempotence or fencing failure). Unlike other sink failures the worker does **not**
+    absorb it: it propagates out of ``Worker.step``/``Worker.run`` without any checkpoint
+    (the process must restart; replay from the last good snapshot re-emits the matches)."""
+
+
 class CommitFailedError(RuntimeError):
     """A commit was rejected because the member does not own the partition (any more).
 
