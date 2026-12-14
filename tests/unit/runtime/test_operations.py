@@ -229,7 +229,8 @@ def test_dead_letter_contract_and_memory_sink() -> None:
     assert dl.records == [(recs[1], "r1"), (recs[2], "r2")]  # oldest dropped
     assert dl.dropped == 1
     assert len(dl) == 2
-    assert MemoryDeadLetter().capacity is None
+    assert MemoryDeadLetter().capacity == 10_000  # bounded by default
+    assert MemoryDeadLetter(capacity=None).capacity is None
     for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="capacity"):
             MemoryDeadLetter(capacity=bad)
@@ -589,6 +590,97 @@ def test_strict_mode_raises_engine_errors(raising_rule: Rule) -> None:
     assert reason == "poison: RuntimeError: 'matcher boom'"
     assert len(sink.matches) == 1  # the A record after the quarantined one
     assert worker.partition_runtimes[TP].next_offset == 2
+
+
+@dataclass(frozen=True)
+class _DeadlineRaisingMatcher:
+    """Each ``A`` opens a deadline 10 ms later; firing it (``on_watermark``) raises."""
+
+    @property
+    def streams(self) -> frozenset[str]:
+        return frozenset({"default"})
+
+    def new_state(self) -> dict[str, Any]:
+        return {}
+
+    def on_event(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        ts_ms: int,
+        stream: str,
+        ctx: MatchContext,
+    ) -> list[RawMatch]:
+        if event.get("t") == "A":
+            state["d"] = ts_ms + 10
+        return []
+
+    def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
+        raise RuntimeError("deadline boom")
+
+    def next_deadline(self, state: dict[str, Any]) -> int | None:
+        deadline = state.get("d")
+        return deadline if isinstance(deadline, int) else None
+
+    def is_empty(self, state: dict[str, Any]) -> bool:
+        return "d" not in state
+
+    def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        return dict(state)
+
+    def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        return dict(data)
+
+
+def test_strict_deadline_error_blocks_the_partition_with_backoff_never_poison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final review I4: a strict error while firing deadlines is not tied to a record, so it
+    is never quarantined; the partition keeps failing with growing backoff (visible in the
+    metrics) instead of spinning."""
+    monkeypatch.setitem(
+        matcher_mod._REGISTRY, "event", lambda rule, node: _DeadlineRaisingMatcher()
+    )
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 1))
+    broker.produce("t", None, _val(t="A", timestamp=1000))
+    dl, clock = MemoryDeadLetter(), ManualClock(1000)
+    worker = _worker(
+        broker,
+        dead_letter=dl,
+        clock=clock,
+        strict=True,
+        watermark=ProcessingTimeWatermark(tick_ms=1),
+    )
+    for _ in range(300):
+        worker.step()
+        clock.advance(10)  # 3 s of clock time
+    resets = worker.metrics["partition_resets"]
+    assert worker.metrics["partition_backoffs"] >= 3
+    assert 3 <= resets <= 20  # backoff (100 ms doubling) bounds the retries
+    assert worker.metrics["records_quarantined"] == 0
+    assert dl.records == []
+    snap = Metrics.from_worker(worker).snapshot()
+    assert snap["partition_backoffs"] == worker.metrics["partition_backoffs"]
+    assert snap["partition_resets"] == resets
+
+
+def test_flush_failure_keeps_a_pending_record_failure_kind() -> None:
+    """Final review M5: a flush (or load) failure after a record failure must not let a
+    later successful flush clear the record failure's backoff count."""
+    broker = MemoryBroker({"t": 1})
+    worker = _worker(broker)
+    worker._note_failure(TP, "record", 5)
+    worker._note_failure(TP, "flush")
+    worker._note_failure(TP, "load")
+    failures = worker._failures[TP]
+    assert (failures.kind, failures.offset, failures.count) == ("record", 5, 3)
+    worker._progress(TP, "flush")
+    assert worker._failures[TP].count == 3  # a good flush is not progress past offset 5
+    worker._progress(TP, "record", 5)
+    assert TP not in worker._failures
+    worker._note_failure(TP, "flush")  # no pending failure: the flush kind is recorded
+    assert worker._failures[TP].kind == "flush"
 
 
 def test_strict_preserved_across_restore(raising_rule: Rule) -> None:

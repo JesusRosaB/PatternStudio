@@ -90,7 +90,7 @@ def test_cli_parses_events_mapping() -> None:
 def test_cli_event_time_and_cadence_options() -> None:
     args = _args(
         "--events", "t=s", "--event-time", "--lateness-ms", "250", "--idle-timeout-ms", "9000",
-        "--snapshot-every-events", "10", "--snapshot-every-ms", "20", "--strict",
+        "--snapshot-every-events", "10", "--snapshot-every-ms", "20",
         "--state-ttl-ms", "60000", "--metrics-port", "9100",
     )  # fmt: skip
     config = build_config(args)
@@ -98,7 +98,9 @@ def test_cli_event_time_and_cadence_options() -> None:
     assert config.watermark.max_out_of_orderness_ms == 250
     assert config.watermark.idle_timeout_ms == 9000
     assert (config.snapshot_every_events, config.snapshot_every_ms) == (10, 20)
-    assert config.strict is True
+    assert config.strict is False  # strict is a test aid: not a CLI option
+    with pytest.raises(SystemExit):
+        _args("--events", "t=s", "--strict")
     assert config.state_ttl_ms == 60000
     assert args.metrics_port == 9100
     same = _args("--events", "t=s", "--event-time", "--max-out-of-orderness-ms", "250")

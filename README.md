@@ -21,6 +21,14 @@
 
 ---
 
+## v2 (in development, private)
+
+A v2 rewrite (pure-Python CEP engine and partitioned Kafka runtime) is in development on the
+`v2` branch and is not released. It is not described by the rest of this README, which covers v1.
+See [docs/runtime.md](docs/runtime.md) for the v2 runtime guide, including what is not yet verified.
+
+---
+
 ## ✨ Key Features
 
 ### 🎨 **Intuitive Visual Interface**

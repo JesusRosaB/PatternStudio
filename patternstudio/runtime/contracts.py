@@ -91,6 +91,11 @@ class Source(Protocol):
       owned partition (its position is kept). The worker pauses a partition while it waits
       for a delayed rebuild (backoff) and resumes it when the partition is rebuilt or
       released. ``resume`` of a partition that is not owned (any more) must be a no-op.
+    * ``seek_pending(topic, partition) -> bool``: a seek of that partition was accepted but
+      not applied yet (it is retried later). The worker never accepts an offset gap of a
+      partition while its seek is pending; such records are discarded.
+    * ``metrics() -> Mapping[str, float]``: source counters, exported with a ``source_``
+      prefix by :meth:`patternstudio.runtime.metrics.Metrics.from_worker`.
     """
 
     def assign(self) -> set[TopicPartition]:
@@ -120,6 +125,12 @@ class RuleFeed(Protocol):
     ``getattr``): true when the feed has returned everything published so far. The worker
     uses it to decide when its rule set is complete; a feed without it is considered caught
     up after a poll that returns no update.
+
+    Optional method ``authoritative() -> bool`` (default true when absent): whether the rule
+    set the feed delivered is complete enough to **remove** rules restored from snapshots
+    that the feed does not know (the worker's reconcile). A feed that could not read its
+    source (e.g. a missing Kafka rules topic) returns false; the worker then keeps restored
+    rules and counts ``metrics["rules_reconcile_skipped"]``.
     """
 
     def poll(self) -> list[RuleUpdate]: ...

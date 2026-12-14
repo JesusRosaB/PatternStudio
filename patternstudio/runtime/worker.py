@@ -61,7 +61,9 @@ per step) until a poll returns no update. At that moment the rule set is **autho
 every partition runtime is reconciled with :meth:`PartitionRuntime.reconcile` and rules
 restored from a snapshot that the feed does not know at all are removed ("zombie" rules whose
 delete tombstone was dropped by log compaction; ``metrics["rules_reconciled"]``). Runtimes
-restored later are reconciled the same way.
+restored later are reconciled the same way. A feed whose optional ``authoritative()``
+returns false (``KafkaRuleFeed`` while its topic is missing) never removes restored rules:
+the reconcile is skipped (``metrics["rules_reconcile_skipped"]``, logged).
 
 **Checkpoints (at-least-once).** A partition of a configured topic is checkpointed after
 ``snapshot_every_events`` records since its last checkpoint attempt, when ``snapshot_every_ms``
@@ -144,9 +146,16 @@ propagates out of :meth:`Worker.step` (and :meth:`Worker.run`, which then does *
 checkpoint). Nothing is saved or committed after it, so a restarted process replays from the
 last good snapshots.
 
-**Strict mode** (``WorkerConfig.strict``) is meant for tests: engine errors reach the worker
-as partition resets, then poison quarantine, instead of being counted in
-``metrics["rule_errors"]``. :meth:`Worker.step` never raises them.
+**Strict mode** (``WorkerConfig.strict``) is a **test aid** (not exposed by the CLI): engine
+errors reach the worker as partition resets, then poison quarantine, instead of being counted
+in ``metrics["rule_errors"]``. :meth:`Worker.step` never raises them. An engine error while
+**firing deadlines** (a watermark advance) is not tied to a record, so it is never
+poisonable: the partition is reset and blocked with backoff (``partition_backoffs``) for as
+long as the error repeats.
+
+**Zombie owners.** A member that lost a partition without noticing (no callback yet) may still
+save its snapshot over the new owner's; its commit is fenced. The stale snapshot is
+self-consistent (state and ``next_offset`` saved together), so it only causes replay.
 
 **Dead letter.** ``dead_letter.put`` failures are counted (``metrics["dead_letter_failures"]``,
 logged once per worker) and the record is still consumed: dead-letter loss is accepted rather
@@ -174,7 +183,11 @@ again past ``next_offset`` (by the same or more), the gap is real (log compactio
 transaction marker or retention removed the offsets): it is accepted
 (``metrics["seek_gaps_accepted"]``, logged) and processing continues. Later gaps (compaction
 in the middle of the log) are never checked. Records below ``next_offset`` are discarded as
-already processed, as always, and leave the check armed.
+already processed, as always, and leave the check armed. A gap is never accepted while the
+source reports the partition's seek as still pending (optional
+``source.seek_pending(topic, partition) -> bool``, e.g. a Kafka seek deferred after an
+assignment-callback failure): such records are discarded
+(``metrics["seek_pending_discards"]``) and the check stays armed, unchanged.
 
 **Metrics.** ``worker.metrics`` is a plain dict of counters (``METRIC_NAMES``);
 :meth:`patternstudio.runtime.metrics.Metrics.from_worker` exports them with the engine
@@ -229,6 +242,7 @@ METRIC_NAMES = (
     "rule_rejected",
     "rule_errors",
     "rules_reconciled",
+    "rules_reconcile_skipped",
     "dead_lettered",
     "unknown_topic",
     "partitions_assigned",
@@ -251,6 +265,7 @@ METRIC_NAMES = (
     "partition_backoffs",
     "seek_gaps",
     "seek_gaps_accepted",
+    "seek_pending_discards",
     "metrics_publish_failures",
     "metrics_publish_timeouts",
 )
@@ -263,6 +278,9 @@ _MAX_REJECTED = 1024
 """Rule ids whose last rejection reason is kept (oldest forgotten first)."""
 
 _MAX_REASON = 500
+
+_MAX_MISMATCH_WARNED = 10_000
+"""Rule ids remembered as already warned about a semantics mismatch."""
 """Longest dead-letter reason / rejection reason kept."""
 
 
@@ -299,9 +317,10 @@ def _positive_int(name: str, value: Any) -> None:
 class WorkerConfig:
     """Static configuration of a :class:`Worker`.
 
-    ``strict`` builds every partition engine with ``Engine(strict=True)`` (rule errors raise,
-    reset the partition and end up quarantined as poison; for tests and fail-fast
-    deployments). ``quarantine_after_resets`` (positive int or ``None``), ``backoff_base_ms``
+    ``strict`` builds every partition engine with ``Engine(strict=True)``: a **test aid** (not
+    a CLI option). Rule errors raise, reset the partition and end up quarantined as poison;
+    errors while firing deadlines are never poisonable and block the partition with backoff
+    for as long as they repeat. ``quarantine_after_resets`` (positive int or ``None``), ``backoff_base_ms``
     and ``backoff_max_ms`` (positive ints, ``base <= max``) drive the backoff and poison
     quarantine of the module doc. ``fail_on_corrupt_snapshot`` fails the assignment of a
     partition whose snapshot is corrupt instead of restarting it fresh (fail closed).
@@ -426,7 +445,8 @@ class Worker:
         self._wm_policies: dict[TopicPartition, WatermarkPolicy] = {}  # private copies
         self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
         self._wm_errors_logged: dict[TopicPartition, set[str]] = {}  # rate-limited logging
-        self._mismatch_warned: set[str] = set()  # event-time rules under processing time
+        # event-time rules under processing time (bounded, oldest forgotten first)
+        self._mismatch_warned: dict[str, None] = {}
         self._failures: dict[TopicPartition, _Failures] = {}  # survive resets, not revokes
         self._retry_at: dict[TopicPartition, int] = {}  # pending: clock time of the next try
         self._poison: dict[TopicPartition, set[int]] = {}  # quarantined offsets (in memory)
@@ -743,11 +763,13 @@ class Worker:
 
     def _note_failure(self, tp: TopicPartition, kind: str, offset: int | None = None) -> _Failures:
         """Count one more consecutive failure of ``tp``; ``kind`` says what clears it (a load
-        failure keeps the pending kind of an earlier failure)."""
+        or flush failure keeps the pending kind of an earlier failure)."""
         failures = self._failures.get(tp)
         if failures is None:
             failures = self._failures[tp] = _Failures()
-        if not (kind == "load" and failures.count > 0):
+        # a load or flush failure keeps the pending kind of an earlier failure (a record
+        # failure must still be cleared by a record past its offset)
+        if not (kind in ("load", "flush") and failures.count > 0):
             failures.kind = kind
             failures.offset = offset
         failures.count += 1
@@ -974,7 +996,9 @@ class Worker:
             and isinstance(self.config.watermark, ProcessingTimeWatermark)
             and rule.id not in self._mismatch_warned
         ):
-            self._mismatch_warned.add(rule.id)
+            self._mismatch_warned[rule.id] = None
+            if len(self._mismatch_warned) > _MAX_MISMATCH_WARNED:
+                del self._mismatch_warned[next(iter(self._mismatch_warned))]
             self.metrics["semantics_mismatch"] += 1
             logger.warning(
                 "rule %r uses time_semantics='event' but the worker's watermark is "
@@ -1012,6 +1036,15 @@ class Worker:
         return True
 
     def _reconcile(self, rt: PartitionRuntime) -> None:
+        authoritative = getattr(self.rule_feed, "authoritative", None)
+        if callable(authoritative) and not authoritative():
+            self.metrics["rules_reconcile_skipped"] += 1
+            logger.warning(
+                "partition %s: rule feed not authoritative; restored rules kept",
+                (rt.topic, rt.partition),
+            )
+            rt.reconcile(self._rules, self._versions, authoritative=False)
+            return
         removed = rt.reconcile(self._rules, self._versions, authoritative=True)
         if removed:
             self.metrics["rules_reconciled"] += len(removed)
@@ -1255,6 +1288,12 @@ class Worker:
         retried = self._seek_check.pop(tp)
         if rec.offset == rt.next_offset:
             return False
+        if self._source_seek_pending(rt):
+            # the source has not applied our seek yet: never take this record as proof of a
+            # real hole; drop the batch for the partition and keep the check as it was
+            self._seek_check[tp] = retried
+            self.metrics["seek_pending_discards"] += 1
+            return True
         if retried:  # the offsets really are missing (compaction, markers, retention)
             self.metrics["seek_gaps_accepted"] += 1
             logger.warning(
@@ -1281,6 +1320,16 @@ class Worker:
             return True
         self._seek_check[tp] = True
         return True
+
+    def _source_seek_pending(self, rt: PartitionRuntime) -> bool:
+        pending = getattr(self.source, "seek_pending", None)
+        if pending is None:
+            return False
+        try:
+            return bool(pending(rt.topic, rt.partition))
+        except Exception:
+            logger.exception("source.seek_pending failed; assuming no pending seek")
+            return False
 
     def _collect_rule_errors(self, tps: set[TopicPartition]) -> None:
         for tp in tps:

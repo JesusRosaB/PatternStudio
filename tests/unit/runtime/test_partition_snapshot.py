@@ -276,6 +276,60 @@ def test_identical_replay_at_same_version_is_noop() -> None:
     assert m.rule_id == "seq"
 
 
+def test_newer_identical_version_keeps_state_for_every_rule_kind() -> None:
+    """Re-publishing the same rules (new rules-topic offsets) must not discard open runs."""
+    rt = PartitionRuntime(TOPIC, PART, _all_rules(), None, versions={r: 1 for r in _all_rules()})
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x", "v": 0.9})])
+    size = rt.engine.state_size()
+    assert size > 0
+    for rule_id, rule in _all_rules().items():  # equal content, fresh objects, newer version
+        rt.apply_rule(RuleUpdate(rule_id, rule, version=9))
+    assert rt.engine.state_size() == size
+    assert rt.rules_version == {r: 9 for r in _all_rules()}
+    matches = _drive(rt, [("event", 2000, {"t": "B", "k": "x", "v": 0.95})])
+    assert {m.rule_id for m in matches} >= {"seq", "hot"}  # seq run survived; hot stateless
+    # a replay of the old version is now ignored
+    rt.apply_rule(RuleUpdate("hot", _hot_rule(threshold=0.1), version=1))
+    assert rt.rules_version["hot"] == 9
+
+
+def test_newer_changed_content_and_tombstone_readd_still_reset() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"seq": _seq_rule()}, None, versions={"seq": 1})
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x"})])
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(), version=2))  # identical: kept
+    assert rt.engine.state_size() == 1
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=6000), version=3))  # changed: reset
+    assert rt.engine.state_size() == 0
+    _drive(rt, [("event", 1100, {"t": "A", "k": "x"})])
+    assert rt.engine.state_size() == 1
+    rt.apply_rule(RuleUpdate("seq", None, version=4))
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=6000), version=5))  # same body re-added
+    assert rt.engine.state_size() == 0
+    assert _drive(rt, [("event", 1200, {"t": "B", "k": "x"})]) == []
+    assert rt.rules_version == {"seq": 5}
+
+
+def test_restore_with_newer_identical_versions_keeps_state() -> None:
+    versions = {"seq": 2, "absent": 1, "win": 7, "hot": 0}
+    rt = PartitionRuntime(TOPIC, PART, _all_rules(), None, versions=versions)
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x", "v": 0.9})])
+    size = rt.engine.state_size()
+    snap = _json_roundtrip(rt.snapshot())
+    newer = {r: v + 10 for r, v in versions.items()}
+    same = PartitionRuntime.restore(snap, _all_rules(), None, versions=newer)
+    assert same.engine.state_size() == size
+    assert same.rules_version == newer
+    (m,) = [m for m in _drive(same, [("event", 2000, {"t": "B", "k": "x"})]) if m.rule_id == "seq"]
+    assert m.event_ids[0] == f"{TOPIC}:{PART}:0"
+    # a newer version with changed content resets only that rule
+    edited = dict(_all_rules(), seq=_seq_rule(within=6000))
+    changed = PartitionRuntime.restore(snap, edited, None, versions=newer)
+    assert changed.engine.state_size() < size
+    assert [
+        m for m in _drive(changed, [("event", 2000, {"t": "B", "k": "x"})]) if m.rule_id == "seq"
+    ] == []
+
+
 def test_negative_rule_version_rejected() -> None:
     rt = PartitionRuntime(TOPIC, PART, {}, None)
     with pytest.raises(ValueError):

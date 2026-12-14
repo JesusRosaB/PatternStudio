@@ -32,14 +32,19 @@ class DeadLetterSink(Protocol):
     def put(self, record: Record, reason: str) -> None: ...
 
 
+DEFAULT_DEAD_LETTER_CAPACITY = 10_000
+
+
 class MemoryDeadLetter:
     """Keeps ``(record, reason)`` pairs in arrival order (implements ``DeadLetterSink``).
 
-    With ``capacity`` (a positive int) only the most recent ``capacity`` pairs are kept; the
-    older ones are dropped and counted in :attr:`dropped`. ``None`` keeps everything.
+    Only the most recent ``capacity`` pairs are kept (default
+    :data:`DEFAULT_DEAD_LETTER_CAPACITY`, 10 000, so a stream of bad records cannot exhaust
+    memory); the older ones are dropped and counted in :attr:`dropped`. ``None`` keeps
+    everything (unbounded: tests only).
     """
 
-    def __init__(self, capacity: int | None = None) -> None:
+    def __init__(self, capacity: int | None = DEFAULT_DEAD_LETTER_CAPACITY) -> None:
         if capacity is not None and (type(capacity) is not int or capacity <= 0):
             raise ValueError(f"capacity must be None or a positive int, got {capacity!r}")
         self.capacity = capacity

@@ -41,7 +41,16 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       rejects ``Consumer.seek``) is only recorded for that ``assign``. Outside the callback it
       calls ``Consumer.seek``; if that fails (a partition whose fetcher has not started yet)
       the seek is retried at the start of every following :meth:`KafkaSource.poll` until it
-      succeeds. The worker's seek gap detection is the safety net.
+      succeeds, and **until then every record of that partition is dropped** by ``poll`` and
+      :meth:`KafkaSource.seek_pending` reports it (the worker never takes a record fetched
+      from the wrong position for a hole in the log). A seek that never applies therefore
+      stalls the partition (safe) instead of skipping records.
+    * Known benign: the worker may ``pause`` a partition from inside the assignment callback
+      (its assignment failed); the pause applies to a partition that the callback then
+      assigns and resumes, so the paused partition may fetch until the worker
+      retries it (records without runtime are discarded and redelivered after the seek).
+    * After :class:`SourceError` the consumer is left as it is (no close, no rejoin): the
+      process is expected to exit; a library user must close and recreate the source.
     * :meth:`KafkaSource.poll` calls ``Consumer.poll`` once with ``poll_timeout_s``, then with
       timeout 0 until ``max_records`` messages or an empty poll. A tombstone (``value`` None)
       becomes ``b""`` (the worker dead-letters it as undecodable). Records of a partition no
@@ -90,15 +99,19 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     compaction at the tail cannot hold it back) and then **stays true** (latched): the worker
     only uses it to know that its startup rule set is complete. Metadata failures:
 
-    * only ``UNKNOWN_TOPIC_OR_PART`` means "the topic does not exist": ``caught_up()``
-      latches with **no rules** (``topic_missing``; logged at WARNING) and the worker then
-      runs with an **empty rule set** (no alert) until the topic is created and rules arrive;
-      the assignment is retried every ``retry_s`` seconds;
+    * ``UNKNOWN_TOPIC_OR_PART`` means "the topic does not exist" (``topic_missing``, logged
+      at WARNING): ``caught_up()`` stays **false** (the worker processes no event and never
+      reconciles its restored rules against an empty set);
     * any other failure (authorization, leader not available, timeouts, an exception) is
-      retried every ``retry_s`` seconds **without** latching; once failures have lasted
-      ``fail_after_s`` (default 60 s) without a success, :meth:`KafkaRuleFeed.poll` raises
-      :class:`SourceError` (the CLI exits non-zero instead of silently running without
-      rules).
+      retried the same way;
+    * every ``retry_s`` seconds the assignment is retried; once failures (a missing topic
+      included) have lasted ``fail_after_s`` (default 60 s) without a success,
+      :meth:`KafkaRuleFeed.poll` raises :class:`SourceError`: a misspelt ``--rules-topic``
+      makes the CLI exit 1 instead of running with an empty rule set.
+
+    ``authoritative()`` (optional ``RuleFeed`` method) is false while the topic is missing:
+    a worker never removes restored rules on the word of a feed that could not read the
+    topic.
 
 :class:`KafkaSink` (``Sink``), alerts topic
     One message per match: key ``match_id`` (ASCII), value
@@ -479,7 +492,12 @@ class KafkaSource:
                 )
             )
         owned = self._owned
-        return [r for r in out if (r.topic, r.partition) in owned]
+        pending = self._deferred_seeks  # fetched from the wrong position: drop
+        return [
+            r
+            for r in out
+            if (r.topic, r.partition) in owned and (r.topic, r.partition) not in pending
+        ]
 
     def _handle_error(self, err: Any) -> None:
         code = _code(err)
@@ -511,6 +529,11 @@ class KafkaSource:
             self._deferred_seeks[tp] = offset
             return
         self._deferred_seeks.pop(tp, None)
+
+    def seek_pending(self, topic: str, partition: int) -> bool:
+        """Whether a seek of the partition has not been applied yet (optional ``Source``
+        method: the worker never accepts a gap of such a partition)."""
+        return (topic, partition) in self._deferred_seeks
 
     def _apply_deferred_seeks(self) -> None:
         for tp, offset in sorted(self._deferred_seeks.items()):
@@ -589,7 +612,17 @@ class KafkaSource:
         return set(self._paused)
 
     def metrics(self) -> dict[str, int]:
-        return {"consumer_errors": self.transient_errors, "lost_partitions": self.lost_partitions}
+        """``consumer_errors`` (all tolerated codes), ``consumer_errors_<code name>`` per code,
+        ``lost_partitions``, ``pending_seeks``."""
+        names = {code: name.strip("_").lower() for name, code in KAFKA_ERROR_CODES.items()}
+        out = {
+            "consumer_errors": self.transient_errors,
+            "lost_partitions": self.lost_partitions,
+            "pending_seeks": len(self._deferred_seeks),
+        }
+        for code, n in sorted(self.error_counts.items()):
+            out[f"consumer_errors_{names.get(code, f'code{abs(code)}')}"] = n
+        return out
 
     def close(self) -> None:
         """Leave the group (a final ``on_revoke`` may run) and close the consumer."""
@@ -692,17 +725,15 @@ class KafkaRuleFeed:
             return self._assign_failed(now, f"metadata request failed: {exc}")
         err = None if tmeta is None else getattr(tmeta, "error", None)
         if err is not None and _code(err) == ERR_UNKNOWN_TOPIC_OR_PART:
-            self._failing_since = None
             if not self.topic_missing:
                 logger.warning(
-                    "rules topic %r does not exist: the worker runs with an EMPTY rule set "
-                    "(no alerts) until it is created and rules arrive (retrying every %.0f s)",
+                    "rules topic %r does not exist: no event is processed until it is "
+                    "created (giving up after %.0f s)",
                     self.topic,
-                    self.retry_s,
+                    self.fail_after_s,
                 )
             self.topic_missing = True
-            self._caught_up = True  # no topic: no rules
-            return False
+            return self._assign_failed(now, "the topic does not exist")
         if tmeta is None or err is not None or not tmeta.partitions:
             why = "not in metadata" if tmeta is None else _error_text(err) or "no partitions"
             return self._assign_failed(now, why)
@@ -784,9 +815,12 @@ class KafkaRuleFeed:
             self._caught_up = True
 
     def caught_up(self) -> bool:
-        """True once the rules present at assignment were all read, or the topic does not
-        exist (latched)."""
+        """True once the rules present at assignment were all read (latched)."""
         return self._caught_up
+
+    def authoritative(self) -> bool:
+        """False while the rules topic is missing (see the module doc)."""
+        return not self.topic_missing
 
     def metrics(self) -> dict[str, int]:
         return {

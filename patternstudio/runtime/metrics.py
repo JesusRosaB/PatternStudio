@@ -21,8 +21,10 @@ job of the deployment layer (Plan 3 Task 7).
 * gauges summed over the engines of the currently owned partitions (they follow the
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_state_size``;
-* ``sink_<name>`` / ``rule_feed_<name>`` gauges from the optional ``metrics()`` method of
-  the worker's sink / rule feed (e.g. ``sink_permanent_errors``, ``sink_fatal``,
+* ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` gauges from the optional
+  ``metrics()`` method of the worker's source / sink / rule feed (e.g.
+  ``source_consumer_errors``, ``source_consumer_errors_transport``,
+  ``source_lost_partitions``, ``sink_permanent_errors``, ``sink_fatal``,
   ``sink_dedup_suppressed``, ``rule_feed_topic_missing``);
 * ``partitions_owned``, ``partitions_pending`` (owned, runtime missing: failed assignment or
   backoff), ``partitions_backing_off``, ``rules``, ``rules_rejected``;
@@ -199,7 +201,11 @@ class Metrics:
         m.set_gauge("partitions_backing_off", len(worker.backing_off()))
         m.set_gauge("rules", len(worker.rules))
         m.set_gauge("rules_rejected", len(worker.rejected_rules()))
-        for attr, prefix_ in (("sink", "sink_"), ("rule_feed", "rule_feed_")):
+        for attr, prefix_ in (
+            ("source", "source_"),
+            ("sink", "sink_"),
+            ("rule_feed", "rule_feed_"),
+        ):
             component_metrics = getattr(getattr(worker, attr), "metrics", None)
             if not callable(component_metrics):
                 continue

@@ -845,6 +845,44 @@ def test_zombie_rule_from_snapshot_removed_once_feed_caught_up(
     assert w.metrics["rules_reconciled"] == 1
 
 
+class _NonAuthoritativeFeed(MemoryRuleFeed):
+    """Caught up but not authoritative (e.g. its rules topic is missing)."""
+
+    def authoritative(self) -> bool:
+        return False
+
+
+def test_non_authoritative_feed_keeps_rules_restored_from_the_snapshot() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("seq", _seq_rule(), 1))
+    broker.produce("t", None, _val(t="A", k="x", timestamp=1))
+    store = MemorySnapshotStore()
+    _first_life(broker, store)
+    sink = MemorySink()
+    w = _worker(broker, "w2", store=store, sink=sink, feed=_NonAuthoritativeFeed(MemoryBroker()))
+    broker.produce("t", None, _val(t="B", k="x", timestamp=2))
+    _drain(w)
+    rt = w.partition_runtimes[("t", 0)]
+    assert rt.rules_version == {"seq": 1}
+    assert w.metrics["rules_reconcile_skipped"] == 1
+    assert w.metrics["rules_reconciled"] == 0
+    assert [m.rule_id for m in sink.matches] == ["seq"]  # the restored open run completed
+
+
+def test_republished_identical_rule_keeps_open_runs_in_the_worker() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("seq", _seq_rule(), 1))
+    sink = MemorySink()
+    w = _worker(broker, "w1", store=MemorySnapshotStore(), sink=sink)
+    broker.produce("t", b"k", _val(t="A", k="x", timestamp=1000))
+    _drain(w)
+    broker.publish_rule(RuleUpdate("seq", _seq_rule(), 2))  # API restart re-publishes it
+    broker.produce("t", b"k", _val(t="B", k="x", timestamp=2000))
+    _drain(w)
+    assert len(sink.matches) == 1
+    assert w.partition_runtimes[("t", 0)].rules_version == {"seq": 2}
+
+
 def test_memory_rule_feed_caught_up() -> None:
     broker = MemoryBroker()
     feed = MemoryRuleFeed(broker)

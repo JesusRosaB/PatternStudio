@@ -275,6 +275,47 @@ def test_gaps_later_in_the_log_are_not_checked() -> None:
     assert _offsets(sink.matches) == {0, 1, 2, 7, 8}
 
 
+class _DeferredSeekSource(_ListSource):
+    """Every seek is applied only ``delay`` polls later and, meanwhile, records keep coming
+    from the old position; ``seek_pending`` reports it (no source-side filtering)."""
+
+    def __init__(self, logs: Mapping[tuple[str, int], list[int]], start: int, delay: int) -> None:
+        super().__init__(logs, committed=None)
+        self.pos = dict.fromkeys(self.logs, start)
+        self.delay = delay
+        self.pending: dict[tuple[str, int], tuple[int, int]] = {}
+
+    def seek(self, topic: str, partition: int, offset: int) -> None:
+        self.seeks.append((topic, partition, offset))
+        self.pending[(topic, partition)] = (offset, self.delay)
+
+    def seek_pending(self, topic: str, partition: int) -> bool:
+        return (topic, partition) in self.pending
+
+    def poll(self, max_records: int = 500) -> list[Record]:
+        for tp, (offset, left) in list(self.pending.items()):
+            if left <= 0:
+                self.pos[tp] = offset
+                del self.pending[tp]
+            else:
+                self.pending[tp] = (offset, left - 1)
+        return super().poll(max_records)
+
+
+@pytest.mark.parametrize("delay", [1, 3])
+def test_gap_never_accepted_while_the_source_reports_a_pending_seek(delay: int) -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("a", _event_rule(), 1))
+    source = _DeferredSeekSource({TP: list(range(10))}, start=4, delay=delay)
+    sink = MemorySink()
+    worker = _worker(source, broker, sink=sink, poll_max=2)
+    _drain(worker)
+    assert worker.metrics["seek_gaps_accepted"] == 0
+    assert worker.metrics["seek_pending_discards"] >= 1
+    assert _offsets(sink.matches) == set(range(10))
+    assert source.seeks == [("t", 0, 0)]  # no re-seek while the first one is pending
+
+
 def test_records_below_next_offset_keep_the_check_armed() -> None:
     broker = MemoryBroker({"t": 1})
     broker.publish_rule(RuleUpdate("a", _event_rule(), 1))
@@ -522,3 +563,23 @@ def test_component_metrics_exported_as_gauges() -> None:
     snap = Metrics.from_worker(worker).snapshot()
     assert snap["sink_permanent_errors"] == 2
     assert snap["sink_fatal"] == 0
+
+
+def test_source_metrics_exported_with_source_prefix() -> None:
+    broker = MemoryBroker({"t": 1})
+    inner = broker.join("g", "w1")
+
+    class _SourceWithMetrics:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(inner, name)
+
+        def metrics(self) -> dict[str, int]:
+            return {"consumer_errors": 3, "pending_seeks": 1}
+
+    worker = _worker(_SourceWithMetrics(), broker)
+    snap = Metrics.from_worker(worker).snapshot()
+    assert snap["source_consumer_errors"] == 3
+    assert snap["source_pending_seeks"] == 1
+    assert "patternstudio_source_pending_seeks 1" in (
+        Metrics.from_worker(worker).render_prometheus().splitlines()
+    )

@@ -9,6 +9,9 @@ applied: such an upsert replaces the rule (state discarded) like a newer version
 replaying a rule feed (or the same update twice) is idempotent and does not reset the state of
 a rule that did not change (``Engine.add_rule`` always discards state), while an edited rule
 with an unchanged version (e.g. a static config without versions) still takes effect. A
+**newer** upsert whose rule equals (JSON dump) the applied rule only bumps the remembered
+version and **keeps the state** (an API that re-publishes every rule at startup must not
+discard open runs); a changed rule, or an upsert after a tombstone, replaces it. A
 tombstone newer than the remembered version removes the rule (no-op on the engine for an
 unknown id) and its version is remembered, so an upsert of an older or equal version arriving
 later cannot bring the rule back. Versions are ints ``>= 0``.
@@ -136,7 +139,8 @@ class PartitionRuntime:
         """Apply an upsert or tombstone if it is newer than the applied update.
 
         Ignored: an older version; an equal version, unless it is an upsert whose rule
-        differs from the applied rule (then it replaces it). An upsert replaces the rule and
+        differs from the applied rule (then it replaces it). A newer upsert identical to the
+        applied rule only records the new version (state kept). An upsert replaces the rule and
         discards its state (``Engine.add_rule``); an invalid rule raises before anything
         changes. Deleting an unknown id leaves the engine as it was (its version is still
         remembered). A version that is not an int ``>= 0`` raises ``ValueError``.
@@ -148,10 +152,13 @@ class PartitionRuntime:
         if applied is not None and version < applied:
             return
         dumped = None if rule is None else _rule_json(rule)
+        current = self._applied.get(rule_id)
         if version == applied:
-            current = self._applied.get(rule_id)
             if dumped is None or current is None or dumped == current:
                 return  # replay, or same-version tombstone/upsert after a tombstone
+        elif dumped is not None and dumped == current:
+            self._versions[rule_id] = version  # newer but identical: keep the state
+            return
         if rule is None:
             self.engine.remove_rule(rule_id)
             self._applied.pop(rule_id, None)

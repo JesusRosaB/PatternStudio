@@ -50,8 +50,11 @@ every worker and clear ``--state-dir`` before restarting (see :mod:`patternstudi
 Snapshots are local files: give every worker the **same** (shared) state directory so a
 partition's new owner finds the previous owner's snapshot (see ``docker-compose.runtime.yml``).
 
+Engine strict mode (``WorkerConfig.strict``) is a test aid and is not exposed here.
+
 Exit codes: ``0`` clean stop (signal), ``1`` runtime failure (e.g. a fatal or unknown consumer
-error, rules topic unavailable for 60 s; see the log), ``2`` invalid arguments, ``3`` the
+error; the rules topic missing (misspelt ``--rules-topic``) or unreadable for 60 s; see the
+log), ``2`` invalid arguments, ``3`` the
 ``kafka`` extra is missing (``pip install patternstudio[kafka]``), ``4`` fatal alerts
 producer error (:class:`~patternstudio.runtime.contracts.FatalSinkError`), ``5`` rule feed
 catch-up timeout.
@@ -181,7 +184,6 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
     w.add_argument("--poll-max", type=_positive, default=500)
-    w.add_argument("--strict", action="store_true", help="engine strict mode (fail fast)")
     w.add_argument("--metrics-port", type=_non_negative, default=None)
     w.add_argument("--metrics-host", default="0.0.0.0")
     w.add_argument("--metrics-interval-ms", type=_positive, default=5000)
@@ -226,7 +228,6 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         snapshot_every_events=args.snapshot_every_events,
         snapshot_every_ms=args.snapshot_every_ms,
         poll_max=args.poll_max,
-        strict=args.strict,
         metrics_interval_ms=args.metrics_interval_ms if args.metrics_port is not None else None,
         **kwargs,
     )

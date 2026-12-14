@@ -20,8 +20,10 @@ Known real-Kafka risks to check first:
 
 - **`seek` in `on_assign`.** confluent-kafka rejects `Consumer.seek` inside the assignment
   callback. The adapter records the seek and installs it with `Consumer.assign`; a seek outside the
-  callback that fails is retried at each poll. The worker's seek gap detection (`seek_gaps` metric)
-  is the safety net. Whether a real consumer ever delivers a record before the seek applies is
+  callback that fails is retried at each poll; while a seek is pending the adapter drops that
+  partition's fetched records and reports it through `seek_pending`, and the worker never accepts an
+  offset gap of a partition whose seek is pending (`seek_pending_discards`). The worker's seek gap
+  detection (`seek_gaps` metric) is the safety net. Whether a real consumer ever delivers a record before the seek applies is
   unverified.
 - **`on_lost`.** A lost partition (session timeout, fencing) is removed from the owned set before
   the worker's revoke callback so it is never saved or committed (`checkpoint_skipped`). The exact
@@ -81,7 +83,12 @@ offset was committed; the same match may be emitted more than once.
 - **Deduplication.** `DedupSink` wraps a sink and forwards each `match_id` once while it is remembered
   (an LRU of the most recent `capacity` ids, default 100 000; an id evicted from the LRU is
   forwarded again if it reappears; it is per process and not persisted). The CLI wraps the Kafka
-  sink in it. Downstream consumers that need a stronger guarantee must deduplicate by `match_id`
+  sink in it. **Sizing:** the capacity must exceed the number of distinct ids emitted by all owned
+  partitions during the replay window, roughly matches per record x `snapshot_every_events` x owned
+  partitions; a smaller LRU lets replayed duplicates through. `DedupSink` only covers in-process
+  resets (a partition rebuilt after a failure); it does not cover a crash or a rebalance, where
+  another process replays. Cross-process deduplication is the consumer's job, by the `match_id`
+  key. Downstream consumers that need a stronger guarantee must deduplicate by `match_id`
   themselves; the Kafka alerts topic uses `match_id` as the message key.
 - **Same-millisecond collision.** Ids need `event_id`; the worker always passes it. Without it (an
   embedded `Engine` call without `event_id`) distinct events of one partition in the same
@@ -102,6 +109,11 @@ failed commit is counted (`commit_failures`); the saved snapshot remains the res
 assignment the store is the authority: the partition resumes from the snapshot's `next_offset` even
 if the committed offset is ahead.
 
+A worker that lost a partition without noticing (a "zombie" owner, for example after a long GC pause
+or a network partition) may still save that partition's snapshot once before it learns of the loss;
+the new owner then restores a slightly older or newer state and replays from its `next_offset`, which
+stays within at-least-once (duplicates, no loss).
+
 ## Rebalance (eager)
 
 Rebalancing is eager: on a join, leave or loss, every member's partitions are revoked first and then
@@ -121,16 +133,24 @@ Rules live in a compacted topic (default `patternstudio.rules`, one partition re
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
 authoritative and rules restored from a snapshot that the feed does not know ("zombie" rules whose
-tombstone was compacted away) are removed (`rules_reconciled`). Invalid messages are logged and
+tombstone was compacted away) are removed (`rules_reconciled`). This reconcile only happens when the
+feed says its rule set is authoritative (`RuleFeed.authoritative()`, default true); a feed whose
+topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are logged and
 skipped (the previous version of the rule stays active); a rejected update is counted
 (`rule_rejected`, see `Worker.rejected_rules()`).
 
 **Version = the message offset** in the rules topic. A partition ignores an update older than the
-version it has applied for that rule id, which makes replay idempotent. Consequently **after
+version it has applied for that rule id, which makes replay idempotent. An update with a newer
+version but **identical content** (a re-publish of the same rule) only bumps the version and keeps
+the rule's open runs; changed content, or a delete followed by a re-add, resets the rule's state.
+Deleted rule ids keep their version entry in the partition (and its snapshot) so a stale replay
+cannot resurrect them; this table grows by one small entry per distinct rule id ever deleted. Consequently **after
 recreating (or moving) the rules topic, whose offsets restart at 0, stop every worker, clear the
 state directory (snapshots), and restart**; otherwise restored partitions ignore the re-published
-rules. Partitions added to the rules topic later are not read (restart the workers). If the rules
-topic does not exist the worker runs with an empty rule set (no alerts) and logs a warning.
+rules. Partitions added to the rules topic later are not read (restart the workers). **If the rules
+topic does not exist** the feed is never caught up, so no event is processed; after 60 s
+(`fail_after_s`) it raises and the CLI exits 1. A misspelt `--rules-topic` therefore exits non-zero
+instead of running with an empty rule set.
 
 ## Watermarks and timers
 
@@ -160,8 +180,8 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   waits `min(backoff_max_ms, backoff_base_ms * 2^(n-2))` of clock time (defaults 100 ms and 30 s;
   `partition_backoffs`). A rebuilt partition resumes from its last good snapshot; the source
   partition is paused meanwhile when the source supports it.
-- **Poison records: only engine errors.** A record on which the engine raised (in practice with
-  `--strict`, as the lenient engine isolates rule errors and counts `rule_errors`) is quarantined to the
+- **Poison records: only engine errors.** A record on which the engine raised (in practice only with
+  `WorkerConfig.strict`, as the lenient engine isolates rule errors and counts `rule_errors`) is quarantined to the
   dead letter after `quarantine_after_resets` (5) failures at the same offset, and skipped on
   replay. Quarantined offsets are remembered in memory only: a restarted worker re-learns them.
 - **A sink outage never dead-letters.** A sink `emit` or `flush` failure is never poison: the
@@ -182,6 +202,12 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   exposes this flag; the CLI has no option for it.
 - **Rule errors** are isolated by the engine (`rule_errors`) and a slot that keeps failing is
   quarantined (`engine_quarantined_slots`).
+- **`WorkerConfig.strict` is a test aid** (Python API only; the CLI has no option for it). It makes
+  the engine raise on rule errors. Strict errors raised while firing deadlines (watermark advance)
+  are not tied to a record, so they are never poisonable: the partition is reset and blocked with
+  backoff until the rule is fixed or removed.
+- **Memory bounds.** `MemoryDeadLetter` keeps at most 10 000 records by default (oldest dropped);
+  pass `capacity=None` for an unbounded list.
 
 ## Co-partitioning limit
 
@@ -203,7 +229,7 @@ Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. Co
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`,
 `--state-ttl-ms`, `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
-`--strict`, `--metrics-port`/`--metrics-host`/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
+`--metrics-port`/`--metrics-host`/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
 (0 = wait forever), `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties), `--log-level`. `--lateness-ms` is a deprecated alias of
 `--max-out-of-orderness-ms`.
@@ -218,7 +244,7 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
 | Exit code | Meaning |
 |---:|---|
 | 0 | clean stop (signal) |
-| 1 | runtime failure (fatal or unknown consumer error, rules topic unavailable for 60 s) |
+| 1 | runtime failure (fatal or unknown consumer error, rules topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`) |
 | 2 | invalid arguments |
 | 3 | the `kafka` extra is missing (`pip install patternstudio[kafka]`) |
 | 4 | fatal alerts producer error (`FatalSinkError`) |
@@ -236,11 +262,11 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
   `snapshots_restored`, `snapshot_corrupt`, `partition_resets`, `partition_backoffs`,
   `records_discarded`, `checkpoints`, `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
-  `metrics_publish_failures`, `metrics_publish_timeouts`.
+  `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_state_size`, per partition `partition_next_offset` and
-  `partition_lag` (labels `topic`, `partition`), `sink_*` and `rule_feed_*` from the components.
+  `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,

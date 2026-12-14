@@ -885,6 +885,64 @@ def test_worker_detects_a_seek_the_consumer_did_not_apply() -> None:
     assert sorted(m.event_ids[0] for m in sink.matches) == [f"t:0:{i}" for i in range(2, 6)]
 
 
+def test_deferred_seek_drops_records_of_the_partition_until_applied() -> None:
+    cluster = FakeCluster()
+    for i in range(3):
+        cluster.produce("t", 0, None, _ev(n=i))
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert len(src.poll(100)) == 3
+    for i in range(3, 6):
+        cluster.produce("t", 0, None, _ev(n=i))
+    consumer.fail_seek = 3  # the seek and its first two retries fail
+    src.seek("t", 0, 1)
+    assert src.seek_pending("t", 0)
+    assert src.metrics()["pending_seeks"] == 1
+    assert src.poll(100) == []  # offsets 3..5 fetched at the old position: dropped
+    assert src.seek_pending("t", 0)
+    assert src.poll(100) == []
+    assert [r.offset for r in src.poll(100)] == [1, 2, 3, 4, 5]  # applied: nothing lost
+    assert not src.seek_pending("t", 0)
+    assert not src.seek_pending("t", 9)
+
+
+@pytest.mark.parametrize("fail_seeks", [1, 2, 4, 8])
+def test_worker_never_accepts_a_gap_while_a_seek_is_deferred(fail_seeks: int) -> None:
+    """Final review I1: a sink failure resets the partition, its seek keeps failing; the
+    records fetched meanwhile must never be taken as a real hole."""
+    cluster = FakeCluster()
+    for i in range(12):
+        cluster.produce("t", 0, None, _ev(t="A", n=i, timestamp=1000 + i))
+    src, consumer = _source(cluster)
+
+    class _FlakySink(_ListSink):
+        failed = False
+
+        def emit(self, match: Match) -> None:
+            if not self.failed and next(iter(match.events.values()))[0]["n"] == 5:
+                self.failed = True
+                consumer.fail_seek = fail_seeks
+                raise ConnectionError("sink down once")
+            super().emit(match)
+
+    feed_cluster = FakeCluster()
+    feed_cluster.produce("rules", 0, b"r", _rule_json("r"))
+    feed, _ = _feed(feed_cluster)
+    sink = _FlakySink()
+    worker = _kafka_worker(
+        src, feed, sink, MemorySnapshotStore(), snapshot_every_events=3, poll_max=2
+    )
+    consumer.rebalance("assign", [("t", 0)])
+    for _ in range(80):
+        worker.step()
+    worker.stop()
+    seen = {next(iter(m.events.values()))[0]["n"] for m in sink.matches}
+    assert seen == set(range(12))
+    assert worker.metrics["seek_gaps_accepted"] == 0
+    assert worker.metrics["partition_resets"] == 1
+    assert cluster.committed["g"] == {("t", 0): 12}
+
+
 def _snapshot_at(next_offset: int) -> dict[str, Any]:
     from patternstudio.runtime import PartitionRuntime
 
@@ -997,24 +1055,58 @@ def test_rule_feed_caught_up_via_eof_when_the_tail_is_compacted() -> None:
     assert feed.caught_up()
 
 
-def test_rule_feed_empty_and_missing_topic_are_caught_up() -> None:
+def test_rule_feed_empty_topic_is_caught_up_and_authoritative() -> None:
     cluster = FakeCluster({("rules", 0): []})
     feed, _ = _feed(cluster)
     assert feed.poll() == []
     assert feed.caught_up()
+    assert feed.authoritative()
     assert not feed.topic_missing
+
+
+def test_rule_feed_missing_topic_is_never_caught_up_then_raises() -> None:
     now = [0.0]
     missing, consumer = _feed(FakeCluster(), monotonic=lambda: now[0], retry_s=5.0)
     assert missing.poll() == []
-    assert missing.caught_up()  # UNKNOWN_TOPIC_OR_PART: empty rule set, latched
+    assert not missing.caught_up()  # never an empty rule set on a missing topic
     assert missing.topic_missing
+    assert not missing.authoritative()
     assert missing.metrics()["topic_missing"] == 1
-    missing.poll()
-    assert consumer.assign_calls == []
     consumer.cluster.produce("rules", 0, b"a", _rule_json("a"))
     now[0] = 6.0
-    assert [u.rule_id for u in missing.poll()] == ["a"]  # topic created later: assigned
+    assert [u.rule_id for u in missing.poll()] == ["a"]  # topic created in time: assigned
+    assert missing.caught_up()
+    assert missing.authoritative()
     assert not missing.topic_missing
+    late, _ = _feed(FakeCluster(), monotonic=lambda: now[0], retry_s=5.0, fail_after_s=60.0)
+    now[0] = 100.0
+    late.poll()
+    for t in (130.0, 159.0):
+        now[0] = t
+        assert late.poll() == []
+    now[0] = 165.0  # next retry after 60 s of failures
+    with pytest.raises(SourceError, match="does not exist"):
+        late.poll()
+
+
+def test_worker_never_processes_events_while_the_rules_topic_is_missing() -> None:
+    cluster = FakeCluster()
+    for i in range(3):
+        cluster.produce("t", 0, b"k", _ev(t="A", n=i))
+    store = MemorySnapshotStore()
+    store.save("t", 0, _snapshot_at(0))  # restored rule "a" must survive
+    src, consumer = _source(cluster)
+    feed, _ = _feed(FakeCluster(), retry_s=0.0)
+    sink = _ListSink()
+    worker = _kafka_worker(src, feed, sink, store)
+    consumer.rebalance("assign", [("t", 0)])
+    for _ in range(5):
+        worker.step()
+    assert sink.matches == []
+    assert worker.metrics["records"] == 0
+    assert worker.metrics["rules_reconciled"] == 0
+    rt = worker.partition_runtimes.get(("t", 0))
+    assert rt is None or [r["id"] for r in rt.engine.snapshot()["rules"]] == ["a"]
 
 
 @pytest.mark.parametrize(
