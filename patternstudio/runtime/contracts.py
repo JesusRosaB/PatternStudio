@@ -1,0 +1,96 @@
+"""I/O contracts of the runtime: records, rule updates and the Source/RuleFeed/Sink protocols.
+
+Every concrete transport (the in-memory broker in :mod:`patternstudio.runtime.memory`, the
+Kafka adapter) implements these protocols; the worker depends on nothing else.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
+
+from patternstudio.engine.match import Match
+from patternstudio.ir.models import Rule
+
+TopicPartition = tuple[str, int]
+"""``(topic, partition)``."""
+
+RebalanceCallback = Callable[[set[TopicPartition]], None]
+
+
+class CommitFailedError(RuntimeError):
+    """A commit was rejected because the member does not own the partition (any more).
+
+    Mirrors Kafka's group fencing: a member that was revoked, crashed or left can no longer
+    commit offsets for partitions now owned by someone else.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class Record:
+    """One record of a partitioned log. ``ts_ms`` is the broker/producer timestamp."""
+
+    topic: str
+    partition: int
+    offset: int
+    key: bytes | None
+    value: bytes
+    ts_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class RuleUpdate:
+    """An upsert (``rule`` set) or a delete tombstone (``rule is None``) for ``rule_id``."""
+
+    rule_id: str
+    rule: Rule | None
+    version: int
+
+    def __post_init__(self) -> None:
+        if self.rule is not None and self.rule.id != self.rule_id:
+            raise ValueError(f"rule_id {self.rule_id!r} does not match rule.id {self.rule.id!r}")
+
+
+@runtime_checkable
+class Source(Protocol):
+    """A consumer-group member reading a partitioned log (Kafka consumer semantics).
+
+    Offsets passed to :meth:`commit` and returned by :meth:`committed` are the **next**
+    offset to read. Rebalance callbacks run inside :meth:`poll` (assignment) or at the group
+    barrier (revocation); every member's ``revoked`` runs before any member's ``assigned`` of
+    the same rebalance. A newly assigned partition starts at its committed offset (or the
+    beginning of the log); :meth:`seek` overrides that position.
+    """
+
+    def assign(self) -> set[TopicPartition]:
+        """The (topic, partition) pairs currently owned."""
+        ...
+
+    def poll(self, max_records: int = 500) -> list[Record]: ...
+
+    def seek(self, topic: str, partition: int, offset: int) -> None: ...
+
+    def commit(self, offsets: Mapping[TopicPartition, int]) -> None: ...
+
+    def committed(self, topic: str, partition: int) -> int | None: ...
+
+    def on_rebalance(
+        self,
+        revoked: Callable[[set[tuple[str, int]]], None],
+        assigned: Callable[[set[tuple[str, int]]], None],
+    ) -> None: ...
+
+
+@runtime_checkable
+class RuleFeed(Protocol):
+    """Compacted rule log; a fresh feed replays it from the beginning."""
+
+    def poll(self) -> list[RuleUpdate]: ...
+
+
+@runtime_checkable
+class Sink(Protocol):
+    """Destination of matches."""
+
+    def emit(self, match: Match) -> None: ...

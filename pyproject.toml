@@ -30,5 +30,9 @@ target-version = "py312"
 python_version = "3.12"
 
 [[tool.mypy.overrides]]
-module = ["patternstudio.ir", "patternstudio.ir.*", "patternstudio.engine", "patternstudio.engine.*"]
+module = [
+    "patternstudio.ir", "patternstudio.ir.*",
+    "patternstudio.engine", "patternstudio.engine.*",
+    "patternstudio.runtime", "patternstudio.runtime.*",
+]
 strict = true
