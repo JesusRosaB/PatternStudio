@@ -8,6 +8,7 @@ Numeric operators convert both sides with ``float()``, so booleans compare as nu
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
@@ -134,3 +135,297 @@ def evaluate(
                 return False
         return compare(value, pred.op, target)
     return False
+
+
+# ---------------------------------------------------------------- compiled predicates
+Bindings = dict[str, list[dict[str, Any]]]
+Compiled = Callable[[dict[str, Any], Bindings | None], bool]
+Resolver = Callable[[dict[str, Any], Bindings], Any]
+Test = Callable[[Any], bool]
+
+_NUMERIC_OPS = frozenset({">", "<", ">=", "<=", "==", "!="})
+_CAUGHT = (ValueError, TypeError, OverflowError, re.error)  # what ``compare`` swallows
+
+
+def _always_true(event: dict[str, Any], bindings: Bindings | None) -> bool:
+    return True
+
+
+def _always_false(event: dict[str, Any], bindings: Bindings | None) -> bool:
+    return False
+
+
+def compile_predicate(pred: Predicate | None) -> Compiled:
+    """Compile ``pred`` once into a closure equivalent to ``evaluate(pred, ...)``.
+
+    Operator dispatch, numeric conversion of the target, its ``str()`` form and regex
+    compilation happen here, not per event. ``None`` compiles to an always-True closure.
+    """
+    if pred is None:
+        return _always_true
+    if isinstance(pred, And):
+        children = tuple(compile_predicate(p) for p in pred.items)
+
+        def and_(event: dict[str, Any], bindings: Bindings | None) -> bool:
+            b = bindings or {}
+            for child in children:
+                if not child(event, b):
+                    return False
+            return True
+
+        return and_
+    if isinstance(pred, Or):
+        children = tuple(compile_predicate(p) for p in pred.items)
+
+        def or_(event: dict[str, Any], bindings: Bindings | None) -> bool:
+            b = bindings or {}
+            for child in children:
+                if child(event, b):
+                    return True
+            return False
+
+        return or_
+    if isinstance(pred, Not):
+        inner = compile_predicate(pred.item)
+
+        def not_(event: dict[str, Any], bindings: Bindings | None) -> bool:
+            return not inner(event, bindings or {})
+
+        return not_
+    if isinstance(pred, Cmp):
+        return _compile_cmp(pred)
+    return _always_false
+
+
+def _field_resolver(field: str) -> Resolver:
+    """Same lookup as ``_resolve_field`` with the ``alias.name`` split done once."""
+    alias, sep, name = field.partition(".")
+    if not sep:
+
+        def plain(event: dict[str, Any], b: Bindings) -> Any:
+            val = event.get(field)
+            return _MISSING if val is None else val
+
+        return plain
+
+    def dotted(event: dict[str, Any], b: Bindings) -> Any:
+        if alias in b:
+            ev = _last_bound(alias, b)
+            if ev is None:
+                return _MISSING
+            val = ev.get(name)
+        else:
+            val = event.get(field)
+        return _MISSING if val is None else val
+
+    return dotted
+
+
+def _compile_cmp(pred: Cmp) -> Compiled:
+    resolve = _field_resolver(pred.field)
+    op = pred.op
+    if op == "exists":
+
+        def exists(event: dict[str, Any], bindings: Bindings | None) -> bool:
+            return resolve(event, bindings or {}) is not _MISSING
+
+        return exists
+
+    target = pred.value
+    if isinstance(target, Ref):
+        ref = target.ref
+
+        def with_ref(event: dict[str, Any], bindings: Bindings | None) -> bool:
+            b = bindings or {}
+            value = resolve(event, b)
+            if value is _MISSING:
+                return False
+            tgt = _resolve_ref(ref, b)
+            if tgt is _MISSING:
+                return False
+            return compare(value, op, tgt)
+
+        return with_ref
+
+    test = _compile_test(op, target)
+
+    def cmp(event: dict[str, Any], bindings: Bindings | None) -> bool:
+        value = resolve(event, bindings or {})
+        if value is _MISSING:
+            return False
+        return test(value)
+
+    return cmp
+
+
+def _generic(op: str, target: Any) -> Test:
+    def test(value: Any) -> bool:
+        return compare(value, op, target)
+
+    return test
+
+
+def _compile_test(op: str, target: Any) -> Test:
+    """``value -> compare(value, op, target)`` with the target-side work done once.
+
+    Any case whose exact semantics would be awkward to specialise (unconvertible targets,
+    invalid regexes, unknown operators) falls back to calling ``compare`` itself.
+    """
+    if op in _NUMERIC_OPS:
+        return _compile_numeric(op, target)
+    if op == "between":
+        return _compile_between(target)
+    try:
+        target_s = str(target)
+    except _CAUGHT:
+        return _generic(op, target)
+    if op == "regex":
+        try:
+            search = _regex(target_s).search
+        except re.error:
+            return _generic(op, target)
+
+        def regex(value: Any) -> bool:
+            try:
+                return search(str(value)) is not None
+            except _CAUGHT:
+                return False
+
+        return regex
+    if op == "in":
+        if isinstance(target, list):
+            try:
+                members = frozenset(str(x) for x in target)
+            except _CAUGHT:
+                return _generic(op, target)
+
+            def in_list(value: Any) -> bool:
+                try:
+                    return str(value) in members
+                except _CAUGHT:
+                    return False
+
+            return in_list
+
+        def in_str(value: Any) -> bool:
+            try:
+                return str(value) in target_s
+            except _CAUGHT:
+                return False
+
+        return in_str
+    if op == "contains":
+
+        def contains(value: Any) -> bool:
+            try:
+                return target_s in str(value)
+            except _CAUGHT:
+                return False
+
+        return contains
+    if op == "starts_with":
+
+        def starts_with(value: Any) -> bool:
+            try:
+                return str(value).startswith(target_s)
+            except _CAUGHT:
+                return False
+
+        return starts_with
+    if op == "ends_with":
+
+        def ends_with(value: Any) -> bool:
+            try:
+                return str(value).endswith(target_s)
+            except _CAUGHT:
+                return False
+
+        return ends_with
+    return _generic(op, target)
+
+
+def _compile_between(target: Any) -> Test:
+    if not (isinstance(target, list) and len(target) == 2):
+        return _generic("between", target)  # always False, kept exact via ``compare``
+    lo, hi = target[0], target[1]
+
+    def between(value: Any) -> bool:
+        try:
+            return bool(lo <= float(value) <= hi)
+        except _CAUGHT:
+            return False
+
+    return between
+
+
+_FLOAT_TESTS: dict[str, Callable[[float, float], bool]] = {
+    ">": lambda a, b: a > b,
+    "<": lambda a, b: a < b,
+    ">=": lambda a, b: a >= b,
+    "<=": lambda a, b: a <= b,
+    "==": lambda a, b: abs(a - b) < _EPS,
+    "!=": lambda a, b: abs(a - b) >= _EPS,
+}
+
+
+def _compile_numeric(op: str, target: Any) -> Test:
+    equality = op in ("==", "!=")
+    try:
+        b = float(target)
+        target_s = str(target) if equality else ""
+    except (ValueError, TypeError):
+        if equality:
+            return _compile_string_equality(op, target)
+        return _generic(op, target)  # always False, kept exact via ``compare``
+    except Exception:  # noqa: BLE001 - e.g. OverflowError: keep ``compare``'s exact path
+        return _generic(op, target)
+    test = _FLOAT_TESTS[op]
+    if equality:
+        equal = op == "=="
+
+        def numeric_eq(value: Any) -> bool:
+            try:
+                a = float(value)
+            except (ValueError, TypeError):  # non-numeric value: string (in)equality
+                try:
+                    return (str(value) == target_s) is equal
+                except _CAUGHT:
+                    return False
+            except OverflowError:
+                return False
+            return test(a, b)
+
+        return numeric_eq
+
+    def numeric(value: Any) -> bool:
+        try:
+            a = float(value)
+        except _CAUGHT:
+            return False
+        return test(a, b)
+
+    return numeric
+
+
+def _compile_string_equality(op: str, target: Any) -> Test:
+    """``==``/``!=`` against a target ``float()`` rejects: ``_compare`` ends up comparing
+    ``str()`` forms unless ``float(value)`` overflows first."""
+    try:
+        target_s = str(target)
+    except _CAUGHT:
+        return _generic(op, target)
+    equal = op == "=="
+
+    def string_eq(value: Any) -> bool:
+        try:
+            float(value)
+        except (ValueError, TypeError):
+            pass
+        except OverflowError:
+            return False
+        try:
+            return (str(value) == target_s) is equal
+        except _CAUGHT:
+            return False
+
+    return string_eq

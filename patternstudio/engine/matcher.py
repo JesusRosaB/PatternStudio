@@ -16,11 +16,11 @@ matcher modules so their registrations run).
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 
 from patternstudio.engine.match import RawMatch
-from patternstudio.engine.predicates import evaluate
+from patternstudio.engine.predicates import Compiled, compile_predicate
 from patternstudio.ir.models import EventNode, PatternNode, Rule
 
 S = TypeVar("S")
@@ -122,6 +122,10 @@ class EventMatcher:
     """Single-event pattern: every event satisfying ``where`` on ``stream`` is a match."""
 
     node: EventNode
+    where: Compiled = field(init=False, repr=False, compare=False)  # compiled once
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "where", compile_predicate(self.node.where))
 
     @property
     def streams(self) -> frozenset[str]:
@@ -142,7 +146,7 @@ class EventMatcher:
         stream: str,
         ctx: MatchContext,
     ) -> list[RawMatch]:
-        if stream != self.node.stream or not evaluate(self.node.where, event):
+        if stream != self.node.stream or not self.where(event, None):
             return []
         bound = dict(event)  # shallow copy: later caller mutation must not alter the Match
         return [RawMatch(ts_ms=ts_ms, events={self.alias: [bound]}, event_ts={self.alias: [ts_ms]})]

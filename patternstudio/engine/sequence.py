@@ -100,13 +100,14 @@ from typing import Any
 
 from patternstudio.engine.match import RawMatch
 from patternstudio.engine.matcher import MatchContext, register_matcher
-from patternstudio.engine.predicates import evaluate
+from patternstudio.engine.predicates import Compiled, compile_predicate
 from patternstudio.ir.models import Rule, SequenceNode, Step
 
 MAX_RUNS = 1000
 
 Run = dict[str, Any]
 Option = tuple[int, int, str]  # (step bound, its new count, contiguity of that step)
+Guard = tuple[str, Compiled]  # (stream, compiled where) of a ``not`` step
 
 
 def _bounds(step: Step) -> tuple[int, int | None]:
@@ -125,25 +126,36 @@ class SequenceMatcher:
     max_runs: int = MAX_RUNS
     grace: int = 0  # allowed_lateness_ms for event-time rules, added to every deadline
     # derived in __post_init__: match steps, their index in node.steps, and the guards
-    # (``not`` steps) before each match step; ``guards[len(steps)]`` are the trailing ones
+    # (``not`` steps) before each match step; ``guards[len(steps)]`` are the trailing ones.
+    # Predicates are compiled here once: ``wheres[i]``/``untils[i]`` belong to ``steps[i]``.
     steps: list[Step] = field(init=False, repr=False, compare=False)
     orig: list[int] = field(init=False, repr=False, compare=False)
-    guards: list[list[Step]] = field(init=False, repr=False, compare=False)
+    guards: list[list[Guard]] = field(init=False, repr=False, compare=False)
+    wheres: list[Compiled] = field(init=False, repr=False, compare=False)
+    untils: list[Compiled | None] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         steps: list[Step] = []
         orig: list[int] = []
-        guards: list[list[Step]] = [[]]
+        guards: list[list[Guard]] = [[]]
         for i, step in enumerate(self.node.steps):
             if step.mode == "not":
-                guards[-1].append(step)
+                guards[-1].append((step.event.stream, compile_predicate(step.event.where)))
             else:
                 steps.append(step)
                 orig.append(i)
                 guards.append([])
+        wheres = [compile_predicate(s.event.where) for s in steps]
+        untils: list[Compiled | None] = [
+            None if s.quantifier is None or s.quantifier.until is None
+            else compile_predicate(s.quantifier.until)
+            for s in steps
+        ]  # fmt: skip
         object.__setattr__(self, "steps", steps)
         object.__setattr__(self, "orig", orig)
         object.__setattr__(self, "guards", guards)
+        object.__setattr__(self, "wheres", wheres)
+        object.__setattr__(self, "untils", untils)
 
     @property
     def streams(self) -> frozenset[str]:
@@ -153,7 +165,7 @@ class SequenceMatcher:
         return self.steps[i].event.alias or f"step_{self.orig[i]}"
 
     # ------------------------------------------------------------- guards
-    def _active_guards(self, i: int, c: int) -> list[Step]:
+    def _active_guards(self, i: int, c: int) -> list[Guard]:
         """``not`` steps guarding the gap(s) a run at ``(i, c)`` could close next."""
         steps = self.steps
         active = list(self.guards[i]) if c == 0 else []
@@ -163,11 +175,8 @@ class SequenceMatcher:
         return active
 
     @staticmethod
-    def _hits(guards: list[Step], event: dict[str, Any], stream: str, run: Run) -> bool:
-        return any(
-            stream == g.event.stream and evaluate(g.event.where, event, run["events"])
-            for g in guards
-        )
+    def _hits(guards: list[Guard], event: dict[str, Any], stream: str, run: Run) -> bool:
+        return any(stream == g_stream and where(event, run["events"]) for g_stream, where in guards)
 
     def _blocked(self, run: Run, event: dict[str, Any], stream: str) -> bool:
         guards = self._active_guards(run["step"], run["count"])
@@ -208,6 +217,7 @@ class SequenceMatcher:
         if i >= len(steps):
             return None
         step = steps[i]
+        where = self.wheres[i]
         mn, mx = _bounds(step)
 
         def loop() -> Option | None:
@@ -215,7 +225,7 @@ class SequenceMatcher:
                 _below_max(c, mx)
                 and (fresh or step.contiguity != "strict")
                 and stream == step.event.stream
-                and evaluate(step.event.where, event, binds)
+                and where(event, binds)
             ):
                 return (i, c + 1, step.contiguity)
             return None
@@ -234,11 +244,12 @@ class SequenceMatcher:
             return None
         step = self.steps[i]
         q = step.quantifier
-        if q is None or q.until is None:
+        until = self.untils[i]
+        if q is None or until is None:
             return None
         if step.contiguity == "strict" and not run["fresh"]:
             return None
-        if not evaluate(q.until, event, run["events"]):
+        if not until(event, run["events"]):
             return None
         closed: bool = c >= q.min
         return closed

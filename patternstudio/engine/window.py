@@ -20,13 +20,13 @@ value); later events are evaluated normally and match again once the aggregate i
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.engine.aggregates import aggregate
 from patternstudio.engine.match import RawMatch
 from patternstudio.engine.matcher import MatchContext, register_matcher
-from patternstudio.engine.predicates import compare, evaluate
+from patternstudio.engine.predicates import Compiled, compare, compile_predicate
 from patternstudio.ir.models import Rule, WindowNode
 
 History = list[list[Any]]
@@ -43,6 +43,10 @@ def _to_number(value: Any) -> float | None:
 @dataclass(frozen=True)
 class WindowMatcher:
     node: WindowNode
+    where: Compiled = field(init=False, repr=False, compare=False)  # compiled once
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "where", compile_predicate(self.node.where))
 
     @property
     def streams(self) -> frozenset[str]:
@@ -98,7 +102,7 @@ class WindowMatcher:
         ctx: MatchContext,
     ) -> list[RawMatch]:
         node = self.node
-        if stream != node.stream or not evaluate(node.where, event):
+        if stream != node.stream or not self.where(event, None):
             return []
         history = self._history(state, ts_ms, event)
         if not history:
