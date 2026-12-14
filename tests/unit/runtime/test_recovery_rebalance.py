@@ -856,3 +856,156 @@ def test_dedup_sink_forwards_flush() -> None:
     DedupSink(_Tee(MemorySink(), log)).flush()
     DedupSink(MemorySink()).flush()  # inner without flush: no-op
     assert log == ["flush"]
+
+
+# ------------------------------------------------------------------ flush failures
+class _KafkaLikeSink:
+    """Buffers matches; ``flush`` delivers them, or drops the buffer and raises (like a
+    producer whose queued deliveries failed). ``emit_fail_at``: the n-th emit raises."""
+
+    def __init__(self, flush_failures: int = 1, emit_fail_at: int | None = None) -> None:
+        self.buf: list[Match] = []
+        self.durable: list[Match] = []
+        self.flush_failures = flush_failures
+        self.emit_fail_at = emit_fail_at
+        self.emits = 0
+
+    def emit(self, match: Match) -> None:
+        self.emits += 1
+        if self.emits == self.emit_fail_at:
+            raise RuntimeError("transient emit failure")
+        self.buf.append(match)
+
+    def flush(self) -> None:
+        if self.flush_failures > 0:
+            self.flush_failures -= 1
+            self.buf = []
+            raise RuntimeError("delivery failed")
+        self.durable += self.buf
+        self.buf = []
+
+
+class _GuardedSource(_Source):
+    """Asserts at every commit that each record below the committed offset has its match
+    durably delivered (every record matches the event rule in these tests)."""
+
+    def __init__(self, inner: MemorySource, sink: _KafkaLikeSink) -> None:
+        super().__init__(inner)
+        self.sink = sink
+
+    def commit(self, offsets: Mapping[tuple[str, int], int]) -> None:
+        durable = {eid for m in self.sink.durable for eid in m.event_ids}
+        for (topic, partition), off in offsets.items():
+            missing = [o for o in range(off) if f"{topic}:{partition}:{o}" not in durable]
+            assert not missing, f"commit {off} passes undelivered offsets {missing}"
+        super().commit(offsets)
+
+
+def _flush_case(sink: Any, ks: _KafkaLikeSink, partitions: int = 1) -> tuple[Worker, Any]:
+    broker = MemoryBroker({"t": partitions})
+    broker.publish_rule(RuleUpdate("ev", _event_rule(), 1))
+    for i in range(4 * partitions):
+        broker.produce("t", f"k{i}".encode(), _val(t="A", timestamp=1000 + i))
+    src = _GuardedSource(broker.join("g", "w"), ks)
+    cfg = _cfg(snapshot_every_events=2)
+    w = Worker(src, MemoryRuleFeed(broker), sink, MemorySnapshotStore(), ManualClock(), cfg)
+    _drain(w)
+    w.stop()
+    return w, broker
+
+
+def _durable_ids(ks: _KafkaLikeSink) -> list[tuple[str, ...]]:
+    return sorted({m.event_ids for m in ks.durable})
+
+
+def test_flush_failure_replays_dropped_matches_before_any_commit() -> None:
+    ks = _KafkaLikeSink(flush_failures=1)
+    w, broker = _flush_case(ks, ks)
+    assert _durable_ids(ks) == [(f"t:0:{i}",) for i in range(4)]
+    assert w.metrics["checkpoint_failures"] == 1
+    assert w.metrics["partition_resets"] == 1
+    assert broker.committed("g", "t", 0) == 4
+
+
+def test_flush_failure_with_dedup_sink_and_emit_failure_loses_nothing() -> None:
+    ks = _KafkaLikeSink(flush_failures=1, emit_fail_at=3)
+    dedup = DedupSink(ks)
+    _w, broker = _flush_case(dedup, ks)
+    assert _durable_ids(ks) == [(f"t:0:{i}",) for i in range(4)]
+    assert len(ks.durable) == 4  # the dedup sink suppressed only durable duplicates
+    assert broker.committed("g", "t", 0) == 4
+
+
+def test_flush_failure_resets_every_dirty_partition() -> None:
+    ks = _KafkaLikeSink(flush_failures=1)
+    w, broker = _flush_case(DedupSink(ks), ks, partitions=3)
+    expected = sorted({(f"t:{p}:{o}",) for p in range(3) for o in range(broker.end_offset("t", p))})
+    assert _durable_ids(ks) == expected
+    assert w.metrics["partition_resets"] >= 1
+    for p in range(3):
+        assert broker.committed("g", "t", p) == broker.end_offset("t", p)
+
+
+def test_flush_failing_once_without_dropping_then_succeeding() -> None:
+    class _Flaky(MemorySink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = True
+
+        def flush(self) -> None:
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("timeout")  # deliveries may or may not have happened
+
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("ev", _event_rule(), 1))
+    for i in range(4):
+        broker.produce("t", None, _val(t="A", timestamp=i))
+    sink = _Flaky()
+    w = _worker(
+        broker, "w", store=MemorySnapshotStore(), sink=sink, cfg=_cfg(snapshot_every_events=2)
+    )
+    _drain(w)
+    assert {m.event_ids for m in sink.matches} == {(f"t:0:{i}",) for i in range(4)}
+    assert len(sink.matches) == 6  # offsets 0 and 1 replayed: at-least-once duplicates
+    _assert_same_ids_for_duplicates(sink.matches)
+    assert broker.committed("g", "t", 0) == 4
+
+
+def test_dedup_sink_forgets_unflushed_ids_but_keeps_flushed_ones() -> None:
+    class _Inner(MemorySink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = False
+            self.hook_calls = 0
+
+        def flush(self) -> None:
+            if self.fail:
+                raise RuntimeError("down")
+
+        def on_flush_failed(self) -> None:
+            self.hook_calls += 1
+
+    inner = _Inner()
+    sink = DedupSink(inner)
+    m = [Match("r", "r", "info", 1, (), {}, {}, {"e": [1]}, (f"t:0:{i}",)) for i in range(3)]
+    sink.emit(m[0])
+    sink.flush()  # m0 durable
+    sink.emit(m[1])
+    inner.fail = True
+    with pytest.raises(RuntimeError):
+        sink.flush()  # m1 may be lost: forgotten
+    sink.emit(m[0])  # still remembered: suppressed
+    sink.emit(m[1])  # forwarded again
+    assert [x.event_ids for x in inner.matches] == [("t:0:0",), ("t:0:1",), ("t:0:1",)]
+    sink.emit(m[2])
+    sink.on_flush_failed()  # the worker's hook: forgets m1 (again unflushed) and m2
+    assert inner.hook_calls == 1
+    inner.fail = False
+    sink.emit(m[2])
+    sink.flush()
+    sink.on_flush_failed()  # nothing unflushed: nothing forgotten
+    sink.emit(m[2])
+    sink.emit(m[0])
+    assert sink.suppressed == 3
+    assert [x.event_ids for x in inner.matches][-2:] == [("t:0:2",), ("t:0:2",)]

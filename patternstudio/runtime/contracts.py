@@ -99,9 +99,18 @@ class RuleFeed(Protocol):
 class Sink(Protocol):
     """Destination of matches.
 
-    Optional method ``flush() -> None`` (looked up with ``getattr``): make every match
-    emitted so far durable. The worker calls it first in each checkpoint, before saving the
-    snapshot and committing the offset; if it raises, the checkpoint is abandoned.
+    Optional methods (looked up with ``getattr``, not protocol members):
+
+    * ``flush() -> None``: make every match emitted so far durable. The worker calls it first
+      in each checkpoint, before saving the snapshot and committing the offset. **Contract:**
+      ``flush`` must raise if any match emitted since the last successful ``flush`` was not
+      durably delivered (a sink must never report success over a dropped match). After it
+      raised, the sink may assume that those matches will be emitted again: the worker
+      abandons the checkpoint and replays every partition processed since its last good
+      checkpoint from its last good snapshot.
+    * ``on_flush_failed() -> None``: called by the worker after a failed ``flush``, before
+      the replay (e.g. ``DedupSink`` forgets the ids it saw since its last good flush so the
+      replayed matches are not suppressed).
     """
 
     def emit(self, match: Match) -> None: ...

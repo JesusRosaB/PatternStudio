@@ -48,10 +48,15 @@ snapshot (which holds ``next_offset``), (3) ``source.commit({tp: next_offset})``
 runtime's ``next_offset`` (never the source position, which may be further ahead inside a
 batch). A failing flush or save (any ``Exception``) abandons the checkpoint: nothing is
 committed, ``metrics["checkpoint_failures"]`` counts it, the worker keeps running and retries
-at the next trigger. A failing commit (``CommitFailedError`` after a revoke/fencing, or any
-other ``Exception``) is counted in ``metrics["commit_failures"]``: the saved snapshot is still
-the restore point. Partitions of unconfigured topics, and partitions the source no longer
-reports as owned, are never saved nor committed (``metrics["checkpoint_skipped"]``).
+at the next trigger. A failing **flush** means some match emitted since the last good flush
+may be lost (see the ``Sink`` contract), so the worker also calls the sink's optional
+``on_flush_failed()`` and resets **every** partition processed since its last good
+checkpoint (``metrics["partition_resets"]``): their replay from the last good snapshot
+re-emits the lost matches, and no later commit can move past them. A failing commit
+(``CommitFailedError`` after a revoke/fencing, or any other ``Exception``) is counted in
+``metrics["commit_failures"]``: the saved snapshot is still the restore point. Partitions of
+unconfigured topics, and partitions the source no longer reports as owned, are never saved
+nor committed (``metrics["checkpoint_skipped"]``).
 
 **Assignment and recovery.** On assignment the worker loads the partition's snapshot and
 seeks the source to the restored ``next_offset`` (the store is the authority, even when that
@@ -214,6 +219,7 @@ class Worker:
         self._since: dict[TopicPartition, int] = {}  # records since the last checkpoint attempt
         self._last_ckpt_ms: dict[TopicPartition, int] = {}  # clock of that attempt
         self._dirty: set[TopicPartition] = set()  # records since the last successful save
+        self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -369,6 +375,7 @@ class Worker:
         """Processing of a record of ``tp`` failed: rebuild its runtime from the last
         good snapshot (or the committed offset) and seek there; never checkpoint it."""
         self.metrics["partition_resets"] += 1
+        self._skip.add(tp)  # the rest of the current batch is redelivered after the seek
         self._drop(tp)
         self._install(tp)
 
@@ -396,10 +403,16 @@ class Worker:
             return False
         self._since[tp] = 0
         self._last_ckpt_ms[tp] = self.clock.now_ms()
-        try:
-            flush = getattr(self.sink, "flush", None)
-            if callable(flush):
+        flush = getattr(self.sink, "flush", None)
+        if callable(flush):
+            try:
                 flush()
+            except Exception:
+                self.metrics["checkpoint_failures"] += 1
+                logger.exception("sink flush failed; replaying every dirty partition")
+                self._flush_failed()
+                return False
+        try:
             self.store.save(rt.topic, rt.partition, rt.snapshot())
         except Exception:
             self.metrics["checkpoint_failures"] += 1
@@ -413,6 +426,23 @@ class Worker:
             self.metrics["commit_failures"] += 1
             logger.warning("commit of partition %s failed", tp, exc_info=True)
         return True
+
+    def _flush_failed(self) -> None:
+        """The sink could not deliver some match emitted since its last good flush.
+
+        Every such match came from a partition with records processed since its last good
+        checkpoint (a successful save always follows a successful flush), i.e. a dirty one.
+        The sink is told first (optional ``on_flush_failed()``, e.g. ``DedupSink`` forgets the
+        unflushed ids), then each dirty partition is reset to its last good snapshot, so the
+        replay re-emits the lost matches and no later commit can pass them."""
+        hook = getattr(self.sink, "on_flush_failed", None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                logger.exception("sink on_flush_failed() raised")
+        for tp in sorted(self._dirty):
+            self._reset(tp)
 
     def _checkpoint_due(self) -> None:
         if not self._dirty:
@@ -520,7 +550,8 @@ class Worker:
         dirty = self._dirty
         n_records = n_events = n_matches = n_unknown = n_discarded = 0
         touched: set[TopicPartition] = set()
-        skip: set[TopicPartition] = set()  # partitions reset/sought in this batch
+        skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
+        skip.clear()
         try:
             for rec in records:
                 tp = (rec.topic, rec.partition)
@@ -561,7 +592,6 @@ class Worker:
                             n_matches += 1
                 except Exception:
                     logger.exception("processing %s offset %d failed; resetting", tp, rec.offset)
-                    skip.add(tp)
                     self._reset(tp)
                     continue
                 rt.next_offset = rec.offset + 1

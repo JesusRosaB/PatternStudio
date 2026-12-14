@@ -33,6 +33,7 @@ class DedupSink:
         self.capacity = capacity
         self.suppressed = 0
         self._seen: OrderedDict[str, None] = OrderedDict()
+        self._unflushed: list[str] = []  # forwarded since the last successful flush
 
     def __len__(self) -> int:
         """Number of remembered ids."""
@@ -47,11 +48,35 @@ class DedupSink:
             return
         self.inner.emit(match)
         seen[match_id] = None
+        self._unflushed.append(match_id)
         if len(seen) > self.capacity:
             seen.popitem(last=False)
 
     def flush(self) -> None:
-        """Flush ``inner`` if it has a ``flush`` method (optional ``Sink`` method)."""
+        """Flush ``inner`` if it has a ``flush`` method (optional ``Sink`` method).
+
+        On success the ids forwarded so far are durable and stay remembered. If the inner
+        flush raises, the ids forwarded since the last good flush are forgotten (their
+        matches may be lost and will be replayed) and the exception propagates."""
         flush = getattr(self.inner, "flush", None)
         if callable(flush):
-            flush()
+            try:
+                flush()
+            except BaseException:
+                self._forget_unflushed()
+                raise
+        self._unflushed.clear()
+
+    def on_flush_failed(self) -> None:
+        """Forget the ids forwarded since the last successful :meth:`flush`, so their
+        replayed matches are forwarded again; forwarded to ``inner`` if it has the hook."""
+        self._forget_unflushed()
+        hook = getattr(self.inner, "on_flush_failed", None)
+        if callable(hook):
+            hook()
+
+    def _forget_unflushed(self) -> None:
+        seen = self._seen
+        for match_id in self._unflushed:
+            seen.pop(match_id, None)
+        self._unflushed.clear()
