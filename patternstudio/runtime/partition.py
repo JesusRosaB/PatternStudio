@@ -1,13 +1,17 @@
 """One engine per assigned log partition, with versioned rule updates and snapshots.
 
 **Rule versions.** A :class:`PartitionRuntime` remembers, per ``rule_id``, the version of the
-last update it applied, upserts and tombstones alike (:attr:`PartitionRuntime.rules_version`).
-:meth:`PartitionRuntime.apply_rule` ignores an update whose version is ``<=`` the remembered
-one, so replaying a rule feed (or the same update twice) is idempotent and does not reset the
-state of a rule that did not change (``Engine.add_rule`` always discards state). A tombstone
-newer than the remembered version removes the rule (no-op on the engine for an unknown id) and
-its version is remembered, so an older upsert arriving later cannot bring the rule back. Equal
-versions are assumed to carry the same rule.
+last update it applied, upserts and tombstones alike (:attr:`PartitionRuntime.rules_version`),
+plus the rule of the last applied upsert. :meth:`PartitionRuntime.apply_rule` ignores an
+update whose version is older than the remembered one, and an update of the **same** version
+unless it is an upsert whose rule differs (JSON dump comparison) from the rule currently
+applied: such an upsert replaces the rule (state discarded) like a newer version would. So
+replaying a rule feed (or the same update twice) is idempotent and does not reset the state of
+a rule that did not change (``Engine.add_rule`` always discards state), while an edited rule
+with an unchanged version (e.g. a static config without versions) still takes effect. A
+tombstone newer than the remembered version removes the rule (no-op on the engine for an
+unknown id) and its version is remembered, so an upsert of an older or equal version arriving
+later cannot bring the rule back. Versions are ints ``>= 0``.
 
 **Snapshot.** ``{"v": 1, "topic", "partition", "next_offset", "engine": Engine.snapshot(),
 "rules_version": {rule_id: version}}``: strict JSON as long as the events held in matcher
@@ -31,8 +35,20 @@ SNAPSHOT_VERSION = 1
 _KEYS = frozenset({"v", "topic", "partition", "next_offset", "engine", "rules_version"})
 
 
+_MAX_INT64 = 2**63 - 1
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_offset(value: Any) -> bool:
+    """An exact ``int`` (no bool, no subclass) in ``0..2**63-1`` (Kafka's int64 range)."""
+    return type(value) is int and 0 <= value <= _MAX_INT64
+
+
+def _rule_json(rule: Rule) -> dict[str, Any]:
+    return rule.model_dump(mode="json")
 
 
 def _invalid(msg: str) -> ValueError:
@@ -61,15 +77,16 @@ class PartitionRuntime:
     ) -> None:
         if not isinstance(topic, str):
             raise TypeError(f"topic must be a str, got {type(topic).__name__}")
-        if not _is_int(partition) or partition < 0:
-            raise ValueError(f"partition must be an int >= 0, got {partition!r}")
-        if not _is_int(next_offset) or next_offset < 0:
-            raise ValueError(f"next_offset must be an int >= 0, got {next_offset!r}")
+        if not _is_offset(partition):
+            raise ValueError(f"partition must be an int in 0..2**63-1, got {partition!r}")
+        if not _is_offset(next_offset):
+            raise ValueError(f"next_offset must be an int in 0..2**63-1, got {next_offset!r}")
         self.topic = topic
         self.partition = partition
         self.next_offset = next_offset
         self.engine = Engine(state_ttl_ms=state_ttl_ms)
         self._versions: dict[str, int] = {}
+        self._applied: dict[str, dict[str, Any]] = {}  # rule_id -> JSON dump of applied rule
         self._apply_rule_set(rules, versions)
 
     @property
@@ -78,23 +95,34 @@ class PartitionRuntime:
         return dict(self._versions)
 
     def apply_rule(self, update: RuleUpdate) -> None:
-        """Apply an upsert or tombstone unless its version is ``<=`` the applied one.
+        """Apply an upsert or tombstone if it is newer than the applied update.
 
-        An upsert replaces the rule and discards its state (``Engine.add_rule``); an invalid
-        rule raises before anything changes. Deleting an unknown id leaves the engine as it
-        was (its version is still remembered).
+        Ignored: an older version; an equal version, unless it is an upsert whose rule
+        differs from the applied rule (then it replaces it). An upsert replaces the rule and
+        discards its state (``Engine.add_rule``); an invalid rule raises before anything
+        changes. Deleting an unknown id leaves the engine as it was (its version is still
+        remembered). A version that is not an int ``>= 0`` raises ``ValueError``.
         """
-        version = update.version
-        if not _is_int(version):
-            raise ValueError(f"rule update version must be an int, got {version!r}")
-        applied = self._versions.get(update.rule_id)
-        if applied is not None and version <= applied:
-            return
-        if update.rule is None:
-            self.engine.remove_rule(update.rule_id)
+        version, rule_id, rule = update.version, update.rule_id, update.rule
+        if not _is_int(version) or version < 0:
+            raise ValueError(f"rule update version must be an int >= 0, got {version!r}")
+        applied = self._versions.get(rule_id)
+        dumped = None if rule is None else _rule_json(rule)
+        if applied is not None:
+            if version < applied:
+                return
+            if version == applied:
+                current = self._applied.get(rule_id)
+                if dumped is None or current is None or dumped == current:
+                    return  # replay, or same-version tombstone/upsert after a tombstone
+        if rule is None:
+            self.engine.remove_rule(rule_id)
+            self._applied.pop(rule_id, None)
         else:
-            self.engine.add_rule(update.rule)
-        self._versions[update.rule_id] = version
+            self.engine.add_rule(rule)
+            assert dumped is not None
+            self._applied[rule_id] = dumped
+        self._versions[rule_id] = version
 
     def _apply_rule_set(
         self, rules: Mapping[str, Rule], versions: Mapping[str, int] | None
@@ -123,7 +151,7 @@ class PartitionRuntime:
         cls,
         data: Mapping[str, Any],
         rules: Mapping[str, Rule],
-        state_ttl_ms: int | None = None,
+        state_ttl_ms: int | None,
         *,
         versions: Mapping[str, int] | None = None,
     ) -> PartitionRuntime:
@@ -134,7 +162,8 @@ class PartitionRuntime:
         ``versions`` (same meaning as in the constructor) is applied with
         :meth:`apply_rule` semantics, so per ``rule_id`` the higher version wins:
 
-        * same version as the snapshot: the snapshot's rule **and its state** are kept;
+        * same version and same rule as the snapshot: the rule **and its state** are kept;
+        * same version but a different rule: replaced (its state discarded);
         * newer in ``rules``: the rule is replaced (its state discarded);
         * older in ``rules`` (the caller's feed lags behind the snapshot's writer): ignored;
         * a tombstone in ``versions`` newer than the snapshot's version: the rule is removed;
@@ -142,32 +171,33 @@ class PartitionRuntime:
           its update later and the version check sorts it out);
         * a rule unknown to the snapshot: added (unless the snapshot holds a newer tombstone).
 
-        Without ``versions`` every rule in ``rules`` has version 0, so the snapshot's rules
-        win except for rule ids the snapshot never saw.
+        Without ``versions`` every rule in ``rules`` has version 0: a rule identical to the
+        snapshot's keeps its state, an edited one replaces it (so edited static rule configs
+        take effect), and snapshot rules absent from ``rules`` are kept.
 
-        Validating and atomic: malformed data (wrong ``v``, missing/extra keys, bad types,
-        negative ``next_offset``, an engine rule without a version, an invalid engine
-        snapshot) raises ``ValueError`` and no runtime is built. Do not mutate ``data``
+        Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
+        keys, bad types, ``partition``/``next_offset`` outside ``0..2**63-1``, a negative or
+        non-int version, an engine rule without a version, an invalid engine snapshot) raises ``ValueError`` and no runtime is built. Do not mutate ``data``
         afterwards: restored matcher states may keep references to its event objects.
         """
         if not isinstance(data, Mapping):
             raise _invalid(f"expected a mapping, got {type(data).__name__}")
-        if data.get("v") != SNAPSHOT_VERSION or isinstance(data.get("v"), bool):
+        if type(data.get("v")) is not int or data.get("v") != SNAPSHOT_VERSION:
             raise ValueError(f"unsupported partition snapshot version: {data.get('v')!r}")
         if set(data) != _KEYS:
             raise _invalid(f"expected keys {sorted(_KEYS)}, got {sorted(map(str, data))}")
         topic, partition, next_offset = data["topic"], data["partition"], data["next_offset"]
         if not isinstance(topic, str):
             raise _invalid(f"topic must be a str, got {topic!r}")
-        if not _is_int(partition) or partition < 0:
-            raise _invalid(f"partition must be an int >= 0, got {partition!r}")
-        if not _is_int(next_offset) or next_offset < 0:
-            raise _invalid(f"next_offset must be an int >= 0, got {next_offset!r}")
+        if not _is_offset(partition):
+            raise _invalid(f"partition must be an int in 0..2**63-1, got {partition!r}")
+        if not _is_offset(next_offset):
+            raise _invalid(f"next_offset must be an int in 0..2**63-1, got {next_offset!r}")
         rules_version = data["rules_version"]
         if not isinstance(rules_version, Mapping) or not all(
-            isinstance(k, str) and _is_int(v) for k, v in rules_version.items()
+            isinstance(k, str) and _is_int(v) and v >= 0 for k, v in rules_version.items()
         ):
-            raise _invalid(f"rules_version must map str to int, got {rules_version!r}")
+            raise _invalid(f"rules_version must map str to int >= 0, got {rules_version!r}")
         engine_snap = data["engine"]
         if not isinstance(engine_snap, dict):
             raise _invalid(f"engine must be an object, got {type(engine_snap).__name__}")
@@ -179,5 +209,6 @@ class PartitionRuntime:
         if missing:
             raise _invalid(f"engine rules without a version: {missing}")
         rt._versions = dict(rules_version)
+        rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)
         return rt

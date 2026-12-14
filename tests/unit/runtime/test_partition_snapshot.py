@@ -240,6 +240,67 @@ def test_newer_version_replaces_rule_and_discards_its_state() -> None:
     assert rt.rules_version == {"seq": 2}
 
 
+def test_same_version_different_rule_replaces_it() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"hot": _hot_rule(threshold=0.5)}, None, versions={"hot": 3})
+    assert len(_drive(rt, [("event", 1000, {"k": "x", "v": 0.7})])) == 1
+    rt.apply_rule(RuleUpdate("hot", _hot_rule(threshold=0.9), version=3))
+    assert _drive(rt, [("event", 1100, {"k": "x", "v": 0.7})]) == []
+    assert len(_drive(rt, [("event", 1200, {"k": "x", "v": 0.95})])) == 1
+    assert rt.rules_version == {"hot": 3}
+    # a stateful rule edited at the same version loses its state, like a newer version
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(), version=1))
+    _drive(rt, [("event", 1300, {"t": "A", "k": "x"})])
+    assert rt.engine.state_size() == 1
+    rt.apply_rule(RuleUpdate("seq", _seq_rule(within=7000), version=1))
+    assert rt.engine.state_size() == 0
+    # an older version with different content is still ignored
+    rt.apply_rule(RuleUpdate("hot", _hot_rule(threshold=0.1), version=2))
+    assert _drive(rt, [("event", 1400, {"k": "x", "v": 0.7})]) == []
+
+
+def test_identical_replay_at_same_version_is_noop() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {"seq": _seq_rule()}, None, versions={"seq": 4})
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x"})])
+    for _ in range(3):
+        rt.apply_rule(RuleUpdate("seq", _seq_rule(), version=4))  # equal, not identical object
+    assert rt.engine.state_size() == 1
+    (m,) = _drive(rt, [("event", 2000, {"t": "B", "k": "x"})])
+    assert m.rule_id == "seq"
+
+
+def test_negative_rule_version_rejected() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {}, None)
+    with pytest.raises(ValueError):
+        rt.apply_rule(RuleUpdate("hot", _hot_rule(), version=-1))
+    with pytest.raises(ValueError):
+        PartitionRuntime(TOPIC, PART, {"hot": _hot_rule()}, None, versions={"hot": -2})
+
+
+def test_restore_without_versions_applies_edited_static_rules() -> None:
+    rules = {"hot": _hot_rule(threshold=0.5), "seq": _seq_rule()}
+    rt = PartitionRuntime(TOPIC, PART, rules, None)
+    _drive(rt, [("event", 1000, {"t": "A", "k": "x", "v": 0.1})])
+    snap = _json_roundtrip(rt.snapshot())
+
+    same = PartitionRuntime.restore(snap, rules, None)
+    assert same.engine.state_size() == 1  # identical static config: open run kept
+    assert len(_drive(same, [("event", 1100, {"t": "C", "k": "x", "v": 0.7})])) == 1
+
+    edited = PartitionRuntime.restore(
+        snap, {"hot": _hot_rule(threshold=0.9), "seq": _seq_rule()}, None
+    )
+    assert edited.engine.state_size() == 1  # seq unchanged keeps its run
+    assert _drive(edited, [("event", 1100, {"t": "C", "k": "x", "v": 0.7})]) == []
+    assert len(_drive(edited, [("event", 1200, {"t": "C", "k": "x", "v": 0.95})])) == 1
+    assert edited.rules_version == {"hot": 0, "seq": 0}
+
+
+def test_restore_accepts_int64_bounds() -> None:
+    rt = PartitionRuntime(TOPIC, 2**63 - 1, {}, None, next_offset=2**63 - 1)
+    restored = PartitionRuntime.restore(_json_roundtrip(rt.snapshot()), {}, None)
+    assert (restored.partition, restored.next_offset) == (2**63 - 1, 2**63 - 1)
+
+
 def test_delete_unknown_rule_is_noop() -> None:
     rt = PartitionRuntime(TOPIC, PART, {"hot": _hot_rule()}, None)
     _drive(rt, [("event", 1000, {"t": "A", "k": "x", "v": 0.1})])
@@ -284,6 +345,13 @@ def test_restore_reconciles_with_current_rules_by_version() -> None:
     "mutate",
     [
         lambda s: s.update(v=2),
+        lambda s: s.update(v=1.0),
+        lambda s: s.update(v=True),
+        lambda s: s.update(next_offset=2**63),
+        lambda s: s.update(partition=2**63),
+        lambda s: s.update(partition=-1),
+        lambda s: s.update(rules_version={"seq": -1}),
+        lambda s: s.update(rules_version={"seq": 0, "gone": -5}),
         lambda s: s.pop("next_offset"),
         lambda s: s.update(next_offset=-1),
         lambda s: s.update(next_offset=True),
@@ -337,6 +405,16 @@ def store(request: pytest.FixtureRequest, tmp_path: Path) -> SnapshotStore:
     return FileSnapshotStore(tmp_path)
 
 
+@pytest.mark.parametrize(
+    "bad", [{1: "a"}, {"a": {None: 1}}, {"a": [{"ok": 1}, {True: 2}]}, {"a": {1.5: 0}}]
+)
+def test_store_rejects_non_str_keys(store: SnapshotStore, bad: dict[Any, Any]) -> None:
+    store.save(TOPIC, PART, {"gen": 1})
+    with pytest.raises(ValueError, match="key must be a str"):
+        store.save(TOPIC, PART, bad)
+    assert store.load(TOPIC, PART) == {"gen": 1}
+
+
 def test_store_roundtrip_delete_and_isolation(store: SnapshotStore) -> None:
     assert isinstance(store, SnapshotStore)
     assert store.load(TOPIC, PART) is None
@@ -368,7 +446,24 @@ def test_store_keeps_partition_runtime_snapshot(store: SnapshotStore) -> None:
 
 def test_file_store_topic_names_are_filesystem_safe_and_distinct(tmp_path: Path) -> None:
     store = FileSnapshotStore(tmp_path)
-    topics = ["a/b", "a\\b", "..", "A", "a", "con", "a:b*?<>|", "é", "a-1", "x" * 249]
+    topics = [
+        "a/b",
+        "a\\b",
+        "..",
+        "A",
+        "a",
+        "con",
+        "CON",
+        "nul",
+        "aux",
+        "com1",
+        "LPT1",
+        "prn",
+        "a:b*?<>|",
+        "é",
+        "a-1",
+        "x" * 249,
+    ]
     for i, topic in enumerate(topics):
         store.save(topic, 1, {"i": i})
     store.save("a", 11, {"i": "a11"})
@@ -376,6 +471,11 @@ def test_file_store_topic_names_are_filesystem_safe_and_distinct(tmp_path: Path)
         assert store.load(topic, 1) == {"i": i}
     assert store.load("a", 11) == {"i": "a11"}
     assert store.load("a-1", 1) == {"i": topics.index("a-1")}
+    # a fixed prefix keeps every stem clear of Windows device names and leading dots
+    for topic in topics:
+        assert FileSnapshotStore.file_name(topic, 1).startswith("s-")
+    assert FileSnapshotStore.file_name("con", 0) == "s-con-0.json"
+    assert len({FileSnapshotStore.file_name(t, 1) for t in topics}) == len(topics)
     # everything stays directly under root
     assert all(p.parent == tmp_path for p in tmp_path.rglob("*"))
 

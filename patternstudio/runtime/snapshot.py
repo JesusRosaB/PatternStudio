@@ -2,8 +2,10 @@
 
 A store keeps one JSON document per ``(topic, partition)``. Both implementations serialise
 with ``json.dumps(allow_nan=False)`` on :meth:`SnapshotStore.save`, so a snapshot that is not
-strict JSON (``NaN``/``Infinity``, non-string keys, non-JSON values) is rejected there with
-``ValueError``/``TypeError`` and the previously saved snapshot stays in place. :meth:`load`
+strict JSON is rejected there and the previously saved snapshot stays in place: ``NaN``/
+``Infinity`` and object keys that are not ``str`` raise ``ValueError`` (``json.dumps`` would
+silently turn ``int``/``float``/``bool``/``None`` keys into strings, so they are rejected
+explicitly before dumping), other non-JSON values raise ``TypeError``. :meth:`load`
 returns a fresh, independent ``dict`` (never the saved object, never shared between loads).
 
 The stores do not interpret the document: validating it as a partition snapshot is
@@ -32,8 +34,25 @@ def _reject_constant(name: str) -> NoReturn:
     raise ValueError(f"non-finite number {name} in snapshot")
 
 
+def _check_keys(data: Any) -> None:
+    """Raise ``ValueError`` if any dict inside ``data`` has a key that is not a ``str``."""
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    msg = f"snapshot object key must be a str, got {key!r}"
+                    raise ValueError(msg)  # noqa: TRY004  (stores report bad data as ValueError)
+                stack.append(value)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+
+
 def _dumps(data: Any) -> str:
-    """Strict JSON text of ``data`` (``ValueError`` on NaN/inf, ``TypeError`` on non-JSON)."""
+    """Strict JSON text of ``data``: ``ValueError`` on NaN/inf or a non-``str`` key,
+    ``TypeError`` on other non-JSON values."""
+    _check_keys(data)
     return json.dumps(data, allow_nan=False, separators=(",", ":"))
 
 
@@ -93,7 +112,9 @@ class MemorySnapshotStore:
 class FileSnapshotStore:
     """One JSON file per ``(topic, partition)`` directly under ``root``.
 
-    **File name** (:meth:`file_name`): ``<encoded topic>-<partition>.json``. The topic is
+    **File name** (:meth:`file_name`): ``s-<encoded topic>-<partition>.json``. The fixed
+    ``s-`` prefix keeps every stem clear of legacy Windows device names (``CON``, ``NUL``,
+    ``COM1``, ...) and of a leading dot (temp files start with ``.``). The topic is
     percent-encoded byte by byte (UTF-8) except ``a-z 0-9 . _ -``, so upper-case letters are
     encoded too (distinct topics stay distinct on case-insensitive file systems such as
     Windows'), and no path separator or reserved character reaches the file system. The
@@ -129,7 +150,7 @@ class FileSnapshotStore:
         if len(encoded) > _MAX_ENCODED:
             digest = hashlib.sha256(topic.encode("utf-8")).hexdigest()
             encoded = f"{encoded[:100]}~{digest}"
-        return f"{encoded}-{partition}.json"
+        return f"s-{encoded}-{partition}.json"
 
     def _path(self, topic: str, partition: int) -> Path:
         return self.root / self.file_name(topic, partition)
