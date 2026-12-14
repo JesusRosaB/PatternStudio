@@ -1,0 +1,19 @@
+# PatternStudio v2 runtime worker (pure-Python engine + confluent-kafka adapter).
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY patternstudio ./patternstudio
+RUN pip install --no-cache-dir ".[kafka]" \
+    && useradd --create-home --uid 10001 patternstudio \
+    && mkdir -p /state && chown patternstudio /state
+
+USER patternstudio
+VOLUME ["/state"]
+EXPOSE 9100
+
+ENTRYPOINT ["python", "-m", "patternstudio.runtime"]
+CMD ["worker", "--help"]

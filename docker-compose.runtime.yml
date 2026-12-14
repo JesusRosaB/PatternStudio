@@ -1,0 +1,104 @@
+# PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers.
+#
+#   docker compose -f docker-compose.runtime.yml up -d --build
+#   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
+#   # events: topic patternstudio.events (3 partitions), stream "default"
+#   # alerts: topic patternstudio.alerts, key = match_id, value = alert JSON
+#   # metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
+#
+# Integration test against this broker (from the host):
+#   docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
+#   PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration
+#
+# Snapshots: both workers mount the SAME volume (/state). A partition that moves to the other
+# worker (rebalance, crash) must find the previous owner's snapshot, otherwise its open runs
+# are lost (restart from the committed offset). Files are per (topic, partition) and written
+# atomically (temp file + rename), so concurrent workers never corrupt each other's files.
+# With one volume per worker instead, a handed-over partition restarts from the committed
+# offset without its state (or from a stale local snapshot, which only costs replay).
+
+x-worker: &worker
+  build:
+    context: .
+    dockerfile: Dockerfile.runtime
+  image: patternstudio-runtime:dev
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+  restart: unless-stopped
+  stop_signal: SIGTERM
+  stop_grace_period: 30s
+  volumes:
+    - worker-state:/state
+
+services:
+  kafka:
+    image: apache/kafka:3.8.0
+    hostname: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "29092:29092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  kafka-init:
+    image: apache/kafka:3.8.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        B="--bootstrap-server kafka:9092"
+        $$T $$B --create --if-not-exists --topic patternstudio.events --partitions 3 --replication-factor 1
+        $$T $$B --create --if-not-exists --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+        $$T $$B --create --if-not-exists --topic patternstudio.alerts --partitions 3 --replication-factor 1
+        $$T $$B --list
+    restart: "no"
+
+  worker-1:
+    <<: *worker
+    command:
+      - worker
+      - --bootstrap=kafka:9092
+      - --events=patternstudio.events=default
+      - --state-dir=/state
+      - --group=patternstudio-worker
+      - --metrics-port=9100
+      - --consumer-config=session.timeout.ms=10000
+    ports:
+      - "9101:9100"
+
+  worker-2:
+    <<: *worker
+    command:
+      - worker
+      - --bootstrap=kafka:9092
+      - --events=patternstudio.events=default
+      - --state-dir=/state
+      - --group=patternstudio-worker
+      - --metrics-port=9100
+      - --consumer-config=session.timeout.ms=10000
+    ports:
+      - "9102:9100"
+
+volumes:
+  worker-state:
