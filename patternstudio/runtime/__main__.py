@@ -18,6 +18,13 @@ The rule feed is caught up **before** the event consumer is created, so the cons
 its group only when the worker is ready to poll it (no ``max.poll.interval.ms`` risk while
 the rules are read). ``--lateness-ms`` is an alias of ``--max-out-of-orderness-ms`` (the
 event-time watermark bound; per-rule ``allowed_lateness_ms`` lives in the rules).
+**``--idle-timeout-ms`` hazard (backfill / lag):** with it, a partition that delivered no
+event for that much wall-clock time gets a watermark derived from the clock (``now - idle -
+bound - 1``). If the worker lags (a large backlog, a backfill of historical data, other
+partitions filling every poll), a partition may look idle while old events are still queued;
+once its watermark has jumped to "now", those events are dropped as late. Leave it unset for
+backfills and whenever consumer lag can exceed the timeout.
+
 Snapshots are local files: give every worker the **same** (shared) state directory so a
 partition's new owner finds the previous owner's snapshot (see ``docker-compose.runtime.yml``).
 
@@ -116,7 +123,12 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument(
         "--lateness-ms", type=_non_negative, default=None, help="alias of the previous option"
     )
-    w.add_argument("--idle-timeout-ms", type=_positive, default=None)
+    w.add_argument(
+        "--idle-timeout-ms",
+        type=_positive,
+        default=None,
+        help="event-time idle rule; unsafe for backfills/lagging consumers (see module doc)",
+    )
     w.add_argument("--state-ttl-ms", type=_positive, default=None)
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
