@@ -22,7 +22,11 @@ from patternstudio.runtime.memory import (
 from patternstudio.runtime.partition import PartitionRuntime
 from patternstudio.runtime.sinks import DeadLetterSink, DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, MemorySnapshotStore, SnapshotStore
-from patternstudio.runtime.watermark import WatermarkPolicy
+from patternstudio.runtime.watermark import (
+    EventTimeWatermark,
+    ProcessingTimeWatermark,
+    WatermarkPolicy,
+)
 from patternstudio.runtime.worker import Worker, WorkerConfig
 
 __all__ = [
@@ -31,6 +35,7 @@ __all__ = [
     "DeadLetterSink",
     "DecodeError",
     "DedupSink",
+    "EventTimeWatermark",
     "FileSnapshotStore",
     "ManualClock",
     "MemoryBroker",
@@ -39,6 +44,7 @@ __all__ = [
     "MemorySnapshotStore",
     "MemorySource",
     "PartitionRuntime",
+    "ProcessingTimeWatermark",
     "RebalanceCallback",
     "Record",
     "RuleFeed",

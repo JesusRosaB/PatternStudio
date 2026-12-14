@@ -15,6 +15,7 @@ from patternstudio.runtime import (
     MemoryRuleFeed,
     MemorySink,
     MemorySnapshotStore,
+    ProcessingTimeWatermark,
     Record,
     RuleUpdate,
     Worker,
@@ -273,7 +274,8 @@ def test_worker_config_validation() -> None:
     with pytest.raises(ValueError):
         WorkerConfig(topics={"t": ""})
     cfg = WorkerConfig(topics={"t": "s"}, state_ttl_ms=10)
-    assert cfg.watermark is None
+    assert isinstance(cfg.watermark, ProcessingTimeWatermark)  # Task 5 default
+    assert WorkerConfig(topics={"t": "s"}, watermark=None).watermark is None
     assert hash(cfg) == hash(cfg)
     assert {cfg: 1}[cfg] == 1
 

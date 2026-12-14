@@ -13,8 +13,17 @@ tombstone newer than the remembered version removes the rule (no-op on the engin
 unknown id) and its version is remembered, so an upsert of an older or equal version arriving
 later cannot bring the rule back. Versions are ints ``>= 0``.
 
+**Watermark.** :meth:`PartitionRuntime.advance_watermark` is the only way the worker moves
+time: it calls ``engine.on_watermark`` only with a value strictly greater than the last one
+(:attr:`PartitionRuntime.watermark`, ``None`` before the first), so it never moves backwards.
+
 **Snapshot.** ``{"v": 1, "topic", "partition", "next_offset", "engine": Engine.snapshot(),
-"rules_version": {rule_id: version}}``: strict JSON as long as the events held in matcher
+"rules_version": {rule_id: version}, "watermark": int | None}``. ``watermark`` was added in
+Plan 3 Task 5 without bumping ``v``: :meth:`PartitionRuntime.restore` accepts a document
+without it (written before) and restores ``None``; when present it must be ``None`` or an
+exact ``int`` in the int64 range (event-time watermarks may be negative). An older reader
+rejects the new key and treats the snapshot as corrupt, exactly as it would treat a bumped
+``v``, so a bump would buy nothing. Strict JSON as long as the events held in matcher
 states are (``json.dumps(..., allow_nan=False)`` succeeds when no event carries a non-finite
 float; the snapshot stores reject such data on save). Rules travel inside the engine snapshot.
 The returned dict may share event objects with the live engine: serialise it (a
@@ -27,15 +36,25 @@ from collections.abc import Mapping
 from typing import Any
 
 from patternstudio.engine.engine import Engine
+from patternstudio.engine.match import Match
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.contracts import RuleUpdate
 
 SNAPSHOT_VERSION = 1
 
-_KEYS = frozenset({"v", "topic", "partition", "next_offset", "engine", "rules_version"})
+_KEYS = frozenset(
+    {"v", "topic", "partition", "next_offset", "engine", "rules_version", "watermark"}
+)
+_OPTIONAL_KEYS = frozenset({"watermark"})  # absent in snapshots written before Task 5
 
 
 _MAX_INT64 = 2**63 - 1
+_MIN_INT64 = -(2**63)
+
+
+def is_watermark(value: Any) -> bool:
+    """An exact ``int`` (no bool, no subclass) in the int64 range."""
+    return type(value) is int and _MIN_INT64 <= value <= _MAX_INT64
 
 
 def _is_int(value: Any) -> bool:
@@ -84,6 +103,7 @@ class PartitionRuntime:
         self.topic = topic
         self.partition = partition
         self.next_offset = next_offset
+        self.watermark: int | None = None  # last value passed to ``engine.on_watermark``
         self.engine = Engine(state_ttl_ms=state_ttl_ms)
         self._versions: dict[str, int] = {}
         self._applied: dict[str, dict[str, Any]] = {}  # rule_id -> JSON dump of applied rule
@@ -93,6 +113,19 @@ class PartitionRuntime:
     def rules_version(self) -> dict[str, int]:
         """Copy of ``rule_id -> version of the last applied update`` (tombstones included)."""
         return dict(self._versions)
+
+    def advance_watermark(self, wm: int) -> list[Match]:
+        """Move time to ``wm`` if it is strictly greater than :attr:`watermark`.
+
+        Returns the matches of the deadlines that fired (``engine.on_watermark``; state TTL
+        eviction runs on the same call), or ``[]`` when ``wm`` is not newer. ``wm`` must be
+        an exact ``int`` in the int64 range (``ValueError`` otherwise, nothing changed)."""
+        if not is_watermark(wm):
+            raise ValueError(f"watermark must be an int in the int64 range, got {wm!r}")
+        if self.watermark is not None and wm <= self.watermark:
+            return []
+        self.watermark = wm
+        return self.engine.on_watermark(wm)
 
     def apply_rule(self, update: RuleUpdate) -> None:
         """Apply an upsert or tombstone if it is newer than the applied update.
@@ -164,7 +197,8 @@ class PartitionRuntime:
         return removed
 
     def snapshot(self) -> dict[str, Any]:
-        """``{"v", "topic", "partition", "next_offset", "engine", "rules_version"}``."""
+        """``{"v", "topic", "partition", "next_offset", "engine", "rules_version",
+        "watermark"}``."""
         return {
             "v": SNAPSHOT_VERSION,
             "topic": self.topic,
@@ -172,6 +206,7 @@ class PartitionRuntime:
             "next_offset": self.next_offset,
             "engine": self.engine.snapshot(),
             "rules_version": dict(self._versions),
+            "watermark": self.watermark,
         }
 
     @classmethod
@@ -204,7 +239,8 @@ class PartitionRuntime:
         take effect), and snapshot rules absent from ``rules`` are kept.
 
         Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
-        keys, bad types, ``partition``/``next_offset`` outside ``0..2**63-1``, a negative or
+        keys (``watermark`` may be missing: ``None``), bad types, ``partition``/``next_offset``
+        outside ``0..2**63-1``, a ``watermark`` neither ``None`` nor an int64, a negative or
         non-int version, an engine rule without a version, an invalid engine snapshot)
         raises ``ValueError`` and no runtime is built. Do not mutate ``data`` afterwards:
         restored matcher states may keep references to its event objects.
@@ -213,8 +249,12 @@ class PartitionRuntime:
             raise _invalid(f"expected a mapping, got {type(data).__name__}")
         if type(data.get("v")) is not int or data.get("v") != SNAPSHOT_VERSION:
             raise ValueError(f"unsupported partition snapshot version: {data.get('v')!r}")
-        if set(data) != _KEYS:
+        keys = set(data)
+        if not (_KEYS - _OPTIONAL_KEYS <= keys <= _KEYS):
             raise _invalid(f"expected keys {sorted(_KEYS)}, got {sorted(map(str, data))}")
+        watermark = data.get("watermark")
+        if watermark is not None and not is_watermark(watermark):
+            raise _invalid(f"watermark must be None or an int in the int64 range: {watermark!r}")
         topic, partition, next_offset = data["topic"], data["partition"], data["next_offset"]
         if not isinstance(topic, str):
             raise _invalid(f"topic must be a str, got {topic!r}")
@@ -238,6 +278,7 @@ class PartitionRuntime:
         if missing:
             raise _invalid(f"engine rules without a version: {missing}")
         rt._versions = dict(rules_version)
+        rt.watermark = watermark
         rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)
         return rt

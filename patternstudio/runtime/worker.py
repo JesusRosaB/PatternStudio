@@ -19,7 +19,30 @@ Each :meth:`Worker.step`:
    Every record, skipped or poisonous ones included, is consumed: the partition's
    ``next_offset`` moves past it. A partition reaching ``snapshot_every_events`` is
    checkpointed right after that record;
-5. checkpoints the partitions whose ``snapshot_every_ms`` elapsed.
+5. advances watermarks (below);
+6. checkpoints the partitions whose ``snapshot_every_ms`` elapsed.
+
+**Watermarks and timers.** ``WorkerConfig.watermark`` (default
+:class:`~patternstudio.runtime.watermark.ProcessingTimeWatermark`, ``None`` disables
+watermarks) is a prototype: each owned partition gets a private ``copy.deepcopy`` on
+assignment, dropped on revoke and on a partition reset. After every step (also one that polled
+nothing) each runtime of a configured topic asks its policy ``advance(partition, event_ts,
+clock.now_ms())`` with the greatest event timestamp the partition processed in that step
+(``None`` if none). A result strictly greater than the partition's last watermark
+(:attr:`PartitionRuntime.watermark`, restored from the snapshot) goes to
+:meth:`PartitionRuntime.advance_watermark` (``engine.on_watermark``: deadlines fire, state TTL
+eviction runs); anything else is ignored, so the watermark never moves backwards (a clock
+jump back included). A policy that raises or returns something other than ``None`` or an
+int64 is ignored for that step (``metrics["watermark_errors"]``). Watermark matches go to the
+sink in engine order like event matches (``metrics["matches"]``) and mark the partition
+dirty: they are unsaved work, so the time-based checkpoint saves them (after the sink flush
+that delivers them), and a failed flush resets the partition, whose replay from the last good
+snapshot fires them again with the same ``match_id`` (ids derive from the bound events, never
+from the watermark that fired them). A watermark that fires nothing does not dirty the
+partition (an idle partition is not re-saved every tick). A sink ``emit`` failure on a
+watermark match resets the partition like a record failure. ``metrics["watermarks"]``
+counts applied advances. Event-time rules see the decoded event timestamp; processing-time
+rules too (the watermark is what follows the clock).
 
 **Rule versions.** The worker mirrors :meth:`PartitionRuntime.apply_rule`: an update older
 than the remembered version of its ``rule_id`` is ignored, and so is a same-version tombstone
@@ -82,15 +105,16 @@ the runtime is inconsistent. It is dropped without checkpoint, rebuilt like an a
 are discarded (``metrics["records_discarded"]``) since the source redelivers them. A sink
 that always fails therefore makes the partition replay forever (no backoff here).
 
-Not yet: watermarks (Task 5), the complete dead-letter path and metrics export (Task 6).
+Not yet: the complete dead-letter path and metrics export (Task 6).
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
@@ -106,10 +130,10 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
 )
 from patternstudio.runtime.decode import DecodeError, decode_record
-from patternstudio.runtime.partition import PartitionRuntime
+from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.sinks import DeadLetterSink
 from patternstudio.runtime.snapshot import SnapshotStore
-from patternstudio.runtime.watermark import WatermarkPolicy
+from patternstudio.runtime.watermark import ProcessingTimeWatermark, WatermarkPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +159,8 @@ METRIC_NAMES = (
     "checkpoint_failures",
     "checkpoint_skipped",
     "commit_failures",
+    "watermarks",
+    "watermark_errors",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
 
@@ -154,7 +180,10 @@ class WorkerConfig:
     ``topics`` maps each consumed topic to the engine stream its events belong to.
     ``state_ttl_ms`` is passed to every partition engine. ``snapshot_every_events`` /
     ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max`` (records per poll) are
-    positive ints. ``watermark`` is ``None`` (no watermark calls) until Task 5 adds policies.
+    positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
+    ``ProcessingTimeWatermark()`` per config, i.e. the clock once a second); ``None`` disables
+    watermarks (no deadline ever fires, no TTL eviction). It must have an ``advance`` method
+    and be deep-copyable (one copy per owned partition).
     """
 
     topics: Mapping[str, str]
@@ -162,7 +191,7 @@ class WorkerConfig:
     snapshot_every_events: int = 1000
     snapshot_every_ms: int = 5000
     poll_max: int = 500
-    watermark: WatermarkPolicy | None = None
+    watermark: WatermarkPolicy | None = field(default_factory=ProcessingTimeWatermark)
 
     def __post_init__(self) -> None:
         if not isinstance(self.topics, Mapping):
@@ -178,6 +207,10 @@ class WorkerConfig:
         _positive_int("snapshot_every_events", self.snapshot_every_events)
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
+        if self.watermark is not None and not callable(getattr(self.watermark, "advance", None)):
+            raise TypeError(
+                f"watermark must be None or a WatermarkPolicy, got {type(self.watermark).__name__}"
+            )
         # a private copy: mutating the caller's mapping later does not reroute topics
         object.__setattr__(self, "topics", MappingProxyType(topics))
 
@@ -220,6 +253,8 @@ class Worker:
         self._last_ckpt_ms: dict[TopicPartition, int] = {}  # clock of that attempt
         self._dirty: set[TopicPartition] = set()  # records since the last successful save
         self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
+        self._wm_policies: dict[TopicPartition, WatermarkPolicy] = {}  # private copies
+        self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -291,6 +326,9 @@ class Worker:
             return None
         self._pending.discard(tp)
         self._runtimes[tp] = rt
+        if self.config.watermark is not None:  # fresh policy state for every (re)assignment
+            self._wm_policies[tp] = copy.deepcopy(self.config.watermark)
+        self._step_max_ts.pop(tp, None)
         self._rule_errors_seen[tp] = rt.engine.stats["rule_errors"]
         self._since[tp] = 0
         self._last_ckpt_ms[tp] = self.clock.now_ms()
@@ -365,6 +403,8 @@ class Worker:
 
     def _drop(self, tp: TopicPartition) -> None:
         self._runtimes.pop(tp, None)
+        self._wm_policies.pop(tp, None)
+        self._step_max_ts.pop(tp, None)
         self._rule_errors_seen.pop(tp, None)
         self._since.pop(tp, None)
         self._last_ckpt_ms.pop(tp, None)
@@ -538,8 +578,59 @@ class Worker:
         records = self.source.poll(self.config.poll_max)
         if records:
             self._process(records)
+        self._advance_watermarks()
         self._checkpoint_due()
         return len(records)
+
+    def _advance_watermarks(self) -> None:
+        """Ask every partition's policy for a watermark and apply the newer ones."""
+        max_ts = self._step_max_ts
+        if not self._wm_policies:
+            max_ts.clear()
+            return
+        now = self.clock.now_ms()
+        topics = self.config.topics
+        emit = self.sink.emit
+        touched: set[TopicPartition] = set()
+        n_matches = 0
+        try:
+            for tp in sorted(self._wm_policies):
+                rt = self._runtimes.get(tp)
+                policy = self._wm_policies.get(tp)
+                if rt is None or policy is None or rt.topic not in topics:
+                    continue  # dropped by a reset earlier in this loop / unconfigured topic
+                event_ts = max_ts.pop(tp, None)
+                try:
+                    wm = policy.advance(rt.partition, event_ts, now)
+                except Exception:
+                    self.metrics["watermark_errors"] += 1
+                    logger.exception("watermark policy of partition %s raised", tp)
+                    continue
+                if wm is None:
+                    continue
+                if not is_watermark(wm):
+                    self.metrics["watermark_errors"] += 1
+                    logger.error("watermark policy of partition %s returned %r", tp, wm)
+                    continue
+                if rt.watermark is not None and wm <= rt.watermark:
+                    continue  # never backwards (e.g. clock jump, restored watermark)
+                touched.add(tp)
+                try:
+                    matches = rt.advance_watermark(wm)
+                    for m in matches:
+                        emit(m)
+                        n_matches += 1
+                except Exception:
+                    logger.exception("watermark %d of partition %s failed; resetting", wm, tp)
+                    self._reset(tp)
+                    continue
+                self.metrics["watermarks"] += 1
+                if matches:
+                    self._dirty.add(tp)  # unsaved work: flushed and saved at the checkpoint
+        finally:
+            max_ts.clear()
+            self.metrics["matches"] += n_matches
+            self._collect_rule_errors(touched)
 
     def _process(self, records: list[Record]) -> None:
         topics = self.config.topics
@@ -548,6 +639,7 @@ class Worker:
         every = self.config.snapshot_every_events
         since = self._since
         dirty = self._dirty
+        max_ts = self._step_max_ts
         n_records = n_events = n_matches = n_unknown = n_discarded = 0
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
@@ -585,6 +677,9 @@ class Worker:
                     else:
                         event_id = f"{rec.topic}:{rec.partition}:{rec.offset}"
                         touched.add(tp)
+                        seen = max_ts.get(tp)
+                        if seen is None or ts_ms > seen:
+                            max_ts[tp] = ts_ms
                         matches = rt.engine.on_event(event, ts_ms, stream, event_id=event_id)
                         n_events += 1
                         for m in matches:
