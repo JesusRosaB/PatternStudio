@@ -1,19 +1,18 @@
-"""Match sinks layered over the ``Sink`` contract, and the dead-letter contract."""
+"""Match sinks layered over the ``Sink`` contract.
+
+``DeadLetterSink`` lives in :mod:`patternstudio.runtime.deadletter`; it is re-exported here
+for backward compatibility.
+"""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Protocol, runtime_checkable
 
 from patternstudio.engine.match import Match
-from patternstudio.runtime.contracts import Record, Sink
+from patternstudio.runtime.contracts import Sink
+from patternstudio.runtime.deadletter import DeadLetterSink
 
-
-@runtime_checkable
-class DeadLetterSink(Protocol):
-    """Destination of records the worker could not decode (completed in Task 6)."""
-
-    def put(self, record: Record, reason: str) -> None: ...
+__all__ = ["DeadLetterSink", "DedupSink"]
 
 
 class DedupSink:

@@ -649,13 +649,17 @@ def test_oserror_on_snapshot_load_fails_assignment_then_retries() -> None:
     store = _Store()
     store.load_errors = [PermissionError("locked"), OSError("io")]
     sink = MemorySink()
-    w = _worker(broker, "w1", store=store, sink=sink)
+    clock = ManualClock()
+    w = _worker(broker, "w1", store=store, sink=sink, clock=clock)
     w.step()
     assert w.partition_runtimes == {}  # never started empty
     assert w.metrics["assign_failures"] == 1
     assert sink.matches == []
-    _drain(w)
+    _drain(w)  # immediate retry fails too: the next one waits backoff_base_ms (Task 6)
     assert w.metrics["assign_failures"] == 2
+    assert w.partition_runtimes == {}
+    clock.advance(100)
+    _drain(w)
     assert [m.event_ids for m in sink.matches] == [(f"t:0:{i}",) for i in range(3)]
 
 

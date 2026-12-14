@@ -11,6 +11,7 @@ from patternstudio.runtime.contracts import (
     Source,
     TopicPartition,
 )
+from patternstudio.runtime.deadletter import DeadLetterSink, MemoryDeadLetter
 from patternstudio.runtime.decode import DecodeError, decode_record
 from patternstudio.runtime.memory import (
     MemoryBroker,
@@ -19,8 +20,9 @@ from patternstudio.runtime.memory import (
     MemorySource,
     partition_for_key,
 )
+from patternstudio.runtime.metrics import Metrics
 from patternstudio.runtime.partition import PartitionRuntime
-from patternstudio.runtime.sinks import DeadLetterSink, DedupSink
+from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, MemorySnapshotStore, SnapshotStore
 from patternstudio.runtime.watermark import (
     EventTimeWatermark,
@@ -39,10 +41,12 @@ __all__ = [
     "FileSnapshotStore",
     "ManualClock",
     "MemoryBroker",
+    "MemoryDeadLetter",
     "MemoryRuleFeed",
     "MemorySink",
     "MemorySnapshotStore",
     "MemorySource",
+    "Metrics",
     "PartitionRuntime",
     "ProcessingTimeWatermark",
     "RebalanceCallback",

@@ -14,7 +14,7 @@ Each :meth:`Worker.step`:
    :attr:`WorkerConfig.topics` (records of other topics are counted in
    ``metrics["unknown_topic"]`` and skipped), the value is decoded by :func:`decode_record`
    (a :class:`DecodeError` is counted in ``metrics["dead_lettered"]`` and handed to the
-   optional dead-letter sink), and the event goes to the partition's engine with
+   optional dead-letter sink, see :mod:`patternstudio.runtime.deadletter`), and the event goes to the partition's engine with
    ``event_id = "<topic>:<partition>:<offset>"``; matches go to the sink in engine order.
    Every record, skipped or poisonous ones included, is consumed: the partition's
    ``next_offset`` moves past it. A partition reaching ``snapshot_every_events`` is
@@ -98,15 +98,49 @@ already has a runtime keeps that runtime (it holds the processed state) and seek
 to its ``next_offset`` (``metrics["assign_existing"]``). On revoke the partition is
 checkpointed, then its runtime is dropped.
 
-**Partition reset.** If processing a record raises (sink ``emit``, engine strict mode, dead
-letter sink...), the engine may have absorbed the record while ``next_offset`` did not move:
-the runtime is inconsistent. It is dropped without checkpoint, rebuilt like an assignment
-(last good snapshot, or committed offset) and the source is sought there
-(``metrics["partition_resets"]``); the rest of that partition's records in the current batch
-are discarded (``metrics["records_discarded"]``) since the source redelivers them. A sink
-that always fails therefore makes the partition replay forever (no backoff here).
+**Partition reset.** If processing a record raises (sink ``emit``, engine strict mode...),
+the engine may have absorbed the record while ``next_offset`` did not move: the runtime is
+inconsistent. It is dropped without checkpoint, rebuilt like an assignment (last good
+snapshot, or committed offset) and the source is sought there (``metrics["partition_resets"]``);
+the rest of that partition's records in the current batch are discarded
+(``metrics["records_discarded"]``) since the source redelivers them. A failing watermark
+advance (sink ``emit`` of a watermark match, strict engine) resets the partition the same way.
 
-Not yet: the complete dead-letter path and metrics export (Task 6).
+**Backoff.** Consecutive processing failures of a partition are counted. The first one
+rebuilds the partition at once; the ``n``-th (``n >= 2``) waits
+``min(backoff_max_ms, backoff_base_ms * 2 ** (n - 2))`` of clock time (``Clock.now_ms``)
+before the rebuild (``metrics["partition_backoffs"]``; :meth:`Worker.backing_off`). Meanwhile
+the partition has no runtime: its polled records are discarded and redelivered after the
+rebuild's seek, and they do not count in :meth:`Worker.step`'s return value, so
+:meth:`Worker.run` sleeps instead of spinning. The count is cleared when a record at or past
+the failing offset is processed (or, for a watermark failure, when a watermark advance
+succeeds). A failing ``store.load`` on (re)assignment is retried with the same backoff
+(``metrics["assign_failures"]``). Resets caused by a failed sink **flush** are not processing
+failures: they rebuild at once, as before.
+
+**Poison records.** When ``quarantine_after_resets`` (default 5; ``None`` disables) consecutive
+failures happened at the **same offset**, the record is poison: it goes to the dead-letter
+sink with reason ``"poison: <exception class>: <message>"`` (``metrics["records_quarantined"]``
+and ``metrics["dead_lettered"]``), its offset is remembered, and the partition is rebuilt at
+once; the replay skips that offset like an undecodable record (consumed, ``next_offset`` moves
+past it). Remembered offsets live in memory only (dropped once a checkpoint saved a
+``next_offset`` past them, or when the partition is revoked): a restarted worker re-learns a
+poison record (``quarantine_after_resets`` more failures). This trades at-least-once for
+liveness: note that a sink **outage** that makes every emit fail is indistinguishable from a
+record-specific failure, so a long outage dead-letters records (each after about
+``backoff_base_ms * 2 ** (quarantine_after_resets - 2)`` ms of failures); configure
+``quarantine_after_resets=None`` to block the partition instead.
+
+**Dead letter.** ``dead_letter.put`` failures are counted (``metrics["dead_letter_failures"]``,
+logged once per worker) and the record is still consumed: dead-letter loss is accepted rather
+than blocking the partition. Without a dead-letter sink bad records are only counted.
+
+**Rule rejections.** The reason of the last rejected update of each rule id is kept
+(:meth:`Worker.rejected_rules`, bounded) and logged; an accepted update of the id clears it.
+
+**Metrics.** ``worker.metrics`` is a plain dict of counters (``METRIC_NAMES``);
+:meth:`patternstudio.runtime.metrics.Metrics.from_worker` exports them with the engine
+aggregates and per-partition gauges (lag) as a snapshot or Prometheus text.
 """
 
 from __future__ import annotations
@@ -130,9 +164,9 @@ from patternstudio.runtime.contracts import (
     Source,
     TopicPartition,
 )
+from patternstudio.runtime.deadletter import DeadLetterSink
 from patternstudio.runtime.decode import DecodeError, decode_record
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
-from patternstudio.runtime.sinks import DeadLetterSink
 from patternstudio.runtime.snapshot import SnapshotStore
 from patternstudio.runtime.watermark import ProcessingTimeWatermark, WatermarkPolicy
 
@@ -163,11 +197,27 @@ METRIC_NAMES = (
     "watermarks",
     "watermark_errors",
     "semantics_mismatch",
+    "dead_letter_failures",
+    "records_quarantined",
+    "partition_backoffs",
 )
+"""Counters every worker's ``metrics`` holds (starting at 0)."""
 
 _MAX_LOGGED_WM_ERRORS = 16
 """Distinct watermark failures logged (with traceback) per partition; the rest are counted."""
-"""Counters every worker's ``metrics`` holds (starting at 0)."""
+
+_MAX_REJECTED = 1024
+"""Rule ids whose last rejection reason is kept (oldest forgotten first)."""
+
+
+@dataclass
+class _Failures:
+    """Consecutive processing failures of a partition; ``offset`` of the failing record
+    (``None``: a watermark advance failed)."""
+
+    offset: int | None
+    count: int
+
 
 _MAX_FEED_POLLS = 100
 """Polls per step of a feed without ``caught_up()`` while waiting for an empty poll."""
@@ -181,6 +231,12 @@ def _positive_int(name: str, value: Any) -> None:
 @dataclass(frozen=True, eq=False)  # identity eq/hash: ``topics`` is an unhashable mapping
 class WorkerConfig:
     """Static configuration of a :class:`Worker`.
+
+    ``strict`` builds every partition engine with ``Engine(strict=True)`` (rule errors raise,
+    reset the partition and end up quarantined as poison; for tests and fail-fast
+    deployments). ``quarantine_after_resets`` (positive int or ``None``), ``backoff_base_ms``
+    and ``backoff_max_ms`` (positive ints, ``base <= max``) drive the backoff and poison
+    quarantine of the module doc.
 
     ``topics`` maps each consumed topic to the engine stream its events belong to.
     ``state_ttl_ms`` is passed to every partition engine. ``snapshot_every_events`` /
@@ -204,6 +260,10 @@ class WorkerConfig:
     snapshot_every_ms: int = 5000
     poll_max: int = 500
     watermark: WatermarkPolicy | None = field(default_factory=ProcessingTimeWatermark)
+    strict: bool = False
+    quarantine_after_resets: int | None = 5
+    backoff_base_ms: int = 100
+    backoff_max_ms: int = 30_000
 
     def __post_init__(self) -> None:
         if not isinstance(self.topics, Mapping):
@@ -219,6 +279,17 @@ class WorkerConfig:
         _positive_int("snapshot_every_events", self.snapshot_every_events)
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
+        if not isinstance(self.strict, bool):
+            raise TypeError(f"strict must be a bool, got {type(self.strict).__name__}")
+        if self.quarantine_after_resets is not None:
+            _positive_int("quarantine_after_resets", self.quarantine_after_resets)
+        _positive_int("backoff_base_ms", self.backoff_base_ms)
+        _positive_int("backoff_max_ms", self.backoff_max_ms)
+        if self.backoff_max_ms < self.backoff_base_ms:
+            raise ValueError(
+                f"backoff_max_ms ({self.backoff_max_ms}) must be >= backoff_base_ms "
+                f"({self.backoff_base_ms})"
+            )
         if self.watermark is not None:
             if not callable(getattr(self.watermark, "advance", None)):
                 raise TypeError(
@@ -278,6 +349,13 @@ class Worker:
         self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
         self._wm_errors_logged: dict[TopicPartition, set[str]] = {}  # rate-limited logging
         self._mismatch_warned: set[str] = set()  # event-time rules under processing time
+        self._failures: dict[TopicPartition, _Failures] = {}  # survive resets, not revokes
+        self._install_failures: dict[TopicPartition, int] = {}  # consecutive failed installs
+        self._retry_at: dict[TopicPartition, int] = {}  # pending: clock time of the next try
+        self._poison: dict[TopicPartition, set[int]] = {}  # quarantined offsets (in memory)
+        self._lost: set[TopicPartition] = set()  # checkpoint skipped: no longer owned
+        self._rejected: dict[str, str] = {}  # rule_id -> last rejection reason (bounded)
+        self._dl_failure_logged = False
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -302,6 +380,42 @@ class Worker:
     def partition_runtimes(self) -> Mapping[TopicPartition, PartitionRuntime]:
         """Read-only view of the runtimes of the currently owned partitions."""
         return MappingProxyType(self._runtimes)
+
+    def rejected_rules(self) -> dict[str, str]:
+        """Copy of ``rule_id -> reason`` of the last rejected update of each rule id (ids
+        accepted since are absent; at most ``_MAX_REJECTED`` most recent)."""
+        return dict(self._rejected)
+
+    def pending_partitions(self) -> set[TopicPartition]:
+        """Owned partitions without runtime (failed assignment, or backing off)."""
+        return set(self._pending)
+
+    def backing_off(self) -> dict[TopicPartition, int]:
+        """``partition -> ms`` of clock time left before its delayed rebuild."""
+        now = self.clock.now_ms()
+        return {
+            tp: at - now
+            for tp, at in sorted(self._retry_at.items())
+            if tp in self._pending and at > now
+        }
+
+    def partition_lag(self) -> dict[TopicPartition, int]:
+        """``partition -> log end offset - next_offset`` for the owned partitions; empty when
+        the source has no ``end_offset(topic, partition)`` method (a partition whose
+        ``end_offset`` raises or returns a non-int is left out)."""
+        end_offset = getattr(self.source, "end_offset", None)
+        if not callable(end_offset):
+            return {}
+        out: dict[TopicPartition, int] = {}
+        for tp in sorted(self._runtimes):
+            try:
+                end = end_offset(*tp)
+            except Exception:
+                logger.debug("end_offset of %s failed", tp, exc_info=True)
+                continue
+            if type(end) is int:
+                out[tp] = max(0, end - self._runtimes[tp].next_offset)
+        return out
 
     # -- rebalance --------------------------------------------------------------------------
 
@@ -349,11 +463,20 @@ class Worker:
             rt = self._load_runtime(tp)
             self.source.seek(rt.topic, rt.partition, rt.next_offset)
         except Exception:
-            logger.exception("assignment of partition %s failed; retrying next step", tp)
+            n = self._install_failures.get(tp, 0) + 1
+            self._install_failures[tp] = n
+            delay = self._backoff_ms(n)
+            logger.exception(
+                "assignment of partition %s failed (%d in a row); retrying in %d ms", tp, n, delay
+            )
             self._pending.add(tp)
+            self._retry_at[tp] = self.clock.now_ms() + delay
             self.metrics["assign_failures"] += 1
             return None
+        self._install_failures.pop(tp, None)
+        self._retry_at.pop(tp, None)
         self._pending.discard(tp)
+        self._lost.discard(tp)
         self._runtimes[tp] = rt
         if policy is not None:
             self._wm_policies[tp] = policy
@@ -387,7 +510,11 @@ class Worker:
             return self._fresh_runtime(tp)
         try:
             rt = PartitionRuntime.restore(
-                data, self._rules, self.config.state_ttl_ms, versions=self._versions
+                data,
+                self._rules,
+                self.config.state_ttl_ms,
+                versions=self._versions,
+                strict=self.config.strict,
             )
         except Exception as exc:  # noqa: BLE001  (any restore failure: corrupt snapshot)
             self._corrupt(tp, f"invalid snapshot: {exc}")
@@ -413,6 +540,7 @@ class Worker:
             self.config.state_ttl_ms,
             versions=self._versions,
             next_offset=0 if committed is None else committed,
+            strict=self.config.strict,
         )
 
     def _corrupt(self, tp: TopicPartition, why: str) -> None:
@@ -429,6 +557,15 @@ class Worker:
             self._checkpoint(tp)
             self.metrics["partitions_revoked"] += 1
         self._drop(tp)
+        self._forget(tp)
+
+    def _forget(self, tp: TopicPartition) -> None:
+        """Drop the failure history of a partition no longer owned."""
+        self._failures.pop(tp, None)
+        self._install_failures.pop(tp, None)
+        self._retry_at.pop(tp, None)
+        self._poison.pop(tp, None)
+        self._lost.discard(tp)
 
     def _drop(self, tp: TopicPartition) -> None:
         self._runtimes.pop(tp, None)
@@ -441,23 +578,76 @@ class Worker:
         self._dirty.discard(tp)
         self._pending.discard(tp)
 
-    def _reset(self, tp: TopicPartition) -> None:
-        """Processing of a record of ``tp`` failed: rebuild its runtime from the last
-        good snapshot (or the committed offset) and seek there; never checkpoint it."""
+    def _reset(self, tp: TopicPartition, delay_ms: int = 0) -> None:
+        """The runtime of ``tp`` is inconsistent: drop it (never checkpoint it) and rebuild it
+        from the last good snapshot (or the committed offset), at once or after ``delay_ms``
+        of clock time (then the partition stays pending until :meth:`_recover_pending`)."""
         self.metrics["partition_resets"] += 1
         self._skip.add(tp)  # the rest of the current batch is redelivered after the seek
         self._drop(tp)
-        self._install(tp)
+        if delay_ms <= 0:
+            self._install(tp)
+            return
+        self.metrics["partition_backoffs"] += 1
+        self._pending.add(tp)
+        self._retry_at[tp] = self.clock.now_ms() + delay_ms
+
+    def _backoff_ms(self, n: int) -> int:
+        """Delay before retry ``n`` (``n``-th consecutive failure): 0 for the first."""
+        if n <= 1:
+            return 0
+        base, cap = self.config.backoff_base_ms, self.config.backoff_max_ms
+        return min(cap, base << min(n - 2, 62))
+
+    def _failed(self, tp: TopicPartition, rec: Record | None, exc: BaseException) -> None:
+        """Processing ``rec`` (``None``: a watermark advance) of ``tp`` raised ``exc``: count
+        the consecutive failure, quarantine a poison record, reset the partition (backoff)."""
+        offset = None if rec is None else rec.offset
+        failures = self._failures.get(tp)
+        if failures is not None and failures.offset == offset:
+            failures.count += 1
+        else:
+            failures = self._failures[tp] = _Failures(offset, 1)
+        limit = self.config.quarantine_after_resets
+        if rec is not None and limit is not None and failures.count >= limit:
+            self._quarantine(tp, rec, exc, failures.count)
+            self._reset(tp)
+            return
+        self._reset(tp, self._backoff_ms(failures.count))
+
+    def _quarantine(self, tp: TopicPartition, rec: Record, exc: BaseException, n: int) -> None:
+        """Dead-letter a poison record; the replay of ``tp`` skips its offset."""
+        reason = f"poison: {type(exc).__name__}: {exc}"
+        logger.error(
+            "partition %s offset %d failed %d times in a row; skipped to the dead letter (%s)",
+            tp,
+            rec.offset,
+            n,
+            reason,
+        )
+        self.metrics["records_quarantined"] += 1
+        self._failures.pop(tp, None)
+        self._poison.setdefault(tp, set()).add(rec.offset)
+        self._dead_letter(rec, reason)
 
     def _recover_pending(self) -> None:
         if not self._pending:
             return
         owned = self.source.assign()
+        now = self.clock.now_ms()
+        cap = self.config.backoff_max_ms
         for tp in sorted(self._pending):
-            if tp in owned:
-                self._install(tp)
-            else:
+            if tp not in owned:
                 self._pending.discard(tp)
+                self._forget(tp)
+                continue
+            at = self._retry_at.get(tp)
+            if at is not None and at > now:
+                if at - now <= cap:
+                    continue
+                self._retry_at[tp] = now + cap  # the clock jumped backwards
+                continue
+            self._install(tp)
 
     # -- checkpoints ------------------------------------------------------------------------
 
@@ -468,8 +658,17 @@ class Worker:
         rt = self._runtimes.get(tp)
         if rt is None:
             return False
-        if rt.topic not in self.config.topics or tp not in self.source.assign():
+        if rt.topic not in self.config.topics:
             self.metrics["checkpoint_skipped"] += 1
+            return False
+        if tp not in self.source.assign():
+            # lost without a revoke callback: never commit it; count it once and stop
+            # retrying (its snapshot stays the restore point of the next owner)
+            self._dirty.discard(tp)
+            if tp not in self._lost:
+                self._lost.add(tp)
+                self.metrics["checkpoint_skipped"] += 1
+                logger.warning("partition %s is no longer owned; checkpoint skipped", tp)
             return False
         self._since[tp] = 0
         self._last_ckpt_ms[tp] = self.clock.now_ms()
@@ -490,6 +689,11 @@ class Worker:
             return False
         self._dirty.discard(tp)
         self.metrics["checkpoints"] += 1
+        poison = self._poison.get(tp)
+        if poison is not None:  # offsets before the saved next_offset are never replayed
+            poison.difference_update([o for o in poison if o < rt.next_offset])
+            if not poison:
+                del self._poison[tp]
         try:
             self.source.commit({tp: rt.next_offset})
         except Exception:  # CommitFailedError after a revoke/fencing included
@@ -538,7 +742,7 @@ class Worker:
     def _apply_rule_update(self, update: RuleUpdate) -> None:
         rule_id, rule, version = update.rule_id, update.rule, update.version
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
-            self.metrics["rule_rejected"] += 1
+            self._reject(rule_id, f"invalid version {version!r} (must be an int >= 0)")
             return
         known = self._versions.get(rule_id)
         if known is not None and (
@@ -548,17 +752,28 @@ class Worker:
         if rule is not None:
             try:
                 Engine().add_rule(rule)  # compile check before touching any runtime
-            except (ValueError, TypeError, NotImplementedError):
-                self.metrics["rule_rejected"] += 1
+            except (ValueError, TypeError, NotImplementedError) as exc:
+                self._reject(rule_id, f"{type(exc).__name__}: {exc}")
                 return
             self._rules[rule_id] = rule
             self._check_semantics(rule)
         else:
             self._rules.pop(rule_id, None)
         self._versions[rule_id] = version
+        self._rejected.pop(rule_id, None)
         for rt in self._runtimes.values():
             rt.apply_rule(update)
         self.metrics["rule_updates"] += 1
+
+    def _reject(self, rule_id: str, reason: str) -> None:
+        reason = reason[:500]
+        self.metrics["rule_rejected"] += 1
+        rejected = self._rejected
+        rejected.pop(rule_id, None)  # re-insert: most recent last
+        rejected[rule_id] = reason
+        if len(rejected) > _MAX_REJECTED:
+            del rejected[next(iter(rejected))]
+        logger.warning("rule update %r rejected: %s", rule_id, reason)
 
     def _check_semantics(self, rule: Rule) -> None:
         """Warn (once per rule id) about an event-time rule under a processing-time watermark.
@@ -622,16 +837,17 @@ class Worker:
     def step(self) -> int:
         """Poll the rule feed, recover failed partitions, poll the source once and process.
 
-        Returns the number of records polled (0 while the rule feed has not caught up)."""
+        Returns the number of records polled, minus those discarded because their partition is
+        backing off (so 0 while the rule feed has not caught up, and when only backing-off
+        partitions delivered records: :meth:`run` then sleeps)."""
         if not self._poll_rules():
             return 0
         self._recover_pending()
         records = self.source.poll(self.config.poll_max)
-        if records:
-            self._process(records)
+        backing_off = self._process(records) if records else 0
         self._advance_watermarks()
         self._checkpoint_due()
-        return len(records)
+        return len(records) - backing_off
 
     def _advance_watermarks(self) -> None:
         """Ask every partition's policy for a watermark and apply the newer ones."""
@@ -669,10 +885,13 @@ class Worker:
                     for m in matches:
                         emit(m)
                         n_matches += 1
-                except Exception:
+                except Exception as exc:
                     logger.exception("watermark %d of partition %s failed; resetting", wm, tp)
-                    self._reset(tp)
+                    self._failed(tp, None, exc)
                     continue
+                failures = self._failures.get(tp)
+                if failures is not None and failures.offset is None:
+                    del self._failures[tp]
                 self.metrics["watermarks"] += 1
                 if matches:
                     self._dirty.add(tp)  # unsaved work: flushed and saved at the checkpoint
@@ -699,7 +918,9 @@ class Worker:
             exc_info=exc,
         )
 
-    def _process(self, records: list[Record]) -> None:
+    def _process(self, records: list[Record]) -> int:
+        """Process one polled batch; returns the number of records discarded because their
+        partition is backing off."""
         topics = self.config.topics
         runtimes = self._runtimes
         emit = self.sink.emit
@@ -707,7 +928,11 @@ class Worker:
         since = self._since
         dirty = self._dirty
         max_ts = self._step_max_ts
-        n_records = n_events = n_matches = n_unknown = n_discarded = 0
+        n_records = n_events = n_matches = n_unknown = n_discarded = n_backoff = 0
+        failures = self._failures
+        poison = self._poison
+        retry_at = self._retry_at
+        now = self.clock.now_ms()
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
@@ -726,6 +951,8 @@ class Worker:
                     skip.add(tp)
                     if tp not in self._pending:
                         self._install(tp)
+                    elif retry_at.get(tp, now) > now:
+                        n_backoff += 1
                     continue
                 if rec.offset < rt.next_offset:  # already processed: never feed it twice
                     n_discarded += 1
@@ -736,7 +963,9 @@ class Worker:
                     rt.next_offset = rec.offset + 1
                     n_records += 1
                     continue
-                try:
+                if poison and rec.offset in poison.get(tp, ()):
+                    pass  # quarantined poison record: already dead-lettered, consumed
+                else:
                     try:
                         event, ts_ms = decode_record(rec)
                     except DecodeError as exc:
@@ -747,15 +976,26 @@ class Worker:
                         seen = max_ts.get(tp)
                         if seen is None or ts_ms > seen:
                             max_ts[tp] = ts_ms
-                        matches = rt.engine.on_event(event, ts_ms, stream, event_id=event_id)
-                        n_events += 1
-                        for m in matches:
-                            emit(m)
-                            n_matches += 1
-                except Exception:
-                    logger.exception("processing %s offset %d failed; resetting", tp, rec.offset)
-                    self._reset(tp)
-                    continue
+                        try:
+                            matches = rt.engine.on_event(event, ts_ms, stream, event_id=event_id)
+                            n_events += 1
+                            for m in matches:
+                                emit(m)
+                                n_matches += 1
+                        except Exception as exc:
+                            logger.exception(
+                                "processing %s offset %d failed; resetting", tp, rec.offset
+                            )
+                            self._failed(tp, rec, exc)
+                            continue
+                if failures:
+                    failed = failures.get(tp)
+                    if (
+                        failed is not None
+                        and failed.offset is not None
+                        and rec.offset >= failed.offset  # got past the failing record
+                    ):
+                        del failures[tp]
                 rt.next_offset = rec.offset + 1
                 n_records += 1
                 dirty.add(tp)
@@ -771,6 +1011,7 @@ class Worker:
             metrics["unknown_topic"] += n_unknown
             metrics["records_discarded"] += n_discarded
             self._collect_rule_errors(touched)
+        return n_backoff
 
     def _collect_rule_errors(self, tps: set[TopicPartition]) -> None:
         for tp in tps:
@@ -782,17 +1023,33 @@ class Worker:
             self._rule_errors_seen[tp] = now
 
     def _dead_letter(self, rec: Record, reason: str) -> None:
+        """Hand a skipped record to the dead-letter sink; a failing ``put`` is counted (and
+        logged once per worker): the record is consumed anyway."""
         self.metrics["dead_lettered"] += 1
-        if self.dead_letter is not None:
-            self.dead_letter.put(rec, reason)
+        dead_letter = self.dead_letter
+        if dead_letter is None:
+            return
+        try:
+            dead_letter.put(rec, reason)
+        except Exception:
+            self.metrics["dead_letter_failures"] += 1
+            if not self._dl_failure_logged:
+                self._dl_failure_logged = True
+                logger.exception(
+                    "dead letter put failed for %s offset %d; the record is skipped anyway "
+                    "(logged once, counted in metrics['dead_letter_failures'])",
+                    (rec.topic, rec.partition),
+                    rec.offset,
+                )
 
     def run(
         self,
         stop: Callable[[], bool],
         idle_sleep: Callable[[float], None] | None = None,
     ) -> None:
-        """Call :meth:`step` until ``stop()`` is true (sleeping ``0.01`` s after an empty
-        step), then checkpoint every partition (:meth:`Worker.stop`)."""
+        """Call :meth:`step` until ``stop()`` is true (sleeping ``0.01`` s after a step that
+        returned 0: idle, or only backing-off partitions), then checkpoint every partition
+        (:meth:`Worker.stop`)."""
         sleep = time.sleep if idle_sleep is None else idle_sleep
         while not stop():
             if self.step() == 0:

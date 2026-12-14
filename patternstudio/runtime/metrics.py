@@ -1,0 +1,199 @@
+"""Metrics export: counters and gauges, a flat snapshot and the Prometheus text format.
+
+:class:`Metrics` is a small registry. Counters only go up (:meth:`Metrics.inc`, or
+:meth:`Metrics.set_counter` to export a total kept elsewhere); gauges hold any number and may
+carry labels. :meth:`Metrics.snapshot` returns ``{key: value}`` where the key is the bare
+metric name (no prefix, no ``_total``) followed, for labelled gauges, by the labels in
+Prometheus syntax (``partition_lag{topic="t",partition="0"}``).
+:meth:`Metrics.render_prometheus` renders the text exposition format 0.0.4: one ``# HELP``
+and one ``# TYPE`` line per family, counters named ``<prefix>_<name>_total``, gauges
+``<prefix>_<name>`` (prefix ``patternstudio``). No HTTP server here: serving the text is the
+job of the deployment layer (Plan 3 Task 7).
+
+:meth:`Metrics.from_worker` builds the registry of a :class:`~patternstudio.runtime.worker.Worker`:
+
+* every counter of ``worker.metrics`` (``records``, ``events``, ``matches``,
+  ``rule_updates``, ``rule_rejected``, ``rule_errors``, ``dead_lettered``,
+  ``dead_letter_failures``, ``records_quarantined``, ``unknown_topic``, ``partition_resets``,
+  ``partition_backoffs``, ``checkpoints``, ``checkpoint_failures``, ``commit_failures``,
+  ``snapshot_corrupt``, ``assign_failures``, ``watermarks``, ``watermark_errors``,
+  ``semantics_mismatch``, ...);
+* gauges summed over the engines of the currently owned partitions (they follow the
+  partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
+  ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_state_size``;
+* ``partitions_owned``, ``partitions_pending`` (owned, runtime missing: failed assignment or
+  backoff), ``partitions_backing_off``, ``rules``, ``rules_rejected``;
+* per partition (labels ``topic``, ``partition``): ``partition_next_offset`` and, when the
+  source has an ``end_offset(topic, partition)`` method, ``partition_lag`` = log end offset
+  minus ``next_offset`` (omitted otherwise, and for a partition whose ``end_offset`` fails).
+
+**Alerting.** Counters that should page someone when they grow: ``snapshot_corrupt`` (open
+runs were lost), ``checkpoint_failures`` and ``commit_failures`` (offsets do not advance;
+replay grows), ``partition_resets`` and ``partition_backoffs`` (a partition keeps failing),
+``records_quarantined`` (poison records skipped to the dead letter), ``dead_letter_failures``
+(skipped records were lost), ``rule_errors`` / ``engine_quarantined_slots`` (a rule is
+faulty), ``assign_failures`` (snapshot store unreachable), ``rule_rejected`` (see
+``Worker.rejected_rules()``). ``partition_lag`` growing means the worker falls behind.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from patternstudio.runtime.worker import Worker
+
+Number = int | float
+Labels = tuple[tuple[str, str], ...]
+
+PREFIX = "patternstudio"
+
+_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*\Z")
+_LABEL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*\Z")
+
+_ENGINE_STATS = ("late_dropped", "rule_errors", "evicted_partitions", "quarantined_slots")
+
+_HELP: dict[str, str] = {
+    "records": "Records consumed (processed, dead-lettered or skipped).",
+    "events": "Decoded events offered to the engines.",
+    "matches": "Matches emitted to the sink.",
+    "rule_errors": "Rule errors isolated by the engines.",
+    "dead_lettered": "Records handed to the dead-letter path.",
+    "dead_letter_failures": "Dead-letter puts that raised (record consumed anyway).",
+    "records_quarantined": "Poison records skipped after repeated failures.",
+    "partition_resets": "Partitions rebuilt from their last good snapshot.",
+    "partition_backoffs": "Partition rebuilds delayed by a backoff.",
+    "snapshot_corrupt": "Corrupt snapshots (open runs lost).",
+    "checkpoint_failures": "Checkpoints abandoned (flush or save failed).",
+    "commit_failures": "Offset commits that failed.",
+    "partition_lag": "Log end offset minus the next offset to process.",
+    "partition_next_offset": "Next offset to process.",
+    "engine_state_size": "Live partition states over the owned partitions.",
+}
+
+
+def _check_name(name: str) -> None:
+    if not isinstance(name, str) or not _NAME.match(name):
+        raise ValueError(f"invalid metric name {name!r}")
+
+
+def _escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _format_labels(labels: Labels) -> str:
+    if not labels:
+        return ""
+    return "{" + ",".join(f'{k}="{_escape(v)}"' for k, v in labels) + "}"
+
+
+def _format_value(value: Number) -> str:
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "+Inf" if value > 0 else "-Inf"
+        return repr(value)
+    return str(int(value))
+
+
+class Metrics:
+    """Counters and (optionally labelled) gauges; see the module doc."""
+
+    def __init__(self, prefix: str = PREFIX) -> None:
+        _check_name(prefix)
+        self.prefix = prefix
+        self._counters: dict[str, Number] = {}
+        self._gauges: dict[str, dict[Labels, Number]] = {}
+
+    # -- recording --------------------------------------------------------------------------
+
+    def inc(self, name: str, n: Number = 1) -> None:
+        """Add ``n`` (``>= 0``) to counter ``name`` (created at 0)."""
+        _check_name(name)
+        if n < 0:
+            raise ValueError(f"counter {name!r} cannot decrease (inc by {n!r})")
+        self._counters[name] = self._counters.get(name, 0) + n
+
+    def set_counter(self, name: str, value: Number) -> None:
+        """Export a counter whose total is kept elsewhere (e.g. ``worker.metrics``)."""
+        _check_name(name)
+        if value < 0:
+            raise ValueError(f"counter {name!r} cannot be negative: {value!r}")
+        self._counters[name] = value
+
+    def set_gauge(
+        self, name: str, value: Number, labels: Mapping[str, object] | None = None
+    ) -> None:
+        """Set gauge ``name`` (for these ``labels``, in the given order) to ``value``."""
+        _check_name(name)
+        key: Labels = ()
+        if labels:
+            for label in labels:
+                if not isinstance(label, str) or not _LABEL.match(label):
+                    raise ValueError(f"invalid label name {label!r}")
+            key = tuple((k, str(v)) for k, v in labels.items())
+        self._gauges.setdefault(name, {})[key] = value
+
+    # -- export -----------------------------------------------------------------------------
+
+    def snapshot(self) -> dict[str, Number]:
+        """``{name: value}`` for counters and unlabelled gauges, ``{name{labels}: value}`` for
+        labelled gauges (no prefix)."""
+        out: dict[str, Number] = dict(self._counters)
+        for name, series in self._gauges.items():
+            for labels, value in series.items():
+                out[name + _format_labels(labels)] = value
+        return out
+
+    def render_prometheus(self) -> str:
+        """The Prometheus text exposition format (0.0.4), ending with a newline."""
+        lines: list[str] = []
+        prefix = self.prefix
+        for name in sorted(self._counters):
+            full = f"{prefix}_{name}_total"
+            lines.append(f"# HELP {full} {_HELP.get(name, name.replace('_', ' '))}")
+            lines.append(f"# TYPE {full} counter")
+            lines.append(f"{full} {_format_value(self._counters[name])}")
+        for name in sorted(self._gauges):
+            full = f"{prefix}_{name}"
+            lines.append(f"# HELP {full} {_HELP.get(name, name.replace('_', ' '))}")
+            lines.append(f"# TYPE {full} gauge")
+            for labels, value in self._gauges[name].items():
+                lines.append(f"{full}{_format_labels(labels)} {_format_value(value)}")
+        return "\n".join(lines) + "\n"
+
+    # -- worker -----------------------------------------------------------------------------
+
+    @classmethod
+    def from_worker(cls, worker: Worker, prefix: str = PREFIX) -> Metrics:
+        """Registry with the counters, engine aggregates and partition gauges of ``worker``."""
+        m = cls(prefix)
+        for name, value in worker.metrics.items():
+            m.set_counter(name, value)
+        runtimes = worker.partition_runtimes
+        totals = dict.fromkeys(_ENGINE_STATS, 0)
+        state_size = 0
+        for rt in runtimes.values():
+            stats = rt.engine.stats
+            for stat in _ENGINE_STATS:
+                totals[stat] += stats.get(stat, 0)
+            state_size += rt.engine.state_size()
+        for stat, total in totals.items():
+            m.set_gauge(f"engine_{stat}", total)
+        m.set_gauge("engine_state_size", state_size)
+        m.set_gauge("partitions_owned", len(runtimes))
+        m.set_gauge("partitions_pending", len(worker.pending_partitions()))
+        m.set_gauge("partitions_backing_off", len(worker.backing_off()))
+        m.set_gauge("rules", len(worker.rules))
+        m.set_gauge("rules_rejected", len(worker.rejected_rules()))
+        lag = worker.partition_lag()
+        for tp in sorted(runtimes):
+            labels = {"topic": tp[0], "partition": tp[1]}
+            m.set_gauge("partition_next_offset", runtimes[tp].next_offset, labels)
+        for tp in sorted(lag):
+            m.set_gauge("partition_lag", lag[tp], {"topic": tp[0], "partition": tp[1]})
+        return m
