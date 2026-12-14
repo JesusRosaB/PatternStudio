@@ -217,6 +217,7 @@ class MemorySource:
         self._positions: dict[TopicPartition, int] = {}
         self._revoked_cb: RebalanceCallback | None = None
         self._assigned_cb: RebalanceCallback | None = None
+        self._paused: set[TopicPartition] = set()
         self._rr = 0
 
     def _subscribes(self, topic: str) -> bool:
@@ -231,6 +232,7 @@ class MemorySource:
     def _drop(self) -> None:
         self._owned = set()
         self._positions = {}
+        self._paused = set()
         self._delivered = False
         self._pending = None
 
@@ -241,6 +243,7 @@ class MemorySource:
         g = self._broker._group(self.group)
         self._owned = set(tps)
         self._positions = {tp: g.committed.get(tp, 0) for tp in sorted(tps)}
+        self._paused = set()  # a new assignment starts unpaused (Kafka eager rebalance)
         self._delivered = True
         if self._assigned_cb is not None:
             self._assigned_cb(set(tps))
@@ -262,7 +265,7 @@ class MemorySource:
         if max_records <= 0:
             raise ValueError(f"max_records must be positive, got {max_records}")
         self._deliver()
-        tps = sorted(self._owned)
+        tps = sorted(self._owned - self._paused)
         out: list[Record] = []
         if not tps:
             return out
@@ -288,6 +291,23 @@ class MemorySource:
         if offset < 0:
             raise ValueError(f"offset must be non-negative, got {offset}")
         self._positions[tp] = offset
+
+    def end_offset(self, topic: str, partition: int) -> int:
+        """Log end offset of the partition (optional ``Source`` method)."""
+        return self._broker.end_offset(topic, partition)
+
+    def pause(self, topic: str, partition: int) -> None:
+        """Stop returning records of an owned partition (position kept) until :meth:`resume`
+        or the next rebalance (optional ``Source`` method)."""
+        self._paused.add(self._owned_tp(topic, partition))
+
+    def resume(self, topic: str, partition: int) -> None:
+        """Undo :meth:`pause`; a no-op for a partition not paused or not owned."""
+        self._paused.discard((topic, partition))
+
+    def paused(self) -> set[TopicPartition]:
+        """The currently paused partitions."""
+        return set(self._paused)
 
     def commit(self, offsets: Mapping[TopicPartition, int]) -> None:
         for tp, off in offsets.items():

@@ -67,6 +67,19 @@ class _EndSource:
         return self._broker.end_offset(topic, partition)
 
 
+class _HidingSource:
+    """A ``MemorySource`` without some of its optional methods (``end_offset``, ``pause``...)."""
+
+    def __init__(self, inner: MemorySource, *hidden: str) -> None:
+        self._inner = inner
+        self._hidden = frozenset(hidden)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._hidden:
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
 class _OutageSink(MemorySink):
     """Every ``emit`` (and ``flush`` when ``flush_down``) raises while ``down``."""
 
@@ -466,7 +479,8 @@ def test_step_counts_no_record_of_a_backing_off_partition() -> None:
     broker = MemoryBroker({"t": 1})
     broker.publish_rule(RuleUpdate("a", _event_rule("a", "A"), 1))
     broker.produce("t", None, _val(t="A"))
-    worker = _worker(broker, sink=_OutageSink(), clock=ManualClock(0))
+    source = _HidingSource(broker.join("g", "w1"), "pause", "resume")  # no pause support
+    worker = _worker(broker, source=source, sink=_OutageSink(), clock=ManualClock(0))
     worker.step()
     worker.step()  # second failure: backing off
     assert worker.backing_off()
@@ -696,7 +710,7 @@ def test_prometheus_text_has_expected_counters_and_lag_gauge() -> None:
 def test_lag_gauge_omitted_without_end_offset() -> None:
     broker = MemoryBroker({"t": 1})
     broker.produce("t", None, _val(t="A"))
-    worker = _worker(broker)
+    worker = _worker(broker, source=_HidingSource(broker.join("g", "w1"), "end_offset"))
     _drain(worker)
     metrics = Metrics.from_worker(worker)
     assert not any(k.startswith("partition_lag") for k in metrics.snapshot())

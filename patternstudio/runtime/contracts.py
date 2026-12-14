@@ -19,6 +19,19 @@ TopicPartition = tuple[str, int]
 RebalanceCallback = Callable[[set[TopicPartition]], None]
 
 
+class SourceError(RuntimeError):
+    """The source cannot deliver records (a non-transient consumer error, e.g. Kafka's
+    ``UNKNOWN_TOPIC_OR_PART`` or a fatal client error). Raised from ``Source.poll``; the worker
+    does not catch it (``Worker.run`` ends with it: restart the process)."""
+
+
+class TransientSinkError(RuntimeError):
+    """A sink could not accept or deliver matches for now (queue full, broker unreachable,
+    delivery failed). Raised from ``Sink.emit`` or ``Sink.flush``; the worker treats it like
+    any sink failure: never poison, the partition is reset and retried with backoff, and every
+    match is emitted again once the sink recovers."""
+
+
 class CommitFailedError(RuntimeError):
     """A commit was rejected because the member does not own the partition (any more).
 
@@ -61,6 +74,16 @@ class Source(Protocol):
     barrier (revocation); every member's ``revoked`` runs before any member's ``assigned`` of
     the same rebalance. A newly assigned partition starts at its committed offset (or the
     beginning of the log); :meth:`seek` overrides that position.
+
+    Optional methods (looked up with ``getattr``, not protocol members):
+
+    * ``end_offset(topic, partition) -> int | None``: the log end offset (offset of the next
+      record to be written); ``None`` or a negative value means unknown. Used for lag metrics
+      and to reject a snapshot whose ``next_offset`` is past the end of the log.
+    * ``pause(topic, partition)`` / ``resume(topic, partition)``: stop / restart fetching an
+      owned partition (its position is kept). The worker pauses a partition while it waits
+      for a delayed rebuild (backoff) and resumes it when the partition is rebuilt or
+      released. ``resume`` of a partition that is not owned (any more) must be a no-op.
     """
 
     def assign(self) -> set[TopicPartition]:

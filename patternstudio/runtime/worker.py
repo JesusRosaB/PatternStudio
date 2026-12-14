@@ -149,9 +149,36 @@ than blocking the partition. Without a dead-letter sink bad records are only cou
 **Rule rejections.** The reason of the last rejected update of each rule id is kept
 (:meth:`Worker.rejected_rules`, bounded) and logged; an accepted update of the id clears it.
 
+**Pause while backing off.** If the source has the optional ``pause(topic, partition)`` /
+``resume(topic, partition)`` methods, a partition is paused whenever it waits for a retry of
+its assignment (failed assignment, delayed rebuild) and resumed once it is rebuilt or
+released (revoke, no longer owned). Fetching nothing for it saves the discard-and-redeliver
+work; a Kafka consumer keeps polling (and heartbeating) for its other partitions. Pause and
+resume failures are only logged: the records of a partition without runtime are discarded
+anyway.
+
+**Seek gap detection.** A source may ignore or defer a seek (confluent-kafka rejects
+``seek`` inside the assignment callback; a consumer may start fetching at the committed
+offset before the seek applies). After every seek the worker made (assignment, rebuild,
+re-announced assignment), the **first** record of that partition at or past the runtime's
+``next_offset`` is checked: an offset strictly greater means records were skipped, so the
+worker seeks again, discards the rest of the batch for that partition
+(``metrics["seek_gaps"]``) and checks again. If the record right after that second seek is
+again past ``next_offset`` (by the same or more), the gap is real (log compaction, a
+transaction marker or retention removed the offsets): it is accepted
+(``metrics["seek_gaps_accepted"]``, logged) and processing continues. Later gaps (compaction
+in the middle of the log) are never checked. Records below ``next_offset`` are discarded as
+already processed, as always, and leave the check armed.
+
 **Metrics.** ``worker.metrics`` is a plain dict of counters (``METRIC_NAMES``);
 :meth:`patternstudio.runtime.metrics.Metrics.from_worker` exports them with the engine
-aggregates and per-partition gauges (lag) as a snapshot or Prometheus text.
+aggregates and per-partition gauges (lag) as a snapshot or Prometheus text. It reads worker
+internals, so it must run on the worker's thread: :meth:`Worker.publish_metrics` renders the
+Prometheus text there and stores it as an immutable ``str`` (:attr:`Worker.metrics_text`),
+which another thread (an HTTP endpoint) may read at any time. With
+``WorkerConfig.metrics_interval_ms`` set, :meth:`Worker.step` publishes at the end of a step
+when that much clock time passed since the last publication (also while the rule feed has
+not caught up).
 """
 
 from __future__ import annotations
@@ -211,6 +238,9 @@ METRIC_NAMES = (
     "dead_letter_failures",
     "records_quarantined",
     "partition_backoffs",
+    "seek_gaps",
+    "seek_gaps_accepted",
+    "metrics_publish_failures",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
 
@@ -265,6 +295,8 @@ class WorkerConfig:
     partition whose snapshot is corrupt instead of restarting it fresh (fail closed).
 
     ``topics`` maps each consumed topic to the engine stream its events belong to.
+    ``metrics_interval_ms`` (positive int or ``None``, the default: never) makes
+    :meth:`Worker.step` publish the metrics text at most that often (see the module doc).
     ``state_ttl_ms`` is passed to every partition engine. ``snapshot_every_events`` /
     ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max`` (records per poll) are
     positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
@@ -291,6 +323,7 @@ class WorkerConfig:
     backoff_base_ms: int = 100
     backoff_max_ms: int = 30_000
     fail_on_corrupt_snapshot: bool = False
+    metrics_interval_ms: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.topics, Mapping):
@@ -314,6 +347,8 @@ class WorkerConfig:
             _positive_int("quarantine_after_resets", self.quarantine_after_resets)
         _positive_int("backoff_base_ms", self.backoff_base_ms)
         _positive_int("backoff_max_ms", self.backoff_max_ms)
+        if self.metrics_interval_ms is not None:
+            _positive_int("metrics_interval_ms", self.metrics_interval_ms)
         if self.backoff_max_ms < self.backoff_base_ms:
             raise ValueError(
                 f"backoff_max_ms ({self.backoff_max_ms}) must be >= backoff_base_ms "
@@ -384,6 +419,12 @@ class Worker:
         self._lost: set[TopicPartition] = set()  # checkpoint skipped: no longer owned
         self._rejected: dict[str, str] = {}  # rule_id -> last rejection reason (bounded)
         self._dl_failure_logged = False
+        self._paused: set[TopicPartition] = set()  # paused on the source while pending
+        # partitions sought by the worker whose first record at/after next_offset is checked;
+        # value: whether the worker already re-sought it because of a gap
+        self._seek_check: dict[TopicPartition, bool] = {}
+        self._metrics_text = ""
+        self._metrics_published_ms: int | None = None
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -481,6 +522,7 @@ class Worker:
             self._pending.add(tp)
             self.metrics["assign_failures"] += 1
             return None
+        self._seek_check[tp] = False
         return rt
 
     def _install(self, tp: TopicPartition) -> PartitionRuntime | None:
@@ -507,10 +549,13 @@ class Worker:
             self._pending.add(tp)
             self._retry_at[tp] = self.clock.now_ms() + delay
             self.metrics["assign_failures"] += 1
+            self._pause(tp)
             return None
         self._progress(tp, "load")
         self._retry_at.pop(tp, None)
         self._pending.discard(tp)
+        self._seek_check[tp] = False
+        self._resume(tp)
         self._lost.discard(tp)
         self._runtimes[tp] = rt
         if policy is not None:
@@ -605,6 +650,7 @@ class Worker:
         self._retry_at.pop(tp, None)
         self._poison.pop(tp, None)
         self._lost.discard(tp)
+        self._resume(tp)
 
     def _drop(self, tp: TopicPartition) -> None:
         self._runtimes.pop(tp, None)
@@ -616,6 +662,38 @@ class Worker:
         self._last_ckpt_ms.pop(tp, None)
         self._dirty.discard(tp)
         self._pending.discard(tp)
+        self._seek_check.pop(tp, None)
+
+    def _pause(self, tp: TopicPartition) -> None:
+        """Pause ``tp`` on the source (optional ``pause`` method) while it waits for a retry."""
+        if tp in self._paused:
+            return
+        pause = getattr(self.source, "pause", None)
+        if not callable(pause):
+            return
+        try:
+            pause(*tp)
+        except Exception:
+            logger.debug("pause of %s failed", tp, exc_info=True)
+            return
+        self._paused.add(tp)
+
+    def _resume(self, tp: TopicPartition) -> None:
+        """Resume ``tp`` if the worker paused it (rebuilt, or released)."""
+        if tp not in self._paused:
+            return
+        self._paused.discard(tp)
+        resume = getattr(self.source, "resume", None)
+        if not callable(resume):
+            return
+        try:
+            resume(*tp)
+        except Exception:
+            logger.debug("resume of %s failed", tp, exc_info=True)
+
+    def paused_partitions(self) -> set[TopicPartition]:
+        """Partitions the worker paused on the source (waiting for a delayed rebuild)."""
+        return set(self._paused)
 
     def _reset(self, tp: TopicPartition, delay_ms: int = 0) -> None:
         """The runtime of ``tp`` is inconsistent: drop it (never checkpoint it) and rebuild it
@@ -630,6 +708,7 @@ class Worker:
         self.metrics["partition_backoffs"] += 1
         self._pending.add(tp)
         self._retry_at[tp] = self.clock.now_ms() + delay_ms
+        self._pause(tp)
 
     def _backoff_ms(self, n: int) -> int:
         """Delay before retry ``n`` (``n``-th consecutive failure): 0 for the first."""
@@ -925,13 +1004,49 @@ class Worker:
         backing off (so 0 while the rule feed has not caught up, and when only backing-off
         partitions delivered records: :meth:`run` then sleeps)."""
         if not self._poll_rules():
+            self._maybe_publish_metrics()
             return 0
         self._recover_pending()
         records = self.source.poll(self.config.poll_max)
         backing_off = self._process(records) if records else 0
         self._advance_watermarks()
         self._checkpoint_due()
+        self._maybe_publish_metrics()
         return len(records) - backing_off
+
+    # -- metrics publication ----------------------------------------------------------------
+
+    @property
+    def metrics_text(self) -> str:
+        """The Prometheus text of the last :meth:`publish_metrics` (``""`` before the first).
+
+        Safe to read from any thread: it is an immutable ``str`` replaced atomically."""
+        return self._metrics_text
+
+    def publish_metrics(self) -> str:
+        """Render the metrics (:meth:`Metrics.from_worker`) **on the calling thread**, which
+        must be the worker's, and publish the text as :attr:`metrics_text`; returns it."""
+        from patternstudio.runtime.metrics import Metrics  # metrics imports worker types
+
+        text = Metrics.from_worker(self).render_prometheus()
+        self._metrics_text = text
+        self._metrics_published_ms = self.clock.now_ms()
+        return text
+
+    def _maybe_publish_metrics(self) -> None:
+        interval = self.config.metrics_interval_ms
+        if interval is None:
+            return
+        now = self.clock.now_ms()
+        last = self._metrics_published_ms
+        if last is not None and 0 <= now - last < interval:
+            return
+        try:
+            self.publish_metrics()
+        except Exception:
+            self.metrics["metrics_publish_failures"] += 1
+            self._metrics_published_ms = now  # do not retry a failing render every step
+            logger.exception("metrics publication failed")
 
     def _advance_watermarks(self) -> None:
         """Ask every partition's policy for a watermark and apply the newer ones."""
@@ -1019,6 +1134,7 @@ class Worker:
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
+        seek_check = self._seek_check
         try:
             for rec in records:
                 tp = (rec.topic, rec.partition)
@@ -1041,6 +1157,10 @@ class Worker:
                     continue
                 if rec.offset < rt.next_offset:  # already processed: never feed it twice
                     n_discarded += 1
+                    continue
+                if seek_check and tp in seek_check and self._seek_gap(tp, rt, rec):
+                    n_discarded += 1
+                    skip.add(tp)
                     continue
                 stream = topics.get(rec.topic)
                 if stream is None:
@@ -1098,6 +1218,39 @@ class Worker:
             metrics["records_discarded"] += n_discarded
             self._collect_rule_errors(touched)
         return n_backoff
+
+    def _seek_gap(self, tp: TopicPartition, rt: PartitionRuntime, rec: Record) -> bool:
+        """First record of ``tp`` at or past ``next_offset`` after a seek: returns whether
+        it reveals an ignored seek (the batch's records of ``tp`` must then be discarded)."""
+        retried = self._seek_check.pop(tp)
+        if rec.offset == rt.next_offset:
+            return False
+        if retried:  # the offsets really are missing (compaction, markers, retention)
+            self.metrics["seek_gaps_accepted"] += 1
+            logger.warning(
+                "partition %s: offsets %d..%d are missing from the log after a re-seek; "
+                "continuing at %d",
+                tp,
+                rt.next_offset,
+                rec.offset - 1,
+                rec.offset,
+            )
+            return False
+        self.metrics["seek_gaps"] += 1
+        logger.warning(
+            "partition %s: first record after a seek to %d has offset %d; seeking again",
+            tp,
+            rt.next_offset,
+            rec.offset,
+        )
+        try:
+            self.source.seek(rt.topic, rt.partition, rt.next_offset)
+        except Exception as exc:
+            logger.exception("re-seek of partition %s failed; resetting", tp)
+            self._failed(tp, rec, exc, poisonable=False)
+            return True
+        self._seek_check[tp] = True
+        return True
 
     def _collect_rule_errors(self, tps: set[TopicPartition]) -> None:
         for tp in tps:
