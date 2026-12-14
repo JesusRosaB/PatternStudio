@@ -51,7 +51,19 @@ Time model (Task 8):
 Error isolation: an exception raised by a matcher call (``on_event``, ``on_watermark``,
 ``next_deadline``, ``is_empty``) is caught per rule and partition and counted in
 ``stats["rule_errors"]``; that call yields no matches and the other rules still see the event.
-If the matcher cannot even inspect the slot's state afterwards, the slot is dropped.
+If the matcher cannot even inspect the slot's state afterwards (also during the TTL eviction
+pass), the slot is dropped.
+
+Slot quarantine: a slot whose deadline firing (``matcher.on_watermark``, or the
+``next_deadline`` check right before it) raises ``quarantine_after`` (default 3) consecutive
+times is dropped and counted in ``stats["quarantined_slots"]`` (a key that only appears once a
+slot was quarantined, so default stats are unchanged); it is never re-armed. A successful
+firing resets the slot's count. The count is not snapshotted: a restored slot starts at 0.
+
+Strict mode (``Engine(strict=True)``, for tests and fail-fast deployments): every exception
+that would be isolated above is re-raised to the caller instead (not counted, no quarantine);
+the engine state may then be partially updated. The default (``strict=False``) behaves exactly
+as before.
 """
 
 from __future__ import annotations
@@ -120,6 +132,7 @@ class PartitionSlot:
     last_seen_ts: int
     last_match_ts: int | None = None
     armed: int | None = None  # deadline last pushed on the rule's heap (not snapshotted)
+    wm_failures: int = 0  # consecutive failed deadline firings (not snapshotted)
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,8 +334,18 @@ class Engine:
     discarded); to re-enable it, ``add_rule`` the enabled rule again.
     """
 
-    def __init__(self, state_ttl_ms: int | None = None) -> None:
+    def __init__(
+        self,
+        state_ttl_ms: int | None = None,
+        *,
+        strict: bool = False,
+        quarantine_after: int = 3,
+    ) -> None:
+        if type(quarantine_after) is not int or quarantine_after <= 0:
+            raise ValueError(f"quarantine_after must be a positive int, got {quarantine_after!r}")
         self.state_ttl_ms = state_ttl_ms
+        self.strict = bool(strict)
+        self.quarantine_after = quarantine_after
         self._rules: dict[str, Rule] = {}
         self._matchers: dict[str, Matcher[Any]] = {}
         self._partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
@@ -440,7 +463,9 @@ class Engine:
             if entry.stateless:
                 try:
                     raw = cast(StatelessMatcher, matcher).match_stateless(event, ts_ms, stream)
-                except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
+                except Exception:  # isolate, as on the stateful path
+                    if self.strict:
+                        raise
                     self._ctx.incr("rule_errors")
                     continue
                 if raw:
@@ -456,7 +481,9 @@ class Engine:
                 slot.last_seen_ts = max(slot.last_seen_ts, ts_ms)
             try:
                 raw = matcher.on_event(slot.state, event, ts_ms, stream, self._ctx)
-            except Exception:  # noqa: BLE001  (isolate: a faulty rule must not break the others)
+            except Exception:  # isolate: a faulty rule must not break the others
+                if self.strict:
+                    raise
                 self._ctx.incr("rule_errors")
                 raw = []
             emitted = self._emit(rule, key, slot, raw)
@@ -481,7 +508,9 @@ class Engine:
         """Evaluate a group's shared predicate once; bind and emit one match per member."""
         try:
             matched = group.where(event, None)
-        except Exception:  # noqa: BLE001  (each member would have raised: count per rule)
+        except Exception:  # each member would have raised: count per rule
+            if self.strict:
+                raise
             self._ctx.incr("rule_errors", len(group.members))
             return
         if not matched:
@@ -490,7 +519,9 @@ class Engine:
         for pos, rule, matcher in group.members:
             try:
                 raw = matcher.bind(event, ts_ms)
-            except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
+            except Exception:  # isolate, as on the stateful path
+                if self.strict:
+                    raise
                 self._ctx.incr("rule_errors")
                 continue
             hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
@@ -511,7 +542,9 @@ class Engine:
         """
         try:
             number = event_number(event.get(group.field))
-        except Exception:  # noqa: BLE001  (each member would have raised: count per rule)
+        except Exception:  # each member would have raised: count per rule
+            if self.strict:
+                raise
             self._ctx.incr("rule_errors", len(group.members))
             return
         if number is None:
@@ -525,7 +558,9 @@ class Engine:
             _, rule, matcher = by_position[pos]
             try:
                 raw = matcher.bind(event, ts_ms)
-            except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
+            except Exception:  # isolate, as on the stateful path
+                if self.strict:
+                    raise
                 self._ctx.incr("rule_errors")
                 continue
             hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
@@ -567,9 +602,17 @@ class Engine:
                 if deadline is None or deadline > ts_ms:
                     continue  # stale entry: its current deadline has its own heap entry
                 raw = matcher.on_watermark(slot.state, ts_ms, self._ctx)
-            except Exception:  # noqa: BLE001  (isolate, as in on_event)
+            except Exception:  # isolate, as in on_event
+                if self.strict:
+                    raise
                 self._ctx.incr("rule_errors")
+                slot.wm_failures += 1
+                if slot.wm_failures >= self.quarantine_after:
+                    self._quarantine(rule_id, key, slot)
+                    continue
                 raw = []
+            else:
+                slot.wm_failures = 0
             out.extend(self._emit(rule, key, slot, raw))
             slot.armed = None  # force re-arming even if the deadline did not change
             self._settle_safe(rule_id, key, slot)
@@ -581,14 +624,27 @@ class Engine:
         ``stats["rule_errors"]``."""
         try:
             self._settle(rule_id, key, slot)
-        except Exception:  # noqa: BLE001  (counted, never swallowed silently)
+        except Exception:  # counted, never swallowed silently
+            if self.strict:
+                raise
             self._ctx.incr("rule_errors")
-            parts = self._partitions.get(rule_id)
-            if parts is not None:
-                if parts.get(key) is slot:
-                    del parts[key]
-                if not parts:
-                    self._drop_rule_state(rule_id)
+            self._drop_slot(rule_id, key, slot)
+
+    def _drop_slot(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
+        """Remove ``slot`` (if still current) and the rule's state once it has no slot.
+
+        Heap entries of the slot become stale and are skipped when popped."""
+        parts = self._partitions.get(rule_id)
+        if parts is not None:
+            if parts.get(key) is slot:
+                del parts[key]
+            if not parts:
+                self._drop_rule_state(rule_id)
+
+    def _quarantine(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
+        """Drop a slot whose deadline firing failed ``quarantine_after`` times in a row."""
+        self._ctx.incr("quarantined_slots")
+        self._drop_slot(rule_id, key, slot)
 
     def _settle(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
         """After a matcher call: drop the slot if it holds nothing, else re-arm its deadline."""
@@ -630,7 +686,15 @@ class Engine:
             for key, slot in list(parts.items()):
                 if slot.last_seen_ts >= cutoff:
                     continue
-                if matcher.next_deadline(slot.state) is not None:
+                try:
+                    pending = matcher.next_deadline(slot.state) is not None
+                except Exception:  # isolate, as in _settle_safe: drop the slot
+                    if self.strict:
+                        raise
+                    self._ctx.incr("rule_errors")
+                    del parts[key]
+                    continue
+                if pending:
                     continue  # pending absence/expiry: evicted only after it fired
                 if (
                     rule.cooldown_ms > 0
