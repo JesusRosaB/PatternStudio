@@ -107,7 +107,7 @@ def _drive(rt: PartitionRuntime, items: list[Item]) -> list[Match]:
     out: list[Match] = []
     for kind, ts, event in items:
         if kind == "wm":
-            out.extend(rt.engine.on_watermark(ts))
+            out.extend(rt.advance_watermark(ts))  # as the worker does (Task 5)
             continue
         event_id = f"{rt.topic}:{rt.partition}:{rt.next_offset}"
         out.extend(rt.engine.on_event(event, ts, "default", event_id=event_id))

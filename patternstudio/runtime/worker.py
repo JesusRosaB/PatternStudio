@@ -33,7 +33,8 @@ clock.now_ms())`` with the greatest event timestamp the partition processed in t
 :meth:`PartitionRuntime.advance_watermark` (``engine.on_watermark``: deadlines fire, state TTL
 eviction runs); anything else is ignored, so the watermark never moves backwards (a clock
 jump back included). A policy that raises or returns something other than ``None`` or an
-int64 is ignored for that step (``metrics["watermark_errors"]``). Watermark matches go to the
+int64 is ignored for that step (``metrics["watermark_errors"]``; logged with traceback once per
+partition and distinct failure, then only counted). Watermark matches go to the
 sink in engine order like event matches (``metrics["matches"]``) and mark the partition
 dirty: they are unsaved work, so the time-based checkpoint saves them (after the sink flush
 that delivers them), and a failed flush resets the partition, whose replay from the last good
@@ -161,7 +162,11 @@ METRIC_NAMES = (
     "commit_failures",
     "watermarks",
     "watermark_errors",
+    "semantics_mismatch",
 )
+
+_MAX_LOGGED_WM_ERRORS = 16
+"""Distinct watermark failures logged (with traceback) per partition; the rest are counted."""
 """Counters every worker's ``metrics`` holds (starting at 0)."""
 
 _MAX_FEED_POLLS = 100
@@ -183,7 +188,14 @@ class WorkerConfig:
     positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
     ``ProcessingTimeWatermark()`` per config, i.e. the clock once a second); ``None`` disables
     watermarks (no deadline ever fires, no TTL eviction). It must have an ``advance`` method
-    and be deep-copyable (one copy per owned partition).
+    and be deep-copyable (one copy per owned partition; checked here, ``TypeError``).
+
+    The processing-time default is **unsafe for event-time rules** (``time_semantics=
+    "event"``: events older than the clock minus the allowed lateness are dropped as late, and
+    deadlines fire by wall clock; the worker warns and counts ``metrics["semantics_mismatch"]``
+    once per such rule) and its match **sets are not replay-deterministic** (they depend on
+    the wall clock and on batching; only each match's ``match_id`` is stable). Use
+    ``EventTimeWatermark`` for event-time rules and when replays must give the same matches.
     """
 
     topics: Mapping[str, str]
@@ -207,10 +219,19 @@ class WorkerConfig:
         _positive_int("snapshot_every_events", self.snapshot_every_events)
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
-        if self.watermark is not None and not callable(getattr(self.watermark, "advance", None)):
-            raise TypeError(
-                f"watermark must be None or a WatermarkPolicy, got {type(self.watermark).__name__}"
-            )
+        if self.watermark is not None:
+            if not callable(getattr(self.watermark, "advance", None)):
+                raise TypeError(
+                    "watermark must be None or a WatermarkPolicy, "
+                    f"got {type(self.watermark).__name__}"
+                )
+            try:  # the worker deep-copies it per partition: fail here, not on assignment
+                copy.deepcopy(self.watermark)
+            except Exception as exc:
+                raise TypeError(
+                    f"watermark policy {type(self.watermark).__name__} cannot be deep-copied: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
         # a private copy: mutating the caller's mapping later does not reroute topics
         object.__setattr__(self, "topics", MappingProxyType(topics))
 
@@ -255,6 +276,8 @@ class Worker:
         self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
         self._wm_policies: dict[TopicPartition, WatermarkPolicy] = {}  # private copies
         self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
+        self._wm_errors_logged: dict[TopicPartition, set[str]] = {}  # rate-limited logging
+        self._mismatch_warned: set[str] = set()  # event-time rules under processing time
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -317,6 +340,12 @@ class Worker:
         retried at the next step; ``None`` is returned.
         """
         try:
+            # fresh policy state for every (re)assignment, copied before anything is
+            # registered: a failing copy fails the assignment, never leaves a runtime
+            # without its policy
+            policy = None
+            if self.config.watermark is not None:
+                policy = copy.deepcopy(self.config.watermark)
             rt = self._load_runtime(tp)
             self.source.seek(rt.topic, rt.partition, rt.next_offset)
         except Exception:
@@ -326,8 +355,8 @@ class Worker:
             return None
         self._pending.discard(tp)
         self._runtimes[tp] = rt
-        if self.config.watermark is not None:  # fresh policy state for every (re)assignment
-            self._wm_policies[tp] = copy.deepcopy(self.config.watermark)
+        if policy is not None:
+            self._wm_policies[tp] = policy
         self._step_max_ts.pop(tp, None)
         self._rule_errors_seen[tp] = rt.engine.stats["rule_errors"]
         self._since[tp] = 0
@@ -405,6 +434,7 @@ class Worker:
         self._runtimes.pop(tp, None)
         self._wm_policies.pop(tp, None)
         self._step_max_ts.pop(tp, None)
+        self._wm_errors_logged.pop(tp, None)
         self._rule_errors_seen.pop(tp, None)
         self._since.pop(tp, None)
         self._last_ckpt_ms.pop(tp, None)
@@ -522,12 +552,33 @@ class Worker:
                 self.metrics["rule_rejected"] += 1
                 return
             self._rules[rule_id] = rule
+            self._check_semantics(rule)
         else:
             self._rules.pop(rule_id, None)
         self._versions[rule_id] = version
         for rt in self._runtimes.values():
             rt.apply_rule(update)
         self.metrics["rule_updates"] += 1
+
+    def _check_semantics(self, rule: Rule) -> None:
+        """Warn (once per rule id) about an event-time rule under a processing-time watermark.
+
+        No behaviour change: such a rule drops events older than the clock minus its
+        allowed lateness and its deadlines fire by wall clock (see ``WorkerConfig``)."""
+        if (
+            rule.time_semantics == "event"
+            and isinstance(self.config.watermark, ProcessingTimeWatermark)
+            and rule.id not in self._mismatch_warned
+        ):
+            self._mismatch_warned.add(rule.id)
+            self.metrics["semantics_mismatch"] += 1
+            logger.warning(
+                "rule %r uses time_semantics='event' but the worker's watermark is "
+                "processing-time: events older than the clock minus allowed_lateness_ms are "
+                "dropped as late and deadlines fire by wall clock; configure "
+                "EventTimeWatermark",
+                rule.id,
+            )
 
     def _poll_rules(self) -> bool:
         """Poll the rule feed; returns whether the rule set is complete (caught up)."""
@@ -602,15 +653,13 @@ class Worker:
                 event_ts = max_ts.pop(tp, None)
                 try:
                     wm = policy.advance(rt.partition, event_ts, now)
-                except Exception:
-                    self.metrics["watermark_errors"] += 1
-                    logger.exception("watermark policy of partition %s raised", tp)
+                except Exception as exc:  # noqa: BLE001  (counted, logged once per failure)
+                    self._watermark_error(tp, f"raised {type(exc).__name__}: {exc}", exc)
                     continue
                 if wm is None:
                     continue
                 if not is_watermark(wm):
-                    self.metrics["watermark_errors"] += 1
-                    logger.error("watermark policy of partition %s returned %r", tp, wm)
+                    self._watermark_error(tp, f"returned a {type(wm).__name__}, not an int64")
                     continue
                 if rt.watermark is not None and wm <= rt.watermark:
                     continue  # never backwards (e.g. clock jump, restored watermark)
@@ -631,6 +680,24 @@ class Worker:
             max_ts.clear()
             self.metrics["matches"] += n_matches
             self._collect_rule_errors(touched)
+
+    def _watermark_error(
+        self, tp: TopicPartition, what: str, exc: BaseException | None = None
+    ) -> None:
+        """Count a policy failure; log it (traceback included) only the first time this
+        partition shows this failure (at most ``_MAX_LOGGED_WM_ERRORS`` distinct ones)."""
+        self.metrics["watermark_errors"] += 1
+        logged = self._wm_errors_logged.setdefault(tp, set())
+        if what in logged or len(logged) >= _MAX_LOGGED_WM_ERRORS:
+            return
+        logged.add(what)
+        logger.error(
+            "watermark policy of partition %s %s (logged once, counted in "
+            "metrics['watermark_errors'])",
+            tp,
+            what,
+            exc_info=exc,
+        )
 
     def _process(self, records: list[Record]) -> None:
         topics = self.config.topics

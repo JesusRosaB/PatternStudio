@@ -20,12 +20,14 @@ time: it calls ``engine.on_watermark`` only with a value strictly greater than t
 **Snapshot.** ``{"v": 1, "topic", "partition", "next_offset", "engine": Engine.snapshot(),
 "rules_version": {rule_id: version}, "watermark": int | None}``. ``watermark`` was added in
 Plan 3 Task 5 without bumping ``v``: :meth:`PartitionRuntime.restore` accepts a document
-without it (written before) and restores ``None``; when present it must be ``None`` or an
-exact ``int`` in the int64 range (event-time watermarks may be negative). An older reader
-rejects the new key and treats the snapshot as corrupt, exactly as it would treat a bumped
-``v``, so a bump would buy nothing. Strict JSON as long as the events held in matcher
-states are (``json.dumps(..., allow_nan=False)`` succeeds when no event carries a non-finite
-float; the snapshot stores reject such data on save). Rules travel inside the engine snapshot.
+without it (written before) and restores the engine snapshot's ``watermark`` (``None`` if
+that has none either); a restored watermark is never below the engine's. When present it
+must be ``None`` or an exact ``int`` in the int64 range (event-time watermarks may be
+negative). An older reader rejects the new key and treats the snapshot as corrupt, exactly
+as it would treat a bumped ``v``, so a bump would buy nothing. Strict JSON as long as the
+events held in matcher states are (``json.dumps(..., allow_nan=False)`` succeeds when no
+event carries a non-finite float; the snapshot stores reject such data on save). Rules
+travel inside the engine snapshot.
 The returned dict may share event objects with the live engine: serialise it (a
 :class:`~patternstudio.runtime.snapshot.SnapshotStore` does) before the engine moves on.
 """
@@ -278,6 +280,11 @@ class PartitionRuntime:
         if missing:
             raise _invalid(f"engine rules without a version: {missing}")
         rt._versions = dict(rules_version)
+        # never below the engine's own watermark (a snapshot written before Task 5 has no
+        # ``watermark`` key but its engine may hold one)
+        engine_wm = engine_snap.get("watermark")
+        if is_watermark(engine_wm) and (watermark is None or watermark < engine_wm):
+            watermark = engine_wm
         rt.watermark = watermark
         rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)

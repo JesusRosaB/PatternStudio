@@ -55,6 +55,16 @@ class ProcessingTimeWatermark:
     the last tick) the interval restarts at ``now_ms`` and nothing is returned until the
     clock passes the last returned watermark again (never backwards). ``event_ts`` is
     ignored: processing-time deadlines fire with the clock, also when no record arrives.
+
+    **Caveats.** (1) Unsafe for ``time_semantics="event"`` rules: the engine has one watermark,
+    so with the clock as watermark such rules drop as late every event older than ``now -
+    allowed_lateness_ms`` and their deadlines fire by wall clock (the worker logs a warning and
+    counts ``metrics["semantics_mismatch"]`` once per such rule). (2) Not replay-deterministic:
+    which matches fire depends on the wall clock and on batching (a cancelling event may be
+    processed before the deadline tick in one run and after it in a replay), so after a crash
+    the replayed match **set** may differ; only the ``match_id`` of a given match is stable.
+    Use :class:`EventTimeWatermark` for event-time rules and whenever replays must reproduce
+    the same matches.
     """
 
     tick_ms: int = 1000
@@ -82,13 +92,17 @@ class ProcessingTimeWatermark:
 
 @dataclass
 class EventTimeWatermark:
-    """Watermark = greatest event timestamp seen in the partition - ``max_out_of_orderness_ms``.
+    """Watermark = greatest event ts seen in the partition - ``max_out_of_orderness_ms`` - 1.
 
-    It only moves when events arrive, unless ``idle_timeout_ms`` is set: a partition that
-    processed no event for ``idle_timeout_ms`` of processing time (counted from its last
-    event, or from its first ``advance`` call if it never had one) is **idle** and its
-    watermark moves to ``now_ms - idle_timeout_ms - max_out_of_orderness_ms`` when that is
-    higher, so absences and expiries of a quiet partition still fire. That idle rule
+    The ``- 1`` follows the engine contract: a watermark ``W`` promises no further event with
+    ``ts <= W``, while an event with ts equal to the greatest seen (minus the bound) may still
+    come. Without it a deadline equal to such a timestamp would fire before a tying event
+    (e.g. a cancelling ``B`` at exactly ``start + within``) is seen, and the outcome would
+    depend on batching. It only moves when events arrive, unless ``idle_timeout_ms`` is set:
+    a partition that processed no event for ``idle_timeout_ms`` of processing time (counted
+    from its last event, or from its first ``advance`` call if it never had one) is **idle**
+    and its watermark moves to ``now_ms - idle_timeout_ms - max_out_of_orderness_ms - 1`` when
+    that is higher, so absences and expiries of a quiet partition still fire. That idle rule
     assumes event timestamps are epoch milliseconds comparable with the worker clock (as
     decoded records are). A backwards clock jump restarts the idle interval. Results are
     clamped to the int64 range.
@@ -121,10 +135,10 @@ class EventTimeWatermark:
                 self._last_active[partition] = last_active = now_ms
             timeout = self.idle_timeout_ms
             if timeout is not None and now_ms - last_active >= timeout:
-                candidate = now_ms - timeout - bound
+                candidate = now_ms - timeout - bound - 1
         max_ts = self._max_ts.get(partition)
         if max_ts is not None:
-            by_events = max_ts - bound
+            by_events = max_ts - bound - 1
             candidate = by_events if candidate is None else max(candidate, by_events)
         if candidate is None:
             return None

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import pytest
@@ -159,11 +160,11 @@ def test_event_time_watermark_trails_max_ts_by_bound() -> None:
     policy = EventTimeWatermark(max_out_of_orderness_ms=500)
     assert isinstance(policy, WatermarkPolicy)
     assert policy.advance(0, None, 0) is None  # no event yet
-    assert policy.advance(0, 1000, 0) == 500
+    assert policy.advance(0, 1000, 0) == 499  # max ts - bound - 1
     assert policy.advance(0, 800, 10_000) is None  # out of order: max ts unchanged
     assert policy.advance(0, None, 99_999) is None  # no idle timeout: time alone is not enough
-    assert policy.advance(0, 2000, 0) == 1500
-    assert policy.advance(1, 700, 0) == 200  # partitions are independent
+    assert policy.advance(0, 2000, 0) == 1499
+    assert policy.advance(1, 700, 0) == 199  # partitions are independent
     assert policy.advance(0, -(2**63), 0) is None
     low = EventTimeWatermark(max_out_of_orderness_ms=10)
     assert low.advance(0, -(2**63), 0) == -(2**63)  # clamped to the int64 range
@@ -180,8 +181,12 @@ def test_event_time_watermark_trails_max_ts_by_bound() -> None:
     clock.advance(1_000_000)  # processing time is irrelevant for an event-time watermark
     _drain(w)
     assert sink.matches == []
-    assert w.partition_runtimes[("t", 0)].watermark == 3900
+    assert w.partition_runtimes[("t", 0)].watermark == 3899
     broker.produce("t", None, _val(t="C", k="y", timestamp=4500))
+    _drain(w)
+    assert w.partition_runtimes[("t", 0)].watermark == 3999  # an event at 4000 may still come
+    assert sink.matches == []
+    broker.produce("t", None, _val(t="C", k="y", timestamp=4501))
     _drain(w)
     assert [(m.rule_id, m.ts_ms, m.event_ids) for m in sink.matches] == [
         ("absent", 4000, ("t:0:0",))
@@ -217,22 +222,22 @@ def test_watermark_never_decreases_on_clock_jump_back() -> None:
 
 def test_idle_partition_with_timeout_advances_and_without_timeout_does_not() -> None:
     idle = EventTimeWatermark(max_out_of_orderness_ms=100, idle_timeout_ms=1000)
-    assert idle.advance(0, 5000, 0) == 4900
+    assert idle.advance(0, 5000, 0) == 4899
     assert idle.advance(0, None, 999) is None  # not idle yet
-    # idle: wm = max(wm, now - idle_timeout - bound) = 10_000 - 1000 - 100
-    assert idle.advance(0, None, 10_000) == 8900
+    # idle: wm = max(wm, now - idle_timeout - bound - 1) = 10_000 - 1000 - 100 - 1
+    assert idle.advance(0, None, 10_000) == 8899
     assert idle.advance(0, None, 10_000) is None
-    assert idle.advance(0, 6000, 10_500) is None  # activity again; max ts 6000 < wm
+    assert idle.advance(0, 6000, 10_500) is None  # activity again; max ts 6000 - 101 < wm
     assert idle.advance(0, None, 11_000) is None  # 500 ms since the last record
-    assert idle.advance(0, None, 12_000) == 10_900
+    assert idle.advance(0, None, 12_000) == 10_899
     # a partition never seen counts as idle from its first call
     assert idle.advance(3, None, 50_000) is None
-    assert idle.advance(3, None, 51_000) == 49_900
+    assert idle.advance(3, None, 51_000) == 49_899
     # clock jumping back restarts the idle interval and never lowers the watermark
     assert idle.advance(3, None, 0) is None
     assert idle.advance(3, None, 900) is None
     never = EventTimeWatermark(max_out_of_orderness_ms=100)
-    assert never.advance(0, 5000, 0) == 4900
+    assert never.advance(0, 5000, 0) == 4899
     assert never.advance(0, None, 10**9) is None
 
     def run(policy: EventTimeWatermark) -> list[Match]:
@@ -320,11 +325,18 @@ def test_partition_snapshot_holds_watermark_and_old_snapshots_restore_none() -> 
     assert again.watermark == 1000
     fired = again.advance_watermark(3000)
     assert [m.event_ids for m in fired] == [("t:0:0",)]
-    del snap["watermark"]  # snapshot written before Task 5
+    del snap["watermark"]  # snapshot written before Task 5: seeded from the engine's
     old = PartitionRuntime.restore(snap, {}, None)
-    assert old.watermark is None
-    assert PartitionRuntime.restore(dict(snap, watermark=None), {}, None).watermark is None
-    assert PartitionRuntime.restore(dict(snap, watermark=-5), {}, None).watermark == -5
+    assert old.watermark == 1000
+    assert old.advance_watermark(1000) == []  # the engine's 1000 is not re-applied
+    # never below the engine's watermark
+    assert PartitionRuntime.restore(dict(snap, watermark=None), {}, None).watermark == 1000
+    assert PartitionRuntime.restore(dict(snap, watermark=-5), {}, None).watermark == 1000
+    assert PartitionRuntime.restore(dict(snap, watermark=2000), {}, None).watermark == 2000
+    fresh = json.loads(json.dumps(PartitionRuntime("t", 0, {}, None).snapshot()))
+    assert PartitionRuntime.restore(dict(fresh, watermark=-5), {}, None).watermark == -5
+    del fresh["watermark"]
+    assert PartitionRuntime.restore(fresh, {}, None).watermark is None
 
 
 @pytest.mark.parametrize("bad", [True, 1.5, "1", [1], 2**63, -(2**63) - 1])
@@ -355,17 +367,20 @@ def test_restored_partition_resumes_from_snapshot_watermark() -> None:
     _drain(w1)
     w1.stop()
     snap = store.load("t", 0)
-    assert snap is not None and snap["watermark"] == 3000
+    assert snap is not None and snap["watermark"] == 2999
     broker.leave("g", "w1", graceful=False)
     sink = MemorySink()
     w2 = _worker(broker, clock, sink, member="w2", store=store, cfg=_cfg(watermark=policy))
     _drain(w2)
     rt = w2.partition_runtimes[("t", 0)]
-    assert rt.watermark == 3000
+    assert rt.watermark == 2999
     broker.produce("t", None, _val(t="C", k="z", timestamp=2000))  # behind: no move back
     _drain(w2)
-    assert rt.watermark == 3000 and sink.matches == []
+    assert rt.watermark == 2999 and sink.matches == []
     broker.produce("t", None, _val(t="C", k="z", timestamp=4000))
+    _drain(w2)
+    assert rt.watermark == 3999 and sink.matches == []  # an event at 4000 may still come
+    broker.produce("t", None, _val(t="C", k="z", timestamp=4001))
     _drain(w2)
     assert rt.watermark == 4000
     assert [m.event_ids for m in sink.matches] == [("t:0:0",)]
@@ -391,6 +406,7 @@ def test_policy_state_is_per_partition_and_dropped_on_revoke() -> None:
     broker.produce("t", b"a", _val(t="A", k="x", timestamp=7), ts_ms=7)
     store = MemorySnapshotStore()
     cfg = _cfg(watermark=_Spy())
+    _Spy.instances.clear()  # the config's own copyability check made one
     w1 = _worker(broker, ManualClock(0), MemorySink(), store=store, cfg=cfg)
     _drain(w1)
     first = list(_Spy.instances)
@@ -520,6 +536,132 @@ def test_invalid_or_raising_policy_output_is_ignored() -> None:
         assert w.partition_runtimes[("t", 0)].watermark is None
         assert w.metrics["watermark_errors"] >= 1
         assert w.metrics["records"] == 1
+
+
+# ------------------------------------------------------------------ review fixes
+def _pair_rule() -> Rule:
+    """A then B for the same ``k`` within 3 s (event time)."""
+    return Rule.model_validate(
+        {
+            "id": "pair",
+            "name": "pair",
+            "pattern": {
+                "kind": "sequence",
+                "steps": [_step("A"), _step("B")],
+                "within_ms": 3000,
+            },
+            "partition_by": ["k"],
+            "time_semantics": "event",
+        }
+    )
+
+
+def test_event_time_tie_at_deadline_is_batching_independent() -> None:
+    """A watermark W promises no event with ts <= W: an event exactly at the greatest seen
+    ts may still come, so a B at ``start + within`` both completes A->B and cancels the
+    absence however the records are batched."""
+
+    def run(poll_max: int) -> list[tuple[str, tuple[Any, ...]]]:
+        broker = MemoryBroker({"t": 1})
+        broker.publish_rule(RuleUpdate("pair", _pair_rule(), 1))
+        broker.publish_rule(RuleUpdate("absent", _absent_rule("event"), 1))
+        for ev in (
+            {"t": "A", "k": "x", "timestamp": 0},
+            {"t": "X", "k": "y", "timestamp": 3000},
+            {"t": "B", "k": "x", "timestamp": 3000},
+            {"t": "C", "k": "z", "timestamp": 100_000},  # pushes the watermark past all
+        ):
+            broker.produce("t", None, _val(**ev))
+        sink = MemorySink()
+        cfg = _cfg(watermark=EventTimeWatermark(max_out_of_orderness_ms=0), poll_max=poll_max)
+        w = _worker(broker, ManualClock(0), sink, cfg=cfg)
+        _drain(w)
+        return sorted((m.rule_id, m.event_ids) for m in sink.matches)
+
+    unbatched = run(1)
+    assert unbatched == [("pair", ("t:0:0", "t:0:2"))]
+    for poll_max in (2, 3, 100):
+        assert run(poll_max) == unbatched, poll_max
+
+
+def test_uncopyable_policy_rejected_by_config() -> None:
+    import threading
+
+    @dataclass
+    class _Locked:
+        lock: Any = field(default_factory=threading.Lock)
+
+        def advance(self, partition: int, event_ts: int | None, now_ms: int) -> int | None:
+            return None
+
+    with pytest.raises(TypeError, match="deep-copied"):
+        _cfg(watermark=_Locked())
+
+
+def test_failing_policy_copy_fails_assignment_without_registering_runtime() -> None:
+    class _Flaky:
+        copies = 0
+        fail = False
+
+        def __deepcopy__(self, memo: dict[int, Any]) -> _Flaky:
+            if _Flaky.fail:
+                raise RuntimeError("cannot copy now")
+            _Flaky.copies += 1
+            return _Flaky()
+
+        def advance(self, partition: int, event_ts: int | None, now_ms: int) -> int | None:
+            return now_ms
+
+    cfg = _cfg(watermark=_Flaky())
+    _Flaky.fail = True
+    broker = _broker(_absent_rule())
+    broker.produce("t", None, _val(t="A", k="x"), ts_ms=0)
+    w = _worker(broker, ManualClock(0), MemorySink(), cfg=cfg)
+    w.step()
+    assert w.partition_runtimes == {} and w._wm_policies == {}
+    assert w.metrics["assign_failures"] >= 1
+    _Flaky.fail = False
+    _drain(w)
+    assert set(w.partition_runtimes) == set(w._wm_policies) == {("t", 0)}
+    assert w.metrics["records"] == 1
+
+
+def test_watermark_error_logged_once_per_partition_and_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _Boom:
+        def advance(self, partition: int, event_ts: int | None, now_ms: int) -> int | None:
+            raise RuntimeError("policy bug")
+
+    broker = _broker(_absent_rule(), partitions=2)
+    w = _worker(broker, ManualClock(0), MemorySink(), cfg=_cfg(watermark=_Boom()))
+    with caplog.at_level("ERROR", logger="patternstudio.runtime.worker"):
+        for _ in range(20):
+            w.step()
+    logged = [r for r in caplog.records if "watermark policy" in r.getMessage()]
+    assert len(logged) == 2  # one per partition, traceback attached
+    assert all(r.exc_info is not None for r in logged)
+    assert w.metrics["watermark_errors"] >= 2 * 19
+
+
+def test_event_time_rule_under_processing_time_warns_once_per_rule(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("absent", _absent_rule("event"), 1))
+    broker.publish_rule(RuleUpdate("absent", _absent_rule("event", within=4000), 2))
+    broker.publish_rule(RuleUpdate("open", _open_seq_rule(), 1))
+    with caplog.at_level("WARNING", logger="patternstudio.runtime.worker"):
+        w = _worker(broker, ManualClock(0), MemorySink())
+        _drain(w)
+    assert w.metrics["semantics_mismatch"] == 1
+    assert sum("time_semantics='event'" in r.getMessage() for r in caplog.records) == 1
+    broker2 = MemoryBroker({"t": 1})
+    broker2.publish_rule(RuleUpdate("absent", _absent_rule("event"), 1))
+    cfg = _cfg(watermark=EventTimeWatermark())
+    w2 = _worker(broker2, ManualClock(0), MemorySink(), cfg=cfg)
+    _drain(w2)
+    assert w2.metrics["semantics_mismatch"] == 0
 
 
 # ------------------------------------------------------------------ deterministic replay
