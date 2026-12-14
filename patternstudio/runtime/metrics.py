@@ -23,9 +23,11 @@ job of the deployment layer (Plan 3 Task 7).
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_state_size``;
 * ``partitions_owned``, ``partitions_pending`` (owned, runtime missing: failed assignment or
   backoff), ``partitions_backing_off``, ``rules``, ``rules_rejected``;
-* per partition (labels ``topic``, ``partition``): ``partition_next_offset`` and, when the
-  source has an ``end_offset(topic, partition)`` method, ``partition_lag`` = log end offset
-  minus ``next_offset`` (omitted otherwise, and for a partition whose ``end_offset`` fails).
+* per partition (labels ``topic``, ``partition``): ``partition_next_offset`` (partitions with
+  a runtime) and, when the source has an ``end_offset(topic, partition)`` method,
+  ``partition_lag`` = log end offset minus ``next_offset`` (the committed offset for an owned
+  partition without runtime: failed assignment or backoff); omitted otherwise, and for a
+  partition whose ``end_offset`` fails or is negative (unknown).
 
 **Alerting.** Counters that should page someone when they grow: ``snapshot_corrupt`` (open
 runs were lost), ``checkpoint_failures`` and ``commit_failures`` (offsets do not advance;

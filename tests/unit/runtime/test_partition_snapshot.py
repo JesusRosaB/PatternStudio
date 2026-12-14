@@ -115,6 +115,11 @@ def _drive(rt: PartitionRuntime, items: list[Item]) -> list[Match]:
     return out
 
 
+def _drive_items(rt: PartitionRuntime, items: list[Item]) -> list[list[tuple[Any, ...]]]:
+    """Like :func:`_drive`, but one sorted view per item (event or watermark call)."""
+    return [sorted(_view(_drive(rt, [item]))) for item in items]
+
+
 def _view(matches: list[Match]) -> list[tuple[Any, ...]]:
     return [
         (
@@ -194,18 +199,19 @@ def test_restore_then_continue_equals_uninterrupted_run(
     tail: list[Item] = [("wm", (stream[-1][1] if stream else 0) + 10_000, {})]
 
     live = PartitionRuntime(TOPIC, PART, _all_rules(), ttl, versions=versions)
-    expected = _drive(live, stream + tail)
+    expected = _drive_items(live, stream + tail)
 
     first = PartitionRuntime(TOPIC, PART, _all_rules(), ttl, versions=versions)
-    got = _drive(first, stream[:split])
+    got = _drive_items(first, stream[:split])
     snap = _json_roundtrip(first.snapshot())
     second = PartitionRuntime.restore(snap, _all_rules(), ttl, versions=versions)
     assert second.next_offset == sum(kind == "event" for kind, _, _ in stream[:split])
-    got += _drive(second, stream[split:] + tail)
+    got += _drive_items(second, stream[split:] + tail)
 
-    # sorted: slots of one rule with the same deadline fire in heap push order, which a
-    # restore cannot reproduce (it rebuilds the heaps in slot order); the sets are equal
-    assert sorted(_view(got)) == sorted(_view(expected))
+    # sorted within each call: slots of one rule with the same deadline fire in heap push
+    # order, which a restore cannot reproduce (it rebuilds the heaps in slot order); every
+    # event/watermark call still yields the same matches
+    assert got == expected
     assert second.engine.stats == live.engine.stats
     assert second.snapshot() == live.snapshot()
 

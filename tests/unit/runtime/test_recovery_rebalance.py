@@ -912,8 +912,12 @@ def _flush_case(sink: Any, ks: _KafkaLikeSink, partitions: int = 1) -> tuple[Wor
         broker.produce("t", f"k{i}".encode(), _val(t="A", timestamp=1000 + i))
     src = _GuardedSource(broker.join("g", "w"), ks)
     cfg = _cfg(snapshot_every_events=2)
-    w = Worker(src, MemoryRuleFeed(broker), sink, MemorySnapshotStore(), ManualClock(), cfg)
+    clock = ManualClock()
+    w = Worker(src, MemoryRuleFeed(broker), sink, MemorySnapshotStore(), clock, cfg)
     _drain(w)
+    while w.backing_off():  # consecutive flush/emit failures back off (Task 6)
+        clock.advance(30_000)
+        _drain(w)
     w.stop()
     return w, broker
 

@@ -19,6 +19,7 @@ from patternstudio.runtime import (
     MemorySnapshotStore,
     MemorySource,
     PartitionRuntime,
+    ProcessingTimeWatermark,
     Record,
     RuleUpdate,
     Worker,
@@ -44,6 +45,10 @@ def _event_rule(rule_id: str, t: str) -> Rule:
     )
 
 
+def _where(t: str) -> dict[str, Any]:
+    return {"kind": "cmp", "field": "t", "op": "==", "value": t}
+
+
 def _val(**event: Any) -> bytes:
     return json.dumps(event).encode()
 
@@ -62,13 +67,22 @@ class _EndSource:
         return self._broker.end_offset(topic, partition)
 
 
-class _PoisonSink(MemorySink):
-    """Rejects every match of rule ``p`` (a record-specific, persistent sink failure)."""
+class _OutageSink(MemorySink):
+    """Every ``emit`` (and ``flush`` when ``flush_down``) raises while ``down``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.down = True
+        self.flush_down = False
 
     def emit(self, match: Match) -> None:
-        if match.rule_id == "p":
-            raise RuntimeError("sink rejects P")
+        if self.down:
+            raise ConnectionError("sink unreachable")
         super().emit(match)
+
+    def flush(self) -> None:
+        if self.flush_down:
+            raise ConnectionError("flush failed")
 
 
 class _FailingDeadLetter:
@@ -109,21 +123,29 @@ def _drain(worker: Worker) -> int:
     return total
 
 
-def _poison_setup(**cfg: Any) -> tuple[MemoryBroker, Worker, _PoisonSink, MemoryDeadLetter, Any]:
+def _poison_setup(
+    rule: Rule, **cfg: Any
+) -> tuple[MemoryBroker, Worker, MemorySink, MemoryDeadLetter, Any]:
+    """A strict engine whose matcher raises on ``BAD``: offset 1 is an engine-side poison."""
     broker = MemoryBroker({"t": 1})
-    broker.publish_rule(RuleUpdate("a", _event_rule("a", "A"), 1))
-    broker.publish_rule(RuleUpdate("p", _event_rule("p", "P"), 1))
+    broker.publish_rule(RuleUpdate("r", rule, 1))
     broker.produce("t", None, _val(t="A", n=0))
-    broker.produce("t", None, _val(t="P", n=1))
+    broker.produce("t", None, _val(t="BAD", n=1))
     broker.produce("t", None, _val(t="A", n=2))
-    sink, dl, clock = _PoisonSink(), MemoryDeadLetter(), ManualClock(1000)
+    sink, dl, clock = MemorySink(), MemoryDeadLetter(), ManualClock(1000)
+    cfg.setdefault("strict", True)
     worker = _worker(broker, sink=sink, dead_letter=dl, clock=clock, **cfg)
     return broker, worker, sink, dl, clock
+
+
+def _ns(sink: MemorySink) -> set[int]:
+    return {m.events["e"][0]["n"] for m in sink.matches}
 
 
 @dataclass
 class _Ctl:
     bad: str = "BAD"
+    message: str = "matcher boom"
 
 
 @dataclass(frozen=True)
@@ -148,7 +170,7 @@ class _RaisingMatcher:
         ctx: MatchContext,
     ) -> list[RawMatch]:
         if event.get("t") == self.ctl.bad:
-            raise RuntimeError("matcher boom")
+            raise RuntimeError(self.ctl.message)
         if event.get("t") != "A":
             return []
         return [RawMatch(ts_ms=ts_ms, events={"e": [event]}, event_ts={"e": [ts_ms]})]
@@ -170,9 +192,14 @@ class _RaisingMatcher:
 
 
 @pytest.fixture
-def raising_rule(monkeypatch: pytest.MonkeyPatch) -> Rule:
-    ctl = _Ctl()
-    monkeypatch.setitem(matcher_mod._REGISTRY, "event", lambda rule, node: _RaisingMatcher(ctl))
+def ctl(monkeypatch: pytest.MonkeyPatch) -> _Ctl:
+    control = _Ctl()
+    monkeypatch.setitem(matcher_mod._REGISTRY, "event", lambda rule, node: _RaisingMatcher(control))
+    return control
+
+
+@pytest.fixture
+def raising_rule(ctl: _Ctl) -> Rule:
     return _event_rule("r", "A")
 
 
@@ -271,8 +298,10 @@ def test_without_dead_letter_sink_bad_records_are_only_counted() -> None:
 
 
 # ------------------------------------------------------------------ poison / backoff
-def test_poison_record_quarantined_after_n_resets_and_written_to_dead_letter() -> None:
-    broker, worker, sink, dl, clock = _poison_setup()
+def test_poison_record_quarantined_after_n_resets_and_written_to_dead_letter(
+    raising_rule: Rule,
+) -> None:
+    broker, worker, sink, dl, clock = _poison_setup(raising_rule)
     for _ in range(40):
         worker.step()
         clock.advance(30_000)
@@ -280,26 +309,40 @@ def test_poison_record_quarantined_after_n_resets_and_written_to_dead_letter() -
     assert worker.metrics["records_quarantined"] == 1
     [(rec, reason)] = dl.records
     assert (rec.topic, rec.partition, rec.offset) == ("t", 0, 1)
-    assert reason == "poison: RuntimeError: sink rejects P"
+    assert reason == "poison: RuntimeError: 'matcher boom'"
     # the partition keeps processing later records
-    assert {m.event_ids for m in sink.matches} == {("t:0:0",), ("t:0:2",)}
+    assert _ns(sink) == {0, 2}
     assert worker.partition_runtimes[TP].next_offset == 3
     broker.produce("t", None, _val(t="A", n=3))
     _drain(worker)
-    assert ("t:0:3",) in {m.event_ids for m in sink.matches}
+    assert 3 in _ns(sink)
     worker.stop()
     assert broker.committed("g", "t", 0) == 4
 
 
-def test_poison_quarantine_threshold_is_configurable_and_can_be_disabled() -> None:
-    _, worker, _, dl, clock = _poison_setup(quarantine_after_resets=2)
+def test_poison_reason_is_a_truncated_single_line_repr(ctl: _Ctl, raising_rule: Rule) -> None:
+    ctl.message = "line one\nline two " + "x" * 2000
+    _, worker, _, dl, clock = _poison_setup(raising_rule)
+    for _ in range(40):
+        worker.step()
+        clock.advance(30_000)
+    [(_, reason)] = dl.records
+    assert "\n" not in reason
+    assert len(reason) <= 500
+    assert reason.startswith("poison: RuntimeError: 'line one\\nline two xxx")
+
+
+def test_poison_quarantine_threshold_is_configurable_and_can_be_disabled(
+    raising_rule: Rule,
+) -> None:
+    _, worker, _, dl, clock = _poison_setup(raising_rule, quarantine_after_resets=2)
     for _ in range(10):
         worker.step()
         clock.advance(30_000)
     assert worker.metrics["partition_resets"] == 2
     assert len(dl.records) == 1
 
-    _, worker, _, dl, clock = _poison_setup(quarantine_after_resets=None)
+    _, worker, _, dl, clock = _poison_setup(raising_rule, quarantine_after_resets=None)
     for _ in range(30):
         worker.step()
         clock.advance(30_000)
@@ -312,8 +355,86 @@ def test_poison_quarantine_threshold_is_configurable_and_can_be_disabled() -> No
         WorkerConfig(topics={"t": "default"}, backoff_base_ms=100, backoff_max_ms=50)
 
 
-def test_backoff_uses_manual_clock() -> None:
-    broker, worker, _, _, clock = _poison_setup()
+def test_sink_outage_blocks_with_backoff_and_never_dead_letters() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("a", _event_rule("a", "A"), 1))
+    for i in range(20):
+        broker.produce("t", None, _val(t="A", n=i))
+    sink, dl, clock = _OutageSink(), MemoryDeadLetter(), ManualClock(0)
+    worker = _worker(broker, sink=sink, dead_letter=dl, clock=clock)
+    for _ in range(600):  # 60 s outage: the emit fails every time
+        worker.step()
+        clock.advance(100)
+    assert dl.records == []
+    assert worker.metrics["records_quarantined"] == 0
+    assert worker.metrics["partition_backoffs"] >= 5
+    assert worker.metrics["partition_resets"] < 20  # backed off, not a reset storm
+    assert sink.matches == []
+    sink.down = False  # the sink recovers: every match is delivered
+    for _ in range(10):
+        worker.step()
+        clock.advance(30_000)
+    assert {m.event_ids for m in sink.matches} == {(f"t:0:{i}",) for i in range(20)}
+    worker.stop()
+    assert broker.committed("g", "t", 0) == 20
+
+
+def test_flush_failure_counts_toward_backoff_never_poison() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("a", _event_rule("a", "A"), 1))
+    broker.produce("t", None, _val(t="A"))
+    sink, dl = _OutageSink(), MemoryDeadLetter()
+    sink.down, sink.flush_down = False, True
+    worker = _worker(broker, sink=sink, dead_letter=dl, snapshot_every_events=1)
+    for _ in range(50):  # frozen clock
+        worker.step()
+    assert worker.metrics["checkpoint_failures"] == 2
+    assert worker.metrics["partition_resets"] == 2  # 1st at once, 2nd backed off
+    assert worker.metrics["partition_backoffs"] == 1
+    assert dl.records == []
+
+
+def test_alternating_record_and_watermark_failures_back_off() -> None:
+    absent = Rule.model_validate(
+        {
+            "id": "abs",
+            "name": "abs",
+            "pattern": {
+                "kind": "sequence",
+                "steps": [
+                    {"event": {"kind": "event", "where": _where("A")}},
+                    {"event": {"kind": "event", "where": _where("B")}, "mode": "not"},
+                ],
+                "within_ms": 100,
+            },
+            "partition_by": ["k"],
+        }
+    )
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("abs", absent, 1))
+    broker.publish_rule(RuleUpdate("x", _event_rule("x", "X"), 1))
+    sink, clock = _OutageSink(), ManualClock(1000)
+    sink.down = False
+    worker = _worker(
+        broker,
+        sink=sink,
+        clock=clock,
+        snapshot_every_events=1,
+        watermark=ProcessingTimeWatermark(tick_ms=1),
+    )
+    broker.produce("t", None, _val(t="A", k=1, timestamp=1000))
+    worker.step()  # A saved with its pending absence deadline
+    broker.produce("t", None, _val(t="X", k=2, timestamp=1001))
+    clock.advance(500)
+    sink.down = True  # the X match (record) and the absence match (watermark) both fail
+    returned = [worker.step() for _ in range(200)]
+    assert worker.metrics["partition_backoffs"] >= 1
+    assert worker.metrics["partition_resets"] <= 3
+    assert sum(1 for n in returned if n > 0) <= 3
+
+
+def test_backoff_uses_manual_clock(raising_rule: Rule) -> None:
+    broker, worker, _, _, clock = _poison_setup(raising_rule)
     assert worker.step() == 3  # failure 1: rebuilt at once
     assert worker.metrics["partition_resets"] == 1
     assert TP in worker.partition_runtimes
@@ -341,9 +462,24 @@ def test_backoff_uses_manual_clock() -> None:
     assert worker.backing_off() == {TP: 400}
 
 
-def test_backoff_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_step_counts_no_record_of_a_backing_off_partition() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("a", _event_rule("a", "A"), 1))
+    broker.produce("t", None, _val(t="A"))
+    worker = _worker(broker, sink=_OutageSink(), clock=ManualClock(0))
+    worker.step()
+    worker.step()  # second failure: backing off
+    assert worker.backing_off()
+    for i in range(10):
+        broker.produce("t", None, _val(t="A", n=i))
+    discarded = worker.metrics["records_discarded"]
+    assert worker.step() == 0  # 10 records polled, all of a backing-off partition
+    assert worker.metrics["records_discarded"] == discarded + 10
+
+
+def test_backoff_is_capped(raising_rule: Rule) -> None:
     _, worker, _, _, clock = _poison_setup(
-        quarantine_after_resets=None, backoff_base_ms=100, backoff_max_ms=250
+        raising_rule, quarantine_after_resets=None, backoff_base_ms=100, backoff_max_ms=250
     )
     delays = []
     for _ in range(12):
@@ -354,8 +490,8 @@ def test_backoff_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert 200 in delays
 
 
-def test_run_sleeps_while_backing_off() -> None:
-    _, worker, _, _, _ = _poison_setup()
+def test_run_sleeps_while_backing_off(raising_rule: Rule) -> None:
+    _, worker, _, _, _ = _poison_setup(raising_rule)
     sleeps: list[float] = []
     calls = iter([False] * 20 + [True])
     worker.run(lambda: next(calls), idle_sleep=sleeps.append)
@@ -436,7 +572,7 @@ def test_strict_mode_raises_engine_errors(raising_rule: Rule) -> None:
         clock.advance(30_000)
     [(rec, reason)] = dl.records
     assert rec.offset == 0
-    assert reason == "poison: RuntimeError: matcher boom"
+    assert reason == "poison: RuntimeError: 'matcher boom'"
     assert len(sink.matches) == 1  # the A record after the quarantined one
     assert worker.partition_runtimes[TP].next_offset == 2
 
@@ -629,3 +765,75 @@ def test_checkpoint_skipped_counted_once_for_a_partition_lost_without_callback()
     worker.stop()
     assert worker.metrics["checkpoint_skipped"] == 1
     assert worker.metrics["checkpoints"] == 0
+
+
+# ------------------------------------------------------------------ corrupt snapshots, end offsets
+class _NegEndSource(_EndSource):
+    def end_offset(self, topic: str, partition: int) -> int:
+        return -1001  # confluent: unknown
+
+
+def _foreign_snapshot_store() -> MemorySnapshotStore:
+    store = MemorySnapshotStore()
+    store.save("t", 0, PartitionRuntime("other", 0, {}, None).snapshot())  # wrong partition
+    return store
+
+
+def test_fail_on_corrupt_snapshot_fails_the_assignment() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.produce("t", None, _val(t="A"))
+    store, clock = _foreign_snapshot_store(), ManualClock(0)
+    worker = _worker(broker, store=store, clock=clock, fail_on_corrupt_snapshot=True)
+    for _ in range(3):
+        worker.step()
+    assert worker.partition_runtimes == {}  # never started fresh
+    assert worker.metrics["snapshot_corrupt"] >= 1
+    assert worker.metrics["assign_failures"] >= 1
+    assert worker.metrics["events"] == 0
+    store.delete("t", 0)  # the operator removes the bad snapshot
+    clock.advance(30_000)
+    _drain(worker)
+    assert worker.partition_runtimes[TP].next_offset == 1
+
+    broker2 = MemoryBroker({"t": 1})
+    broker2.produce("t", None, _val(t="A"))
+    lenient = _worker(broker2, store=_foreign_snapshot_store())  # default: start fresh
+    _drain(lenient)
+    assert lenient.metrics["snapshot_corrupt"] == 1
+    assert lenient.metrics["assign_failures"] == 0
+    assert lenient.partition_runtimes[TP].next_offset == 1
+    with pytest.raises(TypeError, match="fail_on_corrupt_snapshot"):
+        WorkerConfig(topics={"t": "default"}, fail_on_corrupt_snapshot=1)  # type: ignore[arg-type]
+
+
+def test_negative_end_offset_is_unknown() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.produce("t", None, _val(t="A"))
+    store = MemorySnapshotStore()
+    first = _worker(broker, store=store)
+    _drain(first)
+    first.stop()
+    broker.leave("g", "w1")
+    second = _worker(broker, store=store, source=_NegEndSource(broker.join("g", "w1"), broker))
+    _drain(second)
+    assert second.metrics["snapshots_restored"] == 1
+    assert second.metrics["snapshot_corrupt"] == 0
+    assert second.partition_lag() == {}
+    assert "partition_lag" not in Metrics.from_worker(second).render_prometheus()
+
+
+def test_lag_covers_partitions_without_runtime() -> None:
+    class _LockedStore(MemorySnapshotStore):
+        def load(self, topic: str, partition: int) -> dict[str, Any] | None:
+            raise OSError("locked")
+
+    broker = MemoryBroker({"t": 1})
+    for _ in range(4):
+        broker.produce("t", None, _val(t="A"))
+    source = _EndSource(broker.join("g", "w1"), broker)
+    worker = _worker(broker, store=_LockedStore(), source=source)
+    worker.step()
+    assert worker.partition_runtimes == {}
+    assert worker.partition_lag() == {TP: 4}  # committed offset: none -> 0
+    samples = _parse_prometheus(Metrics.from_worker(worker).render_prometheus())
+    assert samples['patternstudio_partition_lag{topic="t",partition="0"}'] == 4

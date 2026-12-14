@@ -5,9 +5,11 @@ The worker hands a record to its dead-letter sink when it cannot be processed an
 * records whose value does not decode (:class:`~patternstudio.runtime.decode.DecodeError`:
   not UTF-8, not strict JSON, not an object, bad ``timestamp``, nesting too deep); the reason
   is the error's ``reason``;
-* **poison** records: a record whose processing failed ``WorkerConfig.quarantine_after_resets``
-  consecutive times at the same offset (see the worker module doc); the reason is
-  ``"poison: <exception class>: <message>"``.
+* **poison** records: a record on which the **engine** raised (``WorkerConfig.strict``)
+  ``WorkerConfig.quarantine_after_resets`` consecutive times at the same offset (see the
+  worker module doc); the reason is ``"poison: <exception class>: <repr of the message>"``,
+  at most 500 characters. Sink failures (``emit``/``flush``) never make a record poison: they
+  block the partition with backoff until the sink recovers.
 
 The record is consumed either way (the partition's ``next_offset`` moves past it). A ``put``
 that raises is counted (``metrics["dead_letter_failures"]``) and the record is still consumed:
