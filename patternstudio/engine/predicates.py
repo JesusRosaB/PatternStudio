@@ -7,10 +7,13 @@ Numeric operators convert both sides with ``float()``, so booleans compare as nu
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
+
+from pydantic import BaseModel
 
 from patternstudio.ir.models import And, Cmp, Not, Or, Predicate, Ref
 
@@ -135,6 +138,41 @@ def evaluate(
                 return False
         return compare(value, pred.op, target)
     return False
+
+
+# ---------------------------------------------------------------- canonical key
+_unique = itertools.count()
+
+
+def predicate_key(pred: Predicate | None) -> str:
+    """Canonical text of ``pred``: equal keys guarantee identical compiled behaviour.
+
+    Model fields are taken in sorted name order; every value is tagged with its exact type
+    (``1``, ``1.0``, ``True`` and ``"1"`` differ, as do a list and a tuple). Dict values keep
+    their insertion order, because ``str(target)`` (used by ``in``/``contains``/...) depends on
+    it. Anything else (an arbitrary object, a self-referencing container) gets a key of its own,
+    so it is never merged with another predicate.
+    """
+    try:
+        return repr(_canon(pred))
+    except RecursionError:
+        return f"#unique-{next(_unique)}"
+
+
+def _canon(x: Any) -> Any:
+    if x is None:
+        return None
+    t = type(x)
+    if t in (str, int, float, bool):
+        return (t.__name__, x)  # repr(): ``nan``/``inf``/``-0.0`` stay distinct
+    if isinstance(x, BaseModel):
+        fields = sorted(t.model_fields)
+        return (t.__qualname__, tuple((name, _canon(getattr(x, name))) for name in fields))
+    if t is list or t is tuple:
+        return (t.__name__, tuple(_canon(v) for v in x))
+    if t is dict:
+        return ("dict", tuple((_canon(k), _canon(v)) for k, v in x.items()))
+    return ("unique", next(_unique))
 
 
 # ---------------------------------------------------------------- compiled predicates

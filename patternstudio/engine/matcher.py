@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from patternstudio.engine.match import RawMatch
-from patternstudio.engine.predicates import Compiled, compile_predicate
+from patternstudio.engine.predicates import Compiled, compile_predicate, predicate_key
 from patternstudio.ir.models import EventNode, PatternNode, Rule
 
 S = TypeVar("S")
@@ -136,16 +136,20 @@ def build_matcher(rule: Rule, node: PatternNode | None = None) -> Matcher[Any]:
 class EventMatcher:
     """Single-event pattern: every event satisfying ``where`` on ``stream`` is a match.
 
-    Implements :class:`StatelessMatcher` (its state is always empty).
+    Implements :class:`StatelessMatcher` (its state is always empty). ``match_stateless`` is
+    ``where`` followed by ``bind``; the engine may evaluate one ``where`` for several matchers
+    with the same ``where_key`` and call ``bind`` on each (predicate deduplication).
     """
 
     stateless: ClassVar[bool] = True
 
     node: EventNode
     where: Compiled = field(init=False, repr=False, compare=False)  # compiled once
+    where_key: str = field(init=False, repr=False, compare=False)  # taken with ``where``
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "where", compile_predicate(self.node.where))
+        object.__setattr__(self, "where_key", predicate_key(self.node.where))
 
     @property
     def streams(self) -> frozenset[str]:
@@ -171,8 +175,13 @@ class EventMatcher:
     def match_stateless(self, event: dict[str, Any], ts_ms: int, stream: str) -> list[RawMatch]:
         if stream != self.node.stream or not self.where(event, None):
             return []
+        return self.bind(event, ts_ms)
+
+    def bind(self, event: dict[str, Any], ts_ms: int) -> list[RawMatch]:
+        """The match for an ``event`` of ``node.stream`` that satisfied ``where``."""
         bound = dict(event)  # shallow copy: later caller mutation must not alter the Match
-        return [RawMatch(ts_ms=ts_ms, events={self.alias: [bound]}, event_ts={self.alias: [ts_ms]})]
+        alias = self.alias
+        return [RawMatch(ts_ms=ts_ms, events={alias: [bound]}, event_ts={alias: [ts_ms]})]
 
     def next_deadline(self, state: dict[str, Any]) -> int | None:
         return None

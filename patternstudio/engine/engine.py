@@ -56,7 +56,14 @@ from typing import Any, cast
 
 from patternstudio.engine import composite, sequence, window  # noqa: F401  (register matchers)
 from patternstudio.engine.match import Match, RawMatch, make_match_id
-from patternstudio.engine.matcher import MatchContext, Matcher, StatelessMatcher, build_matcher
+from patternstudio.engine.matcher import (
+    EventMatcher,
+    MatchContext,
+    Matcher,
+    StatelessMatcher,
+    build_matcher,
+)
+from patternstudio.engine.predicates import Compiled
 from patternstudio.ir.models import Rule
 
 PartitionKey = tuple[Any, ...]
@@ -114,13 +121,72 @@ class RuleEntry:
     stateless: bool  # matcher is a StatelessMatcher and the rule has no cooldown
 
 
-Dispatch = dict[str, tuple[RuleEntry, ...]]
+GroupMember = tuple[int, Rule, EventMatcher]  # (position in the stream's rule order, ...)
+
+
+@dataclass(frozen=True, slots=True)
+class PredicateGroup:
+    """Stateless event rules of one stream that share ``(where_key, time_semantics,
+    allowed_lateness_ms, partition_by)``: ``where`` (the first member's compiled predicate)
+    is evaluated once per event, then each member binds its own match."""
+
+    where: Compiled
+    time_semantics: str
+    allowed_lateness_ms: int
+    partition_by: tuple[str, ...]
+    members: tuple[GroupMember, ...]  # in stream rule order
+
+
+Step = tuple[int, RuleEntry | PredicateGroup]  # (position of the entry / first member, step)
+Dispatch = dict[str, tuple[Step, ...]]
+_GroupKey = tuple[str, str, int, tuple[str, ...]]
+
+
+def _plan_stream(entries: list[RuleEntry]) -> tuple[Step, ...]:
+    """Steps of one stream: one per stateful/other entry, one per predicate group."""
+    slots: list[tuple[int, RuleEntry | _GroupKey]] = []
+    groups: dict[_GroupKey, list[GroupMember]] = {}
+    for pos, entry in enumerate(entries):
+        matcher = entry.matcher
+        if entry.stateless and isinstance(matcher, EventMatcher):
+            gkey = (
+                matcher.where_key,
+                entry.time_semantics,
+                entry.allowed_lateness_ms,
+                entry.partition_by,
+            )
+            members = groups.get(gkey)
+            if members is None:
+                members = groups[gkey] = []
+                slots.append((pos, gkey))
+            members.append((pos, entry.rule, matcher))
+        else:
+            slots.append((pos, entry))
+    steps: list[Step] = []
+    for pos, item in slots:
+        if isinstance(item, RuleEntry):
+            steps.append((pos, item))
+            continue
+        members = groups[item]
+        steps.append(
+            (
+                pos,
+                PredicateGroup(
+                    where=members[0][2].where,
+                    time_semantics=item[1],
+                    allowed_lateness_ms=item[2],
+                    partition_by=item[3],
+                    members=tuple(members),
+                ),
+            )
+        )
+    return tuple(steps)
 
 
 def _build_dispatch(
     rules: dict[str, Rule], matchers: dict[str, Matcher[Any]]
 ) -> tuple[Dispatch, tuple[RuleEntry, ...]]:
-    """Return ``(stream -> enabled entries, all enabled entries)``, both in insertion order."""
+    """Return ``(stream -> steps, all enabled entries)``, both in insertion order."""
     by_stream: dict[str, list[RuleEntry]] = {}
     enabled: list[RuleEntry] = []
     for rule_id, rule in rules.items():
@@ -139,7 +205,7 @@ def _build_dispatch(
         enabled.append(entry)
         for stream in matcher.streams:
             by_stream.setdefault(stream, []).append(entry)
-    return {s: tuple(es) for s, es in by_stream.items()}, tuple(enabled)
+    return {s: _plan_stream(es) for s, es in by_stream.items()}, tuple(enabled)
 
 
 class Engine:
@@ -149,11 +215,14 @@ class Engine:
     dict exists only while it has slots; it is dropped by ``add_rule`` (upsert),
     ``remove_rule`` and when its last slot goes away.
 
-    Dispatch: ``_dispatch[stream]`` is an immutable tuple of :class:`RuleEntry` (enabled rules
-    consuming that stream, in rule-insertion order), rebuilt by ``add_rule``, ``remove_rule``
+    Dispatch: ``_dispatch[stream]`` is an immutable tuple of steps over the enabled rules
+    consuming that stream (in rule-insertion order), rebuilt by ``add_rule``, ``remove_rule``
     and ``restore``. Rules whose matcher is a ``StatelessMatcher`` and whose ``cooldown_ms``
     is 0 take the stateless fast path: no partition slot is created and the partition key is
-    computed only when a match is produced.
+    computed only when a match is produced. Stateless event rules sharing ``(predicate_key,
+    time_semantics, allowed_lateness_ms, partition_by)`` form one :class:`PredicateGroup`
+    whose predicate is evaluated once per event; matches are still returned in rule-insertion
+    order (each step's matches are tagged with the rule's position and sorted at the end).
 
     ``rule.enabled`` (and ``partition_by``, ``time_semantics``, ``allowed_lateness_ms``,
     ``cooldown_ms == 0``) are read at ``add_rule`` time; mutating the stored ``Rule`` later
@@ -213,19 +282,24 @@ class Engine:
     # ------------------------------------------------------------------ input
     def on_event(self, event: dict[str, Any], ts_ms: int, stream: str = "default") -> list[Match]:
         self.stats["events"] += 1
-        out: list[Match] = []
-        entries = self._dispatch.get(stream)
-        if not entries:
-            return out
+        steps = self._dispatch.get(stream)
+        if not steps:
+            return []
         wm = self._watermark
-        for entry in entries:
+        hits: list[tuple[int, list[Match]]] = []  # (position in rule order, matches)
+        for pos, step in steps:
             if (
-                entry.time_semantics == "event"
+                step.time_semantics == "event"
                 and wm is not None
-                and ts_ms < wm - entry.allowed_lateness_ms
+                and ts_ms < wm - step.allowed_lateness_ms
             ):
-                self.stats["late_dropped"] += 1
+                n = len(step.members) if isinstance(step, PredicateGroup) else 1
+                self.stats["late_dropped"] += n  # once per dropping rule
                 continue
+            if isinstance(step, PredicateGroup):
+                self._run_group(step, event, ts_ms, hits)
+                continue
+            entry = step
             rule_id, rule, matcher = entry.rule_id, entry.rule, entry.matcher
             if entry.stateless:
                 try:
@@ -235,7 +309,7 @@ class Engine:
                     continue
                 if raw:
                     key = partition_key(event, entry.partition_by)  # only when matched
-                    out.extend(self._emit_stateless(rule, key, raw))
+                    hits.append((pos, self._emit_stateless(rule, key, raw)))
                 continue
             key = partition_key(event, entry.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
@@ -249,9 +323,40 @@ class Engine:
             except Exception:  # noqa: BLE001  (isolate: a faulty rule must not break the others)
                 self._ctx.incr("rule_errors")
                 raw = []
-            out.extend(self._emit(rule, key, slot, raw))
+            emitted = self._emit(rule, key, slot, raw)
+            if emitted:
+                hits.append((pos, emitted))
             self._settle_safe(rule_id, key, slot)
+        if len(hits) > 1:
+            hits.sort(key=_position)  # a group emits for all its members at its first one
+        out: list[Match] = []
+        for _, matches in hits:
+            out.extend(matches)
         return out
+
+    def _run_group(
+        self,
+        group: PredicateGroup,
+        event: dict[str, Any],
+        ts_ms: int,
+        hits: list[tuple[int, list[Match]]],
+    ) -> None:
+        """Evaluate a group's shared predicate once; bind and emit one match per member."""
+        try:
+            matched = group.where(event, None)
+        except Exception:  # noqa: BLE001  (each member would have raised: count per rule)
+            self._ctx.incr("rule_errors", len(group.members))
+            return
+        if not matched:
+            return
+        key = partition_key(event, group.partition_by)  # only when matched; shared
+        for pos, rule, matcher in group.members:
+            try:
+                raw = matcher.bind(event, ts_ms)
+            except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
+                self._ctx.incr("rule_errors")
+                continue
+            hits.append((pos, self._emit_stateless(rule, key, raw)))
 
     def on_watermark(self, ts_ms: int) -> list[Match]:
         """Advance time to ``ts_ms``: fire due deadlines, then evict idle slots (TTL).
@@ -445,6 +550,10 @@ class Engine:
         self._watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update(stats)
+
+
+def _position(hit: tuple[int, list[Match]]) -> int:
+    return hit[0]
 
 
 def _make_match(rule: Rule, key: PartitionKey, r: RawMatch) -> Match:
