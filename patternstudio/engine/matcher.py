@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol, TypeVar
+from typing import Any, ClassVar, Protocol, TypeVar
 
 from patternstudio.engine.match import RawMatch
 from patternstudio.engine.predicates import Compiled, compile_predicate
@@ -86,6 +86,21 @@ class Matcher(Protocol[S]):
         ...
 
 
+class StatelessMatcher(Protocol):
+    """Optional capability: a matcher that never needs per-partition state.
+
+    A matcher advertises it with the class attribute ``stateless: ClassVar[bool] = True``.
+    The engine then calls ``match_stateless`` instead of ``new_state``/``on_event``/``settle``
+    for rules with ``cooldown_ms == 0`` (no partition slot is ever created); rules with a
+    cooldown keep the stateful path, because the cooldown memory is per-partition state.
+    It must return exactly what ``on_event`` on a fresh state would return.
+    """
+
+    stateless: ClassVar[bool]
+
+    def match_stateless(self, event: dict[str, Any], ts_ms: int, stream: str) -> list[RawMatch]: ...
+
+
 MatcherFactory = Callable[[Rule, Any], Matcher[Any]]
 """``factory(rule, node) -> Matcher``; ``node`` is the concrete PatternNode of its kind."""
 
@@ -119,7 +134,12 @@ def build_matcher(rule: Rule, node: PatternNode | None = None) -> Matcher[Any]:
 
 @dataclass(frozen=True)
 class EventMatcher:
-    """Single-event pattern: every event satisfying ``where`` on ``stream`` is a match."""
+    """Single-event pattern: every event satisfying ``where`` on ``stream`` is a match.
+
+    Implements :class:`StatelessMatcher` (its state is always empty).
+    """
+
+    stateless: ClassVar[bool] = True
 
     node: EventNode
     where: Compiled = field(init=False, repr=False, compare=False)  # compiled once
@@ -146,6 +166,9 @@ class EventMatcher:
         stream: str,
         ctx: MatchContext,
     ) -> list[RawMatch]:
+        return self.match_stateless(event, ts_ms, stream)
+
+    def match_stateless(self, event: dict[str, Any], ts_ms: int, stream: str) -> list[RawMatch]:
         if stream != self.node.stream or not self.where(event, None):
             return []
         bound = dict(event)  # shallow copy: later caller mutation must not alter the Match

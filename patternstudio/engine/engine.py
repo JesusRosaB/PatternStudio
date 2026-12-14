@@ -50,12 +50,13 @@ from __future__ import annotations
 import heapq
 import itertools
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from patternstudio.engine import composite, sequence, window  # noqa: F401  (register matchers)
 from patternstudio.engine.match import Match, RawMatch, make_match_id
-from patternstudio.engine.matcher import MatchContext, Matcher, build_matcher
+from patternstudio.engine.matcher import MatchContext, Matcher, StatelessMatcher, build_matcher
 from patternstudio.ir.models import Rule
 
 PartitionKey = tuple[Any, ...]
@@ -86,7 +87,7 @@ def normalize_key_part(value: Any) -> Any:
         return repr(value)
 
 
-def partition_key(event: dict[str, Any], fields: list[str]) -> PartitionKey:
+def partition_key(event: dict[str, Any], fields: Sequence[str]) -> PartitionKey:
     return tuple(normalize_key_part(event.get(f)) for f in fields)
 
 
@@ -100,12 +101,65 @@ class PartitionSlot:
     armed: int | None = None  # deadline last pushed on the rule's heap (not snapshotted)
 
 
+@dataclass(frozen=True, slots=True)
+class RuleEntry:
+    """Per-rule values precomputed for the hot path (built by ``_build_dispatch``)."""
+
+    rule_id: str
+    rule: Rule
+    matcher: Matcher[Any]
+    partition_by: tuple[str, ...]
+    time_semantics: str
+    allowed_lateness_ms: int
+    stateless: bool  # matcher is a StatelessMatcher and the rule has no cooldown
+
+
+Dispatch = dict[str, tuple[RuleEntry, ...]]
+
+
+def _build_dispatch(
+    rules: dict[str, Rule], matchers: dict[str, Matcher[Any]]
+) -> tuple[Dispatch, tuple[RuleEntry, ...]]:
+    """Return ``(stream -> enabled entries, all enabled entries)``, both in insertion order."""
+    by_stream: dict[str, list[RuleEntry]] = {}
+    enabled: list[RuleEntry] = []
+    for rule_id, rule in rules.items():
+        if not rule.enabled:
+            continue
+        matcher = matchers[rule_id]
+        entry = RuleEntry(
+            rule_id=rule_id,
+            rule=rule,
+            matcher=matcher,
+            partition_by=tuple(rule.partition_by),
+            time_semantics=rule.time_semantics,
+            allowed_lateness_ms=rule.allowed_lateness_ms,
+            stateless=getattr(matcher, "stateless", False) is True and rule.cooldown_ms == 0,
+        )
+        enabled.append(entry)
+        for stream in matcher.streams:
+            by_stream.setdefault(stream, []).append(entry)
+    return {s: tuple(es) for s, es in by_stream.items()}, tuple(enabled)
+
+
 class Engine:
     """Evaluates IR v2 rules over a stream of events (see the module docstring for time).
 
     State layout: ``_partitions[rule_id][partition_key] -> PartitionSlot``. A rule's inner
     dict exists only while it has slots; it is dropped by ``add_rule`` (upsert),
     ``remove_rule`` and when its last slot goes away.
+
+    Dispatch: ``_dispatch[stream]`` is an immutable tuple of :class:`RuleEntry` (enabled rules
+    consuming that stream, in rule-insertion order), rebuilt by ``add_rule``, ``remove_rule``
+    and ``restore``. Rules whose matcher is a ``StatelessMatcher`` and whose ``cooldown_ms``
+    is 0 take the stateless fast path: no partition slot is created and the partition key is
+    computed only when a match is produced.
+
+    ``rule.enabled`` (and ``partition_by``, ``time_semantics``, ``allowed_lateness_ms``,
+    ``cooldown_ms == 0``) are read at ``add_rule`` time; mutating the stored ``Rule`` later
+    does not change dispatch. To disable a rule call
+    ``add_rule(rule.model_copy(update={"enabled": False}))`` (an upsert: its state is
+    discarded); to re-enable it, ``add_rule`` the enabled rule again.
     """
 
     def __init__(self, state_ttl_ms: int | None = None) -> None:
@@ -114,6 +168,8 @@ class Engine:
         self._matchers: dict[str, Matcher[Any]] = {}
         self._partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
         self._deadlines: dict[str, list[HeapEntry]] = {}
+        self._dispatch: Dispatch = {}
+        self._enabled: tuple[RuleEntry, ...] = ()
         self._tick = itertools.count()
         self._watermark: int | None = None
         self.stats: dict[str, int] = {
@@ -137,12 +193,14 @@ class Engine:
         self._rules[rule.id] = rule
         self._matchers[rule.id] = matcher
         self._drop_rule_state(rule.id)
+        self._dispatch, self._enabled = _build_dispatch(self._rules, self._matchers)
 
     def remove_rule(self, rule_id: str) -> None:
         """Remove ``rule_id`` and free all its state (no-op if unknown)."""
         self._rules.pop(rule_id, None)
         self._matchers.pop(rule_id, None)
         self._drop_rule_state(rule_id)
+        self._dispatch, self._enabled = _build_dispatch(self._rules, self._matchers)
 
     def _drop_rule_state(self, rule_id: str) -> None:
         self._partitions.pop(rule_id, None)
@@ -156,21 +214,30 @@ class Engine:
     def on_event(self, event: dict[str, Any], ts_ms: int, stream: str = "default") -> list[Match]:
         self.stats["events"] += 1
         out: list[Match] = []
+        entries = self._dispatch.get(stream)
+        if not entries:
+            return out
         wm = self._watermark
-        for rule_id, rule in self._rules.items():
-            if not rule.enabled:
-                continue
-            matcher = self._matchers[rule_id]
-            if stream not in matcher.streams:
-                continue
+        for entry in entries:
             if (
-                rule.time_semantics == "event"
+                entry.time_semantics == "event"
                 and wm is not None
-                and ts_ms < wm - rule.allowed_lateness_ms
+                and ts_ms < wm - entry.allowed_lateness_ms
             ):
                 self.stats["late_dropped"] += 1
                 continue
-            key = partition_key(event, rule.partition_by)
+            rule_id, rule, matcher = entry.rule_id, entry.rule, entry.matcher
+            if entry.stateless:
+                try:
+                    raw = cast(StatelessMatcher, matcher).match_stateless(event, ts_ms, stream)
+                except Exception:  # noqa: BLE001  (isolate, as on the stateful path)
+                    self._ctx.incr("rule_errors")
+                    continue
+                if raw:
+                    key = partition_key(event, entry.partition_by)  # only when matched
+                    out.extend(self._emit_stateless(rule, key, raw))
+                continue
+            key = partition_key(event, entry.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
             slot = parts.get(key)
             if slot is None:
@@ -196,9 +263,9 @@ class Engine:
             return []  # monotonic: never moves backwards
         self._watermark = ts_ms
         out: list[Match] = []
-        for rule_id, rule in list(self._rules.items()):
-            if rule.enabled:
-                out.extend(self._fire_deadlines(rule_id, rule, ts_ms))
+        for entry in self._enabled:  # immutable tuple: safe to iterate while firing
+            if not entry.stateless:  # stateless rules never hold deadlines
+                out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
         if self.state_ttl_ms is not None:
             self._evict(ts_ms)
         return out
@@ -315,19 +382,13 @@ class Engine:
             # older than a match already emitted for this slot
             if slot.last_match_ts is None or r.ts_ms > slot.last_match_ts:
                 slot.last_match_ts = r.ts_ms
-            out.append(
-                Match(
-                    rule_id=rule.id,
-                    rule_name=rule.name,
-                    severity=rule.severity,
-                    ts_ms=r.ts_ms,
-                    partition_key=key,
-                    events=r.events,
-                    details=r.details,
-                    match_id=make_match_id(rule.id, key, r.event_ts),
-                    event_ts=r.event_ts,
-                )
-            )
+            out.append(_make_match(rule, key, r))
+        self.stats["matches"] += len(out)
+        return out
+
+    def _emit_stateless(self, rule: Rule, key: PartitionKey, raw: list[RawMatch]) -> list[Match]:
+        """``_emit`` for a stateless rule: no cooldown (``cooldown_ms == 0``), no slot."""
+        out = [_make_match(rule, key, r) for r in raw]
         self.stats["matches"] += len(out)
         return out
 
@@ -373,14 +434,31 @@ class Engine:
         except Exception as exc:  # malformed snapshot data of any shape
             raise ValueError(f"invalid snapshot: {type(exc).__name__}: {exc}") from exc
         rules, matchers, partitions, deadlines, tick, watermark, stats = built
+        dispatch, enabled = _build_dispatch(rules, matchers)  # before any mutation
         self._rules = rules
         self._matchers = matchers
+        self._dispatch = dispatch
+        self._enabled = enabled
         self._partitions = partitions
         self._deadlines = deadlines
         self._tick = tick
         self._watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update(stats)
+
+
+def _make_match(rule: Rule, key: PartitionKey, r: RawMatch) -> Match:
+    return Match(
+        rule_id=rule.id,
+        rule_name=rule.name,
+        severity=rule.severity,
+        ts_ms=r.ts_ms,
+        partition_key=key,
+        events=r.events,
+        details=r.details,
+        match_id=make_match_id(rule.id, key, r.event_ts),
+        event_ts=r.event_ts,
+    )
 
 
 _Restored = tuple[
