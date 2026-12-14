@@ -14,6 +14,11 @@ Scenarios
             ``_evaluate_pattern`` with the oracle's deep copies and JSON round trips removed).
   b_mixed   50% simple / 20% sliding / 20% sequence / 10% absence, built directly as IR v2 Rule
             objects; value uniform in 10..59 (seeded); ``on_watermark`` every 100 events.
+  a2_real   same rule shape and paper events as ``a`` but every simple rule is calibrated to match
+            exactly 2 of the 50 values 10..59 (a 2% alert rate per rule evaluation, instead of the
+            ~22% of ``a``). Engines: v2 and v1_lean.
+  c_1000    1000 simple rules (fixed count, ignores --rules), same calibration as a2. Engines: v2
+            and v1_lean.
 
 Per (scenario, rules, engine) and per repeat, with a fresh engine each time:
   * warm-up: the first WARMUP events go through the same engine and are not measured;
@@ -81,6 +86,8 @@ WARMUP = 500
 WATERMARK_EVERY = 100
 EVENT_STEP_S = 0.05  # 20 events/s overall of synthetic event time
 KEY = "sensor_id"
+SCENARIOS = ("a", "a2", "b", "c")
+C_RULES = 1000
 
 
 # --------------------------------------------------------------------------- environment
@@ -148,6 +155,34 @@ def load_static_rules(n: int) -> list[dict[str, Any]]:
     if n > len(rules):
         raise SystemExit(f"static_rules_250.json has {len(rules)} rules, asked for {n}")
     return rules[:n]
+
+
+A2_ALERT_VALUES = 50  # paper events cycle through 50 distinct values (10..59)
+
+
+def calibrated_rules(n: int, prefix: str) -> list[dict[str, Any]]:
+    """v1 simple rules that each fire on exactly 1 of the 50 paper values (2%).
+
+    Operators cycle ``>``, ``<``, ``>=``, ``<=``, ``==`` with thresholds at the extremes of 10..59
+    (``== k`` for a rotating k); ``>=`` uses 59 so it also matches a single value. Deterministic.
+    """
+    out: list[dict[str, Any]] = []
+    for i in range(n):
+        slot = i % 5
+        op, val = [(">", 58), ("<", 11), (">=", 59), ("<=", 10), ("==", 10 + (i // 5) % 50)][slot]
+        out.append(
+            {
+                "id": f"{prefix}-{i:04d}",
+                "name": f"{prefix}-{i}",
+                "description": f"Calibrated rule {i}",
+                "severity": "info",
+                "window_type": "simple",
+                "logic": {"field": "value", "operator": op, "value": val},
+                "enabled": True,
+                "tags": ["benchmark", prefix],
+            }
+        )
+    return out
 
 
 def _rule(rid: str, pattern: Any) -> Rule:
@@ -375,7 +410,12 @@ def fmt(x: float, nd: int = 1) -> str:
 
 
 def run_all(
-    rule_counts: list[int], n_events: int, repeat: int, sensors: int, seed: int
+    rule_counts: list[int],
+    n_events: int,
+    repeat: int,
+    sensors: int,
+    seed: int,
+    scenarios: frozenset[str] = frozenset(SCENARIOS),
 ) -> list[dict[str, Any]]:
     paper_events = build_events(n_events + WARMUP, sensors, seed, "paper")
     mixed_events = build_events(n_events + WARMUP, sensors, seed, "random")
@@ -407,34 +447,55 @@ def run_all(
             flush=True,
         )
 
-    for n_rules in rule_counts:
-        v1_rules = load_static_rules(n_rules)
+    def add_simple(scenario: str, n_rules: int, v1_rules: list[dict[str, Any]]) -> None:
         v2_rules = [compile_v1(r) for r in v1_rules]
         add(
-            "a_simple",
+            scenario,
             n_rules,
             "v2",
             [measure(v2_driver(v2_rules), paper_events, False) for _ in range(repeat)],
         )
         add(
-            "a_simple",
-            n_rules,
-            "v1_oracle",
-            [measure_oracle(v1_rules, paper_events) for _ in range(repeat)],
-        )
-        add(
-            "a_simple",
+            scenario,
             n_rules,
             "v1_lean",
             [measure(lean_driver(v1_rules), paper_events, False) for _ in range(repeat)],
         )
-        mixed = mixed_rules(n_rules)
-        add(
-            "b_mixed",
-            n_rules,
-            "v2",
-            [measure(v2_driver(mixed), mixed_events, True) for _ in range(repeat)],
-        )
+
+    if "c" in scenarios:
+        add_simple("c_1000", C_RULES, calibrated_rules(C_RULES, "c"))
+    for n_rules in rule_counts:
+        if "a2" in scenarios:
+            add_simple("a2_real", n_rules, calibrated_rules(n_rules, "a2"))
+        if "a" in scenarios:
+            v1_rules = load_static_rules(n_rules)
+            v2_rules = [compile_v1(r) for r in v1_rules]
+            add(
+                "a_simple",
+                n_rules,
+                "v2",
+                [measure(v2_driver(v2_rules), paper_events, False) for _ in range(repeat)],
+            )
+            add(
+                "a_simple",
+                n_rules,
+                "v1_oracle",
+                [measure_oracle(v1_rules, paper_events) for _ in range(repeat)],
+            )
+            add(
+                "a_simple",
+                n_rules,
+                "v1_lean",
+                [measure(lean_driver(v1_rules), paper_events, False) for _ in range(repeat)],
+            )
+        if "b" in scenarios:
+            mixed = mixed_rules(n_rules)
+            add(
+                "b_mixed",
+                n_rules,
+                "v2",
+                [measure(v2_driver(mixed), mixed_events, True) for _ in range(repeat)],
+            )
     return rows
 
 
@@ -454,6 +515,11 @@ def profile_scenario_a(n_rules: int, n_events: int, sensors: int, seed: int, top
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--rules", default="10,50,100,250", help="comma separated rule counts")
+    p.add_argument(
+        "--scenarios",
+        default=",".join(SCENARIOS),
+        help="comma separated subset of a (paper), a2 (2%% alerts), b (mixed), c (1000 rules)",
+    )
     p.add_argument("--events", type=int, default=10_000)
     p.add_argument("--repeat", type=int, default=3, help="repetitions; the median is reported")
     p.add_argument("--sensors", type=int, default=20)
@@ -466,6 +532,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     rule_counts = [int(x) for x in args.rules.split(",") if x.strip()]
+    scenarios = frozenset(x.strip() for x in args.scenarios.split(",") if x.strip())
+    unknown = scenarios - set(SCENARIOS)
+    if unknown:
+        raise SystemExit(f"unknown scenarios {sorted(unknown)}; choose from {list(SCENARIOS)}")
     if args.profile:
         profile_scenario_a(max(rule_counts), args.events, args.sensors, args.seed, 15)
         return 0
@@ -477,7 +547,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"  events={args.events} (+{WARMUP} warm-up, not measured) repeat={args.repeat} "
         f"sensors={args.sensors} seed={args.seed}\n"
     )
-    rows = run_all(rule_counts, args.events, args.repeat, args.sensors, args.seed)
+    rows = run_all(rule_counts, args.events, args.repeat, args.sensors, args.seed, scenarios)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="", encoding="utf-8") as fh:
@@ -486,7 +556,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         writer.writerows(rows)
     out.with_suffix(".env.json").write_text(
         json.dumps(
-            {**env, "events": args.events, "repeat": args.repeat, "seed": args.seed}, indent=2
+            {
+                **env,
+                "events": args.events,
+                "repeat": args.repeat,
+                "seed": args.seed,
+                "scenarios": sorted(scenarios),
+            },
+            indent=2,
         )
         + "\n",
         encoding="utf-8",

@@ -66,6 +66,39 @@ Cost is linear in rules (v2 about 7 us per rule per event; lean about 0.5 us; or
 
 Scenario b is about 2.1x slower than scenario a at the same rule count (sliding windows and sequences do real per-event state work). RSS delta about 0.04 MB at most (noise floor, see above). State is bounded by rules x 20 sensors; no TTL was configured and none was needed.
 
+## Baseline before Plan 2
+
+Recorded with the extended benchmark (`tests/benchmarks/results/engine_bench_baseline.csv`, command
+`python tests/benchmarks/engine_bench.py --rules 10,50,100,250 --events 10000 --repeat 3 --out
+tests/benchmarks/results/engine_bench_baseline.csv`, median of 3, same seed 42). This is the
+reference the Plan 2 gate compares against. New scenarios: `a2_real` (the same simple rules, but
+each calibrated to match exactly 2 of the 50 event values) and `c_1000` (1000 such rules; the
+`--rules` flag does not apply). v1_oracle is only run for scenario a.
+
+Measured alert rate of a2_real (alerts / (events x rules)) is exactly 2.00% at every size (2 000 /
+100 000 at 10 rules, 50 000 / 2 500 000 at 250 rules), against about 56% for scenario a at 10 rules.
+
+| Scenario | Rules | v2 ev/s | v2 p50 us | v2 p99 us | v1_lean ev/s | Alerts (v2) |
+|---|---:|---:|---:|---:|---:|---:|
+| a2_real | 10 | 8 541 | 108 | 345 | 74 092 | 2 000 |
+| a2_real | 50 | 1 705 | 538 | 1 501 | 14 355 | 10 000 |
+| a2_real | 100 | 861 | 1 053 | 2 577 | 7 981 | 20 000 |
+| a2_real | 250 | 265 | 2 575 | 6 354 | 2 518 | 50 000 |
+| c_1000 | 1000 | 93.5 | 10 430 | 32 141 | 795 | 200 000 |
+| a_simple | 10 | 3 680 | 257 | 690 | 70 271 | 56 400 |
+| a_simple | 50 | 781 | 1 216 | 2 806 | 14 213 | 282 000 |
+| a_simple | 100 | 405 | 2 445 | 4 687 | 7 229 | 564 000 |
+| a_simple | 250 | 182 | 2 089 | 21 795 | 987 | 1 410 000 |
+| b_mixed | 10 | 2 146 | 453 | 1 172 | n/a | 42 606 |
+| b_mixed | 50 | 417 | 2 199 | 4 902 | n/a | 210 650 |
+| b_mixed | 100 | 197 | 4 712 | 10 160 | n/a | 424 807 |
+| b_mixed | 250 | 68 | 21 078 | 62 525 | n/a | 1 050 870 |
+
+Caveat: this run was made on a loaded machine over a long session, so the absolute scenario a and b
+figures are lower than the table in Results above (for example a_simple at 10 rules, 3 680 against
+14 328 ev/s). Gate comparisons in Plan 2 must be made against this file, re-run under comparable
+conditions, not against the earlier table.
+
 ## Comparison with the 1.0 Flink numbers (not like-for-like)
 
 What `tests/benchmarks/benchmark_results_paper.csv` columns are (read from `benchmark.py`):
