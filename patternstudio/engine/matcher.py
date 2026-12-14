@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Protocol, TypeVar
 
 from patternstudio.engine.match import RawMatch
 from patternstudio.engine.predicates import Compiled, compile_predicate, predicate_key
+from patternstudio.engine.threshold_index import index_term
 from patternstudio.ir.models import EventNode, PatternNode, Rule
 
 S = TypeVar("S")
@@ -146,10 +147,13 @@ class EventMatcher:
     node: EventNode
     where: Compiled = field(init=False, repr=False, compare=False)  # compiled once
     where_key: str = field(init=False, repr=False, compare=False)  # taken with ``where``
+    # ``(field, op, threshold)`` if ``where`` is one numeric comparison (threshold index)
+    index_term: tuple[str, str, float] | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "where", compile_predicate(self.node.where))
         object.__setattr__(self, "where_key", predicate_key(self.node.where))
+        object.__setattr__(self, "index_term", index_term(self.node.where))
 
     @property
     def streams(self) -> frozenset[str]:

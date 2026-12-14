@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 import patternstudio.engine.matcher as matcher_mod
-from patternstudio.engine.engine import Engine, PredicateGroup
+from patternstudio.engine.engine import Engine, PredicateGroup, ThresholdGroup
 from patternstudio.engine.match import Match
 from patternstudio.engine.predicates import predicate_key
 from patternstudio.ir.models import Rule
@@ -234,7 +234,7 @@ def test_dedup_matches_one_engine_per_rule(seed: int) -> None:
         len(step.members)
         for steps in engine._dispatch.values()
         for _, step in steps
-        if isinstance(step, PredicateGroup)
+        if isinstance(step, (PredicateGroup, ThresholdGroup))  # both share one evaluation
     ]
     assert max(sizes) > 1  # the scenario really exercises shared predicates
     ts = 0
