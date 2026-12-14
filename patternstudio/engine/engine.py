@@ -29,11 +29,13 @@ Time model (Task 8):
   except slots with a pending deadline (``next_deadline`` not None: they are evicted only after
   it fired, so the effective idle bound is ``max(ttl, within_ms + allowed_lateness_ms)`` for
   event-time rules and ``max(ttl, within_ms)`` for processing-time ones) or with a cooldown
-  still running at ``W``. Empty per-rule dicts are deleted. Slots of a disabled rule follow
-  the same TTL pass, so those **without** a pending deadline are evicted; but deadlines of a
-  disabled rule are not fired, so its slots **with** a pending deadline are never evicted
-  while it stays disabled (they are freed by re-enabling it, i.e. ``add_rule``, which
-  discards the old state, or by ``remove_rule``).
+  still running at ``W``. Empty per-rule dicts are deleted. A disabled rule normally has no
+  slots: disabling goes through ``add_rule``, which discards the rule's state. Its slots can
+  only come from ``restore`` of a snapshot whose rule is disabled but still holds partition
+  state. Such slots follow the same TTL pass, so those **without** a pending deadline are
+  evicted; but deadlines of a disabled rule are not fired, so its slots **with** a pending
+  deadline are never evicted while it stays disabled (they are freed by ``add_rule`` of the
+  rule, which discards the old state, or by ``remove_rule``).
 * **Partition keys** (``partition_key`` / ``normalize_key_part``) compare with Python
   equality, so values that are equal across types share a partition: ``True``, ``1`` and
   ``1.0`` are one partition (``match_id`` hashes ``1`` and ``1.0`` equally but still tells
@@ -81,6 +83,9 @@ HeapEntry = tuple[int, int, PartitionKey]  # (deadline, unique tick, key): keys 
 SNAPSHOT_VERSION = 1
 
 _SCALARS = (str, int, float, bool)
+
+STAT_NAMES = ("events", "matches", "late_dropped", "evicted_partitions", "rule_errors")
+"""Counters every engine's ``stats`` holds (starting at 0); ``restore`` adds any missing one."""
 
 
 def normalize_key_part(value: Any) -> Any:
@@ -328,13 +333,7 @@ class Engine:
         self._table: tuple[Dispatch, tuple[RuleEntry, ...]] | None = ({}, ())
         self._tick = itertools.count()
         self._watermark: int | None = None
-        self.stats: dict[str, int] = {
-            "events": 0,
-            "matches": 0,
-            "late_dropped": 0,
-            "evicted_partitions": 0,
-            "rule_errors": 0,
-        }
+        self.stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
         self._ctx = MatchContext(self.stats)
 
@@ -400,7 +399,17 @@ class Engine:
         when every bound event of a match has one, ``match_id`` is derived from the ids
         instead of the timestamps. Callers that deduplicate by ``match_id`` must pass it:
         without ids, distinct same-millisecond events of one partition give the same id.
+
+        ``event_id`` must be ``None``, a ``str`` or an ``int``; ``bool`` is rejected (it would
+        be hashed as JSON ``true``/``false``, and ``True`` equals ``1``). Anything else raises
+        ``TypeError`` here, before the event is counted or offered to any rule, instead of
+        later when ``match_id`` or ``snapshot`` is computed.
         """
+        if event_id is not None and (
+            isinstance(event_id, bool) or not isinstance(event_id, (str, int))
+        ):
+            msg = f"event_id must be a str, an int or None, got {type(event_id).__name__}"
+            raise TypeError(msg)
         self.stats["events"] += 1
         self._ctx.event_id = event_id
         table = self._table
@@ -702,6 +711,10 @@ class Engine:
         in one block. On any error (``ValueError``; pydantic's ``ValidationError`` for an
         invalid rule; ``ValueError("invalid snapshot: ...")`` for malformed data) the engine
         is left exactly as it was.
+
+        ``stats``: counters missing from the snapshot's ``stats`` start at 0 (every name in
+        ``STAT_NAMES`` is always present after ``restore``); counters the engine does not know
+        are kept as they are.
         """
         try:
             built = _build_restore(snap)
@@ -776,7 +789,9 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
         raise ValueError(f"unsupported snapshot version: {version!r}")
     watermark = snap["watermark"]
     _check_int(watermark, "watermark", optional=True)
-    stats: dict[str, int] = {}
+    # missing counters start at 0 (the hot path increments them without ``get``); unknown
+    # counters of the snapshot (e.g. from a newer engine or a matcher's ``ctx.incr``) are kept
+    stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
     for name, value in snap["stats"].items():
         _check_int(value, f"stats[{name!r}]")
         stats[str(name)] = value

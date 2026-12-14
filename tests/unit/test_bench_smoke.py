@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,22 @@ def test_bench_d_distinct_thresholds(tmp_path: Path) -> None:
     lean = next(r for r in rows if r["engine"] == "v1_lean")
     assert v2["alerts"] == lean["alerts"]
     assert len(engine_bench.distinct_threshold_rules(1000, "d")) == 1000
+
+
+def test_bench_read_ids_same_alerts_and_recorded(tmp_path: Path) -> None:
+    def run(name: str, *extra: str) -> tuple[list[dict[str, str]], dict[str, object]]:
+        out = tmp_path / f"{name}.csv"
+        engine_bench.main(
+            ["--scenarios", "a,b", "--rules", "5", "--events", "100", "--repeat", "1",
+             "--out", str(out), *extra]
+        )  # fmt: skip
+        with out.open(newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        return rows, json.loads(out.with_suffix(".env.json").read_text(encoding="utf-8"))
+
+    plain, plain_env = run("plain")
+    read, read_env = run("read", "--read-ids")
+    assert plain_env["read_ids"] is False
+    assert read_env["read_ids"] is True
+    key = [(r["scenario"], r["engine"], r["alerts"]) for r in plain]
+    assert key == [(r["scenario"], r["engine"], r["alerts"]) for r in read]

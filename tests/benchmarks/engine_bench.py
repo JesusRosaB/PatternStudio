@@ -30,6 +30,13 @@ Per (scenario, rules, engine) and per repeat, with a fresh engine each time:
     scenario b the ``on_watermark`` calls are inside this loop clock (they are real work) but
     outside the per-event latency samples.
 The CSV holds the median over repeats of each numeric metric.
+
+``match_id`` is computed lazily (on first read). By default the v2 driver only counts the
+returned matches, so the id cost is NOT measured (comparable with the Plan 2 gate run; before Plan 2
+ids were computed eagerly in the engine: see docs/decisions/2026-engine-performance-gate.md).
+``--read-ids`` reads ``match_id`` of every returned match, as a runtime that publishes or
+deduplicates alerts does; it is recorded as ``read_ids`` in the ``.env.json`` next to the CSV
+(the CSV columns are unchanged).
 """
 
 from __future__ import annotations
@@ -290,14 +297,27 @@ Driver = Callable[
 ]
 
 
-def v2_driver(rules: list[Rule]) -> Driver:
+def v2_driver(rules: list[Rule], read_ids: bool = False) -> Driver:
+    """``read_ids``: read ``match_id`` of every returned match (as a runtime does; it is
+    computed lazily on first read, so without this the id cost is not measured)."""
+
     def build() -> Any:
         engine = Engine()
         for r in rules:
             engine.add_rule(r)
 
-        def feed(ev: dict[str, Any], ts: int) -> int:
-            return len(engine.on_event(ev, ts))
+        if read_ids:
+
+            def feed(ev: dict[str, Any], ts: int) -> int:
+                matches = engine.on_event(ev, ts)
+                for m in matches:
+                    m.match_id  # noqa: B018  (force the lazy id)
+                return len(matches)
+
+        else:
+
+            def feed(ev: dict[str, Any], ts: int) -> int:
+                return len(engine.on_event(ev, ts))
 
         def wm(ts: int) -> int:
             return len(engine.on_watermark(ts))
@@ -442,6 +462,7 @@ def run_all(
     sensors: int,
     seed: int,
     scenarios: frozenset[str] = frozenset(SCENARIOS),
+    read_ids: bool = False,
 ) -> list[dict[str, Any]]:
     paper_events = build_events(n_events + WARMUP, sensors, seed, "paper")
     mixed_events = build_events(n_events + WARMUP, sensors, seed, "random")
@@ -479,7 +500,7 @@ def run_all(
             scenario,
             n_rules,
             "v2",
-            [measure(v2_driver(v2_rules), paper_events, False) for _ in range(repeat)],
+            [measure(v2_driver(v2_rules, read_ids), paper_events, False) for _ in range(repeat)],
         )
         add(
             scenario,
@@ -502,7 +523,10 @@ def run_all(
                 "a_simple",
                 n_rules,
                 "v2",
-                [measure(v2_driver(v2_rules), paper_events, False) for _ in range(repeat)],
+                [
+                    measure(v2_driver(v2_rules, read_ids), paper_events, False)
+                    for _ in range(repeat)
+                ],
             )
             add(
                 "a_simple",
@@ -522,21 +546,24 @@ def run_all(
                 "b_mixed",
                 n_rules,
                 "v2",
-                [measure(v2_driver(mixed), mixed_events, True) for _ in range(repeat)],
+                [measure(v2_driver(mixed, read_ids), mixed_events, True) for _ in range(repeat)],
             )
     return rows
 
 
-def profile_scenario_a(n_rules: int, n_events: int, sensors: int, seed: int, top: int) -> None:
+def profile_scenario_a(
+    n_rules: int, n_events: int, sensors: int, seed: int, top: int, read_ids: bool = False
+) -> None:
     events = build_events(n_events, sensors, seed, "paper")
     ts_list = [int(e["timestamp"] * 1000) for e in events]
-    feed, _, _ = v2_driver([compile_v1(r) for r in load_static_rules(n_rules)])()
+    feed, _, _ = v2_driver([compile_v1(r) for r in load_static_rules(n_rules)], read_ids)()
     prof = cProfile.Profile()
     prof.enable()
     for ev, ts in zip(events, ts_list, strict=True):
         feed(ev, ts)
     prof.disable()
-    print(f"\ncProfile, scenario a, {n_rules} rules, {n_events} events (sorted by tottime)")
+    ids = ", match_id read" if read_ids else ""
+    print(f"\ncProfile, scenario a, {n_rules} rules, {n_events} events{ids} (sorted by tottime)")
     pstats.Stats(prof).sort_stats("tottime").print_stats(top)
 
 
@@ -557,6 +584,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default=str(Path(__file__).parent / "results" / "engine_bench.csv"))
     p.add_argument("--profile", action="store_true", help="only cProfile scenario a (max rules)")
+    p.add_argument(
+        "--read-ids",
+        action="store_true",
+        help=(
+            "v2: read match_id of every returned match (lazy, so off by default to stay "
+            "comparable with earlier results; recorded as read_ids in the .env.json)"
+        ),
+    )
     return p.parse_args(argv)
 
 
@@ -568,7 +603,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if unknown:
         raise SystemExit(f"unknown scenarios {sorted(unknown)}; choose from {list(SCENARIOS)}")
     if args.profile:
-        profile_scenario_a(max(rule_counts), args.events, args.sensors, args.seed, 15)
+        profile_scenario_a(
+            max(rule_counts), args.events, args.sensors, args.seed, 15, args.read_ids
+        )
         return 0
     env = environment()
     print("PatternStudio v2 embedded engine benchmark")
@@ -576,9 +613,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"  {k}: {v}")
     print(
         f"  events={args.events} (+{WARMUP} warm-up, not measured) repeat={args.repeat} "
-        f"sensors={args.sensors} seed={args.seed}\n"
+        f"sensors={args.sensors} seed={args.seed} read_ids={args.read_ids}\n"
     )
-    rows = run_all(rule_counts, args.events, args.repeat, args.sensors, args.seed, scenarios)
+    rows = run_all(
+        rule_counts, args.events, args.repeat, args.sensors, args.seed, scenarios, args.read_ids
+    )
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="", encoding="utf-8") as fh:
@@ -593,6 +632,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "repeat": args.repeat,
                 "seed": args.seed,
                 "scenarios": sorted(scenarios),
+                "read_ids": args.read_ids,
             },
             indent=2,
         )

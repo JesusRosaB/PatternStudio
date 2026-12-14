@@ -40,14 +40,76 @@ a2@250 33 318-34 216, a@250 2 513-2 585, b@250 540-556.
 
 ## Gate
 
-| Condition | Required | Measured | Result |
-|---|---|---|---|
-| a2 (about 2% alerts), 250 rules | >= 10 000 ev/s | 33 758 ev/s | **PASS** |
-| a (56.4% alerts), 250 rules | >= 2 000 ev/s | 2 552 ev/s | **PASS** (margin 28%, thin) |
-| No scenario regresses > 5% vs fresh baseline | >= 0.95x | worst is 1.31x (b_mixed@10); no regression | **PASS** |
+| Condition | Required | Measured, ids not read | Measured, every `match_id` read | Result |
+|---|---|---|---|---|
+| a2 (about 2% alerts), 250 rules | >= 10 000 ev/s | 33 758 ev/s | 26 661 ev/s | **PASS** both ways |
+| a (56.4% alerts), 250 rules | >= 2 000 ev/s | 2 552 ev/s | **1 660 ev/s** | **PASS only without id reads; FAILS with ids read** |
+| No scenario regresses > 5% vs fresh baseline | >= 0.95x | worst is 1.31x (b_mixed@10); no regression | not re-run with ids read | **PASS** (ids not read) |
 
-The a gate has the smallest margin: at 56.4% alerts the cost is dominated by building and returning
-1.41 million matches (see profile), which no dispatch or index change removes.
+The "ids not read" column is the gate run of `e2c4496`; the "ids read" column is the fix-wave code,
+measured as described in the next section. At 56.4% alerts the cost is dominated by building and
+returning 1.41 million matches (see the cProfile of scenario a below), which no dispatch or index
+change removes.
+
+### Caveat found by the final review: the gate run did not read `match_id`
+
+Since Task 6 `match_id` is computed lazily, on first read of `Match.match_id`. The benchmark's v2
+driver only counted the returned matches (`len(engine.on_event(...))`), so the gate numbers
+(column "ids not read") **do not include the id cost**, whereas the baseline `3435b19` computed
+every id eagerly inside the engine. A runtime that publishes or deduplicates alerts reads every id,
+so the "ids read" column is the one that matters for deployment.
+
+Fix wave (after `4a44fea`): `engine_bench.py --read-ids` (default OFF, so results stay comparable
+with the tables above; recorded as `read_ids` in the `.env.json`, CSV columns unchanged) reads
+`m.match_id` of every returned match. `make_match_id` was rewritten for the hot path (plain loops
+instead of generator expressions, single-timestamp shortcut, JSON fast path for exact `str`/`int`
+ids) **without changing any id value**: the pinned ids and `test_without_event_id_behaviour_unchanged`
+are unchanged, and `tests/unit/engine/test_match_id_fast.py` compares it with the verbatim Task 6
+formulation on 20 000 random keys/timestamps/ids (odd types included: bool, IntEnum, str subclass,
+floats, NaN/inf, lone surrogates, big ints; unserializable ids raise alike). Microbenchmark: about
+1.8 us -> 1.2 us per id for the scenario-a match shape.
+
+Re-measured on the same laptop, quiet (nothing else deliberately running), Python 3.14.6, one
+process per run, alternating old (`4a44fea`) / new (fix wave) and ids not read / read, 3 rounds,
+median of 3 (10 000 measured events after 500 warm-up, seed 42, same `measure()` and builders):
+
+| Scenario @250 rules | `4a44fea`, ids not read | `4a44fea`, ids read | fix wave, ids not read | fix wave, ids read |
+|---|---:|---:|---:|---:|
+| a_simple (56.4% alerts) | 2 609 (2 587-2 636) | 1 441 (1 421-1 448) | 2 568 (2 552-2 596) | **1 660** (1 657-1 670) |
+| a2_real (2% alerts) | 33 674 (33 663-34 387) | 24 376 (23 030-24 385) | 34 338 (34 128-34 374) | **26 661** (26 659-26 874) |
+
+Alerts identical in every run (a: 1 410 000, a2: 50 000). The fix wave makes the id-reading runs
+about 15% faster for a (1 441 -> 1 660 ev/s) and 9% for a2, and leaves the no-read numbers within
+noise. The committed CSVs were not regenerated (they remain the no-read gate run).
+
+**Plain statement:** with every `match_id` read, a2@250 passes (26 661 >= 10 000) but **a@250 fails**
+(1 660 < 2 000, 17% short). The a gate **passes only without id reads**. At 56.4% alerts the engine
+emits 141 matches per event; even after the fix wave each read id costs about 1.5 us (sha1 +
+hexdigest alone are about 0.5 us, plus `repr` of the key, string building and the `cached_property`
+access), about 210 us per event on top of about 390 us of matching and `Match` construction. No
+further large gain is available without changing id values or the emission design: the stateless
+emission path (and the stateful path, see scenario b) needs more work in Plan 3, e.g. cheaper
+`Match` construction / batched emission, a cheaper id (changes ids: needs a decision), or a native
+core for emission and hashing.
+
+### cProfile of a_simple, 250 rules (fix-wave code, 10 000 events; profiler overhead inflates times)
+
+`python tests/benchmarks/engine_bench.py --profile --rules 250 --events 10000 [--read-ids]`
+
+Ids not read (5.9 s profiled, 14.4 M calls):
+
+| Function | calls | own s | cum s |
+|---|---:|---:|---:|
+| `engine.py _emit_stateless` | 1 410 000 | 1.282 | 4.164 |
+| `matcher.py:194 bind` | 1 410 000 | 1.213 | 2.342 |
+| `engine.py _make_match` | 1 410 000 | 0.995 | 2.434 |
+| `engine.py _run_index` | 10 000 | 0.823 | 7.542 |
+| `engine.py on_event` | 10 000 | 0.189 | 8.112 |
+
+Every `match_id` read (12.2 s profiled, 32.8 M calls): the same rows plus `match.py make_match_id`
+(1 410 000 calls, 2.712 s own / 4.673 s cum), `functools.cached_property.__get__` (0.673 s own),
+`hexdigest` (0.519 s) and `openssl_sha1` (0.381 s). In both, the cost is per emitted match
+(binding, `Match` construction, id), not predicate evaluation (one indexed lookup per event).
 
 ## Threshold index: when it helps
 
@@ -107,10 +169,14 @@ recomputing from history, fewer allocations per run in `_option`/`_advance`.
 
 ## Recommendation
 
-Both numeric gate conditions pass and nothing regressed, so **Plan 3 is the runtime** (Kafka/HTTP
-integration, the pending §9.1 items), not a native-core spike. The a2 target is exceeded 3.4x, the
-paper-workload target only by 28%, and the stateful path remains the weak spot (555 ev/s at 250
+Both numeric gate conditions pass **when ids are not read** and nothing regressed; **with every
+`match_id` read (what the runtime does) the a@250 condition fails (1 660 < 2 000 ev/s)** while a2@250
+passes with a wide margin. **Plan 3 is still the runtime** (Kafka/HTTP
+integration, the pending §9.1 items), not a native-core spike. The a2 target is exceeded 3.4x (2.7x with ids read), the
+paper-workload target only by 28% without id reads and missed by 17% with them, and the stateful path remains the weak spot (555 ev/s at 250
 mixed rules); if the target deployment is dominated by windows and sequences, a stateful-path
 optimisation task (or a native core for only that part) should be scheduled inside Plan 3 rather
-than deferring all performance work. No comparison against Flink or any other system is claimed:
+than deferring all performance work; the same applies to the high-alert emission path (scenario a
+with ids read), which must be addressed in Plan 3 before the a gate can be claimed for a runtime
+that reads ids. No comparison against Flink or any other system is claimed:
 these are single-core, in-process Python numbers on one laptop.

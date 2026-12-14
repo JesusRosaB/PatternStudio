@@ -364,3 +364,20 @@ def test_on_event_default_stream_positional_still_works() -> None:
     e = _engine(_event_rule())
     [m] = e.on_event({"k": "s1", "temp": 90}, 1, "default", "e1")
     assert m.event_ids == ("e1",)
+
+
+@pytest.mark.parametrize("bad", [b"e1", True, False, 1.5, ("t", 0), ["e1"], {"id": 1}])
+def test_on_event_rejects_invalid_event_id(bad: Any) -> None:
+    e = _engine(_event_rule(), _seq_rule())
+    with pytest.raises(TypeError, match="event_id must be a str, an int or None"):
+        e.on_event({"k": "s1", "temp": 90, "t": "A"}, 1, event_id=bad)
+    assert e.stats["events"] == 0  # rejected before being counted or offered
+    assert e.state_size() == 0
+    json.dumps(e.snapshot())  # nothing unserializable was stored
+
+
+@pytest.mark.parametrize("good", ["e1", "", 0, -3, 2**70, None])
+def test_on_event_accepts_str_int_and_none_event_id(good: Any) -> None:
+    [m] = _engine(_event_rule()).on_event({"k": "s1", "temp": 90}, 1, event_id=good)
+    assert m.event_ids == (good,)
+    assert len(m.match_id) == 40

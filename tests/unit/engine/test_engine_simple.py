@@ -235,6 +235,28 @@ def test_snapshot_restore_roundtrip() -> None:
     assert a == b
 
 
+def test_restore_fills_missing_stats_and_keeps_unknown_ones() -> None:
+    engine = Engine()
+    engine.add_rule(_rule())
+    snap = json.loads(json.dumps(engine.snapshot()))
+    snap["stats"] = {"matches": 7, "custom_counter": 3}  # "events" etc. missing
+
+    restored = Engine()
+    restored.restore(snap)
+    assert restored.stats == {
+        "events": 0,
+        "matches": 7,
+        "late_dropped": 0,
+        "evicted_partitions": 0,
+        "rule_errors": 0,
+        "custom_counter": 3,
+    }
+    assert len(restored.on_event({"sensor_id": "s1", "temp": 90}, 1)) == 1  # no KeyError
+    restored.on_watermark(5)
+    assert restored.stats["events"] == 1
+    assert restored.stats["matches"] == 8
+
+
 def test_on_watermark_no_matches_for_event_rules() -> None:
     engine = Engine()
     engine.add_rule(_rule())
