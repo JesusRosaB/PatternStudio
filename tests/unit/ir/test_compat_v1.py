@@ -110,7 +110,7 @@ def test_combined_logic_maps_to_and_or_not():
 
 def test_join_unsupported():
     logic = {"target_event_type": "payment", "join_key_field": "order_id", "within_ms": 1}
-    with pytest.raises(UnsupportedV1Rule, match="join: planned for plan 2"):
+    with pytest.raises(UnsupportedV1Rule, match="join: not supported in v2"):
         compile_v1(_rule("join", logic))
 
 

@@ -101,7 +101,8 @@ exact v2 output for D1, D3, D4, D5 and D7.
   `tests/unit/ir/test_compat_v1.py`. Random rules only use v1-API operators and aggregators.
 - **Other rule shapes `compile_v1` refuses** (same `UnsupportedV1Rule`, so no alert
   comparison is possible): a condition without `field` (v1: false, so true under `NOT`);
-  `window_type: "join"` (supported by v1, planned for v2 Plan 2); window or sequence rules
+  `window_type: "join"` (supported by v1, not by v2; a sequence whose second step has a `ref` to the
+  first covers the same case); window or sequence rules
   missing a required key (v1 raises on every event, so it never alerts); an unknown
   `window_type` (v1 never alerts). Plus the empty conditions of D2.
 

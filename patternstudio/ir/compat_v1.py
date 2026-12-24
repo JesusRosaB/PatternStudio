@@ -91,7 +91,9 @@ def _pattern(wtype: str, logic: dict[str, Any]) -> PatternNode:
             raise UnsupportedV1Rule(f"sequence: missing key {exc}") from exc
         return SequenceNode(steps=steps, within_ms=within)
     if wtype == "join":
-        raise UnsupportedV1Rule("join: planned for plan 2")
+        raise UnsupportedV1Rule(
+            "join: not supported in v2 (use a sequence whose second step has a ref to the first)"
+        )
     raise UnsupportedV1Rule(f"unknown window_type: {wtype!r}")
 
 
