@@ -413,3 +413,29 @@ def test_dry_run_documents_busy_and_failed() -> None:
     responses = _spec()["paths"]["/v2/dry-run"]["post"]["responses"]
     for code in ("404", "413", "422", "429", "502"):
         assert code in responses
+
+
+def test_served_access_log_line_is_bare_json() -> None:
+    import io
+
+    from patternstudio.api.__main__ import _configure_logging
+
+    api_log = logging.getLogger("patternstudio.api")
+    saved = (api_log.handlers[:], api_log.propagate)
+    root_saved = logging.getLogger().handlers[:]
+    try:
+        _configure_logging()
+        buf = io.StringIO()
+        (access,) = api_log.handlers
+        assert isinstance(access, logging.StreamHandler)
+        access.setStream(buf)
+        c = mk()
+        c.get("/v2/rules/x?secret=1", headers={**H, "X-Request-ID": "rid-9"})
+        api_log.error("odd\nrecord Traceback (most recent call last) secret")
+        lines = buf.getvalue().splitlines()
+    finally:
+        api_log.handlers[:], api_log.propagate = saved
+        logging.getLogger().handlers[:] = root_saved
+    line = json.loads(lines[0])
+    assert line["request_id"] == "rid-9" and line["route"] == "/v2/rules/{rule_id}"
+    assert len(lines) == 2 and "secret" not in lines[1] and "Traceback" not in lines[1]

@@ -20,7 +20,8 @@ connections are served at once, alert streams included; others get 503.
 
 **Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
 the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
-the error only. The access log is off, because it would show query strings.
+the error only. uvicorn's access log is off, because it would show query strings; the API's own
+access log (logger ``patternstudio.api``, one JSON object per line, no prefix) has none.
 
 Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
 the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
@@ -63,8 +64,8 @@ class SafeFormatter(logging.Formatter):
     *message*: such a message is dropped whole. The app's lifespan logs the error type itself.
     """
 
-    def __init__(self) -> None:
-        super().__init__("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    def __init__(self, fmt: str = "%(asctime)s %(levelname)s %(name)s: %(message)s") -> None:
+        super().__init__(fmt)
 
     def format(self, record: logging.LogRecord) -> str:
         error = record.exc_info[0] if record.exc_info else None
@@ -80,6 +81,12 @@ def _configure_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(SafeFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    # the access log is JSON lines for log shippers: no timestamp/level prefix, same leak guard
+    access = logging.StreamHandler()
+    access.setFormatter(SafeFormatter("%(message)s"))
+    api_log = logging.getLogger("patternstudio.api")
+    api_log.handlers[:] = [access]
+    api_log.propagate = False
     # uncaught errors of threads would otherwise be printed with their traceback
     threading.excepthook = lambda args: log.error("a thread died: %s", args.exc_type.__name__)
 
