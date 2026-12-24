@@ -320,9 +320,9 @@ class WorkerConfig:
     ``strict`` builds every partition engine with ``Engine(strict=True)``: a **test aid** (not
     a CLI option). Rule errors raise, reset the partition and end up quarantined as poison;
     errors while firing deadlines are never poisonable and block the partition with backoff
-    for as long as they repeat. ``quarantine_after_resets`` (positive int or ``None``), ``backoff_base_ms``
-    and ``backoff_max_ms`` (positive ints, ``base <= max``) drive the backoff and poison
-    quarantine of the module doc. ``fail_on_corrupt_snapshot`` fails the assignment of a
+    for as long as they repeat. ``quarantine_after_resets`` (positive int or ``None``),
+    ``backoff_base_ms`` and ``backoff_max_ms`` (positive ints, ``base <= max``) drive the backoff
+    and poison quarantine of the module doc. ``fail_on_corrupt_snapshot`` fails the assignment of a
     partition whose snapshot is corrupt instead of restarting it fresh (fail closed).
 
     ``topics`` maps each consumed topic to the engine stream its events belong to.
@@ -508,8 +508,8 @@ class Worker:
         runtime's ``next_offset``, or for a partition without runtime (failed assignment,
         backoff) the committed offset (0 if none). Uses the source's ``cached_end_offset``
         if it has one, else ``end_offset``; empty when it has neither. Stops after
-        ``metrics_lag_budget_ms`` of wall time (see the module doc); a partition whose ``end_offset`` raises or
-        is not an int ``>= 0`` (unknown) is left out."""
+        ``metrics_lag_budget_ms`` of wall time (see the module doc); a partition whose
+        ``end_offset`` raises or is not an int ``>= 0`` (unknown) is left out."""
         end_offset = getattr(self.source, "cached_end_offset", None)
         if not callable(end_offset):
             end_offset = getattr(self.source, "end_offset", None)

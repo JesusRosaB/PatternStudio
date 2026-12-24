@@ -338,7 +338,9 @@ def run(
                 )
                 return EXIT_RULES_TIMEOUT
             sleep(0.05)
-        logger.info("rule feed caught up (%d updates); joining group %r", len(prefetched), args.group)  # fmt: skip
+        logger.info(
+            "rule feed caught up (%d updates); joining group %r", len(prefetched), args.group
+        )
         source = KafkaSource(
             args.bootstrap,
             args.group,

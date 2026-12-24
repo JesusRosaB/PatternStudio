@@ -57,8 +57,9 @@ class WebhookSender:
     """POSTs JSON payloads to one URL from its own thread (see the module doc).
 
     ``resolve`` runs before every attempt, so a destination can be checked again right before it
-    is used; ``use_env_proxy`` weakens that, see :func:`~.webhook_http.post_json`. ``sender`` replaces the HTTP transport and ``sleep`` the backoff wait (tests); the
-    default wait ends early when ``close`` gives up.
+    is used; ``use_env_proxy`` weakens that, see :func:`~.webhook_http.post_json`. ``sender``
+    replaces the HTTP transport and ``sleep`` the backoff wait (tests); the default wait ends
+    early when ``close`` gives up.
     """
 
     def __init__(

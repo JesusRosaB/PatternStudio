@@ -91,7 +91,10 @@ PHRASES: dict[str, dict[str, str]] = {
         "count_min": "{n} or more events",
         "count_range": "between {lo} and {hi} events",
         "q_reluctant": "as few as possible",
-        "q_until": "repeating until an event arrives satisfying: {pred} (that event is not counted in the repetitions)",
+        "q_until": (
+            "repeating until an event arrives satisfying: {pred} (that event is not counted in "
+            "the repetitions)"
+        ),
         "event_line": "Event: {event}.",
         "event_summary": "{event} is received",
         # sequence
@@ -100,13 +103,23 @@ PHRASES: dict[str, dict[str, str]] = {
         "extras": "; {items}",
         "loop_strict": "each repetition must immediately follow the previous one",
         "loop_relaxed": "each repetition may be separated from the previous one by other events",
-        "loop_any": "each repetition may be separated from the previous one by other events, considering every possible combination",
-        "contig_strict": ", immediately after the last matched step with no other events in between",
+        "loop_any": (
+            "each repetition may be separated from the previous one by other events, "
+            "considering every possible combination"
+        ),
+        "contig_strict": (
+            ", immediately after the last matched step with no other events in between"
+        ),
         "contig_relaxed": ", after the last matched step (other events may occur in between)",
-        "contig_any": ", after the last matched step, considering every possible combination of events",
+        "contig_any": (
+            ", after the last matched step, considering every possible combination of events"
+        ),
         "timing_between": "between the last matched step and the next one",
         "timing_before": "before the next step",
-        "timing_within": "after the last matched step, within {t} of the start of the sequence (the first step)",
+        "timing_within": (
+            "after the last matched step, within {t} of the start of the sequence (the first "
+            "step)"
+        ),
         "timing_after": "after the last matched step",
         "timing_alone": "at any time",
         "seq_within": "The whole sequence must complete within {t}.",
@@ -166,12 +179,17 @@ PHRASES: dict[str, dict[str, str]] = {
         "per_many": ", separately for each combination of {fs}",
         "list_and": " and ",
         "note_partition": "Events are grouped by {fs}; each group is evaluated independently.",
-        "note_window": "The condition is evaluated on every incoming event of the stream, and an alert is raised each time it holds (not only once when the window closes).",
+        "note_window": (
+            "The condition is evaluated on every incoming event of the stream, and an alert is "
+            "raised each time it holds (not only once when the window closes)."
+        ),
         "note_processing": "Time is processing time (when each event arrives).",
         "note_event": "Time is event time (the timestamp carried by each event).",
         "note_lateness": "Events up to {t} late are still accepted.",
         "note_no_lateness": "Late events are not accepted.",
-        "note_no_skip": "After a match, overlapping matches are still reported (no matches are omitted).",
+        "note_no_skip": (
+            "After a match, overlapping matches are still reported (no matches are omitted)."
+        ),
         "note_skip_past_last": "After a match, overlapping matches are skipped.",
         "note_skip_to_next": "Only one match is reported per starting event.",
         "note_cooldown": "After raising an alert, the rule stays silent for {t}{part}.",
@@ -212,7 +230,10 @@ PHRASES: dict[str, dict[str, str]] = {
         "count_min": "{n} o más eventos",
         "count_range": "entre {lo} y {hi} eventos",
         "q_reluctant": "el menor número posible",
-        "q_until": "repitiéndose hasta que llegue un evento que cumpla: {pred} (ese evento no se cuenta entre las repeticiones)",
+        "q_until": (
+            "repitiéndose hasta que llegue un evento que cumpla: {pred} (ese evento no se "
+            "cuenta entre las repeticiones)"
+        ),
         "event_line": "Evento: {event}.",
         "event_summary": "se recibe {event}",
         "step_match": "Paso {i}: {event}{contig}{extras}.",
@@ -220,13 +241,26 @@ PHRASES: dict[str, dict[str, str]] = {
         "extras": "; {items}",
         "loop_strict": "cada repetición debe seguir inmediatamente a la anterior",
         "loop_relaxed": "cada repetición puede estar separada de la anterior por otros eventos",
-        "loop_any": "cada repetición puede estar separada de la anterior por otros eventos, considerando todas las combinaciones posibles",
-        "contig_strict": ", inmediatamente tras el último paso emparejado y sin otros eventos entre medias",
-        "contig_relaxed": ", tras el último paso emparejado (pueden ocurrir otros eventos entre medias)",
-        "contig_any": ", tras el último paso emparejado, considerando todas las combinaciones posibles de eventos",
+        "loop_any": (
+            "cada repetición puede estar separada de la anterior por otros eventos, "
+            "considerando todas las combinaciones posibles"
+        ),
+        "contig_strict": (
+            ", inmediatamente tras el último paso emparejado y sin otros eventos entre medias"
+        ),
+        "contig_relaxed": (
+            ", tras el último paso emparejado (pueden ocurrir otros eventos entre medias)"
+        ),
+        "contig_any": (
+            ", tras el último paso emparejado, considerando todas las combinaciones posibles "
+            "de eventos"
+        ),
         "timing_between": "entre el último paso emparejado y el siguiente",
         "timing_before": "antes del paso siguiente",
-        "timing_within": "tras el último paso emparejado, en un plazo de {t} desde el inicio de la secuencia (el primer paso)",
+        "timing_within": (
+            "tras el último paso emparejado, en un plazo de {t} desde el inicio de la "
+            "secuencia (el primer paso)"
+        ),
         "timing_after": "tras el último paso emparejado",
         "timing_alone": "en cualquier momento",
         "seq_within": "Toda la secuencia debe completarse en un plazo de {t}.",
@@ -280,16 +314,26 @@ PHRASES: dict[str, dict[str, str]] = {
         "per_one": ", por separado para cada `{f}`",
         "per_many": ", por separado para cada combinación de {fs}",
         "list_and": " y ",
-        "note_partition": "Los eventos se agrupan por {fs}; cada grupo se evalúa de forma independiente.",
-        "note_window": "La condición se evalúa con cada evento entrante del stream y se genera una alerta cada vez que se cumple (no una sola vez al cerrarse la ventana).",
+        "note_partition": (
+            "Los eventos se agrupan por {fs}; cada grupo se evalúa de forma independiente."
+        ),
+        "note_window": (
+            "La condición se evalúa con cada evento entrante del stream y se genera una alerta "
+            "cada vez que se cumple (no una sola vez al cerrarse la ventana)."
+        ),
         "note_processing": "El tiempo es el de procesamiento (cuando llega cada evento).",
         "note_event": "El tiempo es el del evento (la marca de tiempo que trae cada evento).",
         "note_lateness": "Se aceptan eventos con hasta {t} de retraso.",
         "note_no_lateness": "No se aceptan eventos tardíos.",
-        "note_no_skip": "Tras una coincidencia, también se notifican las coincidencias solapadas (no se omite ninguna).",
+        "note_no_skip": (
+            "Tras una coincidencia, también se notifican las coincidencias solapadas (no se "
+            "omite ninguna)."
+        ),
         "note_skip_past_last": "Tras una coincidencia, se omiten las coincidencias solapadas.",
         "note_skip_to_next": "Solo se notifica una coincidencia por cada evento inicial.",
-        "note_cooldown": "Tras generar una alerta, la regla permanece en silencio durante {t}{part}.",
+        "note_cooldown": (
+            "Tras generar una alerta, la regla permanece en silencio durante {t}{part}."
+        ),
         "note_cooldown_part": " para la misma partición",
         "truncated": "... {n} más",
     },

@@ -206,7 +206,8 @@ def post_json(
     proxies = urllib.request.getproxies_environment() if use_env_proxy else {}
     proxy = proxies.get(target.scheme)
     try:
-        if proxy and not urllib.request.proxy_bypass_environment(target.host):  # type: ignore[attr-defined]
+        bypass = urllib.request.proxy_bypass_environment  # type: ignore[attr-defined]
+        if proxy and not bypass(target.host):
             return _post_by_proxy(url, target.scheme, proxy, headers, body, timeout)
         return _post_direct(target, headers, body, timeout, addresses or [target.host])
     except http.client.HTTPException as exc:

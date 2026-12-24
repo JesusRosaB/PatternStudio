@@ -955,7 +955,9 @@ class KafkaSink:
         if self.fatal_error is not None:
             raise FatalSinkError(f"Kafka producer failed fatally: {self.fatal_error}")
 
-    def _produce(self, key: bytes, value: bytes, match: Match, *, truncated: bool, retries: int) -> None:  # fmt: skip
+    def _produce(
+        self, key: bytes, value: bytes, match: Match, *, truncated: bool, retries: int
+    ) -> None:
         producer = self._producer
 
         def on_delivery(err: Any, msg: Any) -> None:

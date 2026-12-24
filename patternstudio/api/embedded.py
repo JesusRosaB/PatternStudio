@@ -274,8 +274,8 @@ class EmbeddedBackend:
 
     def _offer(self, stream: str, event: dict[str, Any], now_ms: int) -> str | None:
         """Run one event through the engine; the rejection reason, or ``None``."""
-        # checked again under the engine lock, which every rule change holds: a regex rule may have been applied since the caller
-        # validated the event against ``info()["regex_fields"]``
+        # checked again under the engine lock, which every rule change holds: a regex rule may
+        # have been applied since the caller validated the event against ``info()["regex_fields"]``
         if regex_field_too_long(event, self._regex_fields, self._max_regex_field_len):
             return "regex field value too long"
         try:
