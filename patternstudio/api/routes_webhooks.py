@@ -1,0 +1,78 @@
+"""``/v2/webhooks``: registration of alert webhooks."""
+
+from __future__ import annotations
+
+from typing import Annotated, TypedDict
+
+from fastapi import APIRouter, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from patternstudio.api.context import ApiContext
+from patternstudio.api.errors import ApiError
+from patternstudio.api.schemas import RULE_ID_PATTERN
+from patternstudio.api.webhooks import Webhook, WebhookLimit, WebhookNotFound, WebhookOut
+
+HeaderName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,64}$")]
+HeaderValue = Annotated[str, Field(max_length=1024)]
+
+
+class WebhookIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(max_length=2048)
+    headers: dict[HeaderName, HeaderValue] = Field(default_factory=dict, max_length=10)
+    rule_ids: list[Annotated[str, Field(pattern=RULE_ID_PATTERN)]] = Field(
+        default_factory=list, max_length=100
+    )
+    description: str = Field(default="", max_length=200)
+
+
+class WebhooksOut(TypedDict):
+    webhooks: list[WebhookOut]
+
+
+def build_webhooks_router(ctx: ApiContext) -> APIRouter:
+    router = APIRouter(prefix="/v2/webhooks", tags=["webhooks"])
+
+    def _find(webhook_id: str) -> Webhook:
+        try:
+            return ctx.webhooks.get(webhook_id)
+        except WebhookNotFound:
+            raise ApiError(404, "webhook_not_found", "webhook not found") from None
+
+    @router.post("", status_code=201, response_model=WebhookOut)
+    def create_webhook(body: WebhookIn, response: Response) -> WebhookOut:
+        """POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.
+
+        Best effort, in memory: registrations are lost when the server restarts. Header values
+        and the URL path are never returned."""
+        try:
+            webhook = ctx.webhooks.add(
+                body.url,
+                headers=body.headers,
+                rule_ids=body.rule_ids,
+                description=body.description,
+            )
+        except ValueError as exc:  # messages are written for the client, without its values
+            raise ApiError(422, "invalid_webhook", str(exc)) from None
+        except WebhookLimit:
+            raise ApiError(409, "webhook_limit", "too many webhooks; delete one first") from None
+        response.headers["Location"] = f"/v2/webhooks/{webhook.id}"
+        return webhook.describe()
+
+    @router.get("", response_model=WebhooksOut)
+    def list_webhooks() -> WebhooksOut:
+        return {"webhooks": [w.describe() for w in ctx.webhooks.list()]}
+
+    @router.get("/{webhook_id}", response_model=WebhookOut)
+    def get_webhook(webhook_id: str) -> WebhookOut:
+        return _find(webhook_id).describe()
+
+    @router.delete("/{webhook_id}", status_code=204)
+    def delete_webhook(webhook_id: str) -> None:
+        """Alerts still queued for the webhook are not sent."""
+        try:
+            ctx.webhooks.remove(webhook_id)
+        except WebhookNotFound:
+            raise ApiError(404, "webhook_not_found", "webhook not found") from None
+
+    return router

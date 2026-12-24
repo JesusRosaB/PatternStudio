@@ -34,6 +34,8 @@ class Settings:
     v1_key_field: str = "sensor_id"
     db_path: str = ":memory:"
     cors_origins: tuple[str, ...] = ()
+    allow_private_webhooks: bool = False  # let webhooks reach loopback and private addresses
+    sse_heartbeat_s: float = 15.0
     dryrun_timeout_s: float = 10.0
     dryrun_max_concurrent: int = 2
     # test hook: replaces the dry-run child entry point (must be a picklable module-level function)
@@ -48,6 +50,8 @@ class Settings:
             raise ValueError("dryrun_max_concurrent must be >= 1")
         if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:
             raise ValueError("ingest_batch_budget_s must be a finite number > 0")
+        if not math.isfinite(self.sse_heartbeat_s) or self.sse_heartbeat_s <= 0:
+            raise ValueError("sse_heartbeat_s must be a finite number > 0")
         if self.state_ttl_ms is not None and self.state_ttl_ms < 1:
             raise ValueError("state_ttl_ms must be >= 1 when set")
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
@@ -104,6 +108,10 @@ class Settings:
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             db_path=env.get(p + "DB", d.db_path),
             cors_origins=_csv(env.get(p + "CORS", "")),
+            allow_private_webhooks=(
+                env.get(p + "ALLOW_PRIVATE_WEBHOOKS", "").strip().lower() in _TRUE
+            ),
+            sse_heartbeat_s=seconds("SSE_HEARTBEAT_S", d.sse_heartbeat_s),
             dryrun_timeout_s=seconds("DRYRUN_TIMEOUT_S", d.dryrun_timeout_s),
             dryrun_max_concurrent=max_conc,
         )

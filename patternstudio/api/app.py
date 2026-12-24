@@ -29,15 +29,19 @@ from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.routes_alerts_stream import build_alerts_stream_router
 from patternstudio.api.routes_dryrun import build_dryrun_router
 from patternstudio.api.routes_events import build_events_router
 from patternstudio.api.routes_rules import build_rules_router
 from patternstudio.api.routes_streams import build_streams_router
 from patternstudio.api.routes_validate import build_validate_router
+from patternstudio.api.routes_webhooks import build_webhooks_router
 from patternstudio.api.settings import Settings
+from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
 from patternstudio.api.store import RuleStore, SqliteRuleStore
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
+from patternstudio.api.webhooks import WebhookRegistry
 
 log = logging.getLogger("patternstudio.api")
 
@@ -161,12 +165,16 @@ def create_app(
     nl: object | None = None,
     deployer: Deployer | None = None,
     streams: StreamRegistry | None = None,
+    webhooks: WebhookRegistry | None = None,
 ) -> FastAPI:
     """Build the app. ``nl`` is accepted for a later task and ignored.
 
     ``backend`` (default: an :class:`EmbeddedBackend`) receives events and serves alerts, and
     rules are deployed to it unless ``deployer`` is given. The app lifespan re-publishes the
-    stored rules, then starts the backend, and stops it at shutdown.
+    stored rules, then starts the backend and the webhook dispatcher; at shutdown it ends the
+    open alert streams, stops the backend and gives the webhooks a moment to send their queues.
+    Serve the app with :class:`patternstudio.api.server.ApiServer`, which does not wait for
+    stream clients to leave.
     """
     del nl
     if backend is None:
@@ -186,16 +194,28 @@ def create_app(
         deployer=deployer if deployer is not None else BackendDeployer(backend),
         streams=streams,
         backend=backend,
+        webhooks=(
+            webhooks
+            if webhooks is not None
+            else WebhookRegistry(allow_private=settings.allow_private_webhooks)
+        ),
+        alert_streams=AlertStreams(settings.sse_heartbeat_s),
     )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        ctx.alert_streams.reopen()
         await run_in_threadpool(republish_rules, ctx)
         try:
             await run_in_threadpool(ctx.backend.start)
+            await run_in_threadpool(ctx.webhooks.start, ctx.backend.alerts())
             yield
         finally:
-            await run_in_threadpool(ctx.backend.stop)
+            ctx.alert_streams.close_all()
+            try:
+                await run_in_threadpool(ctx.backend.stop)
+            finally:
+                await run_in_threadpool(ctx.webhooks.stop)
 
     app = FastAPI(
         lifespan=lifespan,
@@ -207,6 +227,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.backend = backend
+    app.state.alert_streams = ctx.alert_streams
     app.state.token_digests = digests(settings.tokens)
 
     @app.exception_handler(ApiError)
@@ -249,6 +270,8 @@ def create_app(
     app.include_router(build_streams_router(ctx))
     app.include_router(build_dryrun_router(ctx))
     app.include_router(build_events_router(ctx))
+    app.include_router(build_alerts_stream_router(ctx))
+    app.include_router(build_webhooks_router(ctx))
 
     def _openapi() -> dict[str, Any]:
         if app.openapi_schema is None:
@@ -270,7 +293,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type"],
+            allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
             allow_credentials=False,
         )
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)

@@ -14,6 +14,7 @@ from patternstudio.api.errors import ApiError
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.schemas import cap_details
 from patternstudio.api.settings import Settings
+from patternstudio.api.sse import AlertStreams
 from patternstudio.api.store import (
     RuleExists,
     RuleNotFound,
@@ -23,6 +24,7 @@ from patternstudio.api.store import (
     VersionNotFound,
 )
 from patternstudio.api.streams import StreamRegistry
+from patternstudio.api.webhooks import WebhookRegistry
 from patternstudio.ir.models import Rule
 
 log = logging.getLogger("patternstudio.api")
@@ -36,6 +38,8 @@ class ApiContext:
     deployer: Deployer
     streams: StreamRegistry
     backend: Backend
+    webhooks: WebhookRegistry
+    alert_streams: AlertStreams
     # one lock across store write + deployer call + mark_deploy for every rule mutation, so the
     # runtime always ends in the state of the last store write (and the rule limit holds).
     write_lock: threading.RLock = field(default_factory=threading.RLock)

@@ -5,7 +5,9 @@ Every published alert gets the next ``seq`` (1, 2, 3, ...). ``seq`` is local to 
 between the ring and all subscribers: treat them as read-only.
 
 The history is bounded by count and by bytes. The byte size of an alert is the length of its JSON
-text, measured once at publish; the Python objects take several times that.
+text, measured once at publish; the Python objects take several times that. An alert bigger than
+the whole byte bound is kept as a stub (:data:`STUB_FIELDS`, ``seq`` and ``"truncated": true``),
+so the ring never has a hole: ``seq`` is contiguous from ``oldest_seq`` to ``latest_seq``.
 
 Lock order: the buffer lock may be held while taking a subscription's lock, never the reverse.
 """
@@ -24,6 +26,11 @@ MAX_QUERY_LIMIT = 1000
 MAX_BYTES = 64 * 1024 * 1024
 MAX_SUBSCRIBERS = 100
 SUBSCRIBER_QUEUE = 1000
+STUB_FIELDS = ("match_id", "rule_id", "rule_name", "severity", "ts_ms")
+
+
+def _json_size(alert: dict[str, Any]) -> int:
+    return len(json.dumps(alert, separators=(",", ":")))
 
 
 class TooManySubscribers(Exception):
@@ -117,21 +124,24 @@ class AlertBuffer:
         """Store a copy of ``alert`` with its ``seq``, hand it to subscribers, return ``seq``.
 
         The oldest alerts are dropped until both bounds hold. An alert bigger than
-        ``max_bytes`` on its own only reaches the current subscribers (logged).
+        ``max_bytes`` on its own reaches the current subscribers in full, and ``query`` and
+        ``events_after`` as a stub (logged).
         """
-        nbytes = len(json.dumps(alert, separators=(",", ":")))
+        nbytes = _json_size(alert)
+        stub: dict[str, Any] | None = None
         if nbytes > self.max_bytes:
+            stub = {k: alert[k] for k in STUB_FIELDS if k in alert} | {"truncated": True}
+            nbytes = _json_size(stub)
             log.warning("an alert of rule %r is too big for the alert buffer", alert["rule_id"])
         with self._lock:
             self._seq += 1
             doc = {**alert, "seq": self._seq}
-            if nbytes <= self.max_bytes:
-                self._ring.append(doc)
-                self._sizes.append(nbytes)
-                self._bytes += nbytes
-                while len(self._ring) > self.size or self._bytes > self.max_bytes:
-                    self._ring.popleft()
-                    self._bytes -= self._sizes.popleft()
+            self._ring.append(doc if stub is None else {**stub, "seq": self._seq})
+            self._sizes.append(nbytes)
+            self._bytes += nbytes
+            while len(self._ring) > self.size or self._bytes > self.max_bytes:
+                self._ring.popleft()
+                self._bytes -= self._sizes.popleft()
             kept = [sub for sub in self._subs if sub._offer(doc)]
             self._subscribers_dropped += len(self._subs) - len(kept)
             self._subs = kept
@@ -162,7 +172,8 @@ class AlertBuffer:
         """Every alert still in the ring with a greater ``seq``, ascending.
 
         The ring forgets its oldest alerts: when ``seq + 1 < oldest_seq`` the alerts in
-        between are lost and the result starts at ``oldest_seq``. A ``seq`` greater than
+        between are lost and the result starts at ``oldest_seq``; there are no other gaps. An
+        oversize alert comes as its stub. A ``seq`` greater than
         ``latest_seq`` comes from an earlier process and yields nothing. To replay without a
         gap, subscribe first, then call this, and skip queued alerts already replayed.
         """

@@ -1,0 +1,248 @@
+"""Webhook registry and the thread that hands alerts to it.
+
+The registry lives in memory, per API process: webhooks must be registered again after a
+restart. Secrets (the URL path and query, header values) are kept for sending only;
+:meth:`Webhook.describe` is the one public view.
+
+The dispatcher subscribes to the alert feed and only appends to the queue of each webhook, so a
+slow endpoint delays neither ingestion nor the other webhooks. If the dispatcher itself falls
+behind and is dropped by the feed, it catches up from the feed's history. Every destination is
+checked again before each delivery attempt (see :mod:`patternstudio.api.ssrf`).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+import socket
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
+from typing import Any, TypedDict
+
+from patternstudio.api.alerts import Subscription, TooManySubscribers
+from patternstudio.api.backend import AlertFeed
+from patternstudio.api.ssrf import Resolver, resolve_webhook_url, validate_webhook_url
+from patternstudio.runtime.webhook import Sender, WebhookSender
+from patternstudio.runtime.webhook_http import parse_target
+
+log = logging.getLogger("patternstudio.api")
+
+MAX_WEBHOOKS = 20
+THREAD_NAME = "patternstudio-webhook-dispatch"
+DRAIN_S = 2.0
+"""How long :meth:`WebhookRegistry.stop` lets the webhooks finish, all together."""
+POLL_S = 0.25
+
+
+class WebhookLimit(Exception):
+    """The registry is full."""
+
+
+class WebhookNotFound(Exception):
+    pass
+
+
+class WebhookOut(TypedDict):
+    id: str
+    url: str
+    header_names: list[str]
+    rule_ids: list[str]
+    description: str
+    created_at_ms: int
+    stats: dict[str, int]
+
+
+@dataclass(frozen=True)
+class Webhook:
+    id: str
+    redacted_url: str
+    header_names: tuple[str, ...]
+    rule_ids: frozenset[str]  # empty: every rule
+    description: str
+    created_at_ms: int
+    sender: WebhookSender
+
+    def describe(self) -> WebhookOut:
+        return {
+            "id": self.id,
+            "url": self.redacted_url,
+            "header_names": list(self.header_names),
+            "rule_ids": sorted(self.rule_ids),
+            "description": self.description,
+            "created_at_ms": self.created_at_ms,
+            "stats": self.sender.stats(),
+        }
+
+
+def _redact(url: str) -> str:
+    """``scheme://host[:port]/...``: paths and queries of webhook URLs often are the secret."""
+    target = parse_target(url)
+    host = f"[{target.host}]" if ":" in target.host else target.host
+    default = {"http": 80, "https": 443}[target.scheme]
+    port = "" if target.port == default else f":{target.port}"
+    return f"{target.scheme}://{host}{port}/..."
+
+
+class WebhookRegistry:
+    """Thread-safe. ``resolver`` and ``sender`` (the HTTP transport) are injectable for tests."""
+
+    def __init__(
+        self,
+        *,
+        allow_private: bool = False,
+        max_webhooks: int = MAX_WEBHOOKS,
+        queue_size: int = 1000,
+        resolver: Resolver = socket.getaddrinfo,
+        sender: Sender | None = None,
+    ) -> None:
+        self._allow_private = allow_private
+        self._max_webhooks = max_webhooks
+        self._queue_size = queue_size
+        self._resolver = resolver
+        self._sender = sender
+        self._lock = threading.Lock()
+        self._webhooks: dict[str, Webhook] = {}  # in registration order
+        self._dispatcher: tuple[threading.Thread, threading.Event] | None = None
+
+    # --------------------------------------------------------------- registry
+    def add(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        rule_ids: Sequence[str] = (),
+        description: str = "",
+    ) -> Webhook:
+        """Register a webhook; ``ValueError`` (safe to show) for a bad URL or header."""
+        # may wait for DNS: not under the lock
+        validate_webhook_url(url, allow_private=self._allow_private, resolver=self._resolver)
+        webhook_id = f"wh_{secrets.token_hex(6)}"
+        with self._lock:
+            if len(self._webhooks) >= self._max_webhooks:
+                raise WebhookLimit
+            sender = WebhookSender(
+                url,
+                headers=headers,
+                queue_size=self._queue_size,
+                sender=self._sender,
+                resolve=partial(
+                    resolve_webhook_url,
+                    allow_private=self._allow_private,
+                    resolver=self._resolver,
+                ),
+                name=f"{webhook_id}@{parse_target(url).host}",
+            )
+            webhook = Webhook(
+                id=webhook_id,
+                redacted_url=_redact(url),
+                header_names=tuple(headers or ()),
+                rule_ids=frozenset(rule_ids),
+                description=description,
+                created_at_ms=time.time_ns() // 1_000_000,
+                sender=sender,
+            )
+            self._webhooks[webhook_id] = webhook
+        return webhook
+
+    def get(self, webhook_id: str) -> Webhook:
+        with self._lock:
+            try:
+                return self._webhooks[webhook_id]
+            except KeyError:
+                raise WebhookNotFound from None
+
+    def list(self) -> list[Webhook]:
+        with self._lock:
+            return list(self._webhooks.values())
+
+    def remove(self, webhook_id: str) -> None:
+        """Forget a webhook with everything still queued for it. Its thread ends at once, or
+        with the request it is waiting for."""
+        with self._lock:
+            webhook = self._webhooks.pop(webhook_id, None)
+        if webhook is None:
+            raise WebhookNotFound
+        webhook.sender.close(0)
+
+    # --------------------------------------------------------------- delivery
+    def submit_alert(self, alert: dict[str, Any]) -> None:
+        """Queue ``alert`` for every webhook whose ``rule_ids`` match; never waits."""
+        rule_id = alert["rule_id"]
+        targets = [w for w in self.list() if not w.rule_ids or rule_id in w.rule_ids]
+        if targets:
+            payload = json.dumps(alert, allow_nan=False, separators=(",", ":")).encode("ascii")
+            for webhook in targets:
+                webhook.sender.submit_bytes(payload)
+
+    def start(self, feed: AlertFeed) -> None:
+        """Start dispatching the alerts published from now on; no-op when running."""
+        with self._lock:
+            if self._dispatcher is not None:
+                return
+            stopping = threading.Event()
+            seen = feed.latest_seq
+            thread = threading.Thread(
+                target=self._dispatch,
+                args=(feed, feed.subscribe(), seen, stopping),
+                name=THREAD_NAME,
+                daemon=True,
+            )
+            self._dispatcher = (thread, stopping)
+            thread.start()
+
+    def stop(self, timeout_s: float = DRAIN_S) -> None:
+        """Dispatch what the feed already published, let the webhooks send their queues for at
+        most ``timeout_s`` in total, and forget them all."""
+        deadline = time.monotonic() + timeout_s
+        with self._lock:
+            dispatcher, self._dispatcher = self._dispatcher, None
+        if dispatcher is not None:
+            thread, stopping = dispatcher
+            stopping.set()
+            thread.join(timeout_s)
+        with self._lock:
+            webhooks = list(self._webhooks.values())
+            self._webhooks.clear()
+        for webhook in webhooks:
+            webhook.sender.stop_accepting()
+        for webhook in webhooks:
+            webhook.sender.close(deadline - time.monotonic())
+
+    def _dispatch(
+        self, feed: AlertFeed, sub: Subscription, seen: int, stopping: threading.Event
+    ) -> None:
+        def forward(alert: dict[str, Any]) -> None:
+            nonlocal seen
+            seq = int(alert["seq"])
+            if seq <= seen:
+                return  # already taken from the history
+            if seq > seen + 1:
+                log.warning("webhooks missed %d alerts", seq - seen - 1)
+            seen = seq
+            try:
+                self.submit_alert(alert)
+            except Exception as exc:  # noqa: BLE001 - the thread must outlive one bad alert
+                log.error("alert not handed to webhooks: %s", type(exc).__name__)
+
+        try:
+            while True:
+                alert = sub.get(0 if stopping.is_set() else POLL_S)
+                if alert is not None:
+                    forward(alert)
+                elif sub.dropped:
+                    try:
+                        sub = feed.subscribe()
+                    except TooManySubscribers:
+                        stopping.wait(POLL_S)  # keep reading the history until a slot is free
+                    for missed in feed.events_after(seen):
+                        forward(missed)
+                    if sub.dropped and stopping.is_set():
+                        return
+                elif stopping.is_set():
+                    return
+        finally:
+            sub.close()

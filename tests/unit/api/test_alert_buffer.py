@@ -127,15 +127,21 @@ def test_byte_bound_drops_oldest_big_alerts() -> None:
     assert buf.size_bytes < 10_000
 
 
-def test_alert_larger_than_the_buffer_reaches_subscribers_only(
+def test_alert_larger_than_the_buffer_leaves_a_stub_in_the_ring(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     buf = AlertBuffer(100, max_bytes=1_000)
     sub = buf.subscribe()
-    buf.publish({**alert(1), "blob": "x" * 2_000})
-    got = sub.get(0)
-    assert got is not None and got["seq"] == 1
-    assert buf.query() == [] and buf.size_bytes == 0 and buf.latest_seq == 1
+    ident = {"match_id": "m", "rule_id": "r", "rule_name": "R", "severity": "low", "ts_ms": 7}
+    buf.publish(alert(1))
+    buf.publish({**ident, "events": {"e": ["x" * 2_000]}})
+    buf.publish(alert(3))
+    live = [sub.get(0) for _ in range(3)]
+    assert live[1] is not None and live[1]["events"] and "truncated" not in live[1]
+    stub = {**ident, "seq": 2, "truncated": True}
+    assert buf.events_after(1)[0] == stub and buf.query(since_ms=7) == [stub]
+    assert seqs(buf.events_after(0)) == [1, 2, 3]  # no hole, and the older alert survived
+    assert 0 < buf.size_bytes < 1_000
     assert "'r'" in caplog.text and "xxx" not in caplog.text
 
 
