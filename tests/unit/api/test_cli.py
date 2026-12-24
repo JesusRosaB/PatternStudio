@@ -1,0 +1,208 @@
+"""``python -m patternstudio.api serve``."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from patternstudio.api.__main__ import (
+    EXIT_FAILURE,
+    EXIT_NO_EXTRA,
+    EXIT_USAGE,
+    SafeFormatter,
+    build_backend,
+    build_parser,
+    graceful_timeout_s,
+    main,
+)
+from patternstudio.api.settings import Settings
+
+from .conftest import TOKEN
+from .live_rules import threshold
+
+# Windows has no SIGTERM to send: Ctrl+Break, which reaches the whole process group
+STOP: int = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
+NEW_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+REPO = Path(__file__).resolve().parents[3]
+
+
+def env(**extra: str) -> dict[str, str]:
+    base = {k: v for k, v in os.environ.items() if not k.startswith("PATTERNSTUDIO_")}
+    return base | {"PYTHONPATH": str(REPO), "PATTERNSTUDIO_API_TOKENS": TOKEN} | extra
+
+
+def request(port: int, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        payload = None if body is None else json.dumps(body)
+        headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+        conn.request(method, path, payload, headers)
+        response = conn.getresponse()
+        text = response.read()
+        return response.status, json.loads(text) if text else None
+    finally:
+        conn.close()
+
+
+@contextmanager
+def served(tmp_path: Path, *args: str) -> Iterator[tuple[subprocess.Popen[bytes], int, Path]]:
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = int(s.getsockname()[1])
+    log = tmp_path / "api.log"
+    with log.open("wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "patternstudio.api", "serve", "--port", str(port), *args],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env(),
+            cwd=tmp_path,
+            creationflags=NEW_GROUP,
+        )
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            assert proc.poll() is None, log.read_text(errors="replace")
+            assert time.monotonic() < deadline, log.read_text(errors="replace")
+            try:
+                assert request(port, "GET", "/v2/health")[0] == 200
+                break
+            except OSError:
+                time.sleep(0.05)
+        yield proc, port, log
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(20)
+
+
+def test_cli_embedded_starts_and_serves_health(tmp_path: Path) -> None:
+    db = tmp_path / "rules.db"
+    with served(tmp_path, "--embedded", "--db", str(db)) as (proc, port, log):
+        assert request(port, "GET", "/v2/health")[1]["status"] == "ok"
+        assert request(port, "POST", "/v2/rules", threshold())[0] == 201
+        # the dry-run child is spawned: it imports the main module of the server again
+        body = {"rule": threshold(), "events": [{"t": 50, "timestamp": 1}]}
+        status, result = request(port, "POST", "/v2/dry-run", body)
+        assert status == 200 and len(result["matches"]) == 1, result
+        proc.send_signal(STOP)
+        assert proc.wait(20) == 0
+    assert db.exists() and TOKEN not in log.read_text(errors="replace")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["serve"],
+        ["serve", "--embedded", "--bootstrap", "k:9092"],
+        ["serve", "--embedded", "--port", "70000"],
+        ["serve", "--bootstrap", "k:9092", "--events-topic", "=x"],
+    ],
+)
+def test_usage_errors_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        main(argv)
+    assert info.value.code == EXIT_USAGE and "error" in capsys.readouterr().err
+
+
+def test_bad_environment_exits_2_naming_the_variable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PATTERNSTUDIO_API_MAX_RULES", "many")
+    with pytest.raises(SystemExit) as info:
+        main(["serve", "--embedded"])
+    assert info.value.code == EXIT_USAGE
+    assert "PATTERNSTUDIO_API_MAX_RULES" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("missing", "args", "hint"),
+    [
+        ("confluent_kafka", ["--bootstrap", "k:9092"], "patternstudio[kafka]"),
+        ("fastapi", ["--embedded"], "patternstudio[api]"),
+        ("uvicorn", ["--embedded"], "patternstudio[api]"),
+    ],
+)
+def test_cli_missing_kafka_extra_exit_3(missing: str, args: list[str], hint: str) -> None:
+    code = (
+        "import sys\n"
+        f"sys.modules[{missing!r}] = None\n"
+        "from patternstudio.api.__main__ import main\n"
+        f"sys.exit(main(['serve', *{args!r}]))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, env=env()
+    )
+    assert out.returncode == EXIT_NO_EXTRA == 3 and hint in out.stderr
+    assert "Traceback" not in out.stderr
+
+
+def test_unusable_database_exits_1_without_its_path(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    out = subprocess.run(
+        [sys.executable, "-m", "patternstudio.api", "serve", "--embedded"]
+        + ["--db", str(tmp_path / "secretdir" / "x.db")],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env(),
+    )
+    assert out.returncode == EXIT_FAILURE
+    assert "database" in out.stderr and "secretdir" not in out.stderr
+
+
+def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    class Spy:
+        def __init__(self, bootstrap: str, **kw: Any) -> None:
+            seen.update(kw, bootstrap=bootstrap)
+
+    monkeypatch.setattr("patternstudio.api.kafka_backend.KafkaBackend", Spy)
+    argv = ["serve", "--bootstrap", "k:9092", "--events-topic", "ev=alarms"]
+    argv += ["--rules-topic", "ru", "--alerts-topic", "al"]
+    args = build_parser().parse_args(argv)
+    build_backend(args, Settings(event_key_fields=("k",), alert_buffer=7))
+    assert (seen["bootstrap"], seen["events_topic"], seen["stream"]) == ("k:9092", "ev", "alarms")
+    assert (seen["rules_topic"], seen["alerts_topic"]) == ("ru", "al")
+    assert (seen["event_key_fields"], seen["alert_buffer"]) == (("k",), 7)
+    args = build_parser().parse_args(["serve", "--bootstrap", "k:9092"])
+    build_backend(args, Settings())
+    assert (seen["events_topic"], seen["stream"]) == ("patternstudio.events", "default")
+    assert build_backend(build_parser().parse_args(["serve", "--embedded"]), Settings()) is None
+
+
+def test_graceful_timeout_outlasts_a_dry_run() -> None:
+    assert graceful_timeout_s(Settings()) == 15
+    assert graceful_timeout_s(Settings(dryrun_timeout_s=30.5)) == 36
+
+
+def test_log_lines_hold_the_error_type_but_no_traceback() -> None:
+    try:
+        raise ValueError("body: 4111-1111")
+    except ValueError:
+        info = sys.exc_info()
+    record = logging.LogRecord(
+        "uvicorn.error", logging.ERROR, __file__, 1, "Exception in ASGI application\n", (), info
+    )
+    logging.Formatter().format(record)  # another handler has cached the traceback
+    record.stack_info = "Stack (most recent call last): secret"
+    line = SafeFormatter().format(record)
+    assert "Exception in ASGI application" in line and "[ValueError]" in line
+    assert "4111" not in line and "Traceback" not in line and "secret" not in line
+    assert "\n" not in line
+    assert record.exc_text is not None  # the record itself is left alone

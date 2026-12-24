@@ -1,0 +1,207 @@
+"""Command line of the API: ``python -m patternstudio.api serve ...``.
+
+Examples::
+
+    python -m patternstudio.api serve --embedded --db rules.db
+    python -m patternstudio.api serve --bootstrap kafka:9092 --db rules.db
+
+``--embedded`` matches events inside the API process. Without it ``--bootstrap`` is required:
+rules and events go to Kafka and workers (``python -m patternstudio.runtime worker``) match them;
+see :mod:`patternstudio.api.kafka_backend`. ``--events-topic TOPIC=STREAM`` names the stream the
+workers give to the events topic (``default`` when omitted). Everything else is configured by the
+``PATTERNSTUDIO_API_*`` variables (:meth:`patternstudio.api.settings.Settings.from_env`), the
+tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. ``--db``
+wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
+
+Run one process per database file. On SIGINT or SIGTERM the server ends the alert streams and
+waits for open requests for the dry-run timeout plus 5 s (15 s by default), then stops the backend
+and the webhooks: give a container a longer grace period (45 s). At most ``LIMIT_CONCURRENCY``
+connections are served at once, alert streams included; others get 503.
+
+**Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
+the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
+the error only. The access log is off, because it would show query strings.
+
+Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
+the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import signal
+import sys
+import threading
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+# Keep this module light, and free of fastapi and uvicorn: a dry-run child process is spawned and
+# imports it again.
+from patternstudio.api.settings import Settings
+
+if TYPE_CHECKING:
+    from patternstudio.api.backend import Backend
+
+log = logging.getLogger("patternstudio.api")
+
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_NO_EXTRA = 3
+LIMIT_CONCURRENCY = 256
+DEFAULT_STREAM = "default"
+
+
+class SafeFormatter(logging.Formatter):
+    """One line per record; of an exception only its type, never message or traceback."""
+
+    def __init__(self) -> None:
+        super().__init__("%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    def format(self, record: logging.LogRecord) -> str:
+        error = record.exc_info[0] if record.exc_info else None
+        clean = logging.makeLogRecord(record.__dict__)
+        clean.exc_info = clean.exc_text = clean.stack_info = None
+        line = " ".join(super().format(clean).split("\n")).rstrip()
+        return line if error is None else f"{line} [{error.__name__}]"
+
+
+def _configure_logging() -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(SafeFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    # uncaught errors of threads would otherwise be printed with their traceback
+    threading.excepthook = lambda args: log.error("a thread died: %s", args.exc_type.__name__)
+
+
+def _port(text: str) -> int:
+    value = int(text)
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 65535, got {value}")
+    return value
+
+
+def _topic_and_stream(text: str) -> tuple[str, str]:
+    topic, sep, stream = (part.strip() for part in text.partition("="))
+    if not topic or (sep and not stream):
+        raise argparse.ArgumentTypeError(f"expected TOPIC or TOPIC=STREAM, got {text!r}")
+    return topic, stream or DEFAULT_STREAM
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m patternstudio.api")
+    sub = parser.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("serve", help="serve the /v2 API")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=_port, default=8000)
+    s.add_argument("--db", help="SQLite file of the rules (default: PATTERNSTUDIO_API_DB)")
+    where = s.add_mutually_exclusive_group(required=True)
+    where.add_argument("--embedded", action="store_true", help="match in this process, no Kafka")
+    where.add_argument("--bootstrap", help="Kafka bootstrap servers HOST:PORT[,...]")
+    s.add_argument(
+        "--events-topic",
+        type=_topic_and_stream,
+        default=("patternstudio.events", DEFAULT_STREAM),
+        metavar="TOPIC[=STREAM]",
+    )
+    s.add_argument("--rules-topic", default="patternstudio.rules")
+    s.add_argument("--alerts-topic", default="patternstudio.alerts")
+    return parser
+
+
+def graceful_timeout_s(settings: Settings) -> int:
+    """How long a stopping server waits for open requests: longer than a dry-run may take."""
+    return math.ceil(settings.dryrun_timeout_s) + 5
+
+
+def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | None:
+    """The Kafka backend, or ``None`` for the embedded one that ``create_app`` makes."""
+    if args.embedded:
+        return None
+    from patternstudio.api.kafka_backend import KafkaBackend
+
+    topic, stream = args.events_topic
+    return KafkaBackend(
+        args.bootstrap,
+        events_topic=topic,
+        rules_topic=args.rules_topic,
+        alerts_topic=args.alerts_topic,
+        stream=stream,
+        event_key_fields=settings.event_key_fields,
+        alert_buffer=settings.alert_buffer,
+        alert_buffer_bytes=settings.alert_buffer_bytes,
+        max_regex_field_len=settings.max_event_string_len,
+    )
+
+
+def serve(args: argparse.Namespace, settings: Settings) -> int:
+    """Run the server until a signal; returns the exit code (see the module doc)."""
+    from patternstudio.runtime.kafka import KafkaUnavailableError
+
+    try:
+        import uvicorn
+
+        from patternstudio.api.app import create_app
+        from patternstudio.api.server import ApiServer
+    except ImportError:
+        print("error: the API needs pip install patternstudio[api]", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    import sqlite3
+
+    from patternstudio.api.store import StoreError
+
+    _configure_logging()
+    if not settings.tokens and not settings.auth_disabled:
+        log.warning("PATTERNSTUDIO_API_TOKENS is not set: every request but health gets 401")
+    if settings.db_path == ":memory:":
+        log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
+    try:
+        app = create_app(settings, backend=build_backend(args, settings))
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    except (sqlite3.Error, StoreError) as exc:
+        log.error("the rule database could not be opened: %s", type(exc).__name__)
+        return EXIT_FAILURE
+    server = ApiServer(
+        uvicorn.Config(
+            app,
+            host=args.host,
+            port=args.port,
+            log_config=None,  # ours, see SafeFormatter
+            access_log=False,
+            lifespan="on",
+            limit_concurrency=LIMIT_CONCURRENCY,
+            timeout_graceful_shutdown=graceful_timeout_s(settings),
+        )
+    )
+
+    def on_signal(signum: int, frame: object) -> None:
+        server.should_exit = True
+
+    # uvicorn has its own handlers while it serves; after a clean stop it restores these and
+    # raises the signal again, which must not turn the exit code into a failure
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
+    server.run()  # exits with 1 by itself when it cannot bind
+    return EXIT_OK if server.started else EXIT_FAILURE
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)  # exits with 2 on invalid arguments
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:  # names the variable, not its value
+        parser.error(str(exc))
+    if args.db is not None:
+        settings = replace(settings, db_path=args.db)
+    return serve(args, settings)
+
+
+if __name__ == "__main__":  # required: dry-run children are spawned and import this module
+    sys.exit(main())
