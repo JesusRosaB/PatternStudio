@@ -10,6 +10,16 @@ from typing import Any
 
 MIN_ALERT_BUFFER_BYTES = 1_048_576
 AI_PROVIDERS = frozenset({"", "gemini"})
+_AT_LEAST_1 = (
+    "max_body_bytes",
+    "max_ingest_batch",
+    "max_dryrun_events",
+    "max_rule_bytes",
+    "max_event_bytes",
+    "max_event_string_len",
+    "max_rules",
+    "alert_buffer",
+)
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -60,6 +70,9 @@ class Settings:
     )
 
     def __post_init__(self) -> None:
+        for name in _AT_LEAST_1:
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1")
         if not math.isfinite(self.dryrun_timeout_s) or self.dryrun_timeout_s <= 0:
             raise ValueError("dryrun_timeout_s must be a finite number > 0")
         if self.dryrun_max_concurrent < 1:

@@ -128,6 +128,86 @@ def test_bad_environment_exits_2_naming_the_variable(
     assert "PATTERNSTUDIO_API_MAX_RULES" in capsys.readouterr().err
 
 
+POSITIVE = [
+    "MAX_BODY_BYTES",
+    "MAX_INGEST_BATCH",
+    "MAX_DRYRUN_EVENTS",
+    "MAX_RULE_BYTES",
+    "MAX_EVENT_BYTES",
+    "MAX_EVENT_STRING_LEN",
+    "MAX_RULES",
+    "ALERT_BUFFER",
+]
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+@pytest.mark.parametrize("name", POSITIVE)
+def test_limits_below_1_are_refused_naming_the_setting(
+    name: str, value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(ValueError, match=f"^{name.lower()} must be >= 1$"):
+        Settings(**{name.lower(): int(value)})
+    monkeypatch.setattr("patternstudio.api.__main__.serve", lambda *_: 0)
+    monkeypatch.setenv(f"PATTERNSTUDIO_API_{name}", value)
+    with pytest.raises(SystemExit) as info:
+        main(["serve", "--embedded"])
+    assert info.value.code == EXIT_USAGE
+    assert f"{name.lower()} must be >= 1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "extra"),
+    [
+        (["--embedded"], {"PATTERNSTUDIO_API_ALERT_BUFFER": "0"}),
+        (["--embedded"], {"PATTERNSTUDIO_API_MAX_EVENT_STRING_LEN": "0"}),
+        (["--bootstrap", " "], {}),
+    ],
+)
+def test_bad_configuration_exits_2_without_a_traceback(
+    args: list[str], extra: dict[str, str]
+) -> None:
+    out = subprocess.run(
+        [sys.executable, "-m", "patternstudio.api", "serve", "--port", "0", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env(**extra),
+        timeout=60,
+    )
+    assert out.returncode == EXIT_USAGE == 2, out.stderr
+    assert "error" in out.stderr
+    assert "Traceback" not in out.stderr and ".py" not in out.stderr
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--bootstrap", ""],
+        ["--bootstrap", "  "],
+        ["--bootstrap", "k:9092", "--events-topic", "ev=bad stream"],
+        ["--bootstrap", "k:9092", "--events-topic", "ev=" + "s" * 65],
+        ["--bootstrap", "k:9092", "--events-topic", "a/b"],
+        ["--bootstrap", "k:9092", "--events-topic", "t" * 250],
+        ["--bootstrap", "k:9092", "--rules-topic", ""],
+        ["--bootstrap", "k:9092", "--alerts-topic", "a b"],
+    ],
+)
+def test_bad_kafka_names_exit_2(
+    flags: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("patternstudio.api.__main__.serve", lambda *_: 0)
+    with pytest.raises(SystemExit) as info:
+        main(["serve", *flags])
+    err = capsys.readouterr().err
+    assert info.value.code == EXIT_USAGE and flags[-2] in err and "Traceback" not in err
+
+
+def test_longest_valid_names_are_accepted() -> None:
+    topic, stream = "t" * 249, "s" * 64
+    argv = ["serve", "--bootstrap", "k:9092", "--events-topic", f"{topic}={stream}"]
+    assert build_parser().parse_args(argv).events_topic == (topic, stream)
+
+
 @pytest.mark.parametrize(
     ("missing", "args", "hint"),
     [

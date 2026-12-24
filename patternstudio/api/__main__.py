@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import re
 import signal
 import sys
 import threading
@@ -42,6 +43,7 @@ from typing import TYPE_CHECKING
 # Keep this module light, and free of fastapi and uvicorn: a dry-run child process is spawned and
 # imports it again.
 from patternstudio.api.settings import Settings
+from patternstudio.api.streams import STREAM_NAME_RE
 
 if TYPE_CHECKING:
     from patternstudio.api.backend import Backend
@@ -54,6 +56,7 @@ EXIT_USAGE = 2
 EXIT_NO_EXTRA = 3
 LIMIT_CONCURRENCY = 256
 DEFAULT_STREAM = "default"
+TOPIC_RE = re.compile(r"[A-Za-z0-9._-]{1,249}")  # what Kafka allows
 TRACEBACK = "Traceback (most recent call last)"
 
 
@@ -98,11 +101,27 @@ def _port(text: str) -> int:
     return value
 
 
+def _bootstrap(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text.strip()
+
+
+def _topic(text: str) -> str:
+    if TOPIC_RE.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(f"a topic must match {TOPIC_RE.pattern}, got {text!r}")
+    return text
+
+
 def _topic_and_stream(text: str) -> tuple[str, str]:
     topic, sep, stream = (part.strip() for part in text.partition("="))
     if not topic or (sep and not stream):
         raise argparse.ArgumentTypeError(f"expected TOPIC or TOPIC=STREAM, got {text!r}")
-    return topic, stream or DEFAULT_STREAM
+    if sep and STREAM_NAME_RE.fullmatch(stream) is None:
+        raise argparse.ArgumentTypeError(
+            f"a stream must match {STREAM_NAME_RE.pattern}, got {stream!r}"
+        )
+    return _topic(topic), stream or DEFAULT_STREAM
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -114,15 +133,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--db", help="SQLite file of the rules (default: PATTERNSTUDIO_API_DB)")
     where = s.add_mutually_exclusive_group(required=True)
     where.add_argument("--embedded", action="store_true", help="match in this process, no Kafka")
-    where.add_argument("--bootstrap", help="Kafka bootstrap servers HOST:PORT[,...]")
+    where.add_argument(
+        "--bootstrap", type=_bootstrap, help="Kafka bootstrap servers HOST:PORT[,...]"
+    )
     s.add_argument(
         "--events-topic",
         type=_topic_and_stream,
         default=("patternstudio.events", DEFAULT_STREAM),
         metavar="TOPIC[=STREAM]",
     )
-    s.add_argument("--rules-topic", default="patternstudio.rules")
-    s.add_argument("--alerts-topic", default="patternstudio.alerts")
+    s.add_argument("--rules-topic", type=_topic, default="patternstudio.rules")
+    s.add_argument("--alerts-topic", type=_topic, default="patternstudio.alerts")
     return parser
 
 

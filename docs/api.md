@@ -103,7 +103,8 @@ reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price descri
 
 Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
-`WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value stops `serve` with exit code 2.
+`WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a
+limit below 1, stops `serve` with exit code 2.
 
 ## Errors
 
