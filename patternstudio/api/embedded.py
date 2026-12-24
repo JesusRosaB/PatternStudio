@@ -34,10 +34,10 @@ state at the next tick, so leave it unset for backfills.
 
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
-cap on every field a regex reads (:mod:`patternstudio.api.limits`) are mitigations, not a
-guarantee: a long-running regex still holds the engine lock (and the GIL), so it can block
-ingestion, rule changes and the whole API. Operators who need isolation should use the Kafka
-backend, whose separate workers do the matching.
+cap on every field a regex reads (:mod:`patternstudio.api.limits`) bound the time of one rule for
+one event to about a second, but not the sum over rules: a running regex holds the engine lock (and
+the GIL), so many slow rules can still block ingestion, rule changes and the whole API.
+Operators who need isolation should use the Kafka backend, whose separate workers do the matching.
 """
 
 from __future__ import annotations

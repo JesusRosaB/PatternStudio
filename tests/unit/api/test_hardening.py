@@ -281,18 +281,33 @@ def test_every_rule_route_refuses_too_many_regex_conditions() -> None:
 
 
 def test_a_stored_rule_over_the_regex_caps_cannot_be_enabled() -> None:
-    cmp = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*a*$b"}
+    fast = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*$b"}
+    slow = {**fast, "value": "a*a*a*$b"}
     store = MemoryRuleStore()  # filled directly, as before the caps existed
-    for rid, n in (("total", 21), ("heavy", 3), ("fine", 2)):
-        where = {"kind": "or", "items": [cmp] * n}
+    for rid, items in (("total", [fast] * 21), ("slow", [fast, slow]), ("fine", [fast] * 2)):
+        where = {"kind": "or", "items": items}
         old = {**rule({"kind": "event", "where": where}, rid), "enabled": False}
         store.create(Rule.model_validate(old))
     c = client(store)
-    for rid in ("total", "heavy"):
+    for rid in ("total", "slow"):
         r = c.post(f"/v2/rules/{rid}/enable")
         error = r.json()["error"]
         assert (r.status_code, error["code"]) == (422, "unsafe_regex")
-        assert error["details"][0]["path"] == "pattern"
+        assert error["details"][0]["path"].startswith("pattern")
         assert store.get(rid).rule.enabled is False
         assert c.post(f"/v2/rules/{rid}/disable").status_code == 200  # always possible
     assert c.post("/v2/rules/fine/enable").status_code == 200
+
+
+def test_a_longer_text_limit_makes_the_regex_check_stricter() -> None:
+    doc = rule(
+        {"kind": "event", "where": {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*$b"}}
+    )
+    for limit, status in ((256, 201), (1024, 422)):
+        app = create_app(Settings(tokens=(TOKEN,), max_event_string_len=limit))
+        c = TestClient(app, headers=H)
+        assert c.post("/v2/rules", json=doc).status_code == status
+        assert c.post("/v2/rules/validate", json=doc).json()["valid"] is (status == 201)
+        assert (c.post("/v2/dry-run", json={"rule": doc, "events": []}).status_code == 200) is (
+            status == 201
+        )

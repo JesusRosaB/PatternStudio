@@ -37,7 +37,7 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
             rule = parse_rule_payload(payload, ctx.settings)
         except ApiError as exc:
             return {"valid": False, "rule": None, "errors": _errors_of(exc), "warnings": []}
-        unsafe = check_regex_safety(rule)
+        unsafe = check_regex_safety(rule, ctx.settings.max_event_string_len)
         if unsafe:
             return {"valid": False, "rule": None, "errors": problem_details(unsafe), "warnings": []}
         return {

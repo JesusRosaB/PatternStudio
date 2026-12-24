@@ -74,7 +74,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     @router.post("/rules", status_code=201, response_model=StoredRuleOut)
     def create_rule(payload: Payload, response: Response) -> StoredRuleOut:
         rule = parse_rule_payload(payload, ctx.settings)
-        ensure_safe_regex(rule)
+        ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
         with ctx.exclusive():
@@ -107,7 +107,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     def explain_payload(body: ExplainBody) -> ExplainOut:
         """Read-only: parses like validate (same hardening), never stores or deploys."""
         rule = parse_rule_payload(body.rule, ctx.settings)
-        ensure_safe_regex(rule)
+        ensure_safe_regex(rule, ctx.settings)
         return _explain_out(explain(rule, body.lang))
 
     @router.get("/rules/{rule_id}/explain", response_model=ExplainOut)
@@ -128,7 +128,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         rule = parse_rule_payload(payload, ctx.settings)
         if rule.id != rule_id:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
-        ensure_safe_regex(rule)
+        ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
         with ctx.exclusive():
@@ -169,7 +169,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             if enabled:
                 with store_errors():
                     rule = ctx.store.get(rule_id).rule
-                ensure_safe_regex(rule)  # it may have been stored under older limits
+                ensure_safe_regex(rule, ctx.settings)  # it may have been stored under older limits
                 ensure_runnable(ctx, rule)
             with store_errors():
                 stored = ctx.store.set_enabled(rule_id, enabled)
@@ -202,7 +202,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 current = ctx.store.get(rule_id)
             # restore the rule body only: the current enabled flag is kept
             rule = old.rule.model_copy(update={"enabled": current.rule.enabled}, deep=True)
-            ensure_safe_regex(rule)
+            ensure_safe_regex(rule, ctx.settings)
             if rule.enabled:
                 ensure_runnable(ctx, rule)
             with store_errors():

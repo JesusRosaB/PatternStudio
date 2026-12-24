@@ -1,7 +1,7 @@
 """Per-event resource limits shared by dry-run (Task 5) and ingestion (Task 6).
 
-Regex predicates run over ``str(value)`` of event fields, and the static regex guard is only a
-heuristic: polynomial patterns (e.g. ``a*a*a*b``) are still quadratic or worse on long inputs.
+Regex predicates run over ``str(value)`` of event fields, and the regex guard
+(:mod:`patternstudio.api.safety`) bounds their time only for texts up to the length limit.
 Capping the serialized event size, every string value and key, and the ``str()`` length of every
 field a regex reads bounds the work a hostile event can cause. Walks are iterative, so they are
 safe on arbitrarily deep input.

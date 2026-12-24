@@ -96,7 +96,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
         """The user-rule pipeline (shape guards, size limit, v1 compile, regex safety)."""
         try:
             rule = parse_rule_payload(payload, s)
-            ensure_safe_regex(rule)
+            ensure_safe_regex(rule, s)
         except ApiError as exc:
             raise RuleRejected(_rejected_messages(exc)) from None
         return rule

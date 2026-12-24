@@ -68,8 +68,8 @@ def store_errors() -> Iterator[None]:
         raise ApiError(500, "store_corrupt", "stored rule data could not be read") from None
 
 
-def ensure_safe_regex(rule: Rule) -> None:
-    problems = check_regex_safety(rule)
+def ensure_safe_regex(rule: Rule, settings: Settings) -> None:
+    problems = check_regex_safety(rule, settings.max_event_string_len)
     if problems:
         raise ApiError(
             422, "unsafe_regex", "rule contains an unsafe regex", problem_details(problems)

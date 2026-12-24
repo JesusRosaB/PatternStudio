@@ -17,22 +17,32 @@ Before a rule is stored or evaluated every ``regex`` predicate must pass this ch
 * at most ``MAX_VARIABLE_ELEMENTS`` variable-width elements (variable repeats, i.e. min != max,
   plus every alternation and conditional group, repeated or not) in one pattern;
 * at most ``MAX_REGEX_PER_RULE`` ``regex`` conditions in one rule (predicates, ``until`` and the
-  comparison of a window), because the cost of one event grows with each of them, and at most
-  ``MAX_HEAVY_REGEX_PER_RULE`` of them use all ``MAX_VARIABLE_ELEMENTS`` variable elements.
+  comparison of a window);
+* the estimated worst case of all of them for ONE event is at most ``MAX_REGEX_SECONDS``.
 
-Residual risk: this is a heuristic over a private stdlib API; when it is unavailable or the parse
-fails the rule is rejected (fail closed). It is conservative: ``(foo|bar)+`` is refused. It does
-NOT bound polynomial patterns within the budget, e.g. ``a*a*a*b`` is O(n^4) with ``re.search`` on a
-long run of ``a``; that residual risk is bounded only by input size (event and string length caps on
-ingest and dry-run) and by the number of conditions per rule. Nothing bounds it across rules.
+The last check is the one that bounds the time. :mod:`patternstudio.api.regexcost` computes, from
+the parsed pattern, an upper bound of the work of one ``re.search`` on any text of the maximum
+length, which is why callers pass the length limit they enforce on events. The other checks keep
+the pattern inside what that estimate covers (a repeated body has one way to match). The engine
+searches a condition once per event, with one exception: a condition on the field of an earlier
+step (``alias.field``) reads another text for every open run, so it counts ``MAX_RUNS + 1`` times.
+
+What is not bounded: the sum over rules, texts longer than the limit (events that reach a worker
+without passing through this API), and rules that are already running (see ``docs/api.md``). The
+analysis uses a private stdlib API; when it is unavailable or the parse fails the rule is rejected
+(fail closed). It is conservative: ``(foo|bar)+`` is refused.
 """
 
 from __future__ import annotations
 
 import importlib
+import math
 import re
 from typing import Any
 
+from patternstudio.api import regexcost
+from patternstudio.api.limits import MAX_STRING_LEN
+from patternstudio.engine.sequence import MAX_RUNS
 from patternstudio.ir.models import (
     AllOf,
     And,
@@ -52,7 +62,7 @@ MAX_PATTERN_LEN = 200
 MAX_VARIABLE_ELEMENTS = 3
 MAX_REPEAT_PRODUCT = 1000
 MAX_REGEX_PER_RULE = 20
-MAX_HEAVY_REGEX_PER_RULE = 2  # conditions with MAX_VARIABLE_ELEMENTS variable elements
+MAX_REGEX_SECONDS = 1.0  # estimated worst case of all regex conditions of a rule for one event
 _WIDTH_CAP = 1_000_000
 
 try:  # private stdlib modules: fail closed when they are missing or changed
@@ -62,7 +72,7 @@ try:  # private stdlib modules: fail closed when they are missing or changed
     _SUBPATTERN, _BRANCH, _ATOMIC = _c.SUBPATTERN, _c.BRANCH, _c.ATOMIC_GROUP
     _ASSERTS = frozenset({_c.ASSERT, _c.ASSERT_NOT})
     _GROUPREF, _GROUPREF_EXISTS, _AT = _c.GROUPREF, _c.GROUPREF_EXISTS, _c.AT
-    _AVAILABLE = True
+    _AVAILABLE = regexcost.AVAILABLE
 except (ImportError, AttributeError):  # pragma: no cover
     _AVAILABLE = False
 
@@ -153,99 +163,107 @@ class _Scan:
                     self.walk(av[2], mult, repeated)
 
 
-def _is_heavy(pattern: str) -> bool:
-    """Whether a pattern without problems uses the whole budget of variable elements."""
-    scan = _Scan()
-    scan.walk(_parser.parse(pattern, 0))
-    return scan.variable == MAX_VARIABLE_ELEMENTS
-
-
-def _pattern_problem(pattern: str) -> str | None:
+def _analyse(pattern: str, length: int) -> tuple[str | None, float]:
+    """The problem of ``pattern``, or None and the estimated seconds of its slowest search."""
     if len(pattern) > MAX_PATTERN_LEN:
-        return f"regex longer than {MAX_PATTERN_LEN} characters"
+        return f"regex longer than {MAX_PATTERN_LEN} characters", 0.0
     try:
         re.compile(pattern)
     except (re.error, RecursionError, OverflowError):
-        return "invalid regex"
+        return "invalid regex", 0.0
     if not _AVAILABLE:  # pragma: no cover
-        return "regex safety analysis unavailable"
+        return "regex safety analysis unavailable", 0.0
     try:
         parsed = _parser.parse(pattern, 0)
         scan = _Scan()
         scan.walk(parsed)
+        reason = scan.reason
+        if reason is None and scan.variable > MAX_VARIABLE_ELEMENTS:
+            reason = f"more than {MAX_VARIABLE_ELEMENTS} variable-width elements"
+        if reason is not None:
+            return f"unsafe regex (possible catastrophic backtracking): {reason}", 0.0
+        return None, regexcost.worst_case_seconds(parsed, pattern, length)
     except (re.error, RecursionError, OverflowError, ValueError, IndexError, TypeError):
-        return "regex could not be analysed"
-    if scan.reason is not None:
-        return f"unsafe regex (possible catastrophic backtracking): {scan.reason}"
-    if scan.variable > MAX_VARIABLE_ELEMENTS:
-        return (
-            "unsafe regex (possible catastrophic backtracking): more than "
-            f"{MAX_VARIABLE_ELEMENTS} variable-width elements"
-        )
-    return None
+        return "regex could not be analysed", 0.0
 
 
-def _value_problem(value: object) -> str | None:
-    if not isinstance(value, str):
-        return "regex value must be a literal string"
-    return _pattern_problem(value)
+# The walk collects (path, value, texts) of every regex condition before any pattern is analysed;
+# ``texts`` is the number of different texts the engine may search for one event.
+_Found = list[tuple[str, object, int]]
 
 
-# The walk collects (path, value) of every regex condition before any pattern is analysed.
-_Found = list[tuple[str, object]]
-
-
-def _find_in_pred(pred: Predicate | None, path: str, out: _Found) -> None:
+def _find_in_pred(
+    pred: Predicate | None, path: str, out: _Found, aliases: frozenset[str] = frozenset()
+) -> None:
     if pred is None:
         return
     if isinstance(pred, Cmp):
         if pred.op == "regex":
-            out.append((path, pred.value))
+            alias, dot, _ = pred.field.partition(".")
+            out.append((path, pred.value, MAX_RUNS + 1 if dot and alias in aliases else 1))
     elif isinstance(pred, (And, Or)):
         for k, item in enumerate(pred.items):
-            _find_in_pred(item, f"{path}.items[{k}]", out)
+            _find_in_pred(item, f"{path}.items[{k}]", out, aliases)
     elif isinstance(pred, Not):
-        _find_in_pred(pred.item, f"{path}.item", out)
+        _find_in_pred(pred.item, f"{path}.item", out, aliases)
 
 
 def _find_in_node(node: PatternNode, path: str, out: _Found) -> None:
     if isinstance(node, EventNode):
         _find_in_pred(node.where, f"{path}.where", out)
     elif isinstance(node, SequenceNode):
+        # the names the engine binds the steps to (``step_<n>`` when a step has no alias)
+        aliases = frozenset(s.event.alias or f"step_{k}" for k, s in enumerate(node.steps))
         for k, step in enumerate(node.steps):
             sp = f"{path}.steps[{k}]"
-            _find_in_pred(step.event.where, f"{sp}.event.where", out)
+            _find_in_pred(step.event.where, f"{sp}.event.where", out, aliases)
             if step.quantifier is not None:
-                _find_in_pred(step.quantifier.until, f"{sp}.quantifier.until", out)
+                _find_in_pred(step.quantifier.until, f"{sp}.quantifier.until", out, aliases)
     elif isinstance(node, WindowNode):
         _find_in_pred(node.where, f"{path}.where", out)
         if node.op == "regex":
-            out.append((f"{path}.value", node.value))
+            out.append((f"{path}.value", node.value, 1))
     elif isinstance(node, (AllOf, AnyOf)):
         for k, item in enumerate(node.items):
             _find_in_node(item, f"{path}.items[{k}]", out)
 
 
-def check_regex_safety(rule: Rule) -> list[str]:
+def check_regex_safety(rule: Rule, max_text_len: int = MAX_STRING_LEN) -> list[str]:
     """Human-readable problems (``"<path>: <message>"``) for every unsafe regex in ``rule``.
 
-    Above ``MAX_REGEX_PER_RULE`` conditions that is the only problem reported.
+    ``max_text_len`` is the longest text the caller lets a regex read. Above
+    ``MAX_REGEX_PER_RULE`` conditions that is the only problem reported.
     """
     found: _Found = []
     _find_in_node(rule.pattern, "pattern", found)
     if len(found) > MAX_REGEX_PER_RULE:
         return [f"pattern: more than {MAX_REGEX_PER_RULE} regex conditions in one rule"]
     problems: list[str] = []
-    heavy = 0
-    for path, value in found:
-        problem = _value_problem(value)
+    total = 0.0
+    for path, value, texts in found:
+        if not isinstance(value, str):
+            problems.append(f"{path}: regex value must be a literal string")
+            continue
+        problem, seconds = _analyse(value, max_text_len)
+        if problem is None and seconds * texts > MAX_REGEX_SECONDS:
+            problem = (
+                f"regex too slow: worst case estimated at {_seconds(seconds * texts)} s per "
+                f"event, limit {MAX_REGEX_SECONDS:g} s"
+            )
         if problem is not None:
             problems.append(f"{path}: {problem}")
-        elif isinstance(value, str) and _is_heavy(value):
-            heavy += 1
-    if heavy > MAX_HEAVY_REGEX_PER_RULE:
+        else:
+            total += seconds * texts
+    if total > MAX_REGEX_SECONDS:
         problems.append(
-            f"pattern: more than {MAX_HEAVY_REGEX_PER_RULE} regex conditions with "
-            f"{MAX_VARIABLE_ELEMENTS} variable-width elements in one rule"
+            f"pattern: regex conditions too slow together: worst case estimated at "
+            f"{_seconds(total)} s per event, limit {MAX_REGEX_SECONDS:g} s for one rule"
         )
     return problems
+
+
+def _seconds(value: float) -> str:
+    """Two significant digits, rounded up, so that a refused value never reads as the limit."""
+    digits = max(0, 1 - math.floor(math.log10(value)))
+    scale = 10**digits
+    return f"{math.ceil(value * scale) / scale:g}" if value < 1e6 else "over 1000000"

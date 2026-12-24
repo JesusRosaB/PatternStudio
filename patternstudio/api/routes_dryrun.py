@@ -48,7 +48,7 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
                 rule = ctx.store.get(body.rule_id).rule
         else:
             rule = parse_rule_payload(body.rule, ctx.settings)
-        ensure_safe_regex(rule)
+        ensure_safe_regex(rule, ctx.settings)
         return sandbox.run(
             rule=rule.model_dump(mode="json"),
             events=body.events,

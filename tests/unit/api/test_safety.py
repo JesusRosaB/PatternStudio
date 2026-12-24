@@ -235,14 +235,81 @@ def test_lookaround_outside_repeats_stays_allowed(pattern: str) -> None:
     assert check_regex_safety(_event(_cmp(pattern))) == []
 
 
-def test_at_most_two_conditions_use_all_variable_elements() -> None:
-    heavy, light = _cmp(r"\d+\.\d+\.\d+"), _cmp(r"\d+\.\d+")
-    allowed = _event({"kind": "or", "items": [heavy] * 2 + [light] * 18})
-    assert check_regex_safety(allowed) == []
-    three = _event({"kind": "or", "items": [heavy, light, heavy, heavy]})
-    message = "pattern: more than 2 regex conditions with 3 variable-width elements in one rule"
-    assert check_regex_safety(three) == [message]
+SLOW = "regex too slow: worst case estimated at "
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "a*a*a*$b",
+        "a*a*a*b",
+        "a*a*a*(?:aa){30}$b",  # took 22.8 s, and used to be accepted
+        "(?i)a*a*" + "(?=(?:a){80})" * 12 + "$b",
+        "a*a*(a)*$b",
+        ".*a.*b.*c",
+        "(?m)a*^a*a*(?:aa){30}b",  # with this flag ``^`` does not limit the search
+    ],
+)
+def test_a_pattern_over_the_time_limit_is_refused(pattern: str) -> None:
+    problems = check_regex_safety(_event(_cmp(pattern)))
+    assert len(problems) == 1
+    assert problems[0].startswith(f"pattern.where: {SLOW}")
+    assert problems[0].endswith(" s per event, limit 1 s")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"\d+\.\d+\.\d+",
+        r"[\w.+-]+@[\w-]+\.[\w.]+",
+        r"\w+\s\w+\s\w+",
+        ".*error.*timeout",
+        "(?i)error.*timeout.*db",
+        "^.*a.*b.*c$",
+        r"^(GET|POST|PUT) /api/\w+$",
+        "a*+a*+a*+$b",
+    ],
+)
+def test_ordinary_patterns_fit_many_times_in_one_rule(pattern: str) -> None:
+    assert check_regex_safety(_event({"kind": "or", "items": [_cmp(pattern)] * 9})) == []
+
+
+def test_the_time_limit_is_for_all_conditions_of_a_rule() -> None:
+    items = [_cmp("a*a*(?:aa){10}$b")] * 20
+    assert check_regex_safety(_event({"kind": "or", "items": items[:1]})) == []
+    problems = check_regex_safety(_event({"kind": "or", "items": items}))
+    assert len(problems) == 1
+    assert problems[0].startswith("pattern: regex conditions too slow together: worst case")
+    assert problems[0].endswith(" s per event, limit 1 s for one rule")
     # a pattern that is refused for itself is reported once, and not counted again
-    mixed = _event({"kind": "or", "items": [heavy, heavy, _cmp("(a+)+")]})
+    mixed = _event({"kind": "or", "items": [_cmp("a*a*$b"), _cmp("(a+)+"), _cmp("a*a*a*$b")]})
     problems = check_regex_safety(mixed)
-    assert len(problems) == 1 and problems[0].startswith("pattern.where.items[2]: ")
+    assert [p.split(": ")[0] for p in problems] == [
+        "pattern.where.items[1]",
+        "pattern.where.items[2]",
+    ]
+
+
+def test_the_time_limit_follows_the_length_of_the_texts() -> None:
+    rule = _event(_cmp("a*a*$b"))
+    assert check_regex_safety(rule) == check_regex_safety(rule, 256) == []
+    assert check_regex_safety(rule, 1024)[0].startswith(f"pattern.where: {SLOW}")
+    assert check_regex_safety(_event(_cmp("a*a*a*$b")), 64) == []
+
+
+def test_a_regex_on_an_earlier_step_counts_once_per_open_run() -> None:
+    def seq(field: str, alias: str | None = "a", pattern: str = "a*a*$b") -> Rule:
+        cmp = {"kind": "cmp", "field": field, "op": "regex", "value": pattern}
+        steps = [
+            {"event": {"kind": "event", "alias": alias}},
+            {"event": {"kind": "event", "where": cmp}},
+        ]
+        return _rule({"kind": "sequence", "steps": steps})
+
+    assert check_regex_safety(seq("msg")) == []
+    assert check_regex_safety(seq("other.msg")) == []  # a field with a dot, not an alias
+    for rule in (seq("a.msg"), seq("step_0.msg", None)):
+        problems = check_regex_safety(rule)
+        assert len(problems) == 1
+        assert problems[0].startswith(f"pattern.steps[1].event.where: {SLOW}")
+    assert check_regex_safety(seq("a.msg", pattern=r"^\w+@\w+\.\w+$")) == []

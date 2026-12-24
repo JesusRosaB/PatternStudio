@@ -6,7 +6,7 @@ interrupted in-process.
 
 Events are wrapped into runtime ``Record`` objects and decoded with ``decode_record``, so the
 timestamp rules (``timestamp`` field, else the event index in ms) and validation match the
-worker. Regex safety is a heuristic (see :mod:`patternstudio.api.safety`); callers must run
+worker. Regex time is bounded by the caller (see :mod:`patternstudio.api.safety`), who must run
 ``ensure_safe_regex`` first, and :mod:`patternstudio.api.limits` bounds the strings regexes see.
 
 Time is explicit (event timestamps and ``final_watermark_ms``), so a dry-run is deterministic

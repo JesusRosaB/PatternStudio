@@ -188,7 +188,7 @@ def test_unsafe_regex_rejected_through_injected_validator() -> None:
     def validator(payload: dict[str, Any]) -> Rule:
         try:
             rule = parse_rule_payload(payload, settings)
-            ensure_safe_regex(rule)
+            ensure_safe_regex(rule, settings)
         except ApiError as exc:
             raise RuleRejected([exc.message]) from None
         return rule
@@ -218,7 +218,7 @@ def test_deeply_nested_output_rejected_fast() -> None:
     def validator(payload: dict[str, Any]) -> Rule:
         try:
             rule = parse_rule_payload(payload, settings)
-            ensure_safe_regex(rule)
+            ensure_safe_regex(rule, settings)
         except ApiError as exc:
             raise RuleRejected([exc.message]) from None
         return rule

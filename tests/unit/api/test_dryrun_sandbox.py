@@ -32,8 +32,9 @@ def _children() -> list[int]:
 def test_pathological_regex_times_out_and_api_survives() -> None:
     cl = _client(dryrun_timeout_s=1.5)
     rule = v2()
-    rule["pattern"]["where"] = {"kind": "cmp", "field": "s", "op": "regex", "value": "a*a*a*b"}
-    events = [{"s": "a" * 256}] * 300
+    rule["pattern"]["where"] = {"kind": "cmp", "field": "s", "op": "regex", "value": "a*a*$b"}
+    # different texts, about 15 ms each: the engine remembers the result for the last one
+    events = [{"s": "a" * (250 + i % 7)} for i in range(1000)]
     t0 = time.monotonic()
     r = cl.post("/v2/dry-run", json={"rule": rule, "events": events})
     assert r.status_code == 422 and r.json()["error"]["code"] == "dryrun_timeout"
