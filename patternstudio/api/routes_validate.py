@@ -44,7 +44,7 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
             "valid": True,
             "rule": rule.model_dump(mode="json"),
             "errors": [],
-            "warnings": rule_warnings(rule, ctx.streams),
+            "warnings": rule_warnings(rule, ctx.streams, ctx.backend),
         }
 
     @router.get("/templates")

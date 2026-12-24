@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
-from patternstudio.api.backend import Backend
+from patternstudio.api.backend import Backend, PartitionKeyMismatch
 from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
 from patternstudio.api.safety import check_regex_safety
@@ -72,6 +72,23 @@ def ensure_safe_regex(rule: Rule) -> None:
         raise ApiError(
             422, "unsafe_regex", "rule contains an unsafe regex", problem_details(problems)
         )
+
+
+def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
+    """409 when the backend can never run ``rule`` correctly."""
+    try:
+        ctx.backend.check_rule(rule)
+    except PartitionKeyMismatch as exc:
+        raise ApiError(
+            409,
+            "partition_key_mismatch",
+            "partition_by must include every event key field of this deployment "
+            "(and be empty when it has none)",
+            {
+                "event_key_fields": list(exc.event_key_fields),
+                "partition_by": list(exc.partition_by),
+            },
+        ) from None
 
 
 def problem_details(problems: list[str]) -> list[dict[str, str]]:

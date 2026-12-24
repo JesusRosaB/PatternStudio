@@ -33,6 +33,10 @@ class Settings:
     ingest_batch_budget_s: float = 5.0
     state_ttl_ms: int | None = None  # embedded engine: drop partitions idle for this long
     v1_key_field: str = "sensor_id"
+    # Kafka backend: the event fields that make the message key. A rule runs only if its
+    # partition_by contains all of them; () gives every event one constant key (one partition,
+    # so one worker does all the matching) and then only rules without partition_by run.
+    event_key_fields: tuple[str, ...] = ()
     db_path: str = ":memory:"
     cors_origins: tuple[str, ...] = ()
     allow_private_webhooks: bool = False  # let webhooks reach loopback and private addresses
@@ -133,6 +137,7 @@ class Settings:
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
             state_ttl_ms=ttl,
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
+            event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),
             cors_origins=_csv(env.get(p + "CORS", "")),
             allow_private_webhooks=flag("ALLOW_PRIVATE_WEBHOOKS"),

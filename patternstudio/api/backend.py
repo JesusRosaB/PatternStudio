@@ -20,6 +20,15 @@ class BackendError(Exception):
     """The backend could not do what was asked. Messages must hold no paths or secrets."""
 
 
+class PartitionKeyMismatch(BackendError):
+    """The events are not keyed in a way that keeps each partition of the rule together."""
+
+    def __init__(self, event_key_fields: tuple[str, ...], partition_by: tuple[str, ...]) -> None:
+        super().__init__("the rule's partition_by does not fit the event key fields")
+        self.event_key_fields = event_key_fields
+        self.partition_by = partition_by
+
+
 class Rejection(TypedDict):
     index: int
     reason: str
@@ -63,6 +72,16 @@ class Backend(Protocol):
     def start(self) -> None: ...
 
     def stop(self) -> None: ...
+
+    def check_rule(self, rule: Rule) -> None:
+        """Raise :class:`PartitionKeyMismatch` when this backend can never run ``rule``
+        correctly. No I/O: called before the rule is stored."""
+        ...
+
+    def rule_warnings(self, rule: Rule) -> list[str]:
+        """What the author of ``rule`` should know about this backend (at most 160 characters
+        each); no I/O."""
+        ...
 
     def apply_rule(self, rule: Rule) -> None:
         """Insert or replace ``rule``; raises :class:`BackendError`."""

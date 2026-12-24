@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from patternstudio.api.context import (
     ApiContext,
     deploy,
+    ensure_runnable,
     ensure_safe_regex,
     log,
     remove_deleted,
@@ -74,6 +75,8 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     def create_rule(payload: Payload, response: Response) -> StoredRuleOut:
         rule = parse_rule_payload(payload, ctx.settings)
         ensure_safe_regex(rule)
+        if rule.enabled:
+            ensure_runnable(ctx, rule)
         with ctx.exclusive():
             with store_errors():
                 if ctx.store.count() >= ctx.settings.max_rules:
@@ -126,6 +129,8 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         if rule.id != rule_id:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
         ensure_safe_regex(rule)
+        if rule.enabled:
+            ensure_runnable(ctx, rule)
         with ctx.exclusive():
             with store_errors():
                 stored = ctx.store.replace(rule)
@@ -161,6 +166,10 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     def _set_enabled(rule_id: str, enabled: bool) -> StoredRuleOut:
         with ctx.exclusive():
+            if enabled:
+                with store_errors():
+                    rule = ctx.store.get(rule_id).rule
+                ensure_runnable(ctx, rule)
             with store_errors():
                 stored = ctx.store.set_enabled(rule_id, enabled)
             return stored_out(deploy(ctx, stored))
@@ -193,6 +202,8 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             # restore the rule body only: the current enabled flag is kept
             rule = old.rule.model_copy(update={"enabled": current.rule.enabled}, deep=True)
             ensure_safe_regex(rule)
+            if rule.enabled:
+                ensure_runnable(ctx, rule)
             with store_errors():
                 stored = ctx.store.replace(rule, note=f"restore of version {version}")
             return stored_out(deploy(ctx, stored))

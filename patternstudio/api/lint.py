@@ -1,7 +1,8 @@
-"""Non-fatal checks for ``/v2/rules/validate``: event-time rules, fields absent from streams."""
+"""Non-fatal checks for ``/v2/rules/validate``: backend warnings, fields absent from streams."""
 
 from __future__ import annotations
 
+from patternstudio.api.backend import Backend
 from patternstudio.api.streams import StreamRegistry, StreamSchema
 from patternstudio.ir.models import (
     AllOf,
@@ -21,10 +22,6 @@ from patternstudio.ir.models import (
 
 MAX_WARNINGS = 50
 MAX_WARNING_LEN = 160
-EVENT_TIME_WARNING = (
-    "event-time rule: the embedded API uses a processing-time watermark and drops late events; "
-    "dry-run does not show this. Use a worker with event-time watermarks"
-)
 
 
 def _aliases(node: PatternNode, out: dict[str, str]) -> None:
@@ -91,10 +88,9 @@ class _Linter:
                 self.node(item)
 
 
-def rule_warnings(rule: Rule, streams: StreamRegistry) -> list[str]:
-    """Every warning of ``rule``, at most :data:`MAX_WARNINGS`."""
-    out = [EVENT_TIME_WARNING] if rule.time_semantics == "event" else []
-    return (out + stream_warnings(rule, streams))[:MAX_WARNINGS]
+def rule_warnings(rule: Rule, streams: StreamRegistry, backend: Backend) -> list[str]:
+    """Every warning of ``rule``, those of ``backend`` first, at most :data:`MAX_WARNINGS`."""
+    return (backend.rule_warnings(rule) + stream_warnings(rule, streams))[:MAX_WARNINGS]
 
 
 def stream_warnings(rule: Rule, streams: StreamRegistry) -> list[str]:

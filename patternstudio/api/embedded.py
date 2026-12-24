@@ -69,6 +69,12 @@ INGEST_CHUNK = 16
 """Events processed per hold of the engine lock."""
 
 
+EVENT_TIME_WARNING = (
+    "event-time rule: the embedded API uses a processing-time watermark and drops late events; "
+    "dry-run does not show this. Use a worker with event-time watermarks"
+)
+
+
 class EmbeddedBackend:
     """Implements ``Backend``.
 
@@ -185,6 +191,12 @@ class EmbeddedBackend:
             self._engine_stats = dict(self._engine.stats)
 
     # ------------------------------------------------------------------ rules
+    def check_rule(self, rule: Rule) -> None:
+        """One engine sees every event, so any ``partition_by`` works."""
+
+    def rule_warnings(self, rule: Rule) -> list[str]:
+        return [EVENT_TIME_WARNING] if rule.time_semantics == "event" else []
+
     def apply_rule(self, rule: Rule) -> None:
         if not rule.enabled:
             self.remove_rule(rule.id)
