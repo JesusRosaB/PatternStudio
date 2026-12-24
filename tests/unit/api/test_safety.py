@@ -233,3 +233,16 @@ def test_lookaround_inside_a_repeat_is_refused(pattern: str) -> None:
 @pytest.mark.parametrize("pattern", [r"^(?!test)\w+$", r"(?=a*b)a", r"a(?<=a)b", r"(?:(?=a)a)?b"])
 def test_lookaround_outside_repeats_stays_allowed(pattern: str) -> None:
     assert check_regex_safety(_event(_cmp(pattern))) == []
+
+
+def test_at_most_two_conditions_use_all_variable_elements() -> None:
+    heavy, light = _cmp(r"\d+\.\d+\.\d+"), _cmp(r"\d+\.\d+")
+    allowed = _event({"kind": "or", "items": [heavy] * 2 + [light] * 18})
+    assert check_regex_safety(allowed) == []
+    three = _event({"kind": "or", "items": [heavy, light, heavy, heavy]})
+    message = "pattern: more than 2 regex conditions with 3 variable-width elements in one rule"
+    assert check_regex_safety(three) == [message]
+    # a pattern that is refused for itself is reported once, and not counted again
+    mixed = _event({"kind": "or", "items": [heavy, heavy, _cmp("(a+)+")]})
+    problems = check_regex_safety(mixed)
+    assert len(problems) == 1 and problems[0].startswith("pattern.where.items[2]: ")

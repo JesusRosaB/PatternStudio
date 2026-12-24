@@ -17,7 +17,8 @@ Before a rule is stored or evaluated every ``regex`` predicate must pass this ch
 * at most ``MAX_VARIABLE_ELEMENTS`` variable-width elements (variable repeats, i.e. min != max,
   plus every alternation and conditional group, repeated or not) in one pattern;
 * at most ``MAX_REGEX_PER_RULE`` ``regex`` conditions in one rule (predicates, ``until`` and the
-  comparison of a window), because the cost of one event grows with each of them.
+  comparison of a window), because the cost of one event grows with each of them, and at most
+  ``MAX_HEAVY_REGEX_PER_RULE`` of them use all ``MAX_VARIABLE_ELEMENTS`` variable elements.
 
 Residual risk: this is a heuristic over a private stdlib API; when it is unavailable or the parse
 fails the rule is rejected (fail closed). It is conservative: ``(foo|bar)+`` is refused. It does
@@ -51,6 +52,7 @@ MAX_PATTERN_LEN = 200
 MAX_VARIABLE_ELEMENTS = 3
 MAX_REPEAT_PRODUCT = 1000
 MAX_REGEX_PER_RULE = 20
+MAX_HEAVY_REGEX_PER_RULE = 2  # conditions with MAX_VARIABLE_ELEMENTS variable elements
 _WIDTH_CAP = 1_000_000
 
 try:  # private stdlib modules: fail closed when they are missing or changed
@@ -151,6 +153,13 @@ class _Scan:
                     self.walk(av[2], mult, repeated)
 
 
+def _is_heavy(pattern: str) -> bool:
+    """Whether a pattern without problems uses the whole budget of variable elements."""
+    scan = _Scan()
+    scan.walk(_parser.parse(pattern, 0))
+    return scan.variable == MAX_VARIABLE_ELEMENTS
+
+
 def _pattern_problem(pattern: str) -> str | None:
     if len(pattern) > MAX_PATTERN_LEN:
         return f"regex longer than {MAX_PATTERN_LEN} characters"
@@ -226,5 +235,17 @@ def check_regex_safety(rule: Rule) -> list[str]:
     _find_in_node(rule.pattern, "pattern", found)
     if len(found) > MAX_REGEX_PER_RULE:
         return [f"pattern: more than {MAX_REGEX_PER_RULE} regex conditions in one rule"]
-    problems = ((path, _value_problem(value)) for path, value in found)
-    return [f"{path}: {problem}" for path, problem in problems if problem is not None]
+    problems: list[str] = []
+    heavy = 0
+    for path, value in found:
+        problem = _value_problem(value)
+        if problem is not None:
+            problems.append(f"{path}: {problem}")
+        elif isinstance(value, str) and _is_heavy(value):
+            heavy += 1
+    if heavy > MAX_HEAVY_REGEX_PER_RULE:
+        problems.append(
+            f"pattern: more than {MAX_HEAVY_REGEX_PER_RULE} regex conditions with "
+            f"{MAX_VARIABLE_ELEMENTS} variable-width elements in one rule"
+        )
+    return problems
