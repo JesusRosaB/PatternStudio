@@ -265,9 +265,9 @@ PATTERN kinds: {nodes}.
 - "event": stream, alias, where (predicate).
 - "sequence": steps [{{event: <event node>, mode "match"|"not", contiguity \
 "strict"|"relaxed"|"any", quantifier {{min, max, greedy, until}}}}], within_ms. First \
-step must be "match"; a trailing "not" step (absence) needs within_ms and alerts when that time \
-has passed without the event. "field" names a field of the step's own event; a "ref" may only \
-point to an alias of an EARLIER step of the same sequence.
+step must be "match"; a trailing "not" step (absence) needs within_ms and alerts when that time, \
+counted from its FIRST event, has passed without the event. "field" names a field of the \
+step's own event; a "ref" may only point to an alias of an EARLIER step of the same sequence.
   contiguity: "strict": the very next event of the partition, whatever its type ("consecutive", \
 "in a row"); "relaxed" (default): skips other events up to the first one that matches; "any": \
 like relaxed, but also tries every later event that matches.
@@ -275,7 +275,9 @@ like relaxed, but also tries every later event that matches.
 {{"min":1,"max":null}}, "3 or more" {{"min":3,"max":null}}; a repeated last step alerts as soon as \
 min is reached. until: a predicate; the first event that matches it ends the repetition. greedy \
 (default true): an event that fits both the repetition and the next step stays in the \
-repetition; false: it moves to the next step. A "not" step takes no quantifier.
+repetition; false: it moves to the next step. A "not" step takes no quantifier. \
+The bounds of a sequence add up to at most 1000 events, and one with "max":null holds 200 events \
+at most: count larger numbers with a window.
 - "window": window {{type "tumbling"|"sliding"|"session", size_ms | gap_ms}}, field, agg, op, \
 value, where. \
 Aggregators (even count and distinct_count) only see events where "field" is present and \

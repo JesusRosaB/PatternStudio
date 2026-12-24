@@ -201,3 +201,9 @@ def test_a_missing_field_fails_every_comparison_but_not_its_negation() -> None:
     for where, matches in ((ne, 0), ({"kind": "not", "item": eq}, 1)):
         rule = {"id": "r", "name": "r", "pattern": {"kind": "event", "where": where}}
         assert len(_run(rule, [({"other": 1}, 0)], None)) == matches
+
+
+def test_an_absence_counts_from_the_first_event() -> None:
+    rule = _seq(_on("a"), _on("b"), _on("c", mode="not"))
+    [match] = _run(rule, [({"type": "a"}, 0), ({"type": "b"}, 59_900)], 60_000)
+    assert match.ts_ms == 60_000

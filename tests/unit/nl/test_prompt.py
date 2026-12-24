@@ -51,6 +51,9 @@ def test_prompt_states_the_semantics_that_change_a_rule() -> None:
         'keep the default "processing"',
         'even "!="',
         "all_of child",
+        "counted from its FIRST event",
+        "at most 1000 events",
+        "200 events",
     ):
         assert text in p, text
     for value in ("strict", "relaxed", "any", "no_skip", "skip_past_last", "skip_to_next"):
