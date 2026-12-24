@@ -28,10 +28,14 @@ def wait_until(cond: Callable[[], bool], timeout_s: float = 5.0) -> None:
 
 
 class Served:
-    def __init__(self, app: FastAPI) -> None:
+    def __init__(self, app: FastAPI, server: Callable[[FastAPI], ApiServer] | None = None) -> None:
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = int(self.sock.getsockname()[1])
-        self.server = ApiServer(uvicorn.Config(app, log_config=None, lifespan="on"))
+        self.server = (
+            ApiServer(uvicorn.Config(app, log_config=None, lifespan="on"))
+            if server is None
+            else server(app)
+        )
         self.thread = threading.Thread(
             target=self.server.run, kwargs={"sockets": [self.sock]}, daemon=True
         )
@@ -80,8 +84,8 @@ class Sse:
 
 
 @contextmanager
-def serving(app: FastAPI) -> Iterator[Served]:
-    served = Served(app)
+def serving(app: FastAPI, server: Callable[[FastAPI], ApiServer] | None = None) -> Iterator[Served]:
+    served = Served(app, server)
     served.start()
     try:
         yield served

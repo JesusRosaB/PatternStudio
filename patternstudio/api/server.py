@@ -5,6 +5,11 @@ ASGI server (plain ``uvicorn`` included) needs its own graceful-shutdown timeout
 ``timeout_graceful_shutdown`` in uvicorn: such servers wait for open requests *before* they run
 the lifespan shutdown, which is what ends the streams, so one stream client can keep them from
 exiting and the backend and webhooks from stopping.
+
+It also closes connections that are silent or slow to send a request. uvicorn counts every open
+connection against ``limit_concurrency`` and has no timer for a request that never arrives, so
+without this a few hundred silent connections, which need no token, block the server for good.
+A client that keeps opening connections can still do that: put a reverse proxy in front.
 """
 
 from __future__ import annotations
@@ -12,14 +17,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+from typing import Any
 
 import uvicorn
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from patternstudio.api.sse import AlertStreams
 
 log = logging.getLogger("patternstudio.api")
 
 GRACEFUL_SHUTDOWN_S = 2
+REQUEST_HEAD_TIMEOUT_S = 10.0
+REQUEST_BODY_TIMEOUT_S = 30.0
 
 
 def _not_a_cancelled_request(record: logging.LogRecord) -> bool:
@@ -37,16 +46,84 @@ def _not_a_cancelled_request(record: logging.LogRecord) -> bool:
     )
 
 
+def _with_request_timeouts(
+    base: type[H11Protocol], head_timeout_s: float, body_timeout_s: float
+) -> type[H11Protocol]:
+    """``base`` with a limit on the time a client takes to send a request.
+
+    The time is for the whole head and the whole body: a client that sends a byte now and then
+    does not extend it. After a response the keep-alive time is added to that of the next head.
+    There is no limit while the app works on a request or sends its response.
+    """
+
+    class TimedProtocol(base):  # type: ignore[valid-type, misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._waits_for: tuple[str, object] | None = None
+            self._timer: asyncio.TimerHandle | None = None
+
+        def connection_made(self, transport: Any) -> None:
+            super().connection_made(transport)
+            self._watch()
+
+        def data_received(self, data: bytes) -> None:
+            super().data_received(data)
+            self._watch()
+
+        def on_response_complete(self) -> None:
+            super().on_response_complete()
+            self._watch()
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            self._cancel()
+            super().connection_lost(exc)
+
+        def _cancel(self) -> None:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+        def _watch(self) -> None:
+            """Start the timer of what the server waits for now, unless it is running already."""
+            cycle = self.cycle
+            if cycle is None or cycle.response_complete:
+                waits_for: tuple[str, object] = ("head", cycle)
+                timeout = head_timeout_s + (0 if cycle is None else self.timeout_keep_alive)
+            elif cycle.more_body:
+                waits_for, timeout = ("body", cycle), body_timeout_s
+            else:
+                waits_for, timeout = ("response", cycle), None
+            if waits_for == self._waits_for:
+                return
+            self._cancel()
+            self._waits_for = waits_for
+            if timeout is not None and not self.transport.is_closing():
+                self._timer = self.loop.call_later(timeout, self.transport.abort)
+
+    return TimedProtocol
+
+
 class ApiServer(uvicorn.Server):
     """Ends the open alert streams, then waits for requests for a bounded time.
 
     The bound is the config's ``timeout_graceful_shutdown``, or ``GRACEFUL_SHUTDOWN_S`` when it
     has none. The config should hold the app object made by ``create_app``: behind an import
     string or a wrapper the streams are not found (logged) and only end at the bound.
+
+    A connection is closed when it does not deliver the head of a request within
+    ``head_timeout_s``, or its body within ``body_timeout_s``. This needs uvicorn's h11 protocol
+    (``http="h11"``); with another one a warning is logged.
     """
 
-    def __init__(self, config: uvicorn.Config) -> None:
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        *,
+        head_timeout_s: float = REQUEST_HEAD_TIMEOUT_S,
+        body_timeout_s: float = REQUEST_BODY_TIMEOUT_S,
+    ) -> None:
         super().__init__(config)
+        self._request_timeouts = (head_timeout_s, body_timeout_s)
         if config.timeout_graceful_shutdown is None:
             config.timeout_graceful_shutdown = GRACEFUL_SHUTDOWN_S
         streams = getattr(getattr(config.app, "state", None), "alert_streams", None)
@@ -56,6 +133,19 @@ class ApiServer(uvicorn.Server):
                 "the served app does not expose its alert streams (pass the app object itself): "
                 "open streams will delay shutdown until the graceful timeout"
             )
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        protocol = self.config.http_protocol_class
+        if issubclass(protocol, H11Protocol):
+            self.config.http_protocol_class = _with_request_timeouts(
+                protocol, *self._request_timeouts
+            )
+        else:
+            log.warning(
+                "slow and silent connections are not closed with %s: use http='h11'",
+                protocol.__name__,
+            )
+        await super().startup(sockets)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         # stays installed (adding it twice is a no-op): the cancelled requests may log only

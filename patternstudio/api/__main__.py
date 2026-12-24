@@ -15,8 +15,9 @@ wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
 
 Run one process per database file. On SIGINT or SIGTERM the server ends the alert streams and
 waits for open requests for the dry-run timeout plus 5 s (15 s by default), then stops the backend
-and the webhooks: give a container a longer grace period (45 s). At most ``LIMIT_CONCURRENCY``
-connections are served at once, alert streams included; others get 503.
+and the webhooks: give a container a longer grace period (45 s). At most
+``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
+others get 503. A connection that is silent or sends its request too slowly is closed.
 
 **Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
 the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
@@ -54,7 +55,6 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_NO_EXTRA = 3
-LIMIT_CONCURRENCY = 256
 DEFAULT_STREAM = "default"
 TOPIC_RE = re.compile(r"[A-Za-z0-9._-]{1,249}")  # what Kafka allows
 TRACEBACK = "Traceback (most recent call last)"
@@ -209,9 +209,13 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
             log_config=None,  # ours, see SafeFormatter
             access_log=False,
             lifespan="on",
-            limit_concurrency=LIMIT_CONCURRENCY,
+            http="h11",  # the protocol whose slow connections ApiServer closes
+            limit_concurrency=settings.max_connections,
+            timeout_keep_alive=settings.keep_alive_s,
             timeout_graceful_shutdown=graceful_timeout_s(settings),
-        )
+        ),
+        head_timeout_s=settings.request_head_timeout_s,
+        body_timeout_s=settings.request_body_timeout_s,
     )
 
     def on_signal(signum: int, frame: object) -> None:
