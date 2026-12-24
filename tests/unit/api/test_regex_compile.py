@@ -33,8 +33,10 @@ def _check(*patterns: str) -> list[str]:
 @pytest.mark.parametrize(
     "pattern", [HUGE_LOOKBEHIND, "(?<=[a-c]{4294967294})", "(?<!a{3000000000})"]
 )
-def test_an_internal_compiler_error_is_an_invalid_regex(pattern: str) -> None:
-    assert _check(pattern) == ["pattern.where.items[0]: invalid regex"]
+def test_a_pattern_that_breaks_the_compiler_is_refused(pattern: str) -> None:
+    (problem,) = _check(pattern)
+    # some Python versions compile them, and then the repeat count is too high
+    assert "invalid regex" in problem or "nested repeat counts exceed" in problem
 
 
 @pytest.mark.parametrize("error", [RuntimeError, OverflowError, MemoryError, RecursionError])

@@ -188,7 +188,7 @@ def test_check_event_limits_unit() -> None:
     assert check_event_limits({"a": ["x" * 10]}, max_string_len=5) == "string value too long"
     assert check_event_limits({"a": "b" * 100}, max_event_bytes=50) == "event too large"
     deep: Any = {"s": "q"}
-    for _ in range(5000):
+    for _ in range(60_000):  # too deep for the json module
         deep = {"n": deep}
     assert check_event_limits(deep) == "event is not serialisable"  # iterative: no RecursionError
 

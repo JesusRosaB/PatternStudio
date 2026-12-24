@@ -427,7 +427,7 @@ def test_every_status_the_code_raises_is_documented_for_its_route_group() -> Non
 
 @pytest.mark.parametrize(
     "value",
-    [b"[" * 5000 + b"]" * 5000, b"1" + b"0" * 5000, b'"\xff"'],
+    [b"[" * 200_000 + b"]" * 200_000, b"1" + b"0" * 5000, b'"\xff"'],
     ids=["nesting", "huge integer", "not utf-8"],
 )
 def test_unparseable_bodies_answer_400_and_every_body_route_documents_it(value: bytes) -> None:
