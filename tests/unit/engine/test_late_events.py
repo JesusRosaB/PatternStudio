@@ -161,3 +161,120 @@ def test_session_activity_without_the_field_still_extends_the_session() -> None:
     assert len(slot["state"]["history"]) < 250  # redundant activity is not stored
     [m] = e.on_event({"v": 1}, 200_500)
     assert m.details["value"] == 2.0
+
+
+# ---------------------------------------------------------------- sequences
+def _seq(
+    steps: list[tuple[str, str, str]],
+    within: int,
+    lateness: int = 0,
+    skip: str = "skip_past_last",
+    semantics: str = "event",
+) -> Rule:
+    """``steps``: ``(t, mode, contiguity)``."""
+    return Rule.model_validate(
+        {
+            "id": "s",
+            "name": "s",
+            "pattern": {
+                "kind": "sequence",
+                "within_ms": within,
+                "steps": [
+                    {
+                        "event": {"kind": "event", "where": _is(t)},
+                        "mode": mode,
+                        "contiguity": contiguity,
+                    }
+                    for t, mode, contiguity in steps
+                ],
+            },
+            "time_semantics": semantics,
+            "allowed_lateness_ms": lateness,
+            "skip": skip,
+        }
+    )
+
+
+def _feed(e: Engine, events: list[tuple[str, int]]) -> list[Match]:
+    return [m for t, ts in events for m in e.on_event({"t": t}, ts)]
+
+
+AB = [("A", "match", "relaxed"), ("B", "match", "relaxed")]
+AB_STRICT = [("A", "match", "relaxed"), ("B", "match", "strict")]
+
+
+@pytest.mark.parametrize("steps", [AB, AB_STRICT])
+@pytest.mark.parametrize("watermark", [None, 0])
+def test_unrelated_newer_event_does_not_expire_a_run(
+    steps: list[tuple[str, str, str]], watermark: int | None
+) -> None:
+    e = _engine(_seq(steps, 10_000, lateness=60_000), watermark)
+    [m] = _feed(e, [("A", 0), ("X", 11_000), ("B", 5000)])
+    assert m.event_ts == {"step_0": [0], "step_1": [5000]}
+    assert "runs_expired" not in e.stats
+
+
+def test_run_stays_open_until_the_watermark_passes_its_deadline() -> None:
+    """The bound of the watermark counts too: allowed_lateness_ms is 0 here."""
+    e = _engine(_seq(AB, 10_000), watermark=-501)
+    assert _feed(e, [("A", 0), ("X", 10_400)]) == []
+    e.on_watermark(9899)  # 10_400 - 500 - 1
+    assert len(_feed(e, [("B", 9900)])) == 1
+
+    e = _engine(_seq(AB, 10_000), watermark=-501)
+    _feed(e, [("A", 0), ("X", 10_600)])
+    e.on_watermark(10_099)
+    assert e.stats["runs_expired"] == 1
+    assert e.state_size() == 0
+
+
+def test_event_out_of_the_window_neither_binds_nor_kills_a_kept_run() -> None:
+    steps = [
+        ("A", "match", "relaxed"),
+        ("N", "not", "relaxed"),
+        ("B", "match", "relaxed"),
+    ]
+    e = _engine(_seq(steps, 10_000, lateness=60_000), 0)
+    assert _feed(e, [("A", 0), ("B", 10_001), ("N", 10_002)]) == []
+    assert len(_feed(e, [("B", 10_000)])) == 1
+
+
+def test_processing_time_run_still_expires_with_the_next_event() -> None:
+    e = _engine(_seq(AB, 10_000, semantics="processing"))
+    _feed(e, [("A", 0), ("X", 10_001)])
+    assert e.stats["runs_expired"] == 1
+    assert e.state_size() == 0
+
+
+def test_absences_do_not_depend_on_how_the_watermark_is_split() -> None:
+    steps = [("A", "match", "relaxed"), ("B", "not", "relaxed")]
+
+    def fired(watermarks: list[int]) -> list[int]:
+        e = _engine(_seq(steps, 2000))
+        _feed(e, [("A", 200), ("A", -150)])
+        return [m.ts_ms for wm in watermarks for m in e.on_watermark(wm)]
+
+    assert fired([5000]) == [1850, 2200]  # deadline order
+    assert fired([1900, 5000]) == [1850, 2200]
+
+
+def test_late_match_keeps_the_runs_that_started_after_it() -> None:
+    e = _engine(_seq(AB, 10_000, lateness=60_000))
+    assert len(_feed(e, [("A", 5000), ("A", 100), ("B", 200)])) == 1
+    [m] = _feed(e, [("B", 6000)])
+    assert m.event_ts == {"step_0": [5000], "step_1": [6000]}
+
+
+def test_all_of_remembers_the_latest_match_of_a_child() -> None:
+    items = [{"kind": "event", "alias": t.lower(), "where": _is(t)} for t in "AB"]
+    rule = Rule.model_validate(
+        {
+            "id": "c",
+            "name": "c",
+            "pattern": {"kind": "all_of", "items": items, "within_ms": 500},
+            "time_semantics": "event",
+            "allowed_lateness_ms": 60_000,
+        }
+    )
+    [m] = _feed(_engine(rule), [("A", 1000), ("A", 500), ("B", 1200)])
+    assert m.event_ts == {"a": [1000], "b": [1200]}

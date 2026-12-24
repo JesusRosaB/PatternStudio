@@ -30,8 +30,9 @@ ignored, so a fired match never has ``duration_ms > within_ms``.
 Aliases: two UNALIASED event children both bind under ``"_"``; the later overwrites the
 earlier in the merged bindings. Give every all_of child an alias.
 
-Limitation: child matches are consumed in arrival order; a child match with a ts older than
-one already remembered is not reordered.
+Limitation: child matches are consumed in arrival order, and only the latest one of each child
+(greatest ts) is remembered: a late match older than its child's remembered one is ignored, and a
+late match that would have completed a pair with a match already replaced or discarded does not.
 """
 
 from __future__ import annotations
@@ -136,6 +137,9 @@ class CompositeMatcher:
         out: list[RawMatch] = []
         last: list[dict[str, Any] | None] = state["last"]
         for i, m in found:
+            known = last[i]
+            if known is not None and m.ts_ms < known["ts"]:
+                continue  # a late match does not replace the child's latest one
             if self.within_ms is not None:
                 for j, rec in enumerate(last):
                     if j != i and rec is not None and rec["ts"] < m.ts_ms - self.within_ms:
