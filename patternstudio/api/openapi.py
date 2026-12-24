@@ -34,7 +34,7 @@ ERROR_SCHEMAS: dict[str, Any] = {
     },
 }
 DESCRIPTIONS = {
-    "400": "Bad request.",
+    "400": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8).",
     "401": "Missing or invalid bearer token.",
     "404": "Not found.",
     "409": "Conflict with the current state.",
@@ -45,7 +45,7 @@ DESCRIPTIONS = {
     "502": "The AI provider or the runtime failed.",
     "503": "Backend unavailable or shutting down.",
 }
-# Statuses beyond the generic ones (401, 422 for inputs, 413 for bodies, 500), by route.
+# Statuses beyond the generic ones (401, 422 for inputs, 400 and 413 for bodies, 500), by route.
 EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
     ("post", "/v2/rules"): ("409", "502"),
     ("put", "/v2/rules/{rule_id}"): ("404", "409", "502"),
@@ -104,7 +104,7 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
             if op.get("parameters") or op.get("requestBody"):
                 codes.append("422")
             if method in BODY_METHODS and op.get("requestBody"):
-                codes.append("413")
+                codes += ["400", "413"]
             responses = op["responses"]
             for code in sorted(set(codes)):
                 responses[code] = _error(

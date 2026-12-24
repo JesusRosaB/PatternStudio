@@ -727,6 +727,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -1066,6 +1076,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -1176,6 +1196,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -1278,6 +1308,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -1367,6 +1407,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
           },
           "401": {
             "content": {
@@ -1648,6 +1698,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -1747,6 +1807,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
           },
           "401": {
             "content": {
@@ -2000,6 +2070,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
           },
           "401": {
             "content": {
@@ -2904,6 +2984,16 @@
             },
             "description": "The stream was created."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3094,6 +3184,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8)."
           },
           "401": {
             "content": {

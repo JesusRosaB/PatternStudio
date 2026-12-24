@@ -118,12 +118,13 @@ Program against `code`; messages may change.
 
 | Status | Codes |
 |---|---|
+| 400 | `bad_request` (the body cannot be parsed: extreme nesting, integers of thousands of digits, not UTF-8) |
 | 401 | `unauthorized` |
 | 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
 | 405 | `method_not_allowed` |
 | 409 | `rule_exists` (id **or** name taken), `rule_limit`, `partition_key_mismatch`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
-| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_json` (nested too deeply), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
+| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |

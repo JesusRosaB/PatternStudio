@@ -425,6 +425,30 @@ def test_every_status_the_code_raises_is_documented_for_its_route_group() -> Non
     assert grouped >= set(paths) - {"/v2/health", "/v2/metrics"}, "a route belongs to no group"
 
 
+@pytest.mark.parametrize(
+    "value",
+    [b"[" * 5000 + b"]" * 5000, b"1" + b"0" * 5000, b'"\xff"'],
+    ids=["nesting", "huge integer", "not utf-8"],
+)
+def test_unparseable_bodies_answer_400_and_every_body_route_documents_it(value: bytes) -> None:
+    c = mk()
+    headers = {**H, "Content-Type": "application/json"}
+    count = 0
+    for path, item in _spec()["paths"].items():
+        for method, op in item.items():
+            assert ("400" in op["responses"]) == ("requestBody" in op), (method, path)
+            if "requestBody" not in op:
+                continue
+            count += 1
+            url = re.sub(r"{\w+}", "a", path)
+            r = c.request(method, url, headers=headers, content=b'{"x":' + value + b"}")
+            assert (r.status_code, r.json()["error"]["code"]) == (400, "bad_request"), (
+                method,
+                path,
+            )
+    assert count >= 9
+
+
 def test_dry_run_documents_busy_and_failed() -> None:
     responses = _spec()["paths"]["/v2/dry-run"]["post"]["responses"]
     for code in ("404", "413", "422", "429", "502"):
