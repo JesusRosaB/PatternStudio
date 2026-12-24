@@ -129,8 +129,9 @@ PLAN1_IDS = [
     "ab9093b1001657006fac9ba19d90e56e7a0cc8e5",  # absence
     "1667867381d21a73b8aaa14bc507bc56f9974f7d",  # window
     "3ac218a385e450d2097ead61bb43c43a5a99adb2",  # all_of
-    "ad37bad5e051de7a28ea637fd5ebfc8bccbeea8f",  # any_of, A
-    "b7b675abd717988551111d28883452060181135a",  # any_of, B
+    # any_of ids changed on purpose after Plan 1: they include the branch that matched
+    "ba211d98b1b745603798e13520b331a7016248a3",  # any_of, A
+    "e8a303dbe8af395bfd549ce3c051797c14b5be19",  # any_of, B
 ]
 
 

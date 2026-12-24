@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from patternstudio.engine.engine import Engine
-from patternstudio.engine.match import Match
+from patternstudio.engine.match import Match, make_match_id
 from patternstudio.ir.models import Rule
 
 
@@ -324,3 +324,53 @@ def test_snapshot_is_deep_copied() -> None:
     snap["last"][0]["ts"] = -1
     assert state["last"][0]["events"]["a"][0]["t"] == "A"
     assert state["last"][0]["ts"] == 100
+
+
+# ------------------------------------------------------- match ids of any_of branches
+def _gt(field: str, value: int, alias: str) -> dict[str, Any]:
+    where = {"kind": "cmp", "field": field, "op": ">", "value": value}
+    return {"kind": "event", "alias": alias, "where": where}
+
+
+def test_any_of_branches_on_one_event_have_distinct_match_ids() -> None:
+    e = _engine(_any([_gt("cpu", 90, "cpu"), _gt("mem", 95, "mem")]))
+    cpu, mem = e.on_event({"k": "x", "cpu": 99, "mem": 99}, 10, event_id="t:0:0")
+    assert (cpu.details["branch"], mem.details["branch"]) == (0, 1)
+    assert cpu.event_ids == mem.event_ids
+    assert cpu.match_id != mem.match_id
+    # deterministic: a replay gives the same ids
+    again = _engine(_any([_gt("cpu", 90, "cpu"), _gt("mem", 95, "mem")]))
+    replayed = again.on_event({"k": "x", "cpu": 99, "mem": 99}, 10, event_id="t:0:0")
+    assert [m.match_id for m in replayed] == [cpu.match_id, mem.match_id]
+
+
+def test_nested_any_of_branches_have_distinct_match_ids() -> None:
+    inner = {"kind": "any_of", "items": [_gt("a", 1, "a"), _gt("b", 1, "b")]}
+    e = _engine(_any([inner, _gt("c", 1, "c")]))
+    ms = e.on_event({"k": "x", "a": 9, "b": 9, "c": 9}, 10, event_id=1)
+    assert [m.details["branch"] for m in ms] == [0, 0, 1]
+    assert len({m.match_id for m in ms}) == 3
+
+
+def test_any_of_inside_all_of_keeps_the_branch_through_a_snapshot() -> None:
+    either = {"kind": "any_of", "items": [_gt("a", 1, "a"), _gt("b", 1, "b")]}
+
+    def run(first: dict[str, Any], restore: bool) -> str:
+        e = _engine(_all([either, _ev("Z", "z")]))
+        assert e.on_event({"k": "x", **first}, 10, event_id=1) == []
+        if restore:
+            snap = json.loads(json.dumps(e.snapshot()))
+            e = Engine()
+            e.restore(snap)
+        [m] = e.on_event({"k": "x", "t": "Z"}, 20, event_id=2)
+        return m.match_id
+
+    assert run({"a": 9}, False) == run({"a": 9}, True)
+    assert run({"a": 9}, False) != run({"b": 9}, False)
+
+
+def test_match_ids_without_any_of_do_not_depend_on_the_branch() -> None:
+    e = _engine(_all([_ev("A", "a"), _ev("B", "b")]))
+    [m] = _feed(e, [("A", 100), ("B", 200)])
+    assert m.branch == ""
+    assert m.match_id == make_match_id("comp", ("x",), {"a": [100], "b": [200]})

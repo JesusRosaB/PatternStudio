@@ -829,6 +829,7 @@ def _make_match(
         details=r.details,
         event_ts=r.event_ts,
         event_ids=event_ids,
+        branch=r.branch,
     )
 
 

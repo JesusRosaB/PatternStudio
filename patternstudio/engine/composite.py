@@ -8,7 +8,8 @@ before Plan 2 Task 6: restored as ``{}``, i.e. ``None`` ids).
 
 ``any_of``: every child match is re-emitted as a match of the parent rule (same bindings and
 details plus ``details["branch"] = child index``). If several children match on the same
-event, one RawMatch per matching child is emitted, in child order.
+event, one RawMatch per matching child is emitted, in child order. Their ``match_id`` differ:
+the path of the branch (``"1"``, or ``"1.0"`` for a nested ``any_of``) is part of the id.
 
 ``all_of``: the composite fires when every child has produced a match, in any order, within
 ``within_ms`` of the first one. Memory holds only each child's LATEST match. Before checking,
@@ -45,13 +46,16 @@ from patternstudio.ir.models import AllOf, AnyOf, Rule
 
 
 def _dump(m: RawMatch) -> dict[str, Any]:
-    return {
+    out = {
         "ts": m.ts_ms,
         "events": m.events,
         "event_ts": m.event_ts,
         "details": m.details,
         "event_ids": m.event_ids,
     }
+    if m.branch:
+        out["branch"] = m.branch
+    return out
 
 
 def _load(d: dict[str, Any]) -> RawMatch:
@@ -61,6 +65,7 @@ def _load(d: dict[str, Any]) -> RawMatch:
         event_ts=d["event_ts"],
         details=d["details"],
         event_ids=d.get("event_ids", {}),  # absent in snapshots taken before Plan 2 Task 6
+        branch=d.get("branch", ""),
     )
 
 
@@ -118,7 +123,14 @@ class CompositeMatcher:
     def _combine(self, state: dict[str, Any], found: list[tuple[int, RawMatch]]) -> list[RawMatch]:
         if not self.all_of:
             return [
-                RawMatch(m.ts_ms, m.events, m.event_ts, {**m.details, "branch": i}, m.event_ids)
+                RawMatch(
+                    m.ts_ms,
+                    m.events,
+                    m.event_ts,
+                    {**m.details, "branch": i},
+                    m.event_ids,
+                    f"{i}.{m.branch}" if m.branch else str(i),
+                )
                 for i, m in found
             ]
         out: list[RawMatch] = []
@@ -160,6 +172,10 @@ class CompositeMatcher:
                         event_ts,
                         {"duration_ms": latest - first, "branches": len(recs)},
                         event_ids,
+                        # any_of children: which branch each remembered match came from
+                        ",".join(
+                            f"{j}:({r['branch']})" for j, r in enumerate(recs) if r.get("branch")
+                        ),
                     )
                 )
                 state["last"] = last = [None] * len(self.children)

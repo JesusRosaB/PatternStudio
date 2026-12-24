@@ -32,6 +32,9 @@ class RawMatch:
     (adding rule metadata, partition key, cooldown filtering and ``match_id``). Matchers read
     the id of the event being offered from ``MatchContext.event_id`` and record it in
     ``event_ids``; a matcher that leaves ``event_ids`` empty yields ``None`` ids.
+
+    ``branch`` names the ``any_of`` branches that produced the match (``""`` for none), so two
+    branches satisfied by the same events give two ``match_id`` values.
     """
 
     ts_ms: int
@@ -39,6 +42,7 @@ class RawMatch:
     event_ts: EventTs
     details: dict[str, Any] = field(default_factory=dict)
     event_ids: EventIds = field(default_factory=dict)
+    branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,7 @@ class Match:
     details: dict[str, Any]
     event_ts: EventTs = field(default_factory=dict)
     event_ids: tuple[EventId, ...] = ()
+    branch: str = ""  # path of the any_of branches that matched, part of ``match_id``
 
     @cached_property
     def match_id(self) -> str:
@@ -78,7 +83,9 @@ class Match:
         through the frozen ``__setattr__``; assigning ``match_id`` still raises. It is not a
         dataclass field, so equality and ``repr`` are those of the fields it derives from.
         """
-        return make_match_id(self.rule_id, self.partition_key, self.event_ts, self.event_ids)
+        return make_match_id(
+            self.rule_id, self.partition_key, self.event_ts, self.event_ids, self.branch
+        )
 
 
 def flat_event_ids(event_ts: EventTs, event_ids: EventIds) -> tuple[EventId, ...]:
@@ -134,8 +141,9 @@ def make_match_id(
     partition_key: tuple[Any, ...],
     event_ts: EventTs,
     event_ids: tuple[EventId, ...] = (),
+    branch: str = "",
 ) -> str:
-    """Deterministic id: sha1 of ``rule_id|canonical partition key|ids``.
+    """Deterministic id: sha1 of ``rule_id|canonical partition key|ids[|branch=path]``.
 
     * The partition key is ``repr`` of the key with integral floats as ints (``1.0`` -> ``1``),
       so ``1`` and ``1.0`` (one partition) give one id; other values keep their ``repr``.
@@ -144,6 +152,8 @@ def make_match_id(
       Otherwise they are the sorted timestamps of the bound events, so two matches of the
       same rule and partition binding events of the same milliseconds collide: callers that
       need dedup must pass ``event_id`` (e.g. a Kafka ``topic:partition:offset``).
+    * ``branch`` is hashed only when not empty (matches of ``any_of``): branches satisfied by
+      the same event are different matches. Ids of other patterns do not depend on it.
 
     Without ``event_ids`` (and for keys without integral floats) the value is the Plan 1 one.
     Deterministic across processes (no ``hash()``/``id()``).
@@ -177,4 +187,6 @@ def make_match_id(
             flat.extend(values)
         ids = str(sorted(flat))
     raw = f"{rule_id}|{key!r}|{ids}"
+    if branch:
+        raw += f"|branch={branch}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
