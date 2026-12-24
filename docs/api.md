@@ -270,7 +270,8 @@ are therefore checked before they are stored or run (422 `unsafe_regex`):
 - at most 200 characters, and a literal text, not a reference to another event;
 - nothing variable inside a repeated group: `(a+)+` and `(foo|bar)+` are refused;
 - at most 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
-- nested repeat counts whose product is at most 1 000: `(a{10}){200}` is refused.
+- nested repeat counts whose product is at most 1 000: `(a{10}){200}` is refused;
+- at most 20 regex conditions in one rule, counting `where`, `until` and window comparisons.
 
 **This is a heuristic, wrong in both directions.**
 
@@ -282,7 +283,12 @@ are therefore checked before they are stored or run (422 `unsafe_regex`):
 
 What bounds the damage is the length limit on the text a regex reads (256 characters by default), so
 raising `MAX_EVENT_STRING_LEN` raises this risk steeply. Dry-runs are killed at their time limit.
-Live matching is not: use Kafka mode when people you do not trust can write rules.
+
+Live matching is not. The cost of an event multiplies by the regex conditions of a rule and by the
+number of rules, and in embedded mode nothing limits the time of one event across all rules: a few
+accepted rules with slow patterns can block the engine for many seconds. A slow match also holds up
+the other requests of the process, `/v2/health` included, so a probe may take the API for dead. Use
+Kafka mode when people you do not trust can write rules.
 
 ## AI generation
 

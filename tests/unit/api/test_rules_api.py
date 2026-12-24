@@ -157,7 +157,7 @@ def test_unsafe_regex_422_on_create_replace_and_validate(c: TestClient) -> None:
 
 
 def test_unsafe_regex_details_are_capped(c: TestClient) -> None:
-    items = [{"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"} for _ in range(60)]
+    items = [{"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"} for _ in range(20)]
     bad = v2("many")
     bad["pattern"]["where"] = {"kind": "and", "items": items}
     r = c.post("/v2/rules", json=bad)

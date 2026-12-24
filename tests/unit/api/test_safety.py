@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from patternstudio.api.safety import check_regex_safety
+from patternstudio.api.safety import MAX_REGEX_PER_RULE, check_regex_safety
 from patternstudio.ir.models import Rule
 
 
@@ -168,3 +168,47 @@ def test_sequence_steps_until_window_where_and_composites() -> None:
 def test_each_bad_predicate_reported() -> None:
     rule = _event({"kind": "and", "items": [_cmp(r"(a+)+"), _cmp(r"(b*)*")]})
     assert len(check_regex_safety(rule)) == 2
+
+
+def _window(op: str, value: Any) -> dict[str, Any]:
+    return {
+        "kind": "window",
+        "where": _cmp("a"),
+        "window": {"type": "tumbling", "size_ms": 1000},
+        "field": "v",
+        "agg": "last",
+        "op": op,
+        "value": value,
+    }
+
+
+TOO_MANY = f"pattern: more than {MAX_REGEX_PER_RULE} regex conditions in one rule"
+
+
+def test_regex_conditions_per_rule_are_capped() -> None:
+    assert MAX_REGEX_PER_RULE == 20
+    at_cap = _event({"kind": "or", "items": [_cmp("a")] * 20})
+    assert check_regex_safety(at_cap) == []
+    # one problem however many conditions there are, bad patterns included
+    over = _event({"kind": "or", "items": [_cmp("a")] * 20 + [_cmp("(a+)+")] * 40})
+    assert check_regex_safety(over) == [TOO_MANY]
+
+
+def test_regex_cap_counts_every_place_of_the_rule() -> None:
+    nested = {"kind": "not", "item": {"kind": "and", "items": [_cmp("a")] * 17}}
+    until = {
+        "kind": "sequence",
+        "within_ms": 1000,
+        "steps": [
+            {
+                "event": {"kind": "event", "where": nested},
+                "quantifier": {"min": 1, "max": 3, "until": _cmp("a")},
+            },
+            {"event": {"kind": "event"}},
+        ],
+    }
+    window = _window("regex", "a")  # two: ``where`` and the comparison of the aggregate
+    assert check_regex_safety(_rule({"kind": "any_of", "items": [until, window]})) == []
+    one_more = {"kind": "event", "where": _cmp("a")}
+    items = [until, window, one_more]
+    assert check_regex_safety(_rule({"kind": "any_of", "items": items})) == [TOO_MANY]

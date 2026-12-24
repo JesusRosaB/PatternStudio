@@ -13,13 +13,15 @@ Before a rule is stored or evaluated every ``regex`` predicate must pass this ch
 * a repeat whose body is empty or zero width (``(?:){9999}``, ``(?=a){5}``, ``(?:a{0}){3}``) is
   rejected, and the product of nested repeat maxima is capped at ``MAX_REPEAT_PRODUCT``;
 * at most ``MAX_VARIABLE_ELEMENTS`` variable-width elements (variable repeats, i.e. min != max,
-  plus every alternation and conditional group, repeated or not) in one pattern.
+  plus every alternation and conditional group, repeated or not) in one pattern;
+* at most ``MAX_REGEX_PER_RULE`` ``regex`` conditions in one rule (predicates, ``until`` and the
+  comparison of a window), because the cost of one event grows with each of them.
 
 Residual risk: this is a heuristic over a private stdlib API; when it is unavailable or the parse
 fails the rule is rejected (fail closed). It is conservative: ``(foo|bar)+`` is refused. It does
-NOT bound polynomial patterns within the budget, e.g. ``a*a*a*b`` is O(n^3) on a long run of
-``a``; that residual risk is bounded only by input size (Task 6 mitigation: event and string
-length caps on ingest and dry-run).
+NOT bound polynomial patterns within the budget, e.g. ``a*a*a*b`` is O(n^4) with ``re.search`` on a
+long run of ``a``; that residual risk is bounded only by input size (event and string length caps on
+ingest and dry-run) and by the number of conditions per rule. Nothing bounds it across rules.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ from patternstudio.ir.models import (
 MAX_PATTERN_LEN = 200
 MAX_VARIABLE_ELEMENTS = 3
 MAX_REPEAT_PRODUCT = 1000
+MAX_REGEX_PER_RULE = 20
 _WIDTH_CAP = 1_000_000
 
 try:  # private stdlib modules: fail closed when they are missing or changed
@@ -168,48 +171,55 @@ def _pattern_problem(pattern: str) -> str | None:
     return None
 
 
-def _check_regex_value(op: str, value: object, path: str, out: list[str]) -> None:
-    if op != "regex":
-        return
+def _value_problem(value: object) -> str | None:
     if not isinstance(value, str):
-        out.append(f"{path}: regex value must be a literal string")
-        return
-    problem = _pattern_problem(value)
-    if problem:
-        out.append(f"{path}: {problem}")
+        return "regex value must be a literal string"
+    return _pattern_problem(value)
 
 
-def _check_pred(pred: Predicate | None, path: str, out: list[str]) -> None:
+# The walk collects (path, value) of every regex condition before any pattern is analysed.
+_Found = list[tuple[str, object]]
+
+
+def _find_in_pred(pred: Predicate | None, path: str, out: _Found) -> None:
     if pred is None:
         return
     if isinstance(pred, Cmp):
-        _check_regex_value(pred.op, pred.value, path, out)
+        if pred.op == "regex":
+            out.append((path, pred.value))
     elif isinstance(pred, (And, Or)):
         for k, item in enumerate(pred.items):
-            _check_pred(item, f"{path}.items[{k}]", out)
+            _find_in_pred(item, f"{path}.items[{k}]", out)
     elif isinstance(pred, Not):
-        _check_pred(pred.item, f"{path}.item", out)
+        _find_in_pred(pred.item, f"{path}.item", out)
 
 
-def _check_node(node: PatternNode, path: str, out: list[str]) -> None:
+def _find_in_node(node: PatternNode, path: str, out: _Found) -> None:
     if isinstance(node, EventNode):
-        _check_pred(node.where, f"{path}.where", out)
+        _find_in_pred(node.where, f"{path}.where", out)
     elif isinstance(node, SequenceNode):
         for k, step in enumerate(node.steps):
             sp = f"{path}.steps[{k}]"
-            _check_pred(step.event.where, f"{sp}.event.where", out)
+            _find_in_pred(step.event.where, f"{sp}.event.where", out)
             if step.quantifier is not None:
-                _check_pred(step.quantifier.until, f"{sp}.quantifier.until", out)
+                _find_in_pred(step.quantifier.until, f"{sp}.quantifier.until", out)
     elif isinstance(node, WindowNode):
-        _check_pred(node.where, f"{path}.where", out)
-        _check_regex_value(node.op, node.value, f"{path}.value", out)
+        _find_in_pred(node.where, f"{path}.where", out)
+        if node.op == "regex":
+            out.append((f"{path}.value", node.value))
     elif isinstance(node, (AllOf, AnyOf)):
         for k, item in enumerate(node.items):
-            _check_node(item, f"{path}.items[{k}]", out)
+            _find_in_node(item, f"{path}.items[{k}]", out)
 
 
 def check_regex_safety(rule: Rule) -> list[str]:
-    """Human-readable problems (``"<path>: <message>"``) for every unsafe regex in ``rule``."""
-    out: list[str] = []
-    _check_node(rule.pattern, "pattern", out)
-    return out
+    """Human-readable problems (``"<path>: <message>"``) for every unsafe regex in ``rule``.
+
+    Above ``MAX_REGEX_PER_RULE`` conditions that is the only problem reported.
+    """
+    found: _Found = []
+    _find_in_node(rule.pattern, "pattern", found)
+    if len(found) > MAX_REGEX_PER_RULE:
+        return [f"pattern: more than {MAX_REGEX_PER_RULE} regex conditions in one rule"]
+    problems = ((path, _value_problem(value)) for path, value in found)
+    return [f"{path}: {problem}" for path, problem in problems if problem is not None]

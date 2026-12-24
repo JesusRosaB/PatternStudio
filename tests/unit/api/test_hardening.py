@@ -12,8 +12,10 @@ from fastapi.testclient import TestClient
 from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
+from patternstudio.ir.models import Rule
 
 from .conftest import TOKEN
+from .test_ai_api import Fake
 
 H = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
 LEAF: dict[str, Any] = {"kind": "cmp", "field": "t", "op": ">", "value": 1}
@@ -247,3 +249,32 @@ def test_details_capped_truncated_and_without_input_or_ctx() -> None:
         assert set(d) == {"path", "message"}
         assert len(d["message"]) <= 160 and len(d["path"]) <= 160
     assert '"input"' not in r.text and '"ctx"' not in r.text and "BADBAD" not in r.text
+
+
+def test_every_rule_route_refuses_too_many_regex_conditions() -> None:
+    cmp = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*a*$b"}
+    bad = rule({"kind": "event", "where": {"kind": "or", "items": [cmp] * 21}})
+    store = MemoryRuleStore()
+    store.create(Rule.model_validate(bad))  # as an older version of the API may have stored it
+    store.replace(Rule.model_validate(rule({"kind": "event"})))
+    store.create(Rule.model_validate({**bad, "id": "r2", "name": "r2"}))
+    c = client(store)
+    message = "more than 20 regex conditions in one rule"
+    refused = [
+        c.post("/v2/rules", json={**bad, "id": "new", "name": "new"}),
+        c.put("/v2/rules/r1", json=bad),
+        c.post("/v2/rules/r1/versions/1/restore"),
+        c.post("/v2/explain", json={"rule": bad}),
+        c.post("/v2/dry-run", json={"rule": bad, "events": []}),
+        c.post("/v2/dry-run", json={"rule_id": "r2", "events": []}),
+    ]
+    for r in refused:
+        error = r.json()["error"]
+        assert (r.status_code, error["code"]) == (422, "unsafe_regex"), r.text
+        assert error["details"] == [{"path": "pattern", "message": message}]
+    r = c.post("/v2/rules/validate", json=bad)
+    assert r.json()["valid"] is False
+    assert r.json()["errors"] == [{"path": "pattern", "message": message}]
+    ai = TestClient(create_app(Settings(tokens=(TOKEN,)), nl=Fake(json.dumps(bad))), headers=H)
+    body = ai.post("/v2/ai-generate", json={"text": "x"}).json()
+    assert body["valid"] is False and any(message in e for e in body["errors"])
