@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from patternstudio.api.store import (
+    MemoryRuleStore,
+    RuleExists,
+    RuleNotFound,
+    RuleStore,
+    SqliteRuleStore,
+    StoreError,
+    VersionNotFound,
+)
+from patternstudio.ir.models import Rule
+
+
+def make_rule(rule_id: str, name: str | None = None, **kw: Any) -> Rule:
+    data: dict[str, Any] = {
+        "id": rule_id,
+        "name": name if name is not None else f"name-{rule_id}",
+        "description": "ünïcode ✓ \"quotes\" 'single'",
+        "severity": "warning",
+        "tags": ["a", "b"],
+        "pattern": {
+            "kind": "window",
+            "window": {"type": "sliding", "size_ms": 1000},
+            "field": "temp",
+            "agg": "count",
+            "op": ">=",
+            "value": 2,
+        },
+        "partition_by": ["sensor_id"],
+        "output": {"x": [1, 2, {"y": None}]},
+    }
+    data.update(kw)
+    return Rule.model_validate(data)
+
+
+def dump(rule: Rule) -> dict[str, Any]:
+    return rule.model_dump(mode="json")
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_000
+
+    def __call__(self) -> int:
+        self.now += 10
+        return self.now
+
+
+@pytest.fixture(params=["memory", "sqlite-mem", "sqlite-file"])
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> RuleStore:
+    clock = Clock()
+    if request.param == "memory":
+        return MemoryRuleStore(clock=clock)
+    if request.param == "sqlite-mem":
+        return SqliteRuleStore(":memory:", clock=clock)
+    return SqliteRuleStore(str(tmp_path / "rules.db"), clock=clock)
+
+
+class TestRuleStoreContract:
+    def test_create_get_roundtrip_preserves_rule_exactly(self, store: RuleStore) -> None:
+        rule = make_rule("r1")
+        created = store.create(rule, note="first")
+        got = store.get("r1")
+        assert dump(got.rule) == dump(rule)
+        assert dump(created.rule) == dump(rule)
+        assert got.version == 1
+        assert got.deploy_status == "pending"
+        assert got.deploy_error is None
+        assert got.created_at_ms == got.updated_at_ms
+        assert store.count() == 1
+        assert [v.note for v in store.versions("r1")] == ["first"]
+
+    def test_stored_rule_isolated_from_caller_mutation(self, store: RuleStore) -> None:
+        rule = make_rule("r1")
+        store.create(rule)
+        rule.tags.append("mutated")
+        got = store.get("r1")
+        got.rule.tags.append("mutated2")
+        assert store.get("r1").rule.tags == ["a", "b"]
+
+    def test_get_missing_raises(self, store: RuleStore) -> None:
+        with pytest.raises(RuleNotFound):
+            store.get("nope")
+        with pytest.raises(RuleNotFound):
+            store.versions("nope")
+        with pytest.raises(RuleNotFound):
+            store.replace(make_rule("nope"))
+        with pytest.raises(RuleNotFound):
+            store.set_enabled("nope", True)
+        with pytest.raises(RuleNotFound):
+            store.delete("nope")
+        with pytest.raises(RuleNotFound):
+            store.mark_deploy("nope", "deployed")
+
+    def test_duplicate_id_and_duplicate_name_rejected(self, store: RuleStore) -> None:
+        store.create(make_rule("r1", "same"))
+        with pytest.raises(RuleExists):
+            store.create(make_rule("r1", "other"))
+        with pytest.raises(RuleExists):
+            store.create(make_rule("r2", "same"))
+        assert store.count() == 1
+        store.create(make_rule("r2", "different"))
+        with pytest.raises(RuleExists):
+            store.replace(make_rule("r2", "same"))
+        assert store.get("r2").version == 1
+        # replace keeping its own name is fine
+        assert store.replace(make_rule("r2", "different")).version == 2
+
+    def test_replace_bumps_version_and_keeps_history(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"), note="v1")
+        r2 = make_rule("r1", severity="critical", tags=["z"])
+        replaced = store.replace(r2, note="v2")
+        assert replaced.version == 2
+        assert replaced.updated_at_ms > replaced.created_at_ms
+        assert dump(store.get("r1").rule) == dump(r2)
+        vs = store.versions("r1")
+        assert [v.version for v in vs] == [1, 2]
+        assert [v.note for v in vs] == ["v1", "v2"]
+        assert dump(vs[0].rule) == dump(make_rule("r1"))
+        assert dump(store.get_version("r1", 2).rule) == dump(r2)
+
+    def test_replace_resets_deploy_status_to_pending(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        store.mark_deploy("r1", "failed", "boom")
+        got = store.get("r1")
+        assert (got.deploy_status, got.deploy_error) == ("failed", "boom")
+        store.replace(make_rule("r1"))
+        got = store.get("r1")
+        assert (got.deploy_status, got.deploy_error) == ("pending", None)
+        store.mark_deploy("r1", "deployed")
+        assert store.get("r1").deploy_status == "deployed"
+        assert store.get("r1").deploy_error is None
+
+    def test_mark_deploy_validates_status(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        with pytest.raises(ValueError):
+            store.mark_deploy("r1", "bogus")
+
+    def test_get_version_missing(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        with pytest.raises(VersionNotFound):
+            store.get_version("r1", 2)
+        with pytest.raises(RuleNotFound):
+            store.get_version("zzz", 1)
+
+    def test_restore_old_version_is_a_replace_of_its_rule(self, store: RuleStore) -> None:
+        v1 = make_rule("r1")
+        store.create(v1)
+        store.replace(make_rule("r1", severity="critical"))
+        restored = store.replace(store.get_version("r1", 1).rule, note="restore v1")
+        assert restored.version == 3
+        assert dump(store.get("r1").rule) == dump(v1)
+        assert [v.version for v in store.versions("r1")] == [1, 2, 3]
+
+    def test_set_enabled_keeps_version_and_syncs_rule_enabled_flag(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        store.mark_deploy("r1", "deployed")
+        out = store.set_enabled("r1", False)
+        assert out.version == 1
+        assert out.rule.enabled is False
+        assert out.deploy_status == "pending"
+        got = store.get("r1")
+        assert got.rule.enabled is False
+        assert got.version == 1
+        assert len(store.versions("r1")) == 1
+        assert store.versions("r1")[0].rule.enabled is True
+        assert [s.rule.id for s in store.list(enabled=False)] == ["r1"]
+        assert store.list(enabled=True) == []
+        assert store.set_enabled("r1", True).rule.enabled is True
+
+    def test_delete_removes_rule_and_history(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        store.replace(make_rule("r1"))
+        store.delete("r1")
+        assert store.count() == 0
+        with pytest.raises(RuleNotFound):
+            store.get("r1")
+        with pytest.raises(RuleNotFound):
+            store.versions("r1")
+        # name and id are reusable, history starts fresh
+        store.create(make_rule("r1"))
+        assert [v.version for v in store.versions("r1")] == [1]
+
+    def test_list_filters_and_keyset_pagination_is_stable_under_inserts(
+        self, store: RuleStore
+    ) -> None:
+        for i in range(0, 10, 2):
+            store.create(
+                make_rule(f"r{i:02d}", tags=["even"] if i % 4 == 0 else ["x"], enabled=i != 4)
+            )
+        assert [s.rule.id for s in store.list()] == ["r00", "r02", "r04", "r06", "r08"]
+        assert [s.rule.id for s in store.list(tag="even")] == ["r00", "r04", "r08"]
+        assert [s.rule.id for s in store.list(enabled=False)] == ["r04"]
+        assert [s.rule.id for s in store.list(enabled=True, tag="even")] == ["r00", "r08"]
+        assert store.list(tag="none") == []
+
+        page1 = store.list(limit=2)
+        assert [s.rule.id for s in page1] == ["r00", "r02"]
+        store.create(make_rule("r01"))  # inserted before the cursor
+        store.create(make_rule("r03"))  # inserted right after the cursor
+        page2 = store.list(limit=2, after=page1[-1].rule.id)
+        assert [s.rule.id for s in page2] == ["r03", "r04"]
+        page3 = store.list(limit=100, after=page2[-1].rule.id)
+        assert [s.rule.id for s in page3] == ["r06", "r08"]
+        assert store.list(after="zzz") == []
+
+    def test_list_limit_is_clamped(self, store: RuleStore) -> None:
+        for i in range(3):
+            store.create(make_rule(f"r{i}"))
+        assert len(store.list(limit=0)) == 1
+        assert len(store.list(limit=-5)) == 1
+        assert len(store.list(limit=10**9)) == 3
+
+    def test_hostile_strings_are_data_not_sql(self, store: RuleStore) -> None:
+        evil = "x'; DROP TABLE rules; --"
+        store.create(make_rule(evil, evil, tags=[evil]))
+        assert store.get(evil).rule.name == evil
+        assert [s.rule.id for s in store.list(tag=evil, after="y' OR 1=1 --")] == []
+        assert [s.rule.id for s in store.list(tag=evil)] == [evil]
+        assert store.count() == 1
+
+    def test_concurrent_creates_from_threads_no_lost_rows(self, store: RuleStore) -> None:
+        errors: list[BaseException] = []
+
+        def work(t: int) -> None:
+            try:
+                for i in range(50):
+                    store.create(make_rule(f"t{t}-{i:03d}"))
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert errors == []
+        assert store.count() == 400
+        seen: list[str] = []
+        after: str | None = None
+        while True:
+            page = store.list(limit=77, after=after)
+            if not page:
+                break
+            seen.extend(s.rule.id for s in page)
+            after = page[-1].rule.id
+        assert len(seen) == 400 == len(set(seen))
+        assert seen == sorted(seen)
+
+
+class TestSqliteSpecific:
+    def test_sqlite_file_survives_reopen(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "rules.db")
+        s1 = SqliteRuleStore(path)
+        s1.create(make_rule("r1"), note="n")
+        s1.replace(make_rule("r1", severity="critical"))
+        s1.set_enabled("r1", False)
+        s1.mark_deploy("r1", "failed", "err")
+        s1.close()
+        s2 = SqliteRuleStore(path)
+        got = s2.get("r1")
+        assert got.version == 2
+        assert got.rule.enabled is False
+        assert got.rule.severity == "critical"
+        assert (got.deploy_status, got.deploy_error) == ("failed", "err")
+        assert [v.note for v in s2.versions("r1")] == ["n", ""]
+        s2.close()
+
+    def test_file_db_uses_wal_and_memory_db_works(self, tmp_path: Path) -> None:
+        path = tmp_path / "rules.db"
+        s = SqliteRuleStore(str(path))
+        s.close()
+        con = sqlite3.connect(path)
+        assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        con.close()
+        m = SqliteRuleStore(":memory:")
+        m.create(make_rule("r1"))
+        assert m.count() == 1
+        m.close()
+
+    def test_schema_init_is_idempotent_and_refuses_newer_schema(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "rules.db")
+        SqliteRuleStore(path).close()
+        SqliteRuleStore(path).close()
+        con = sqlite3.connect(path)
+        assert con.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
+        con.execute("UPDATE schema_version SET version = 2")
+        con.commit()
+        con.close()
+        with pytest.raises(StoreError):
+            SqliteRuleStore(path)
+
+    @pytest.mark.parametrize("table", ["rules", "rule_versions"])
+    def test_corrupt_row_raises_store_error_not_validation_crash(
+        self, tmp_path: Path, table: str
+    ) -> None:
+        path = str(tmp_path / "rules.db")
+        s = SqliteRuleStore(path)
+        s.create(make_rule("r1"))
+        s.create(make_rule("r2"))
+        con = sqlite3.connect(path)
+        con.execute(
+            f"UPDATE {table} SET rule_json = ? WHERE rule_id_col = 'r1'".replace(
+                "rule_id_col", "id" if table == "rules" else "rule_id"
+            ),
+            ('{"id": "r1", "name": 5',),
+        )
+        con.commit()
+        con.close()
+        with pytest.raises(StoreError):
+            s.get("r1") if table == "rules" else s.versions("r1")
+        if table == "rules":
+            with pytest.raises(StoreError):
+                s.list()
+        # schema-valid JSON that no longer validates as a Rule
+        con = sqlite3.connect(path)
+        con.execute('UPDATE rules SET rule_json = \'{"id": "r2", "pattern": 3}\' WHERE id = \'r2\'')
+        con.commit()
+        con.close()
+        with pytest.raises(StoreError):
+            s.get("r2")
+
+    def test_error_hierarchy(self) -> None:
+        for exc in (RuleExists, RuleNotFound, VersionNotFound):
+            assert issubclass(exc, StoreError)
+
+    def test_clock_default_returns_epoch_ms(self) -> None:
+        import time
+
+        s = MemoryRuleStore()
+        before = int(time.time() * 1000)
+        got = s.create(make_rule("r1"))
+        assert before <= got.created_at_ms <= int(time.time() * 1000)
