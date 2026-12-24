@@ -59,7 +59,8 @@ CATEGORY = 10.0  # test one category (``\w`` is up to four table lookups), or fo
 STEP = 3.0  # an anchor, a group boundary, a lookaround
 BOUNDARY = 30.0  # ``\b`` and ``\B``: test the characters on both sides
 LOOP = 25.0  # one iteration of a repeated group
-MARK = 0.2  # saved and restored per capturing group of the pattern, by loops and alternations
+MARK = 0.2  # saved and restored per capturing group of the pattern, by loops and alternations,
+# and inside a repeated group (``{1}`` included) also at every exit of a repeat
 
 _MAX_ENUMERATED = 256  # characters of a class that are compared one by one
 _FLAGS = re.compile(r"\(\?([aiLmsux-]+)[:)]")
@@ -193,10 +194,20 @@ class _Walk:
         self.ascii = bool(flags & re.ASCII) or "a" in letters
         self.multiline = bool(flags & re.MULTILINE) or "m" in letters
         self.marks = MARK * parsed.state.groups
+        self.inside = False  # of a repeated group
         self.cost = 0.0
         start = _State([1] * (length + 1))
         self.charge(start.paths, ARRIVE)
         self.walk(parsed, start)
+
+    def resume_weight(self) -> float:
+        return ARRIVE + (self.marks if self.inside else 0.0)
+
+    def walk_repeated(self, body: Any, state: _State) -> _State:
+        outer, self.inside = self.inside, True
+        end = self.walk(body, state)
+        self.inside = outer
+        return end
 
     def charge(self, paths: Paths, weight: float) -> None:
         self.cost += sum(paths) * weight
@@ -249,7 +260,7 @@ class _Walk:
                 return _State([paths[0]] + [0] * (len(paths) - 1))
             return state
         if op in _ASSERTS:
-            self.charge(paths, ARRIVE + STEP)
+            self.charge(paths, self.resume_weight() + STEP)
             back = av[1].getwidth()[0] if av[0] < 0 else 0
             if back:
                 moved = paths[back:] + [0] * min(back, len(paths))
@@ -312,22 +323,22 @@ class _Walk:
             out = _shift(_runs(able, 1, hi - max(lo, 1) + 1), max(lo, 1))
             if not lo:
                 out = _add(out, paths)
-            self.charge(out, ARRIVE)
+            self.charge(out, self.resume_weight())
             return _State(out, item, ends)
         if hi == 1:
-            out = self.walk(body, state).paths
+            out = self.walk_repeated(body, state).paths
             self.charge(paths, LOOP + self.marks)
         else:  # the body has a fixed width and one way to match (checked by the caller)
             width = body.getwidth()[0]
             starts = _runs(paths, width, hi)
             self.charge(starts, LOOP + self.marks)
-            self.walk(body, _State(starts))
+            self.walk_repeated(body, _State(starts))
             out = _shift(_runs(paths, width, hi - max(lo, 1) + 1), max(lo, 1) * width)
         if op == _c.POSSESSIVE_REPEAT:
             return _State(_shift(paths, lo * body.getwidth()[0]))
         if not lo:
             out = _add(out, paths)
-        self.charge(out, ARRIVE)
+        self.charge(out, self.resume_weight())
         return _State(out)
 
 

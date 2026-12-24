@@ -55,6 +55,11 @@ KNOWN = [
     r"(?i)(a*)a*\1$b",
     r"\d+\.\d+\.\d+",
     r"\w*\w*" + r"\B" * 8 + "$b",
+    # many groups, saved at every exit of a repeat inside a repeated group
+    "()" * 89 + "(?:.{0,40}a*a*[^a]){1}",
+    "()" * 90 + "(?:[^b]?a*a*[^a]){1}",
+    "()" * 92 + "(?:a*a*[^a]){1}",
+    "()" * 85 + "(?:a{0,90}a{0,90}a{0,20}$b){1}",
 ]
 
 # Characters whose tests are slow (numeric only, special case folding, outside the first plane).
@@ -97,6 +102,8 @@ def element(rng: random.Random, depth: int = 0) -> str:
         return rng.choice(ZERO_WIDTH)
     if kind < 0.70:
         return rng.choice(ZERO_WIDTH) * rng.randint(2, 40)
+    if kind < 0.72:
+        return "()" * rng.randint(20, 90)
     inner = "".join(element(rng, depth + 1) for _ in range(rng.randint(0, 3)))
     if kind < 0.78:
         return rng.choice(["(?={})", "(?!{})", "(?>{})"]).replace("{}", inner)
@@ -109,7 +116,7 @@ def element(rng: random.Random, depth: int = 0) -> str:
         return "(?:" + "|".join(rng.choice(CHARS) + rng.choice("abc") for _ in range(8)) + ")"
     if kind < 0.95:
         return rng.choice([r"\1", r"(?(1)a|a)", r"(?(1)|a)", r"\1\1\1"])
-    return rng.choice(["({})", "(?:{})?", "({})?", "({})??"]).replace("{}", inner)
+    return rng.choice(["({})", "(?:{})?", "({})?", "({})??", "(?:{}){1}"]).replace("{}", inner)
 
 
 def _mutate(rng: random.Random, parts: list[str]) -> list[str]:
@@ -182,15 +189,18 @@ def rule_of(patterns: list[str]) -> Rule:
 
 
 def time_rule(job: tuple[list[str], str]) -> tuple[float, str]:
-    """One event through the engine; the conditions are negated so that all of them run."""
+    """One event through the engine; the conditions are negated so that all of them run.
+
+    Each repetition has its own engine: a condition remembers the result for its last text.
+    """
     patterns, text = job
-    engine = Engine(strict=True)
-    engine.add_rule(rule_of(patterns))
+    rule = rule_of(patterns)
     best = float("inf")
-    for i in range(2):
-        engine.on_event({"f": "warm"}, 2 * i, "default", None)
+    for _ in range(2):
+        engine = Engine(strict=True)
+        engine.add_rule(rule)
         started = time.perf_counter()
-        engine.on_event({"f": text}, 2 * i + 1, "default", None)
+        engine.on_event({"f": text}, 0, "default", None)
         best = min(best, time.perf_counter() - started)
     return best, text
 

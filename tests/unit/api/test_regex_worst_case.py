@@ -32,6 +32,29 @@ def test_the_known_slow_shapes() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("pattern", "measured"),  # seconds on the reference machine
+    [
+        ("()" * 89 + "(?:.{0,40}a*a*[^a]){1}", 1.29),
+        ("()" * 90 + "(?:[^b]?a*a*[^a]){1}", 0.080),
+        ("()" * 92 + "(?:a*a*[^a]){1}", 0.040),
+        ("()" * 85 + "(?:a{0,90}a{0,90}a{0,20}$b){1}", 0.436),
+    ],
+)
+def test_saved_groups_are_charged_inside_a_repeated_group(pattern: str, measured: float) -> None:
+    assert pattern in adversary.KNOWN
+    parsed = safety._parser.parse(pattern, 0)
+    assert regexcost.worst_case_seconds(parsed, pattern, 256) >= measured
+
+
+def test_a_rule_is_timed_with_all_its_searches() -> None:
+    """The first condition is false for "warm" too, so a shared engine would skip the others."""
+    pattern = "a*a*$b|warm"
+    one = adversary.time_rule(([pattern], "a" * 256))[0]
+    twelve = adversary.time_rule(([pattern] * 12, "a" * 256))[0]
+    assert twelve > 4 * one
+
+
 def _arrivals(pattern: str, length: int) -> int:
     """Paths that reach the end of ``pattern``, as the estimate counts them."""
     parsed = safety._parser.parse(pattern, 0)
