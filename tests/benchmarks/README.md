@@ -1,5 +1,8 @@
 # Major revision experiments
 
+> These are the benchmarks of **v1** (Flink). Those of v2 are in [docs/load-test.md](../../docs/load-test.md)
+> and [docs/decisions](../../docs/decisions).
+
 This folder now includes the minimum reproducible experiments needed to answer the main reviewer concerns with data instead of only discussion.
 
 ## 1. Distributed / multi-worker validation
