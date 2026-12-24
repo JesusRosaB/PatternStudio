@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Query, Response
 from fastapi import Path as PathParam
+from pydantic import BaseModel, ConfigDict
 
 from patternstudio.api.context import (
     ApiContext,
@@ -24,6 +25,7 @@ from patternstudio.api.schemas import (
     stored_out,
 )
 from patternstudio.api.store import RuleVersion
+from patternstudio.explain import Explanation, explain
 
 
 class RuleListOut(TypedDict):
@@ -33,6 +35,22 @@ class RuleListOut(TypedDict):
 
 class VersionListOut(TypedDict):
     versions: list[VersionOut]
+
+
+class ExplainOut(TypedDict):
+    summary: str
+    steps: list[str]
+    notes: list[str]
+
+
+class ExplainBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rule: Any
+    lang: Literal["en", "es"] = "en"
+
+
+def _explain_out(e: Explanation) -> ExplainOut:
+    return {"summary": e.summary, "steps": list(e.steps), "notes": list(e.notes)}
 
 
 Payload = Annotated[Any, Body()]
@@ -80,6 +98,21 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             "rules": [stored_out(s) for s in items],
             "next_after": items[-1].rule.id if more and items else None,
         }
+
+    @router.post("/explain", response_model=ExplainOut)
+    def explain_payload(body: ExplainBody) -> ExplainOut:
+        """Read-only: parses like validate (same hardening), never stores or deploys."""
+        rule = parse_rule_payload(body.rule, ctx.settings)
+        ensure_safe_regex(rule)
+        return _explain_out(explain(rule, body.lang))
+
+    @router.get("/rules/{rule_id}/explain", response_model=ExplainOut)
+    def explain_stored(
+        rule_id: RuleId, lang: Annotated[Literal["en", "es"], Query()] = "en"
+    ) -> ExplainOut:
+        with store_errors():
+            stored = ctx.store.get(rule_id)
+        return _explain_out(explain(stored.rule, lang))
 
     @router.get("/rules/{rule_id}", response_model=StoredRuleOut)
     def get_rule(rule_id: RuleId) -> StoredRuleOut:
