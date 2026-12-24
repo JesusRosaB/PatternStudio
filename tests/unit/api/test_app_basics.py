@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
+import patternstudio
+from patternstudio.api.app import create_app
+from patternstudio.api.settings import Settings
+
+from .conftest import TOKEN
+
+Auth = Callable[[str], dict[str, str]]
+
+
+def _assert_error(body: dict[str, object], code: str) -> None:
+    assert set(body) == {"error"}
+    err = body["error"]
+    assert isinstance(err, dict)
+    assert err["code"] == code
+    assert isinstance(err["message"], str)
+    assert "details" in err
+
+
+def test_health_open_without_token_and_reports_version(client: TestClient) -> None:
+    r = client.get("/v2/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok", "version": patternstudio.__version__}
+
+
+def test_protected_route_401_when_no_tokens_configured() -> None:
+    c = TestClient(create_app(Settings()), raise_server_exceptions=False)
+    r = c.get("/v2/_whoami")
+    assert r.status_code == 401
+    r = c.get("/v2/_whoami", headers={"Authorization": "Bearer "})
+    assert r.status_code == 401
+    r = c.get("/v2/_whoami", headers={"Authorization": "Bearer anything"})
+    assert r.status_code == 401
+
+
+def test_wrong_malformed_missing_bearer_all_401_same_body(client: TestClient) -> None:
+    cases: list[tuple[str, dict[str, str]]] = [
+        ("/v2/_whoami", {}),
+        ("/v2/_whoami", {"Authorization": f"Basic {TOKEN}"}),
+        ("/v2/_whoami", {"Authorization": "Bearer"}),
+        ("/v2/_whoami", {"Authorization": "Bearer wrong"}),
+        ("/v2/_whoami", {"Authorization": f"Bearer  {TOKEN}"}),  # two spaces
+        (f"/v2/_whoami?token={TOKEN}", {}),
+        (f"/v2/_whoami?access_token={TOKEN}", {}),
+    ]
+    bodies = []
+    for url, headers in cases:
+        r = client.get(url, headers=headers)
+        assert r.status_code == 401, (url, headers)
+        assert r.headers["www-authenticate"] == "Bearer"
+        _assert_error(r.json(), "unauthorized")
+        bodies.append(r.json())
+    assert all(b == bodies[0] for b in bodies)
+
+
+def test_valid_token_passes(client: TestClient, auth: Auth) -> None:
+    r = client.get("/v2/_whoami", headers=auth(TOKEN))
+    assert r.status_code == 200
+    token_id = r.json()["token_id"]
+    assert len(token_id) == 8
+    assert TOKEN not in r.text
+    # scheme is case-insensitive
+    r = client.get("/v2/_whoami", headers={"Authorization": f"bearer {TOKEN}"})
+    assert r.status_code == 200
+    r = client.get("/v2/_whoami", headers={"Authorization": f"BEARER {TOKEN}"})
+    assert r.status_code == 200
+
+
+def test_multiple_tokens() -> None:
+    c = TestClient(create_app(Settings(tokens=("a1", "b2"))))
+    assert c.get("/v2/_whoami", headers={"Authorization": "Bearer b2"}).status_code == 200
+    assert c.get("/v2/_whoami", headers={"Authorization": "Bearer a1"}).status_code == 200
+    assert c.get("/v2/_whoami", headers={"Authorization": "Bearer c3"}).status_code == 401
+
+
+def test_auth_disabled_flag_opens_routes_only_when_explicit() -> None:
+    open_c = TestClient(create_app(Settings(auth_disabled=True)))
+    assert open_c.get("/v2/_whoami").status_code == 200
+    closed = TestClient(create_app(Settings()), raise_server_exceptions=False)
+    assert closed.get("/v2/_whoami").status_code == 401
+    assert Settings().auth_disabled is False
+
+
+def test_error_body_shape_for_404_422_413_and_unhandled_500_without_traceback() -> None:
+    app = create_app(Settings(tokens=(TOKEN,), max_body_bytes=100))
+
+    @app.post("/v2/_echo")
+    async def echo(payload: dict[str, int]) -> dict[str, int]:
+        return payload
+
+    @app.get("/v2/_boom")
+    async def boom() -> None:
+        raise RuntimeError("secret detail C:\\private\\path")
+
+    c = TestClient(app, raise_server_exceptions=False)
+    r = c.get("/v2/nope")
+    assert r.status_code == 404
+    _assert_error(r.json(), "not_found")
+
+    r = c.post("/v2/_echo", json={"a": "not-an-int"})
+    assert r.status_code == 422
+    _assert_error(r.json(), "validation_error")
+
+    r = c.post("/v2/_echo", content=b"x" * 500, headers={"Content-Type": "application/json"})
+    assert r.status_code == 413
+    _assert_error(r.json(), "payload_too_large")
+
+    r = c.get("/v2/_boom")
+    assert r.status_code == 500
+    _assert_error(r.json(), "internal_error")
+    assert "secret" not in r.text and "Traceback" not in r.text and "private" not in r.text
+
+    r = c.put("/v2/health")
+    assert r.status_code == 405
+    _assert_error(r.json(), "method_not_allowed")
+
+
+def test_body_over_limit_413_before_parsing() -> None:
+    app = create_app(Settings(tokens=(TOKEN,), max_body_bytes=100))
+    parsed: list[bool] = []
+
+    @app.post("/v2/_raw")
+    async def raw(request: Request) -> dict[str, int]:
+        body = await request.body()
+        parsed.append(True)  # only reached when the whole body was accepted
+        return {"n": len(body)}
+
+    c = TestClient(app, raise_server_exceptions=False)
+    big = b"x" * 101
+    # Content-Length path
+    r = c.post("/v2/_raw", content=big)
+    assert r.status_code == 413
+
+    # chunked path (no Content-Length)
+    def gen() -> Iterator[bytes]:
+        for _ in range(11):
+            yield b"y" * 10
+
+    r = c.post("/v2/_raw", content=gen())
+    assert r.status_code == 413
+    _assert_error(r.json(), "payload_too_large")
+    assert parsed == []  # handler never saw a complete oversize body
+    # exactly at the limit passes, in both modes
+    assert c.post("/v2/_raw", content=b"x" * 100).json() == {"n": 100}
+
+    def gen_ok() -> Iterator[bytes]:
+        for _ in range(10):
+            yield b"y" * 10
+
+    assert c.post("/v2/_raw", content=gen_ok()).json() == {"n": 100}
+
+
+def test_cors_off_by_default_and_exact_origin_when_configured() -> None:
+    origin = "https://ui.example.com"
+    off = TestClient(create_app(Settings(tokens=(TOKEN,))))
+    r = off.get("/v2/health", headers={"Origin": origin})
+    assert "access-control-allow-origin" not in r.headers
+
+    on = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
+    r = on.get("/v2/health", headers={"Origin": origin})
+    assert r.headers["access-control-allow-origin"] == origin
+    r = on.get("/v2/health", headers={"Origin": "https://evil.example.com"})
+    assert "access-control-allow-origin" not in r.headers
+    # preflight does not bypass auth of the real request
+    r = on.options(
+        "/v2/_whoami",
+        headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert r.headers["access-control-allow-origin"] == origin
+    assert on.get("/v2/_whoami", headers={"Origin": origin}).status_code == 401
+
+
+def test_settings_from_env_and_repr_masks_tokens() -> None:
+    s = Settings.from_env(
+        {
+            "PATTERNSTUDIO_API_TOKENS": " a-token , b-token,,",
+            "PATTERNSTUDIO_API_DB": "/data/x.db",
+            "PATTERNSTUDIO_API_CORS": "https://a.example, https://b.example",
+            "PATTERNSTUDIO_API_MAX_BODY_BYTES": "2048",
+            "PATTERNSTUDIO_API_AUTH_DISABLED": "true",
+        }
+    )
+    assert s.tokens == ("a-token", "b-token")
+    assert s.db_path == "/data/x.db"
+    assert s.cors_origins == ("https://a.example", "https://b.example")
+    assert s.max_body_bytes == 2048
+    assert s.auth_disabled is True
+    assert "a-token" not in repr(s) and "b-token" not in repr(s)
+    assert "a-token" not in str(s)
+    d = Settings.from_env({})
+    assert d.tokens == () and d.auth_disabled is False and d.db_path == ":memory:"
+
+
+def test_import_patternstudio_without_api_extra() -> None:
+    code = (
+        "import sys\n"
+        "for m in ('fastapi', 'starlette', 'uvicorn', 'httpx'):\n"
+        "    sys.modules[m] = None\n"
+        "import patternstudio, patternstudio.runtime\n"
+        "print('ok')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "ok"
+
+
+def test_create_app_returns_fastapi() -> None:
+    assert isinstance(create_app(Settings()), FastAPI)

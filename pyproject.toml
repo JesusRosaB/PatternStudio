@@ -10,8 +10,11 @@ requires-python = ">=3.12"
 dependencies = ["pydantic>=2.6"]
 
 [project.optional-dependencies]
-dev = ["pytest", "hypothesis", "ruff", "mypy", "psutil"]
+dev = ["pytest", "hypothesis", "ruff", "mypy", "psutil", "fastapi", "httpx", "uvicorn"]
 kafka = ["confluent-kafka>=2.4"]
+api = ["fastapi", "uvicorn"]
+sdk = ["httpx"]
+ai = ["google-generativeai"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["patternstudio"]
@@ -35,6 +38,8 @@ module = [
     "patternstudio.ir", "patternstudio.ir.*",
     "patternstudio.engine", "patternstudio.engine.*",
     "patternstudio.runtime", "patternstudio.runtime.*",
+    "patternstudio.api", "patternstudio.api.*",
+    "patternstudio.sdk", "patternstudio.sdk.*",
 ]
 strict = true
 
