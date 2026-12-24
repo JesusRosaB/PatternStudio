@@ -8,15 +8,24 @@ commits offsets after the snapshot and emits matches to a sink. Design backgroun
 
 ## What is NOT verified
 
-**The Kafka path has never run against a real broker.** The Kafka adapter
-(`patternstudio/runtime/kafka.py`) is unit-tested only against fake clients shaped like
-`confluent_kafka.Consumer`/`Producer`. The integration test (`tests/integration/test_kafka_worker.py`),
-the compose stack (`docker-compose.runtime.yml`) and the image build (`Dockerfile.runtime`) were
-written without a Docker daemon and **have never been run**. Expect to debug them on first use. All
-behaviour described below is verified against the in-memory broker (`MemoryBroker`), which models
-the parts of Kafka the worker relies on, not Kafka itself.
+**Verified once against a real broker (2026-12-24), not soaked.** One run on a Windows host with
+Docker Desktop 29.10.2, `apache/kafka:3.8.0` single node (KRaft), `confluent-kafka` 2.16.2:
 
-Known real-Kafka risks to check first:
+- `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` creates the three topics.
+- `tests/integration/test_kafka_worker.py` passed (1 run, about 26 s): two worker processes, rule
+  hot deploy mid-stream, one worker killed during phase 2, union of alerts equals the expected set.
+- `Dockerfile.runtime` builds and `up -d --build` starts both workers. 60 events over 3 partitions
+  with one rule produced 60 distinct alerts (25 + 35 across the two workers, counters match).
+- `docker compose stop worker-1` (SIGTERM) exits with code 0; its partition moved to the other worker,
+  which resumed at the committed offset.
+
+This was a single-broker smoke run: no repeats, no fault injection beyond the integration test's
+kill, no sustained load, no broker restart, no multi-broker cluster. No compose or adapter bug
+surfaced. Everything else described below is verified against the in-memory broker
+(`MemoryBroker`) and fake clients, which model the parts of Kafka the worker relies on, not Kafka
+itself.
+
+Risks still **not** checked against a real broker (the run above did not exercise them on purpose):
 
 - **`seek` in `on_assign`.** confluent-kafka rejects `Consumer.seek` inside the assignment
   callback. The adapter records the seek and installs it with `Consumer.assign`; a seek outside the
@@ -288,8 +297,8 @@ docker compose -f docker-compose.runtime.yml up -d --build
 # metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
 ```
 
-**This stack and the image build have never been run** (see "What is NOT verified"). The integration
-test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
+**This stack and the image build ran once end to end** (see "What is NOT verified" for the scope). The
+integration test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
 `PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration`.
 
 ## Embedded use

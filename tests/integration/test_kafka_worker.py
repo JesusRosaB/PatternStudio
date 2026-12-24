@@ -1,7 +1,7 @@
 """End-to-end: two worker processes over a real Kafka broker, one killed mid-stream.
 
-**Never run so far** (no broker/Docker daemon was available when it was written): treat a
-first failure as a possible bug of the test itself.
+Passed once (2026-12-24) against ``apache/kafka:3.8.0`` from the compose stack; not repeated
+for flakiness, so treat a rare failure as possibly timing related.
 
 Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server and ``confluent_kafka`` is
 installed (``pip install patternstudio[kafka]``). With the compose stack::

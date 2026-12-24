@@ -1,11 +1,12 @@
 """Kafka adapters of the runtime contracts (``confluent-kafka``, optional extra ``kafka``).
 
 **Verification status.** These adapters are unit-tested against fake clients shaped like
-``confluent_kafka.Consumer`` / ``Producer`` only. The integration test
-(``tests/integration/test_kafka_worker.py``), the compose stack
-(``docker-compose.runtime.yml``) and the image build (``Dockerfile.runtime``) have **never
-been run against a real broker**. The error codes below were checked against the
-``confluent_kafka.KafkaError`` constants of the library, not against broker behaviour.
+``confluent_kafka.Consumer`` / ``Producer``. The integration test
+(``tests/integration/test_kafka_worker.py``), the compose stack and the image build ran once
+against a single ``apache/kafka:3.8.0`` broker and passed (see ``docs/runtime.md``, "What is NOT
+verified"); that was a smoke run, not a soak or fault-injection campaign. The error codes below were
+checked against the ``confluent_kafka.KafkaError`` constants of the library, not against broker
+behaviour.
 
 ``confluent_kafka`` is imported **lazily**, inside the constructors, only when no client
 factory is injected: ``import patternstudio.runtime.kafka`` works without the extra. Without

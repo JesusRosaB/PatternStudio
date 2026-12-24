@@ -112,7 +112,7 @@ One process type, `worker`, run as one or many instances (same image):
 - **Decision, snapshot per partition**: one `Engine` per assigned partition, one snapshot per `(topic, partition)` holding `next_offset`, engine state, rule versions and watermark; a rebalance moves state by snapshot and offset, never by key migration. Workers share one state directory.
 - **Limit, co-partitioning**: the worker does not repartition; a rule is only correct if the producer keys events by (a superset of) its `partition_by`. Not detected at runtime.
 - **Not delivered**: exactly-once (non-goal), repartitioning, MQTT; the HTTP/WebSocket source and the webhook/SSE sinks are left for the API plan.
-- **Not verified**: the Kafka adapter, integration test, compose stack and image build have never run against a real broker.
+- **Verified once, not soaked**: the integration test, compose stack and image build passed one smoke run against a single real broker (2026-12-24); fault injection, sustained load and the risks listed in `docs/runtime.md` remain unchecked.
 
 ### 5.4b API-first
 - REST (OpenAPI generated from the Pydantic models): rules CRUD with versions, enable/disable, validate, explain (IR → NL), `ai-generate` (NL → IR), dry-run/replay against sample events, event ingestion (single and batch), alert query/stream, streams/schemas/reference tables, health and metrics.
@@ -199,6 +199,6 @@ These were found by the final whole-branch review of Plan 1. They are recorded h
 - **Open, processing-time determinism:** the default processing-time watermark follows the wall clock, so the match set of a replay can differ from the original and event-time rules are unsafe under it (the worker warns and counts `semantics_mismatch`). Also open: holding the processing-time watermark while the worker lags.
 - **Open, same-deadline firing order after restore** (see the restore item in 9.1): not addressed; callers must not rely on the order of equal-deadline matches across a restore.
 - **Open, `match_id` cost:** with ids read through `DedupSink` and snapshots every 1 000 events, a2@250 sustains 19 207 ev/s (gate 10 000, passes) but a@250 sustains 1 395 ev/s (gate 2 000, fails; 2 405 without id reads). Follow-up "per-match emission cost" (cheaper versioned id, cheaper emission and dedup) is defined in `docs/decisions/2026-runtime-throughput.md`; no id value changed in Plan 3.
-- **Open, real-Kafka verification:** integration test, compose stack and image build never run; the risks (seek in the assignment callback, `on_lost`, `max.poll.interval.ms`, forced eager assignor) are listed in `docs/runtime.md`.
+- **Open, real-Kafka verification:** one smoke run passed (2026-12-24); no repeats, soak or broker faults. Still unchecked: the risks (seek in the assignment callback, `on_lost`, `max.poll.interval.ms`, forced eager assignor) are listed in `docs/runtime.md`.
 - **Left for the API plan:** HTTP/WebSocket ingestion source, webhook and SSE sinks.
 - **Still open, unchanged:** regex ReDoS, partition-key canonicalisation of `True`/`1`, event-time reorder buffer.
