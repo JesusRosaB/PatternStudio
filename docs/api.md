@@ -354,9 +354,11 @@ with Client("http://127.0.0.1:8000", token) as client:
 - **Ingestion.** `ingest` raises `IngestError` if a batch fails. `failed_from` is the first event that
   is not confirmed; after a connection error or a 5xx that batch may still have been accepted.
 - **Errors.** `AuthError`, `RateLimited` and `ApiConnectionError` are kinds of `ApiClientError`, which
-  has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both.
+  has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both. `status` is 0
+  when there was no usable answer: `connection_error`, `invalid_response` (cannot be decompressed) or
+  `invalid_url`. An id that cannot be part of a path (`""`, `"."`, `".."`) is a `ValueError`.
 - The token is only sent to the base URL, redirects are not followed, and it does not appear in
-  `repr` or error messages. `details` is passed on as the server sent it.
+  `repr` or in errors: `code`, `message` and `details` have it replaced by `***`.
 
 Known limitations:
 
@@ -365,11 +367,9 @@ Known limitations:
   the first try worked.
 - Inside `ingest`, an auth or rate limit error arrives as `IngestError.cause`.
 - One event above the body limit aborts `ingest` instead of being rejected alone.
-- The ids `""`, `"."` and `".."` are not refused by the client and reach another route.
-- `ApiClientError`, `RateLimited` and `AuthError` cannot be pickled, which matters with
-  `multiprocessing`.
 - The server's limits are read once per client.
-- With your own `httpx.Client`, `timeout_s` applies only to `stream_alerts`.
+- With your own `httpx.Client`, `timeout_s` applies only to `stream_alerts`, which overrides the
+  timeouts of that client.
 
 ## What is NOT verified
 

@@ -7,8 +7,19 @@ from typing import Any
 MAX_MESSAGE_CHARS = 500
 
 
-class ApiClientError(Exception):
-    """The API answered with an error, or could not be reached (``status`` 0)."""
+def _restore(cls: type[BaseException], args: tuple[Any, ...]) -> BaseException:
+    return cls.__new__(cls, *args)
+
+
+class _SdkError(Exception):
+    """Pickles and copies by its state: the arguments of ``__init__`` are not ``args`` here."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return _restore, (type(self), self.args), self.__dict__
+
+
+class ApiClientError(_SdkError):
+    """The API answered with an error, or gave no usable answer at all (``status`` 0)."""
 
     def __init__(
         self,
@@ -49,7 +60,7 @@ class ApiConnectionError(ApiClientError):
         super().__init__(0, "connection_error", message)
 
 
-class IngestError(Exception):
+class IngestError(_SdkError):
     """An ``ingest`` call failed part-way through its chunks.
 
     ``accepted``: events the server accepted in the chunks that succeeded before the failure.

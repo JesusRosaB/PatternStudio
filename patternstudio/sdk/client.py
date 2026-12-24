@@ -62,14 +62,25 @@ def _rule_payload(rule: Any) -> JsonDict:
 
 
 def _id(value: str) -> str:
+    """``value`` as one path segment; dot segments would be resolved to another route."""
+    if value in ("", ".", ".."):
+        raise ValueError(f"{value!r} is not a valid id")
     return quote(value, safe="")
+
+
+def _no_answer(exc: httpx.DecodingError | httpx.InvalidURL) -> ApiClientError:
+    """The error for a request that no retry can save (never with the text of ``exc``)."""
+    if isinstance(exc, httpx.InvalidURL):
+        return ApiClientError(0, "invalid_url", "the request URL is not valid")
+    return ApiClientError(0, "invalid_response", "the response body could not be decoded")
 
 
 class Client:
     """``Client(base_url, token)``; use as a context manager (or call :meth:`close`).
 
     ``http``: an ``httpx.Client`` to use instead of an own one; it is never closed here and
-    keeps its own timeouts (``timeout_s`` configures the own client only).
+    keeps its own timeouts (``timeout_s`` configures the own client only), except in
+    :meth:`stream_alerts`, which always sets its own: ``read_timeout_s``, else ``timeout_s``.
     ``max_attempts``: tries of an idempotent call (1 = no retries). ``sleep``: replaces
     ``time.sleep`` (tests).
     """
@@ -182,6 +193,8 @@ class Client:
                     ) from None
                 self._sleep(self._delay(attempt, None))
                 continue
+            except (httpx.DecodingError, httpx.InvalidURL) as exc:
+                raise _no_answer(exc) from None
             if response.status_code in RETRY_STATUSES and not last:
                 self._sleep(self._delay(attempt, _retry_after(response)))
                 continue
@@ -200,6 +213,16 @@ class Client:
                 response.status_code, "invalid_response", "the response is not JSON"
             ) from None
 
+    def _redact(self, value: Any) -> Any:
+        """``value`` (JSON) with the token replaced in every string, keys included."""
+        if isinstance(value, str):
+            return value.replace(self._token, "***")
+        if isinstance(value, list):
+            return [self._redact(v) for v in value]
+        if isinstance(value, dict):
+            return {self._redact(k): self._redact(v) for k, v in value.items()}
+        return value
+
     def _error(self, response: httpx.Response) -> ApiClientError:
         status = response.status_code
         code, message, details = f"http_{status}", "", None
@@ -216,8 +239,12 @@ class Client:
             code = str(err.get("code") or code)
             message = str(err.get("message") or "")
             details = err.get("details")
-        message = _clip(message.replace(self._token, "***")) or f"HTTP {status}"
-        code = _clip(code, 100)
+        message = _clip(self._redact(message)) or f"HTTP {status}"
+        code = _clip(self._redact(code), 100)
+        try:
+            details = self._redact(details)
+        except RecursionError:  # nested absurdly deep: drop it rather than pass it unredacted
+            details = None
         if status in (401, 403):
             return AuthError(status, code, message, details)
         if status == 429:
@@ -391,6 +418,8 @@ class Client:
                                 break
             except httpx.TransportError:
                 pass
+            except (httpx.DecodingError, httpx.InvalidURL) as exc:
+                raise _no_answer(exc) from None
             if not reconnect:
                 return
             failures = 0 if progressed else failures + 1
@@ -401,7 +430,7 @@ class Client:
 
 def _retry_after(response: httpx.Response) -> float | None:
     raw = response.headers.get("retry-after", "").strip()
-    if raw.isdigit() and len(raw) <= 9:
+    if raw.isascii() and raw.isdigit() and len(raw) <= 9:
         return float(raw)
     return None
 
@@ -502,8 +531,11 @@ class Rules:
         raise ApiClientError(200, "pagination_loop", "too many pages")
 
     def replace(self, rule: Any, rule_id: str | None = None) -> JsonDict:
+        """Replace a stored rule: ``rule_id``, or the ``id`` of the rule when not given."""
         payload = _rule_payload(rule)
-        rid = rule_id if rule_id is not None else str(payload.get("id"))
+        rid = rule_id if rule_id is not None else payload.get("id")
+        if not isinstance(rid, str) or not rid:
+            raise ValueError("replace needs a rule_id, or a rule with an id")
         out: JsonDict = self._c._request("PUT", f"/v2/rules/{_id(rid)}", body=payload)
         return out
 

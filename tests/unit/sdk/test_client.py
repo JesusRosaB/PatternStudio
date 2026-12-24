@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import pickle
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -337,6 +339,138 @@ def test_success_with_a_non_json_body_is_an_error(sleeps: Sleeps) -> None:
     ):
         c.health()
     assert exc.value.code == "invalid_response"
+
+
+def test_retry_after_with_non_ascii_digits_is_ignored(sleeps: Sleeps) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = 503 if request.method == "GET" else 429
+        return httpx.Response(status, headers=[(b"retry-after", b"\xb2")], json=err_body())
+
+    with mock_client(handler, sleeps) as c:
+        with pytest.raises(ApiClientError) as exc:
+            c.health()
+        assert exc.value.status == 503
+        with pytest.raises(RateLimited) as limited:
+            c.ai_generate("x")
+        assert limited.value.retry_after_s is None
+
+
+CAUSE = RateLimited("busy", "slow down", {"a": [1]}, 3.0)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ApiClientError(422, "invalid_rule", "bad", [{"path": "$"}]),
+        AuthError(401, "unauthorized", "no", None),
+        CAUSE,
+        ApiConnectionError("could not reach the API"),
+        IngestError(CAUSE, accepted=5, rejected=[{"index": 1, "reason": "r"}], failed_from=6),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_exceptions_survive_pickle_and_copy(error: Exception) -> None:
+    for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error), copy.deepcopy(error)):
+        assert type(clone) is type(error)
+        assert str(clone) == str(error) and clone.args == error.args
+        want, got = dict(vars(error)), dict(vars(clone))
+        cause, cloned_cause = want.pop("cause", None), got.pop("cause", None)
+        assert got == want
+        assert type(cloned_cause) is type(cause)
+        if cause is not None:
+            assert vars(cloned_cause) == vars(cause) and str(cloned_cause) == str(cause)
+
+
+@pytest.mark.parametrize("bad", ["", ".", ".."])
+def test_ids_that_would_change_the_path_are_refused(bad: str, sleeps: Sleeps) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return json_response(200, {"versions": []})
+
+    with mock_client(handler, sleeps) as c:
+        for call in (
+            c.rules.get,
+            c.rules.delete,
+            c.rules.enable,
+            c.rules.versions,
+            c.explain,
+            c.streams.delete,
+            c.webhooks.delete,
+            lambda rid: c.rules.replace(v2("a"), rule_id=rid),
+        ):
+            with pytest.raises(ValueError):
+                call(bad)
+    assert sent == []
+
+
+@pytest.mark.parametrize("rule", [{}, {"id": None}, {"id": ""}, {"id": 5}])
+def test_replace_needs_an_id(rule: dict[str, Any], sleeps: Sleeps) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return json_response(200, {})
+
+    with mock_client(handler, sleeps) as c:
+        with pytest.raises(ValueError):
+            c.rules.replace(rule)
+        assert sent == []
+        c.rules.replace(rule, rule_id="a")
+    assert sent == ["/v2/rules/a"]
+
+
+def test_undecodable_response_is_an_error_and_never_retried(sleeps: Sleeps) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        # a stream: the body is decoded when the client reads it, as with a real server
+        return httpx.Response(
+            200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"zzz")
+        )
+
+    with mock_client(handler, sleeps) as c:
+        for call in (c.health, lambda: next(c.stream_alerts())):
+            calls = 0
+            with pytest.raises(ApiClientError) as exc:
+                call()
+            assert exc.value.code == "invalid_response"
+            assert not isinstance(exc.value, ApiConnectionError)
+            assert calls == 1 and sleeps.calls == []
+
+
+def test_invalid_url_is_a_clean_error_and_never_retried(sleeps: Sleeps) -> None:
+    http = httpx.Client(transport=httpx.MockTransport(lambda r: json_response(200, {})))
+    with Client("http://api.test/a\x7fb", TOKEN, http=http, sleep=sleeps) as c:
+        for call in (c.health, lambda: next(c.stream_alerts())):
+            with pytest.raises(ApiClientError) as exc:
+                call()
+            assert exc.value.code == "invalid_url" and exc.value.__cause__ is None
+    assert sleeps.calls == []
+
+
+def test_token_is_redacted_in_code_and_details(sleeps: Sleeps) -> None:
+    details = {"a": [f"x {TOKEN} y", 1, None, {TOKEN: TOKEN}], "ok": "text"}
+    body = {"error": {"code": f"c {TOKEN}", "message": TOKEN, "details": details}}
+    with (
+        mock_client(lambda r: json_response(400, body), sleeps) as c,
+        pytest.raises(ApiClientError) as exc,
+    ):
+        c.health()
+    e = exc.value
+    assert e.code == "c ***" and e.message == "***"
+    assert e.details == {"a": ["x *** y", 1, None, {"***": "***"}], "ok": "text"}
+    deep = b"[" * 990 + b"1" + b"]" * 990  # json reads it, a recursive walk does not
+    raw = b'{"error":{"code":"x","message":"m","details":' + deep + b"}}"
+    with (
+        mock_client(lambda r: httpx.Response(400, content=raw), sleeps) as c,
+        pytest.raises(ApiClientError) as exc,
+    ):
+        c.health()
+    assert exc.value.code == "x" and exc.value.details is None
 
 
 # ------------------------------------------------------------------ retries
