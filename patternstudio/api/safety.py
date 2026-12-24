@@ -188,18 +188,12 @@ def _analyse(
     except _ERRORS:
         return "regex could not be analysed", 0.0, 0
     if used > class_chars:  # before compiling, which is what takes long
-        return (
-            (
-                f"character classes too large: those of one rule may cover {MAX_CLASS_CHARS} "
-                "characters in total"
-            ),
-            0.0,
-            0,
-        )
+        problem = f"those of one rule may cover {MAX_CLASS_CHARS} characters in total"
+        return f"character classes too large: {problem}", 0.0, 0
     try:
         re.compile(pattern)
-    except _ERRORS:
-        return "invalid regex", 0.0, 0
+    except _ERRORS:  # by then the compiler may have visited all the classes
+        return "invalid regex", 0.0, used
     try:
         scan = _Scan()
         scan.walk(parsed)

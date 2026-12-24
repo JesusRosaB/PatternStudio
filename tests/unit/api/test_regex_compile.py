@@ -138,6 +138,14 @@ def test_the_class_limit_is_for_all_conditions_of_a_rule() -> None:
     assert problems and all(TOO_LARGE in p for p in problems)
 
 
+def test_a_pattern_that_does_not_compile_uses_up_the_class_limit_too() -> None:
+    """The compiler does the work of the classes before it fails."""
+    patterns = [f"(?i)[\x01-\uffff]{{{k + 1}}}{HUGE_LOOKBEHIND}" for k in range(20)]
+    problems = _check(*patterns)
+    assert len(problems) == 20
+    assert [TOO_LARGE in p for p in problems] == [False] * 7 + [True] * 13
+
+
 @pytest.mark.parametrize(
     "pattern",
     ["(?i)[\u4e00-\u9fff]+", "[^\x00-\x7f]", "[а-яё]+", "[\U0001f300-\U0001faff]", r"[\w.-]+"],
