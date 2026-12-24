@@ -9,11 +9,12 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import patternstudio
-from patternstudio.api.auth import digests, require_token
+from patternstudio.api.auth import ANONYMOUS, authenticate, digests, require_token, unauthorized
 from patternstudio.api.errors import ApiError, error_body, error_response
 from patternstudio.api.settings import Settings
 
@@ -62,27 +63,73 @@ class BodyLimitMiddleware:
                     return
         seen = 0
         started = False
+        overflowed = False
 
         async def limited_receive() -> Message:
-            nonlocal seen
+            nonlocal seen, overflowed
             message = await receive()
             if message["type"] == "http.request":
                 seen += len(message.get("body", b""))
                 if seen > self.max_bytes:
+                    overflowed = True
                     raise _TooLarge
             return message
 
-        async def tracking_send(message: Message) -> None:
+        async def guarded_send(message: Message) -> None:
             nonlocal started
+            if overflowed and not started:
+                return  # discard whatever the app answered (e.g. FastAPI's 400)
             if message["type"] == "http.response.start":
                 started = True
             await send(message)
 
         try:
-            await self.app(scope, limited_receive, tracking_send)
+            await self.app(scope, limited_receive, guarded_send)
         except _TooLarge:
-            if not started:
-                await response(scope, receive, send)
+            pass
+        if overflowed and not started:
+            await response(scope, receive, send)
+
+
+class AuthMiddleware:
+    """Default-deny auth for every http/websocket request; only ``GET /v2/health`` is open."""
+
+    def __init__(self, app: ASGIApp, settings: Settings, cors: bool) -> None:
+        self.app = app
+        self.disabled = settings.auth_disabled
+        self.known = digests(settings.tokens)
+        self.cors = cors
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        kind = scope["type"]
+        if kind not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        if self.disabled:
+            scope.setdefault("state", {})["token_id"] = ANONYMOUS
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if kind == "http":
+            method = scope["method"]
+            if method == "GET" and scope["path"] == "/v2/health":
+                await self.app(scope, receive, send)
+                return
+            if self.cors and method == "OPTIONS" and "access-control-request-method" in headers:
+                await self.app(scope, receive, send)
+                return
+        tid = authenticate(headers.get("authorization"), self.known)
+        if tid is None:
+            if kind == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            err = unauthorized()
+            await error_response(err.status, err.code, err.message, None, err.headers)(
+                scope, receive, send
+            )
+            return
+        scope.setdefault("state", {})["token_id"] = tid
+        await self.app(scope, receive, send)
 
 
 def create_app(
@@ -139,6 +186,7 @@ def create_app(
     async def whoami(token_id: Annotated[str, Depends(require_token)]) -> dict[str, str]:
         return {"token_id": token_id}
 
+    app.add_middleware(AuthMiddleware, settings=settings, cors=bool(settings.cors_origins))
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,

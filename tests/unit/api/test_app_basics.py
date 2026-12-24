@@ -4,8 +4,10 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 
-from fastapi import FastAPI, Request
+import pytest
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import patternstudio
 from patternstudio.api.app import create_app
@@ -100,7 +102,7 @@ def test_error_body_shape_for_404_422_413_and_unhandled_500_without_traceback() 
     async def boom() -> None:
         raise RuntimeError("secret detail C:\\private\\path")
 
-    c = TestClient(app, raise_server_exceptions=False)
+    c = TestClient(app, raise_server_exceptions=False, headers={"Authorization": f"Bearer {TOKEN}"})
     r = c.get("/v2/nope")
     assert r.status_code == 404
     _assert_error(r.json(), "not_found")
@@ -133,7 +135,7 @@ def test_body_over_limit_413_before_parsing() -> None:
         parsed.append(True)  # only reached when the whole body was accepted
         return {"n": len(body)}
 
-    c = TestClient(app, raise_server_exceptions=False)
+    c = TestClient(app, raise_server_exceptions=False, headers={"Authorization": f"Bearer {TOKEN}"})
     big = b"x" * 101
     # Content-Length path
     r = c.post("/v2/_raw", content=big)
@@ -214,3 +216,112 @@ def test_import_patternstudio_without_api_extra() -> None:
 
 def test_create_app_returns_fastapi() -> None:
     assert isinstance(create_app(Settings()), FastAPI)
+
+
+def _unauth_app() -> TestClient:
+    app = create_app(Settings(tokens=(TOKEN,)))
+
+    @app.post("/v2/_open_by_mistake")
+    async def forgot_depends(payload: dict[str, int]) -> dict[str, int]:
+        return payload
+
+    @app.websocket("/v2/_ws")
+    async def ws(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.send_text("hi")
+        await websocket.close()
+
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def test_default_deny_invalid_json_401_not_422() -> None:
+    c = _unauth_app()
+    r = c.post(
+        "/v2/_open_by_mistake",
+        content=b"{not json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == "Bearer"
+    _assert_error(r.json(), "unauthorized")
+
+
+def test_default_deny_route_without_depends_and_unknown_path() -> None:
+    c = _unauth_app()
+    ref = c.get("/v2/_whoami").json()
+    for method, url in [
+        ("post", "/v2/_open_by_mistake"),
+        ("get", "/v2/does-not-exist"),
+        ("get", "/anything"),
+        ("put", "/v2/health"),
+    ]:
+        r = c.request(method, url, json={"a": 1})
+        assert r.status_code == 401, url
+        assert r.json() == ref
+        assert r.headers["www-authenticate"] == "Bearer"
+    ok = c.post("/v2/_open_by_mistake", json={"a": 1}, headers={"Authorization": f"Bearer {TOKEN}"})
+    assert ok.status_code == 200
+    assert c.get("/v2/health").status_code == 200
+
+
+def test_default_deny_websocket_rejected_without_token() -> None:
+    c = _unauth_app()
+    with pytest.raises(WebSocketDisconnect), c.websocket_connect("/v2/_ws"):
+        pass
+    with c.websocket_connect("/v2/_ws", headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
+        assert ws.receive_text() == "hi"
+
+
+def test_chunked_oversize_on_typed_body_endpoint_is_413() -> None:
+    app = create_app(Settings(tokens=(TOKEN,), max_body_bytes=100))
+
+    @app.post("/v2/_echo")
+    async def echo(payload: dict[str, str]) -> dict[str, str]:
+        return payload
+
+    c = TestClient(app, raise_server_exceptions=False)
+
+    def gen() -> Iterator[bytes]:
+        yield b'{"k": "'
+        for _ in range(20):
+            yield b"y" * 10
+        yield b'"}'
+
+    r = c.post(
+        "/v2/_echo",
+        content=gen(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"},
+    )
+    assert r.status_code == 413
+    _assert_error(r.json(), "payload_too_large")
+
+
+def test_from_env_bad_int_names_the_variable() -> None:
+    with pytest.raises(ValueError, match="PATTERNSTUDIO_API_MAX_BODY_BYTES"):
+        Settings.from_env({"PATTERNSTUDIO_API_MAX_BODY_BYTES": "lots"})
+
+
+def test_cors_methods_headers_restricted_and_no_credentials() -> None:
+    origin = "https://ui.example.com"
+    c = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
+    r = c.options(
+        "/v2/health",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "DELETE",
+            "Access-Control-Request-Headers": "authorization",
+        },
+    )
+    assert r.status_code == 200
+    assert "access-control-allow-credentials" not in r.headers
+    assert "*" not in r.headers["access-control-allow-methods"]
+    assert "*" not in r.headers["access-control-allow-headers"]
+    bad = c.options(
+        "/v2/health",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "TRACE",
+            "Access-Control-Request-Headers": "x-evil",
+        },
+    )
+    assert bad.status_code == 400

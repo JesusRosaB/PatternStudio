@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from patternstudio.api.errors import ApiError
 
@@ -24,7 +24,7 @@ def digests(tokens: tuple[str, ...]) -> tuple[bytes, ...]:
     return tuple(digest(t) for t in tokens if t)
 
 
-def _unauthorized() -> ApiError:
+def unauthorized() -> ApiError:
     return ApiError(
         401,
         "unauthorized",
@@ -42,18 +42,22 @@ def _extract(header: str | None) -> str | None:
     return token
 
 
-def require_token(request: Request) -> str:
-    """FastAPI dependency: returns an opaque token id (never the token)."""
-    if request.app.state.settings.auth_disabled:
-        return ANONYMOUS
-    token = _extract(request.headers.get("authorization"))
+def authenticate(authorization: str | None, known: tuple[bytes, ...]) -> str | None:
+    """Return the token id for a valid Authorization header, else None."""
+    token = _extract(authorization)
     if token is None:
-        raise _unauthorized()
+        return None
     candidate = digest(token)
     matched: bytes | None = None
-    for known in request.app.state.token_digests:
-        if hmac.compare_digest(candidate, known):  # no early exit
-            matched = known
-    if matched is None:
-        raise _unauthorized()
-    return token_id(matched)
+    for k in known:
+        if hmac.compare_digest(candidate, k):  # no early exit
+            matched = k
+    return None if matched is None else token_id(matched)
+
+
+def require_token(request: HTTPConnection) -> str:
+    """FastAPI dependency: opaque token id validated by ``AuthMiddleware`` (never the token)."""
+    tid = getattr(request.state, "token_id", None)
+    if not isinstance(tid, str):
+        raise unauthorized()
+    return tid

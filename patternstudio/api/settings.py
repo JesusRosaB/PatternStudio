@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field
 
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -15,7 +15,7 @@ def _csv(value: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Settings:
-    tokens: tuple[str, ...] = ()
+    tokens: tuple[str, ...] = field(default=(), repr=False)
     auth_disabled: bool = False
     max_body_bytes: int = 1_048_576
     max_ingest_batch: int = 1000
@@ -27,19 +27,6 @@ class Settings:
     db_path: str = ":memory:"
     cors_origins: tuple[str, ...] = ()
 
-    def __repr__(self) -> str:
-        parts = []
-        for f in fields(self):
-            value = getattr(self, f.name)
-            if f.name == "tokens":
-                value = f"<{len(self.tokens)} masked>"
-                parts.append(f"tokens={value}")
-            else:
-                parts.append(f"{f.name}={value!r}")
-        return f"Settings({', '.join(parts)})"
-
-    __str__ = __repr__
-
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
         d = cls()
@@ -47,7 +34,12 @@ class Settings:
 
         def num(name: str, default: int) -> int:
             raw = env.get(p + name)
-            return default if raw is None or not raw.strip() else int(raw)
+            if raw is None or not raw.strip():
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                raise ValueError(f"{p + name} must be an integer") from None
 
         return cls(
             tokens=_csv(env.get(p + "TOKENS", "")),
