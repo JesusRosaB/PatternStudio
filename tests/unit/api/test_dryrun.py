@@ -151,7 +151,11 @@ def test_nested_too_deep_event_is_reported_not_500(c: TestClient) -> None:
     r = c.post("/v2/dry-run", json={"rule": seq_rule(), "events": [deep, {"t": "a", "k": "x"}]})
     assert r.status_code == 200
     errs = r.json()["event_errors"]
-    assert len(errs) == 1 and errs[0]["index"] == 0 and "deeply" in errs[0]["reason"]
+    assert (
+        len(errs) == 1
+        and errs[0]["index"] == 0
+        and errs[0]["reason"] == "value is nested too deeply"
+    )
 
 
 def test_strings_and_size_caps(c: TestClient) -> None:
@@ -165,14 +169,16 @@ def test_strings_and_size_caps(c: TestClient) -> None:
 
 
 def test_huge_numbers(c: TestClient) -> None:
-    raw = b'{"rule": %s, "events": [{"t":"a","k":"x","v":1e400},{"t":"a","k":"x","v":%s}]}' % (
+    raw = b'{"rule": %s, "events": [{"t":"a","k":"x","v":1e400},{"t":"a","k":"y","v":%s}]}' % (
         json.dumps(seq_rule()).encode(),
         b"9" * 400,
     )
     r = c.post("/v2/dry-run", content=raw, headers={"Content-Type": "application/json"})
-    assert r.status_code in (200, 422)  # never 500
-    if r.status_code == 200:
-        assert len(r.json()["event_errors"]) >= 1
+    assert r.status_code == 200
+    body = r.json()
+    assert [e["index"] for e in body["event_errors"]] == [0]
+    assert body["event_errors"][0]["reason"] == "event is not serialisable"
+    assert body["stats"]["events_processed"] == 1
 
 
 def test_check_event_limits_unit() -> None:
@@ -230,17 +236,8 @@ def test_v1_payload_accepted(c: TestClient) -> None:
     assert r.status_code == 200 and len(r.json()["matches"]) == 1
 
 
-def test_matches_truncated(c: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    import patternstudio.api.dryrun as d
-
-    monkeypatch.setattr(d, "MAX_MATCHES", 2)
-    r = c.post("/v2/dry-run", json={"rule": v2(), "events": [{"t": 5}] * 5})
-    body = r.json()
-    assert len(body["matches"]) == 2 and body["stats"]["matches_truncated"] is True
-
-
 def test_concurrent_dry_runs_independent() -> None:
-    cl, _ = mk()
+    cl, _ = mk(Settings(tokens=(TOKEN,), dryrun_max_concurrent=8))
     results: dict[int, Any] = {}
 
     def work(i: int) -> None:
@@ -264,3 +261,115 @@ def test_requires_auth(settings: Settings) -> None:
 
     cl = TestClient(create_app(settings), raise_server_exceptions=False)
     assert cl.post("/v2/dry-run", json={"rule_id": "x", "events": []}).status_code == 401
+
+
+# ---- review fixes: limits helper, work bounds -------------------------------------------
+def test_limits_regex_fields_bypasses() -> None:
+    rf = frozenset({"msg"})
+    assert check_event_limits({"msg": ["x" * 120] * 4}, regex_fields=rf) is not None
+    assert check_event_limits(
+        {"msg": {"a": "x" * 100, "b": "y" * 100, "c": "z" * 100}}, regex_fields=rf
+    )
+    assert check_event_limits({"msg": 10**400}, regex_fields=rf) is not None
+    # same event, field not used by a regex: accepted
+    assert check_event_limits({"msg": ["x" * 120] * 4}) is None
+    assert check_event_limits({"other": 1}, regex_fields=rf) is None  # missing field
+
+
+def test_limits_long_key_and_surrogates() -> None:
+    assert check_event_limits({"k" * 480: 1}) is not None
+    assert isinstance(check_event_limits({"a": "\ud800"}), str)
+    assert isinstance(check_event_limits({"\ud800": 1}), str)
+
+
+def test_regex_fields_of_rule_and_lookup_parity_with_engine() -> None:
+    from patternstudio.api.limits import regex_fields_of
+
+    rule = Rule.model_validate(
+        {
+            "id": "r",
+            "name": "r",
+            "pattern": {
+                "kind": "sequence",
+                "steps": [
+                    {
+                        "event": {
+                            "kind": "event",
+                            "alias": "a",
+                            "where": {
+                                "kind": "and",
+                                "items": [
+                                    _cmp("m", "regex", "x"),
+                                    {"kind": "not", "item": _cmp("n.p", "regex", "y")},
+                                    _cmp("z", "==", 1),
+                                ],
+                            },
+                        },
+                        "quantifier": {"min": 1, "max": None, "until": _cmp("u", "regex", "q")},
+                    }
+                ],
+            },
+        }
+    )
+    assert regex_fields_of(rule) == frozenset({"m", "n.p", "u"})
+    # engine resolves "n.p" as the flat key "n.p" (no alias n bound): nested paths are not read
+    eng = Engine()
+    eng.add_rule(
+        Rule.model_validate(
+            {
+                "id": "e",
+                "name": "e",
+                "pattern": {"kind": "event", "where": _cmp("n.p", "regex", "y")},
+            }
+        )
+    )
+    assert eng.on_event({"n": {"p": "y"}}, 0) == []
+    assert len(eng.on_event({"n.p": "y"}, 1)) == 1
+    nested = {"n": {"p": "y" * 200, "q": "y" * 200}}  # each string ok, container str() is long
+    assert check_event_limits(nested, regex_fields=frozenset({"n.p"})) is None
+    assert check_event_limits({"n": nested["n"]}, regex_fields=frozenset({"n"})) is not None
+    assert check_event_limits({"n.p": "y" * 300}, regex_fields=frozenset({"n.p"})) is not None
+
+
+def test_surrogate_event_is_event_error_not_500(c: TestClient) -> None:
+    evs = '[{"t": "\\ud800"}, {"\\ud800": 1}, {"t": "a", "k": "x"}]'
+    raw = f'{{"rule": {json.dumps(seq_rule())}, "events": {evs}}}'
+    r = c.post("/v2/dry-run", content=raw, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
+    assert [e["index"] for e in r.json()["event_errors"]] == [0, 1]
+
+
+def test_regex_field_cap_applied_by_route(c: TestClient) -> None:
+    rule = v2()
+    rule["pattern"]["where"] = _cmp("t", "regex", "^a")
+    evs = [{"t": ["a" * 120] * 4}, {"t": "a"}]
+    body = c.post("/v2/dry-run", json={"rule": rule, "events": evs}).json()
+    assert [e["index"] for e in body["event_errors"]] == [0]
+    assert len(body["matches"]) == 1
+
+
+def test_run_dry_stops_at_match_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import patternstudio.api.dryrun as d
+
+    monkeypatch.setattr(d, "MAX_MATCHES", 2)
+    res = d.run_dry(Rule.model_validate(v2()), [{"t": 5}] * 50)
+    assert len(res.matches) == 2
+    assert res.stats["matches_truncated"] is True and res.stats["stopped_early"] is True
+    assert res.stats["events_processed"] == 3  # the third event produced the dropped match
+
+
+def test_run_dry_response_size_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import patternstudio.api.dryrun as d
+
+    monkeypatch.setattr(d, "MAX_RESPONSE_BYTES", 1500)
+    res = d.run_dry(Rule.model_validate(v2()), [{"t": 5, "p": "x" * 100}] * 100)
+    assert 0 < len(res.matches) < 100
+    assert res.stats["response_truncated"] is True and res.stats["stopped_early"] is True
+    assert len(json.dumps(res.matches)) <= 1600
+
+
+def test_hint_only_for_deadline_rules() -> None:
+    from patternstudio.api.dryrun import run_dry
+
+    res = run_dry(Rule.model_validate(v2()), [{"t": 5}])
+    assert "hint" not in res.stats

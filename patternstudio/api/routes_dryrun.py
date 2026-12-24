@@ -8,8 +8,8 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.context import ApiContext, ensure_safe_regex, store_errors
-from patternstudio.api.dryrun import run_dry
 from patternstudio.api.errors import ApiError
+from patternstudio.api.sandbox import DryRunSandbox
 from patternstudio.api.schemas import RULE_ID_PATTERN, parse_rule_payload
 
 _INT64 = 2**63 - 1
@@ -26,6 +26,11 @@ class DryRunBody(BaseModel):
 
 def build_dryrun_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["dry-run"])
+    sandbox = DryRunSandbox(
+        ctx.settings.dryrun_timeout_s,
+        ctx.settings.dryrun_max_concurrent,
+        ctx.settings.dryrun_child_target,
+    )
 
     @router.post("/dry-run")
     def dry_run(body: DryRunBody) -> dict[str, Any]:
@@ -44,18 +49,14 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
         else:
             rule = parse_rule_payload(body.rule, ctx.settings)
         ensure_safe_regex(rule)
-        result = run_dry(
-            rule,
-            body.events,
-            final_watermark_ms=body.final_watermark_ms,
-            stream=body.stream,
-            max_event_bytes=ctx.settings.max_event_bytes,
-            max_string_len=ctx.settings.max_event_string_len,
-        )
-        return {
-            "matches": result.matches,
-            "event_errors": result.event_errors,
-            "stats": result.stats,
+        payload = {
+            "rule": rule.model_dump(mode="json"),
+            "events": body.events,
+            "final_watermark_ms": body.final_watermark_ms,
+            "stream": body.stream,
+            "max_event_bytes": ctx.settings.max_event_bytes,
+            "max_string_len": ctx.settings.max_event_string_len,
         }
+        return sandbox.run(payload)
 
     return router

@@ -406,6 +406,15 @@ class Engine:
         """Total number of live partition states across all rules."""
         return sum(len(parts) for parts in self._partitions.values())
 
+    def has_pending_deadlines(self) -> bool:
+        """True when some partition slot has a live scheduled deadline (``slot.armed``).
+
+        Stale heap entries (dropped, evicted or re-armed slots) are ignored. Read-only.
+        """
+        return any(
+            slot.armed is not None for parts in self._partitions.values() for slot in parts.values()
+        )
+
     # ------------------------------------------------------------------ input
     def on_event(
         self,

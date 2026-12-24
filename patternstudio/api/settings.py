@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -28,6 +29,12 @@ class Settings:
     v1_key_field: str = "sensor_id"
     db_path: str = ":memory:"
     cors_origins: tuple[str, ...] = ()
+    dryrun_timeout_s: float = 10.0
+    dryrun_max_concurrent: int = 2
+    # test hook: replaces the dry-run child entry point (must be a picklable module-level function)
+    dryrun_child_target: Callable[[Any, dict[str, Any]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
@@ -43,6 +50,12 @@ class Settings:
             except ValueError:
                 raise ValueError(f"{p + name} must be an integer") from None
 
+        raw_t = env.get(p + "DRYRUN_TIMEOUT_S")
+        try:
+            timeout = float(raw_t) if raw_t and raw_t.strip() else d.dryrun_timeout_s
+        except ValueError:
+            raise ValueError(f"{p}DRYRUN_TIMEOUT_S must be a number") from None
+
         return cls(
             tokens=_csv(env.get(p + "TOKENS", "")),
             auth_disabled=env.get(p + "AUTH_DISABLED", "").strip().lower() in _TRUE,
@@ -57,4 +70,6 @@ class Settings:
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             db_path=env.get(p + "DB", d.db_path),
             cors_origins=_csv(env.get(p + "CORS", "")),
+            dryrun_timeout_s=timeout,
+            dryrun_max_concurrent=num("DRYRUN_MAX_CONCURRENT", d.dryrun_max_concurrent),
         )
