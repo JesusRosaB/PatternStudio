@@ -122,9 +122,8 @@ killed (hard kill, no checkpoint, no leave-group); `worker3` was started 10.0 s 
 | Loss | **none**: every expected `match_id` arrived |
 | Duplicates | 14 messages of 357 550 (0.004 %), same `match_id` (at-least-once; replay after the snapshot) |
 
-I did not look inside the workers to say why the killed partitions only resumed at +12 s (about 2 s
-after the replacement joined) and not at the 6 s session timeout; the worker logs at INFO have
-only two lines. The recovery time therefore depends on the replacement start and on the session
+Why the killed partitions only resumed at +12 s (about 2 s after the replacement joined), and not at the
+6 s session timeout, was not investigated; the worker logs at INFO have only two lines. The recovery time therefore depends on the replacement start and on the session
 timeout chosen here (6 s; the librdkafka default is longer, and so would be the stall).
 
 The SSE lag across this run (p50 1.0 s, p95 12 s, p99 26 s) is mostly the backlog of the 40 000/s step

@@ -61,6 +61,8 @@ include = [
     "/docs/runtime.md",
     "/docs/v1-compat-notes.md",
     "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
     "/LICENSE",
     "/README.es.md",
     "/README.md",
