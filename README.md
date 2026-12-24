@@ -1,6 +1,6 @@
 # PatternStudio
 
-[Español](README.es.md) | English
+[Español](https://github.com/JesusRosaB/PatternStudio/blob/master/README.es.md) | English
 
 PatternStudio detects patterns in streams of events: a threshold, an aggregate over a time window,
 "A and then B within 10 minutes", "an order without a payment". You describe the pattern as a JSON
@@ -13,7 +13,7 @@ It can run in three ways, with the same rules and the same engine:
 - **on Kafka**, with several workers and the API in front of them.
 
 > **Status: pre-release, 2.0.0.dev0.** It has been tested on one machine and with a single Kafka
-> broker. Read [what is not verified](docs/api.md#what-is-not-verified) before using it in production.
+> broker. Read [what is not verified](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#what-is-not-verified) before using it in production.
 > Version 1, based on Flink, is described under [Legacy v1](#legacy-v1-flink).
 
 ## Install
@@ -129,8 +129,8 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
         print(alert["rule_id"], alert["partition_key"], alert["events"])
 ```
 
-[examples/api_quickstart.py](examples/api_quickstart.py) is a longer tour, with validation and a
-dry-run. [examples/embedded_library.py](examples/embedded_library.py) matches events without a server.
+[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/api_quickstart.py) is a longer tour, with validation and a
+dry-run. [examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/embedded_library.py) matches events without a server.
 
 ## What a rule can say
 
@@ -145,7 +145,7 @@ dry-run. [examples/embedded_library.py](examples/embedded_library.py) matches ev
 
 `partition_by` keeps separate state for each sensor, user or order. The API also stores the versions
 of each rule, explains a rule in words (English or Spanish) and replays past events through it.
-Rules in the format of v1 are accepted and converted; [docs/v1-compat-notes.md](docs/v1-compat-notes.md)
+Rules in the format of v1 are accepted and converted; [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/v1-compat-notes.md)
 lists the differences.
 
 ## Rules from natural language
@@ -170,7 +170,7 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
 ```
 
 This has been checked against the types of the Gemini SDK, not against the live service. See
-[AI generation](docs/api.md#ai-generation).
+[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#ai-generation).
 
 ## Architecture
 
@@ -201,7 +201,7 @@ docker compose -f docker-compose.runtime.yml up -d --build
 ```
 
 On one Windows machine, which also ran the load generator, each mode accepted about 20 000
-events per second with five simple rules. [docs/load-test.md](docs/load-test.md) has the method and what
+events per second with five simple rules. [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md) has the method and what
 it does not prove.
 
 ## Limits and safety
@@ -221,16 +221,16 @@ it does not prove.
 - **Memory only.** Alerts and webhooks are lost when the API stops. In embedded mode, so is the
   state of open windows and sequences.
 
-[docs/api.md](docs/api.md) has every limit and how to change it.
+[docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md) has every limit and how to change it.
 
 ## Documentation
 
-- [docs/api.md](docs/api.md): the API, its limits, security and the client
-- [docs/api/openapi.json](docs/api/openapi.json): every route and body
-- [docs/runtime.md](docs/runtime.md): the Kafka workers
-- [docs/load-test.md](docs/load-test.md): measured throughput and latency
-- [CHANGELOG.md](CHANGELOG.md): what changed since v1
-- [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)
+- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md): the API, its limits, security and the client
+- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api/openapi.json): every route and body
+- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md): the Kafka workers
+- [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md): measured throughput and latency
+- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CHANGELOG.md): what changed since v1
+- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CONTRIBUTING.md) and [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/master/SECURITY.md)
 
 ## Legacy v1 (Flink)
 
@@ -242,8 +242,8 @@ web interface works only with it, not with the v2 API.
 ## Contact
 
 Questions and ideas: [Discussions](https://github.com/JesusRosaB/PatternStudio/discussions). Bugs:
-[Issues](https://github.com/JesusRosaB/PatternStudio/issues). Security problems: [SECURITY.md](SECURITY.md).
+[Issues](https://github.com/JesusRosaB/PatternStudio/issues). Security problems: [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/master/SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/master/LICENSE).

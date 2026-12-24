@@ -1,6 +1,6 @@
 # PatternStudio
 
-Español | [English](README.md)
+Español | [English](https://github.com/JesusRosaB/PatternStudio/blob/master/README.md)
 
 PatternStudio detecta patrones en flujos de eventos: un umbral, un cálculo sobre una ventana de tiempo,
 «A y después B en 10 minutos», «un pedido sin su pago». El patrón se describe con una regla en JSON y se
@@ -13,7 +13,7 @@ Puede funcionar de tres formas, con las mismas reglas y el mismo motor:
 - **sobre Kafka**, con varios workers y la API por delante.
 
 > **Estado: versión preliminar, 2.0.0.dev0.** Se ha probado en una sola máquina y con un único broker de
-> Kafka. Lee [lo que no está verificado](docs/api.md#what-is-not-verified) (en inglés) antes de usarlo en
+> Kafka. Lee [lo que no está verificado](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#what-is-not-verified) (en inglés) antes de usarlo en
 > producción. La versión 1, basada en Flink, está en [Versión 1 (Flink)](#versión-1-flink).
 
 ## Instalación
@@ -129,8 +129,8 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
         print(alert["rule_id"], alert["partition_key"], alert["events"])
 ```
 
-[examples/api_quickstart.py](examples/api_quickstart.py) es un recorrido más largo, con validación y
-simulación. [examples/embedded_library.py](examples/embedded_library.py) analiza eventos sin servidor.
+[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/api_quickstart.py) es un recorrido más largo, con validación y
+simulación. [examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/embedded_library.py) analiza eventos sin servidor.
 
 ## Qué puede expresar una regla
 
@@ -146,7 +146,7 @@ simulación. [examples/embedded_library.py](examples/embedded_library.py) analiz
 `partition_by` mantiene un estado separado para cada sensor, usuario o pedido. Además, la API guarda las
 versiones de cada regla, la explica con palabras (en inglés o en español) y la prueba con eventos pasados.
 Las reglas con el formato de la v1 se aceptan y se convierten;
-[docs/v1-compat-notes.md](docs/v1-compat-notes.md) enumera las diferencias.
+[docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/v1-compat-notes.md) enumera las diferencias.
 
 ## Reglas a partir de lenguaje natural
 
@@ -170,7 +170,7 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
 ```
 
 Se ha comprobado con los tipos del SDK de Gemini, no con el servicio real. Consulta
-[AI generation](docs/api.md#ai-generation).
+[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#ai-generation).
 
 ## Arquitectura
 
@@ -201,7 +201,7 @@ docker compose -f docker-compose.runtime.yml up -d --build
 ```
 
 En una máquina con Windows, que también ejecutaba el generador de carga, cada modo aceptó unos 20 000
-eventos por segundo con cinco reglas sencillas. En [docs/load-test.md](docs/load-test.md) están el método y
+eventos por segundo con cinco reglas sencillas. En [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md) están el método y
 lo que esa prueba no demuestra.
 
 ## Límites y seguridad
@@ -223,18 +223,18 @@ lo que esa prueba no demuestra.
 - **Solo en memoria.** Las alertas y los webhooks se pierden cuando la API se detiene. En modo embebido,
   también el estado de las ventanas y secuencias abiertas.
 
-En [docs/api.md](docs/api.md) están todos los límites y cómo cambiarlos.
+En [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md) están todos los límites y cómo cambiarlos.
 
 ## Documentación
 
 En inglés:
 
-- [docs/api.md](docs/api.md): la API, sus límites, la seguridad y el cliente
-- [docs/api/openapi.json](docs/api/openapi.json): todas las rutas y sus datos
-- [docs/runtime.md](docs/runtime.md): los workers de Kafka
-- [docs/load-test.md](docs/load-test.md): rendimiento y latencia medidos
-- [CHANGELOG.md](CHANGELOG.md): los cambios desde la v1
-- [CONTRIBUTING.md](CONTRIBUTING.md) y [SECURITY.md](SECURITY.md)
+- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md): la API, sus límites, la seguridad y el cliente
+- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api/openapi.json): todas las rutas y sus datos
+- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md): los workers de Kafka
+- [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md): rendimiento y latencia medidos
+- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CHANGELOG.md): los cambios desde la v1
+- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CONTRIBUTING.md) y [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/master/SECURITY.md)
 
 ## Versión 1 (Flink)
 
@@ -247,8 +247,8 @@ interfaz web solo funciona con ella, no con la API v2.
 
 Preguntas e ideas: [Discussions](https://github.com/JesusRosaB/PatternStudio/discussions). Errores:
 [Issues](https://github.com/JesusRosaB/PatternStudio/issues). Problemas de seguridad:
-[SECURITY.md](SECURITY.md).
+[SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/master/SECURITY.md).
 
 ## Licencia
 
-MIT. Consulta [LICENSE](LICENSE).
+MIT. Consulta [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/master/LICENSE).
