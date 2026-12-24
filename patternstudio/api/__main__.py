@@ -221,6 +221,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         ),
         head_timeout_s=settings.request_head_timeout_s,
         body_timeout_s=settings.request_body_timeout_s,
+        read_timeout_s=settings.response_read_timeout_s,
     )
 
     def on_signal(signum: int, frame: object) -> None:

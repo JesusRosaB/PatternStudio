@@ -75,6 +75,7 @@ class Settings:
     max_connections: int = 256
     request_head_timeout_s: float = 10.0
     request_body_timeout_s: float = 30.0
+    response_read_timeout_s: float = 30.0  # to make room when the send buffer is full
     keep_alive_s: int = 5
     dryrun_timeout_s: float = 10.0
     dryrun_max_concurrent: int = 2
@@ -109,6 +110,8 @@ class Settings:
             raise ValueError("request_head_timeout_s must be a finite number > 0")
         if not math.isfinite(self.request_body_timeout_s) or self.request_body_timeout_s <= 0:
             raise ValueError("request_body_timeout_s must be a finite number > 0")
+        if not math.isfinite(self.response_read_timeout_s) or self.response_read_timeout_s <= 0:
+            raise ValueError("response_read_timeout_s must be a finite number > 0")
         if self.ai_provider not in AI_PROVIDERS:
             raise ValueError(f"ai_provider must be one of {sorted(AI_PROVIDERS)}")
         if self.ai_rate_per_min < 1 or self.ai_burst < 1 or self.ai_max_concurrent < 1:
@@ -196,6 +199,7 @@ class Settings:
             max_connections=num("MAX_CONNECTIONS", d.max_connections),
             request_head_timeout_s=seconds("REQUEST_HEAD_TIMEOUT_S", d.request_head_timeout_s),
             request_body_timeout_s=seconds("REQUEST_BODY_TIMEOUT_S", d.request_body_timeout_s),
+            response_read_timeout_s=seconds("RESPONSE_READ_TIMEOUT_S", d.response_read_timeout_s),
             keep_alive_s=num("KEEP_ALIVE_S", d.keep_alive_s),
             dryrun_timeout_s=seconds("DRYRUN_TIMEOUT_S", d.dryrun_timeout_s),
             dryrun_max_concurrent=max_conc,

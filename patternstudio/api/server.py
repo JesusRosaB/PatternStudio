@@ -6,10 +6,11 @@ ASGI server (plain ``uvicorn`` included) needs its own graceful-shutdown timeout
 the lifespan shutdown, which is what ends the streams, so one stream client can keep them from
 exiting and the backend and webhooks from stopping.
 
-It also closes connections that are silent or slow to send a request. uvicorn counts every open
-connection against ``limit_concurrency`` and has no timer for a request that never arrives, so
-without this a few hundred silent connections, which need no token, block the server for good.
-A client that keeps opening connections can still do that: put a reverse proxy in front.
+It also closes connections that are silent, slow to send a request, or do not read the answers.
+uvicorn counts every open connection against ``limit_concurrency`` and has no timer for a request
+that never arrives or a response that nobody takes, so without this a few hundred such
+connections, which need no token, block the server for good. A client that keeps opening
+connections can still do that: put a reverse proxy in front.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ log = logging.getLogger("patternstudio.api")
 GRACEFUL_SHUTDOWN_S = 2
 REQUEST_HEAD_TIMEOUT_S = 10.0
 REQUEST_BODY_TIMEOUT_S = 30.0
+RESPONSE_READ_TIMEOUT_S = 30.0
 
 
 def _not_a_cancelled_request(record: logging.LogRecord) -> bool:
@@ -46,14 +48,16 @@ def _not_a_cancelled_request(record: logging.LogRecord) -> bool:
     )
 
 
-def _with_request_timeouts(
-    base: type[H11Protocol], head_timeout_s: float, body_timeout_s: float
+def _with_timeouts(
+    base: type[H11Protocol], head_timeout_s: float, body_timeout_s: float, read_timeout_s: float
 ) -> type[H11Protocol]:
-    """``base`` with a limit on the time a client takes to send a request.
+    """``base`` with limits on the time a client takes to send a request and to read the answer.
 
     The time is for the whole head and the whole body: a client that sends a byte now and then
     does not extend it. After a response the keep-alive time is added to that of the next head.
-    There is no limit while the app works on a request or sends its response.
+    There is no limit while the app works on a request, nor on the length of a response. But when
+    the send buffer is full (the client may have sent many requests at once and read nothing) the
+    client has ``read_timeout_s`` to make room in it.
     """
 
     class TimedProtocol(base):  # type: ignore[valid-type, misc]
@@ -61,6 +65,7 @@ def _with_request_timeouts(
             super().__init__(*args, **kwargs)
             self._waits_for: tuple[str, object] | None = None
             self._timer: asyncio.TimerHandle | None = None
+            self._read_timer: asyncio.TimerHandle | None = None
 
         def connection_made(self, transport: Any) -> None:
             super().connection_made(transport)
@@ -74,9 +79,24 @@ def _with_request_timeouts(
             super().on_response_complete()
             self._watch()
 
+        def pause_writing(self) -> None:
+            super().pause_writing()
+            if self._read_timer is None:
+                self._read_timer = self.loop.call_later(read_timeout_s, self.transport.abort)
+
+        def resume_writing(self) -> None:
+            self._cancel_read_timer()
+            super().resume_writing()
+
         def connection_lost(self, exc: Exception | None) -> None:
             self._cancel()
+            self._cancel_read_timer()
             super().connection_lost(exc)
+
+        def _cancel_read_timer(self) -> None:
+            if self._read_timer is not None:
+                self._read_timer.cancel()
+                self._read_timer = None
 
         def _cancel(self) -> None:
             if self._timer is not None:
@@ -111,7 +131,8 @@ class ApiServer(uvicorn.Server):
     string or a wrapper the streams are not found (logged) and only end at the bound.
 
     A connection is closed when it does not deliver the head of a request within
-    ``head_timeout_s``, or its body within ``body_timeout_s``. This needs uvicorn's h11 protocol
+    ``head_timeout_s``, or its body within ``body_timeout_s``, and when it leaves a full send
+    buffer unread for ``read_timeout_s``. This needs uvicorn's h11 protocol
     (``http="h11"``); with another one a warning is logged.
     """
 
@@ -121,9 +142,10 @@ class ApiServer(uvicorn.Server):
         *,
         head_timeout_s: float = REQUEST_HEAD_TIMEOUT_S,
         body_timeout_s: float = REQUEST_BODY_TIMEOUT_S,
+        read_timeout_s: float = RESPONSE_READ_TIMEOUT_S,
     ) -> None:
         super().__init__(config)
-        self._request_timeouts = (head_timeout_s, body_timeout_s)
+        self._timeouts = (head_timeout_s, body_timeout_s, read_timeout_s)
         if config.timeout_graceful_shutdown is None:
             config.timeout_graceful_shutdown = GRACEFUL_SHUTDOWN_S
         streams = getattr(getattr(config.app, "state", None), "alert_streams", None)
@@ -137,9 +159,7 @@ class ApiServer(uvicorn.Server):
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         protocol = self.config.http_protocol_class
         if issubclass(protocol, H11Protocol):
-            self.config.http_protocol_class = _with_request_timeouts(
-                protocol, *self._request_timeouts
-            )
+            self.config.http_protocol_class = _with_timeouts(protocol, *self._timeouts)
         else:
             log.warning(
                 "slow and silent connections are not closed with %s: use http='h11'",

@@ -42,7 +42,7 @@ extra, and the service passes on the variables of [AI generation](#ai-generation
 ### Serving it yourself
 
 `patternstudio.api.server.ApiServer` with the app **object** is the supported server; `serve` uses
-it. It also closes silent connections, which plain uvicorn keeps for ever, but only with uvicorn's
+it. It also closes silent and stalled connections, which plain uvicorn keeps for ever, but only with uvicorn's
 `h11` protocol (`http="h11"`; `serve` sets it). Plain uvicorn waits for open requests before it ends
 the alert streams, so one stream client can keep it from stopping. A program that calls `create_app` and serves dry-runs also needs an
 `if __name__ == "__main__":` guard, because each dry-run starts a child process that imports the
@@ -69,9 +69,10 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
 - To change tokens, change the variable and restart.
 - The API does not do TLS. Put a reverse proxy in front of it, or keep it on a private network.
 - **Do not expose the server directly to the internet**, also because of connections: they count
-  towards `MAX_CONNECTIONS` before any token is checked. Silent and slow ones are closed after the
-  times under [Limits](#limits), so the server recovers by itself, but a client that opens new ones all
-  the time can still keep others out (503, health included). A reverse proxy with its own timeouts
+  towards `MAX_CONNECTIONS` before any token is checked. Those that are silent, slow to send or do not
+  read the answers are closed after the times under [Limits](#limits). But a client that keeps opening
+  new ones, or keeps just enough data moving on many, can still keep others out (503, health
+  included). A reverse proxy with its own timeouts
   and a limit per client address prevents that.
 
 `GET /v2/health` is the only open route. **`HEAD /v2/health` answers 401** (405 with a token), so
@@ -108,6 +109,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Connections at once (`serve`) | 256 | `MAX_CONNECTIONS` | 503 from the server, not in the API's error format |
 | Time to send the head of a request (`serve`) | 10 s | `REQUEST_HEAD_TIMEOUT_S` | connection closed |
 | Time to send the body of a request (`serve`) | 30 s | `REQUEST_BODY_TIMEOUT_S` | connection closed |
+| Time without reading, once the send buffer (64 KiB) is full (`serve`) | 30 s | `RESPONSE_READ_TIMEOUT_S` | connection closed |
 | Idle time between two requests (`serve`) | 5 s | `KEEP_ALIVE_S` (whole seconds) | connection closed |
 
 The limit on text length applies to **every** text value of an event, not only to those a regex

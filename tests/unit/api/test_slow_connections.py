@@ -1,4 +1,4 @@
-"""Connections that are silent or slow to send a request must not block the server."""
+"""Connections that are silent, slow to send or do not read must not block the server."""
 
 from __future__ import annotations
 
@@ -19,15 +19,17 @@ from patternstudio.api.settings import Settings
 from .conftest import TOKEN
 from .serving import Served, serving, wait_until
 
-HEAD_S, BODY_S, LIMIT = 0.5, 0.7, 5
+HEAD_S, BODY_S, READ_S, LIMIT = 0.5, 0.7, 0.7, 5
 AUTH = f"Authorization: Bearer {TOKEN}\r\n".encode()
 
 
-def _server(app: FastAPI, head_s: float = HEAD_S) -> ApiServer:
+def _server(
+    app: FastAPI, head_s: float = HEAD_S, read_s: float = READ_S, limit: int = LIMIT
+) -> ApiServer:
     config = uvicorn.Config(
-        app, log_config=None, lifespan="on", limit_concurrency=LIMIT, timeout_keep_alive=1
+        app, log_config=None, lifespan="on", limit_concurrency=limit, timeout_keep_alive=1
     )
-    return ApiServer(config, head_timeout_s=head_s, body_timeout_s=BODY_S)
+    return ApiServer(config, head_timeout_s=head_s, body_timeout_s=BODY_S, read_timeout_s=read_s)
 
 
 @pytest.fixture
@@ -103,11 +105,67 @@ def test_a_slow_second_request_is_cut_too(served: Served) -> None:
         assert _closed_while_sending(sock, b"G")
 
 
+REQUEST = b"GET /v2/rules HTTP/1.1\r\nHost: x\r\n\r\n"  # no token: 401 is enough
+
+
+def _pipelining(served: Served, requests: int = 20_000) -> socket.socket:
+    """A client that sends many requests at once and does not read the answers."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    sock.settimeout(10)
+    sock.connect(("127.0.0.1", served.port))
+    sock.setblocking(False)
+    data = memoryview(REQUEST * requests)
+    end = time.monotonic() + 1.0
+    try:
+        while data and time.monotonic() < end:
+            try:
+                data = data[sock.send(data) :]
+            except BlockingIOError:  # the server has stopped reading, too
+                time.sleep(0.01)
+    except OSError:  # closed already
+        pass
+    sock.setblocking(True)
+    sock.settimeout(10)
+    return sock
+
+
+def _stalled(served: Served) -> int:
+    return sum(c.flow.write_paused for c in list(served.server.server_state.connections))
+
+
+def test_clients_that_do_not_read_are_closed() -> None:
+    """They never finish a request, so no other timer runs, and each keeps its place for good."""
+    app = create_app(Settings(tokens=(TOKEN,)))
+    # room for the several requests that a new client has in progress for a moment
+    with serving(app, lambda a: _server(a, read_s=3.0, limit=20)) as served:
+        clients = [_pipelining(served) for _ in range(3)]
+        try:
+            wait_until(lambda: _stalled(served) == len(clients))
+            wait_until(lambda: _open_connections(served) == 0)
+            assert _health(served) == 200
+        finally:
+            for sock in clients:
+                sock.close()
+
+
+def test_a_slow_reader_is_not_cut(served: Served) -> None:
+    """The time starts again whenever the client has made room."""
+    with _pipelining(served) as sock:
+        wait_until(lambda: _stalled(served) == 1)
+        started, received = time.monotonic(), 0
+        while time.monotonic() < started + 3 * READ_S:
+            received += len(sock.recv(16384))
+            time.sleep(0.02)
+        assert received > 0
+        assert _open_connections(served) == 1
+
+
 def test_a_long_response_is_not_cut(served: Served) -> None:
     stream = served.open("/v2/alerts/stream")
     try:
         assert stream.status == 200
-        end = time.monotonic() + 1.0 + 2 * (HEAD_S + BODY_S)
+        end = time.monotonic() + 1.0 + 2 * (HEAD_S + BODY_S + READ_S)
         while time.monotonic() < end:
             assert stream.event()  # {} is the end of the stream
     finally:
@@ -133,16 +191,18 @@ def test_the_settings_reach_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "_configure_logging", lambda: None)
     monkeypatch.setattr(cli.signal, "signal", lambda *_: None)
     env = {"MAX_CONNECTIONS": "9", "REQUEST_HEAD_TIMEOUT_S": "1.5"}
-    env |= {"REQUEST_BODY_TIMEOUT_S": "2.5", "KEEP_ALIVE_S": "3"}
+    env |= {"REQUEST_BODY_TIMEOUT_S": "2.5", "KEEP_ALIVE_S": "3", "RESPONSE_READ_TIMEOUT_S": "3.5"}
     settings = Settings.from_env({f"PATTERNSTUDIO_API_{k}": v for k, v in env.items()})
     cli.serve(cli.build_parser().parse_args(["serve", "--embedded"]), settings)
     (server,) = seen
     assert (server.config.limit_concurrency, server.config.timeout_keep_alive) == (9, 3)
-    assert server._request_timeouts == (1.5, 2.5)
+    assert server._timeouts == (1.5, 2.5, 3.5)
     assert server.config.http == "h11"
 
 
-@pytest.mark.parametrize("field", ["request_head_timeout_s", "request_body_timeout_s"])
+@pytest.mark.parametrize(
+    "field", ["request_head_timeout_s", "request_body_timeout_s", "response_read_timeout_s"]
+)
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_a_timeout_must_be_positive_and_finite(field: str, value: float) -> None:
     with pytest.raises(ValueError, match=field):
