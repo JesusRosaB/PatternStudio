@@ -254,6 +254,28 @@
         "title": "ExplainOut",
         "type": "object"
       },
+      "HealthOut": {
+        "properties": {
+          "limits": {
+            "$ref": "#/components/schemas/LimitsOut"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "limits"
+        ],
+        "title": "HealthOut",
+        "type": "object"
+      },
       "IngestOut": {
         "properties": {
           "accepted": {
@@ -273,6 +295,34 @@
           "rejected"
         ],
         "title": "IngestOut",
+        "type": "object"
+      },
+      "LimitsOut": {
+        "properties": {
+          "max_body_bytes": {
+            "title": "Max Body Bytes",
+            "type": "integer"
+          },
+          "max_dryrun_events": {
+            "title": "Max Dryrun Events",
+            "type": "integer"
+          },
+          "max_event_bytes": {
+            "title": "Max Event Bytes",
+            "type": "integer"
+          },
+          "max_ingest_batch": {
+            "title": "Max Ingest Batch",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_ingest_batch",
+          "max_body_bytes",
+          "max_event_bytes",
+          "max_dryrun_events"
+        ],
+        "title": "LimitsOut",
         "type": "object"
       },
       "Rejection": {
@@ -1375,17 +1425,14 @@
     },
     "/v2/health": {
       "get": {
+        "description": "Open (no token). ``limits`` are what the server enforces: clients split batches.",
         "operationId": "health_v2_health_get",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "title": "Response Health V2 Health Get",
-                  "type": "object"
+                  "$ref": "#/components/schemas/HealthOut"
                 }
               }
             },

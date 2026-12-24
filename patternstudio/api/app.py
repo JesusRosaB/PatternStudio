@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, TypedDict
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -127,6 +127,19 @@ class BodyLimitMiddleware:
             pass
         if overflowed and not started:
             await response(scope, receive, send)
+
+
+class LimitsOut(TypedDict):
+    max_ingest_batch: int
+    max_body_bytes: int
+    max_event_bytes: int
+    max_dryrun_events: int
+
+
+class HealthOut(TypedDict):
+    status: str
+    version: str
+    limits: LimitsOut
 
 
 class AuthMiddleware:
@@ -280,9 +293,19 @@ def create_app(
         log.error("unhandled %s on %s %s", type(exc).__name__, request.method, request.url.path)
         return JSONResponse(error_body("internal_error", "internal server error"), status_code=500)
 
-    @app.get("/v2/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "version": patternstudio.__version__}
+    @app.get("/v2/health", response_model=HealthOut)
+    async def health() -> HealthOut:
+        """Open (no token). ``limits`` are what the server enforces: clients split batches."""
+        return {
+            "status": "ok",
+            "version": patternstudio.__version__,
+            "limits": {
+                "max_ingest_batch": settings.max_ingest_batch,
+                "max_body_bytes": settings.max_body_bytes,
+                "max_event_bytes": settings.max_event_bytes,
+                "max_dryrun_events": settings.max_dryrun_events,
+            },
+        }
 
     app.include_router(build_rules_router(ctx))
     app.include_router(build_validate_router(ctx))

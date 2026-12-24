@@ -30,7 +30,20 @@ def _assert_error(body: dict[str, object], code: str) -> None:
 def test_health_open_without_token_and_reports_version(client: TestClient) -> None:
     r = client.get("/v2/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "version": patternstudio.__version__}
+    body = r.json()
+    assert body["status"] == "ok" and body["version"] == patternstudio.__version__
+
+
+def test_health_reports_the_limits_a_client_needs_to_split_batches() -> None:
+    s = Settings(tokens=(TOKEN,), max_ingest_batch=7, max_body_bytes=2_000_000, max_event_bytes=999)
+    c = TestClient(create_app(s))
+    limits = c.get("/v2/health").json()["limits"]  # open: no token
+    assert limits == {
+        "max_ingest_batch": 7,
+        "max_body_bytes": 2_000_000,
+        "max_event_bytes": 999,
+        "max_dryrun_events": s.max_dryrun_events,
+    }
 
 
 def test_protected_route_401_when_no_tokens_configured() -> None:
