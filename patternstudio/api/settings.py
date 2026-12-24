@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+MIN_ALERT_BUFFER_BYTES = 1_048_576
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -27,6 +28,9 @@ class Settings:
     max_event_string_len: int = 256
     max_rules: int = 1000
     alert_buffer: int = 10_000
+    alert_buffer_bytes: int = 64 * 1024 * 1024
+    ingest_batch_budget_s: float = 5.0
+    state_ttl_ms: int | None = None  # embedded engine: drop partitions idle for this long
     v1_key_field: str = "sensor_id"
     db_path: str = ":memory:"
     cors_origins: tuple[str, ...] = ()
@@ -42,6 +46,12 @@ class Settings:
             raise ValueError("dryrun_timeout_s must be a finite number > 0")
         if self.dryrun_max_concurrent < 1:
             raise ValueError("dryrun_max_concurrent must be >= 1")
+        if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:
+            raise ValueError("ingest_batch_budget_s must be a finite number > 0")
+        if self.state_ttl_ms is not None and self.state_ttl_ms < 1:
+            raise ValueError("state_ttl_ms must be >= 1 when set")
+        if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
+            raise ValueError(f"alert_buffer_bytes must be >= {MIN_ALERT_BUFFER_BYTES}")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
@@ -57,16 +67,25 @@ class Settings:
             except ValueError:
                 raise ValueError(f"{p + name} must be an integer") from None
 
-        raw_t = env.get(p + "DRYRUN_TIMEOUT_S")
-        try:
-            timeout = float(raw_t) if raw_t and raw_t.strip() else d.dryrun_timeout_s
-        except ValueError:
-            raise ValueError(f"{p}DRYRUN_TIMEOUT_S must be a number") from None
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError(f"{p}DRYRUN_TIMEOUT_S must be a finite number > 0")
+        def seconds(name: str, default: float) -> float:
+            raw = env.get(p + name)
+            try:
+                value = float(raw) if raw and raw.strip() else default
+            except ValueError:
+                raise ValueError(f"{p + name} must be a number") from None
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{p + name} must be a finite number > 0")
+            return value
+
         max_conc = num("DRYRUN_MAX_CONCURRENT", d.dryrun_max_concurrent)
         if max_conc < 1:
             raise ValueError(f"{p}DRYRUN_MAX_CONCURRENT must be >= 1")
+        ttl = num("STATE_TTL_MS", 0) if env.get(p + "STATE_TTL_MS", "").strip() else None
+        if ttl is not None and ttl < 1:
+            raise ValueError(f"{p}STATE_TTL_MS must be >= 1")
+        buffer_bytes = num("ALERT_BUFFER_BYTES", d.alert_buffer_bytes)
+        if buffer_bytes < MIN_ALERT_BUFFER_BYTES:
+            raise ValueError(f"{p}ALERT_BUFFER_BYTES must be >= {MIN_ALERT_BUFFER_BYTES}")
 
         return cls(
             tokens=_csv(env.get(p + "TOKENS", "")),
@@ -79,9 +98,12 @@ class Settings:
             max_event_string_len=num("MAX_EVENT_STRING_LEN", d.max_event_string_len),
             max_rules=num("MAX_RULES", d.max_rules),
             alert_buffer=num("ALERT_BUFFER", d.alert_buffer),
+            alert_buffer_bytes=buffer_bytes,
+            ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
+            state_ttl_ms=ttl,
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             db_path=env.get(p + "DB", d.db_path),
             cors_origins=_csv(env.get(p + "CORS", "")),
-            dryrun_timeout_s=timeout,
+            dryrun_timeout_s=seconds("DRYRUN_TIMEOUT_S", d.dryrun_timeout_s),
             dryrun_max_concurrent=max_conc,
         )

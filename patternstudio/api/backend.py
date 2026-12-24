@@ -56,9 +56,8 @@ class Backend(Protocol):
     **Lifecycle:** the app re-publishes the stored rules *before* it calls ``start``, so
     ``apply_rule`` must work on a backend that was not started yet.
 
-    Optional method (looked up with ``getattr``, not a protocol member):
-    ``note_rejected(count)`` is told how many events the API rejected before ``ingest``, so
-    that ``info()["rejected"]`` covers them.
+    **Reads never wait for matching:** ``info`` and ``alerts`` are called on every request, so
+    they must not block on a lock that is held while events are processed.
     """
 
     def start(self) -> None: ...
@@ -79,12 +78,16 @@ class Backend(Protocol):
         ``rejected`` indexes refer to ``events``."""
         ...
 
+    def note_rejected(self, count: int) -> None:
+        """The API rejected ``count`` events before ``ingest``: add them to ``rejected``."""
+        ...
+
     def alerts(self) -> AlertFeed: ...
 
     def info(self) -> dict[str, Any]:
         """JSON-ready state: ``mode``, ``rules_loaded``, ``regex_fields`` (sorted union over
         the applied rules) and the counters ``accepted``, ``rejected``, ``alerts`` and
-        ``ingest_errors``."""
+        ``ingest_errors``. A backend that drops late events also reports ``late_dropped``."""
         ...
 
 

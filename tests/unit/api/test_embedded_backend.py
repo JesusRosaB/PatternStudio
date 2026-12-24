@@ -14,7 +14,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.runtime.clock import ManualClock
 
-from .live_rules import absence, rule, threshold
+from .live_rules import absence, cmp, rule, threshold
 
 SECRET = r"C:\secret\rules.db token=abc"
 
@@ -25,16 +25,80 @@ def mk(**kw: Any) -> tuple[EmbeddedBackend, ManualClock]:
 
 
 def test_ingest_matches_and_publishes_alert_with_seq_and_event_id() -> None:
-    b, _ = mk()
+    b, _ = mk(boot="b00t")
     b.apply_rule(rule(threshold()))
     res = b.ingest("default", [{"t": 10}, {"t": 40}, {"t": 50, "timestamp": 7}])
     assert res.accepted == 3 and res.rejected == []
     alerts = b.alerts().query()
     assert [(a["seq"], a["ts_ms"], a["event_ids"]) for a in alerts] == [
-        (1, 1_000, ["api:2"]),
-        (2, 7, ["api:3"]),
+        (1, 1_000, ["api:b00t:2"]),
+        (2, 7, ["api:b00t:3"]),
     ]
     assert alerts[0]["rule_id"] == "hot" and alerts[0]["match_id"]
+
+
+def test_match_ids_differ_between_process_runs_and_are_deterministic_within_one() -> None:
+    def ids(event: dict[str, Any], **kw: Any) -> list[str]:
+        b, _ = mk(**kw)
+        b.apply_rule(rule(threshold()))
+        b.ingest("default", [event])
+        return [a["match_id"] for a in b.alerts().query()]
+
+    assert ids({"t": 50}) != ids({"t": 60})  # both are the first event of their process
+    assert ids({"t": 50}, boot="x") == ids({"t": 50}, boot="x")
+    boot = mk()[0].boot
+    assert len(boot) == 8 and int(boot, 16) >= 0
+
+
+def test_event_time_rule_warns_and_late_drops_are_visible(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    b, clock = mk()
+    b.apply_rule(rule(threshold("proc")))
+    assert b.info()["semantics_mismatch"] == 0 and caplog.records == []
+    b.apply_rule(rule(threshold("evt", time_semantics="event", name="top secret name")))
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert "evt" in record.getMessage() and "secret" not in record.getMessage()
+    clock.advance(10_000)
+    b.tick()
+    res = b.ingest("default", [{"t": 50, "timestamp": 1_000}])
+    assert res.accepted == 1
+    assert [a["rule_id"] for a in b.alerts().query()] == ["proc"]
+    info = b.info()
+    assert (info["semantics_mismatch"], info["late_dropped"]) == (1, 1)
+
+
+def test_state_ttl_evicts_idle_partitions() -> None:
+    doc = absence()
+    doc["pattern"] = {
+        "kind": "sequence",
+        "steps": [
+            {"event": {"kind": "event", "where": cmp("t", "==", "a")}},
+            {"event": {"kind": "event", "where": cmp("t", "==", "b")}},
+        ],
+    }
+    for ttl, evicted in ((None, 0), (5_000, 3)):
+        b, clock = mk(state_ttl_ms=ttl)
+        b.apply_rule(rule(doc))
+        b.ingest("default", [{"t": "a", "k": k} for k in range(3)])
+        clock.advance(6_000)
+        b.tick()
+        assert b.info()["engine"]["evicted_partitions"] == evicted
+
+
+def test_watermark_thread_fires_the_absence_by_itself() -> None:
+    b, clock = mk(watermark_interval_ms=1)
+    b.apply_rule(rule(absence()))
+    sub = b.alerts().subscribe()
+    b.start()
+    try:
+        b.ingest("default", [{"t": "a", "k": 1}])
+        clock.advance(5_000)
+        alert = sub.get(2)
+    finally:
+        b.stop()
+    assert alert is not None and alert["rule_id"] == "abs"
 
 
 def test_stream_is_honoured() -> None:
@@ -180,7 +244,13 @@ def test_deployer_removes_a_disabled_rule() -> None:
 
 
 @pytest.mark.parametrize(
-    "kw", [{"watermark_interval_ms": 0}, {"alert_buffer": 0}, {"max_regex_field_len": 0}]
+    "kw",
+    [
+        {"watermark_interval_ms": 0},
+        {"alert_buffer": 0},
+        {"max_regex_field_len": 0},
+        {"state_ttl_ms": 0},
+    ],
 )
 def test_invalid_arguments(kw: dict[str, int]) -> None:
     with pytest.raises(ValueError):

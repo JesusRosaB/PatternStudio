@@ -4,16 +4,24 @@ Every published alert gets the next ``seq`` (1, 2, 3, ...). ``seq`` is local to 
 :class:`AlertBuffer`: it starts again at 1 when the process restarts. Alert dicts are shared
 between the ring and all subscribers: treat them as read-only.
 
+The history is bounded by count and by bytes. The byte size of an alert is the length of its JSON
+text, measured once at publish; the Python objects take several times that.
+
 Lock order: the buffer lock may be held while taking a subscription's lock, never the reverse.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import threading
 from collections import deque
 from typing import Any
 
+log = logging.getLogger("patternstudio.api")
+
 MAX_QUERY_LIMIT = 1000
+MAX_BYTES = 64 * 1024 * 1024
 MAX_SUBSCRIBERS = 100
 SUBSCRIBER_QUEUE = 1000
 
@@ -78,19 +86,27 @@ class Subscription:
 
 
 class AlertBuffer:
-    """Thread-safe ring of the last ``size`` alerts; ``publish`` never waits for a consumer."""
+    """Thread-safe ring of the last ``size`` alerts, at most ``max_bytes`` of JSON in total;
+    ``publish`` never waits for a consumer."""
 
     def __init__(
         self,
         size: int = 10_000,
         *,
+        max_bytes: int = MAX_BYTES,
         max_subscribers: int = MAX_SUBSCRIBERS,
         subscriber_queue: int = SUBSCRIBER_QUEUE,
     ) -> None:
         if size < 1:
             raise ValueError("alert buffer size must be >= 1")
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
+        self.size = size
+        self.max_bytes = max_bytes
         self._lock = threading.Lock()
-        self._ring: deque[dict[str, Any]] = deque(maxlen=size)
+        self._ring: deque[dict[str, Any]] = deque()
+        self._sizes: deque[int] = deque()  # JSON size of each alert of the ring
+        self._bytes = 0  # their sum
         self._seq = 0
         self._subs: list[Subscription] = []
         self._max_subscribers = max_subscribers
@@ -98,11 +114,24 @@ class AlertBuffer:
         self._subscribers_dropped = 0
 
     def publish(self, alert: dict[str, Any]) -> int:
-        """Store a copy of ``alert`` with its ``seq``, hand it to subscribers, return ``seq``."""
+        """Store a copy of ``alert`` with its ``seq``, hand it to subscribers, return ``seq``.
+
+        The oldest alerts are dropped until both bounds hold. An alert bigger than
+        ``max_bytes`` on its own only reaches the current subscribers (logged).
+        """
+        nbytes = len(json.dumps(alert, separators=(",", ":")))
+        if nbytes > self.max_bytes:
+            log.warning("an alert of rule %r is too big for the alert buffer", alert["rule_id"])
         with self._lock:
             self._seq += 1
             doc = {**alert, "seq": self._seq}
-            self._ring.append(doc)
+            if nbytes <= self.max_bytes:
+                self._ring.append(doc)
+                self._sizes.append(nbytes)
+                self._bytes += nbytes
+                while len(self._ring) > self.size or self._bytes > self.max_bytes:
+                    self._ring.popleft()
+                    self._bytes -= self._sizes.popleft()
             kept = [sub for sub in self._subs if sub._offer(doc)]
             self._subscribers_dropped += len(self._subs) - len(kept)
             self._subs = kept
@@ -163,6 +192,12 @@ class AlertBuffer:
         """``seq`` of the oldest alert still in the ring."""
         with self._lock:
             return int(self._ring[0]["seq"]) if self._ring else None
+
+    @property
+    def size_bytes(self) -> int:
+        """JSON size of the alerts in the ring."""
+        with self._lock:
+            return self._bytes
 
     @property
     def subscriber_count(self) -> int:

@@ -56,9 +56,8 @@ def ingest_events(
             positions.append(index)
         else:
             rejected.append({"index": index, "reason": reason})
-    note = getattr(backend, "note_rejected", None)
-    if rejected and callable(note):
-        note(len(rejected))
+    if rejected:
+        backend.note_rejected(len(rejected))
     if not good:
         return IngestResult(0, rejected)
     result = backend.ingest(stream, good)

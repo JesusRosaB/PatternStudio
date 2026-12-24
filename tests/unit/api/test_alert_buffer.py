@@ -114,6 +114,33 @@ def test_too_many_subscribers() -> None:
     buf.subscribe()  # the slot is free again
 
 
+def test_byte_bound_drops_oldest_big_alerts() -> None:
+    buf = AlertBuffer(100, max_bytes=10_000)
+    big = {**alert(1), "blob": "x" * 3_000}
+    for _ in range(5):
+        buf.publish(big)
+    assert seqs(buf.query()) == [3, 4, 5]  # three of ~3 kB fit in 10 kB
+    assert 9_000 < buf.size_bytes <= 10_000
+    for _ in range(200):
+        buf.publish(alert(1))
+    assert len(buf.query(limit=1000)) == 100  # the count bound still holds
+    assert buf.size_bytes < 10_000
+
+
+def test_alert_larger_than_the_buffer_reaches_subscribers_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    buf = AlertBuffer(100, max_bytes=1_000)
+    sub = buf.subscribe()
+    buf.publish({**alert(1), "blob": "x" * 2_000})
+    got = sub.get(0)
+    assert got is not None and got["seq"] == 1
+    assert buf.query() == [] and buf.size_bytes == 0 and buf.latest_seq == 1
+    assert "'r'" in caplog.text and "xxx" not in caplog.text
+
+
 def test_invalid_size_rejected() -> None:
+    with pytest.raises(ValueError, match="max_bytes"):
+        AlertBuffer(1, max_bytes=0)
     with pytest.raises(ValueError, match="alert buffer"):
         AlertBuffer(0)

@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
-from patternstudio.api.backend import BackendError, IngestResult
+from patternstudio.api.backend import Backend, BackendError, IngestResult
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.clock import ManualClock
@@ -231,6 +231,10 @@ def test_api_rejections_are_counted_by_the_backend() -> None:
         send(c, 1, {"timestamp": "x"}, {"a": 1})
     info = backend.info()
     assert (info["accepted"], info["rejected"]) == (1, 2)
+
+
+def test_note_rejected_is_part_of_the_backend_protocol() -> None:
+    assert callable(Backend.note_rejected)
 
 
 def test_concurrent_requests_no_exception_no_deadlock(c: TestClient) -> None:

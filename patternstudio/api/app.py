@@ -171,7 +171,11 @@ def create_app(
     del nl
     if backend is None:
         backend = EmbeddedBackend(
-            alert_buffer=settings.alert_buffer, max_regex_field_len=settings.max_event_string_len
+            alert_buffer=settings.alert_buffer,
+            alert_buffer_bytes=settings.alert_buffer_bytes,
+            max_regex_field_len=settings.max_event_string_len,
+            ingest_budget_s=settings.ingest_batch_budget_s,
+            state_ttl_ms=settings.state_ttl_ms,
         )
     if streams is None:
         in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
@@ -202,6 +206,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.settings = settings
+    app.state.backend = backend
     app.state.token_digests = digests(settings.tokens)
 
     @app.exception_handler(ApiError)

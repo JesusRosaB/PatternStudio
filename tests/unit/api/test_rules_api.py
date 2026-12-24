@@ -417,6 +417,18 @@ def test_validate_warns_on_unregistered_field(c: TestClient) -> None:
     assert c.post("/v2/rules", json=seq).status_code == 201
 
 
+def test_validate_warns_on_event_time_rule(c: TestClient) -> None:
+    c.put("/v2/streams/default", json={"fields": {"temp": "number"}})
+    j = c.post("/v2/rules/validate", json=v2("e", time_semantics="event")).json()
+    assert j["valid"] is True and j["errors"] == []
+    first, second = j["warnings"]  # the runtime warning, then the undeclared field
+    for word in ("processing-time watermark", "late", "dry-run", "worker"):
+        assert word in first
+    assert len(first) <= 160 and "not declared" in second
+    j = c.post("/v2/rules/validate", json=v2("p", time_semantics="processing")).json()
+    assert len(j["warnings"]) == 1
+
+
 def test_list_pagination_and_filters(c: TestClient) -> None:
     for i in range(5):
         c.post(

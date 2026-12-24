@@ -8,7 +8,7 @@ from fastapi import APIRouter, Body
 
 from patternstudio.api.context import ApiContext, problem_details
 from patternstudio.api.errors import ApiError
-from patternstudio.api.lint import stream_warnings
+from patternstudio.api.lint import rule_warnings
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.schemas import parse_rule_payload
 from patternstudio.api.templates import build_templates
@@ -44,7 +44,7 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
             "valid": True,
             "rule": rule.model_dump(mode="json"),
             "errors": [],
-            "warnings": stream_warnings(rule, ctx.streams),
+            "warnings": rule_warnings(rule, ctx.streams),
         }
 
     @router.get("/templates")

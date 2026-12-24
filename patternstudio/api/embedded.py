@@ -5,14 +5,32 @@ and is lost on restart; the app re-publishes the stored rules at startup.
 
 **Time.** An event's time is its ``timestamp`` field, else the clock. The watermark is
 processing time: a daemon thread calls :meth:`EmbeddedBackend.tick` every
-``watermark_interval_ms``. Event-time rules therefore drop as late every event older than the
-clock minus their ``allowed_lateness_ms``.
+``watermark_interval_ms``. Two consequences for events whose ``timestamp`` lags the clock:
 
-**Event ids** are ``api:<seq>``, and ``seq`` starts again at 1 in every process, so a
-``match_id`` is only unique within one run of the process.
+* *Event-time rules* drop as late every event older than the clock minus their
+  ``allowed_lateness_ms``. ``ingest`` still reports such an event as accepted;
+  ``info()["late_dropped"]`` counts the drops (once per rule). Applying an event-time rule logs
+  a warning and counts in ``info()["semantics_mismatch"]``. Run those rules on a worker with an
+  event-time watermark policy; a configurable event-time watermark here is a later item.
+* *Processing-time rules* never drop events, but their deadlines are ``timestamp`` based and
+  fire by the clock: after a tick, a lagging event can start a ``within`` window that is already
+  over, so a sequence misses its match or an absence fires although the cancelling event is on
+  its way. The worker's default watermark behaves the same.
 
-**Memory.** The engine has no state TTL: a stateful rule keeps one state per partition key until
-it matches, expires or is replaced, so high-cardinality ``partition_by`` fields grow memory.
+**Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
+events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole
+batch: a batch is not atomic with respect to them. A batch that exceeds ``ingest_budget_s``
+(waiting included) has its remaining events rejected. ``info`` and ``alerts`` never take the
+engine lock; ``info`` counters are updated after each chunk.
+
+**Event ids** are ``api:<boot>:<seq>``: ``boot`` is random per backend instance and ``seq``
+counts from 1, so a ``match_id`` is not repeated after a restart.
+
+**Memory.** Without ``state_ttl_ms`` (the default) a stateful rule keeps one state per partition
+key until it matches, expires or is replaced, so high-cardinality ``partition_by`` fields grow
+memory. With it, a tick drops partitions whose last event is older than the clock minus the TTL.
+Idleness is measured on event timestamps: a backfill of events older than the TTL loses its
+state at the next tick, so leave it unset for backfills.
 
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
@@ -25,12 +43,16 @@ backend, whose separate workers do the matching.
 from __future__ import annotations
 
 import logging
+import math
+import secrets
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from patternstudio.api.alerts import AlertBuffer
+from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import BackendError, IngestResult, Rejection
+from patternstudio.api.fairlock import FairLock
 from patternstudio.api.limits import MAX_STRING_LEN, regex_field_too_long, regex_fields_of
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
@@ -43,36 +65,67 @@ log = logging.getLogger("patternstudio.api")
 
 THREAD_NAME = "patternstudio-watermark"
 STOP_TIMEOUT_S = 10.0
+INGEST_CHUNK = 16
+"""Events processed per hold of the engine lock."""
 
 
 class EmbeddedBackend:
-    """Implements ``Backend``. ``max_regex_field_len`` caps ``str(value)`` of regex fields."""
+    """Implements ``Backend``.
+
+    ``max_regex_field_len`` caps ``str(value)`` of regex fields. ``boot`` (the event id prefix)
+    and ``monotonic`` (the clock of the batch budget) are injectable for tests.
+    """
 
     def __init__(
         self,
         *,
         clock: Clock | None = None,
         alert_buffer: int = 10_000,
+        alert_buffer_bytes: int = MAX_BYTES,
         watermark_interval_ms: int = 1000,
         max_regex_field_len: int = MAX_STRING_LEN,
+        ingest_budget_s: float = 5.0,
+        state_ttl_ms: int | None = None,
+        boot: str | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
         if max_regex_field_len < 1:
             raise ValueError("max_regex_field_len must be >= 1")
+        if not math.isfinite(ingest_budget_s) or ingest_budget_s <= 0:
+            raise ValueError("ingest_budget_s must be a finite number > 0")
+        if state_ttl_ms is not None and state_ttl_ms < 1:
+            raise ValueError("state_ttl_ms must be >= 1 when set")
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._interval_s = watermark_interval_ms / 1000
         self._max_regex_field_len = max_regex_field_len
-        self._alerts = AlertBuffer(alert_buffer)
-        # guards everything below; held while publishing, so alert order is engine order
-        self._lock = threading.RLock()
-        self._engine = Engine()
+        self._budget_s = ingest_budget_s
+        self._monotonic = monotonic
+        self.boot = boot if boot is not None else secrets.token_hex(4)
+        self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
+        # guards the engine and ``_event_seq``; held while publishing, so alert order is engine
+        # order. The two locks below are only ever held for a few operations, and may be taken
+        # while holding this one, never the reverse.
+        self._lock = FairLock()
+        self._engine = Engine(state_ttl_ms=state_ttl_ms)
+        self._event_seq = 0
+        self._rules_lock = threading.Lock()
         self._rule_regex_fields: dict[str, frozenset[str]] = {}  # one entry per loaded rule
         self._regex_fields: frozenset[str] = frozenset()  # their union
-        self._event_seq = 0
+        self._counters_lock = threading.Lock()
         self._counters = dict.fromkeys(
-            ("accepted", "rejected", "alerts", "ingest_errors", "watermark_errors"), 0
+            (
+                "accepted",
+                "rejected",
+                "alerts",
+                "ingest_errors",
+                "watermark_errors",
+                "semantics_mismatch",
+            ),
+            0,
         )
+        self._engine_stats = dict(self._engine.stats)  # copy taken after each engine step
         self._lifecycle = threading.Lock()
         self._ticker: tuple[threading.Thread, threading.Event] | None = None
 
@@ -106,19 +159,30 @@ class EmbeddedBackend:
             try:
                 self.tick()
             except Exception as exc:  # noqa: BLE001 - the thread must outlive one bad tick
-                with self._lock:
-                    self._counters["watermark_errors"] += 1
+                self._count("watermark_errors")
                 log.error("watermark tick failed: %s", type(exc).__name__)
 
     def tick(self) -> None:
         """Advance the watermark to the clock's now; publishes the matches that fire."""
         with self._lock:
-            self._publish(self._engine.on_watermark(self._clock.now_ms()))
+            try:
+                self._publish(self._engine.on_watermark(self._clock.now_ms()))
+            finally:
+                self._copy_engine_stats()
 
     def _publish(self, matches: list[Match]) -> None:
         for match in matches:
             self._alerts.publish(match_to_dict(match))
-            self._counters["alerts"] += 1
+            self._count("alerts")
+
+    def _count(self, name: str, n: int = 1) -> None:
+        with self._counters_lock:
+            self._counters[name] += n
+
+    def _copy_engine_stats(self) -> None:
+        """Make the engine's counters readable without its lock (which the caller holds)."""
+        with self._counters_lock:
+            self._engine_stats = dict(self._engine.stats)
 
     # ------------------------------------------------------------------ rules
     def apply_rule(self, rule: Rule) -> None:
@@ -131,8 +195,14 @@ class EmbeddedBackend:
                 self._engine.add_rule(rule)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not applied ({type(exc).__name__})") from None
-            self._rule_regex_fields[rule.id] = fields
-            self._refresh_regex_fields()
+            self._set_regex_fields(rule.id, fields)
+        if rule.time_semantics == "event":
+            self._count("semantics_mismatch")
+            log.warning(
+                "rule %s uses event time, but the embedded backend advances a processing-time "
+                "watermark: late events are dropped",
+                rule.id,
+            )
 
     def remove_rule(self, rule_id: str) -> None:
         with self._lock:
@@ -140,32 +210,59 @@ class EmbeddedBackend:
                 self._engine.remove_rule(rule_id)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not removed ({type(exc).__name__})") from None
-            self._rule_regex_fields.pop(rule_id, None)
-            self._refresh_regex_fields()
+            self._set_regex_fields(rule_id, None)
 
-    def _refresh_regex_fields(self) -> None:
-        self._regex_fields = frozenset().union(*self._rule_regex_fields.values())
+    def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:
+        """Record the regex fields of a loaded rule (``None``: no longer loaded)."""
+        with self._rules_lock:
+            if fields is None:
+                self._rule_regex_fields.pop(rule_id, None)
+            else:
+                self._rule_regex_fields[rule_id] = fields
+            self._regex_fields = frozenset().union(*self._rule_regex_fields.values())
 
     # ----------------------------------------------------------------- events
     def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
-        """Offer the batch atomically with respect to rule changes and ticks."""
-        accepted = 0
+        """Offer the events in order, ``INGEST_CHUNK`` per hold of the engine lock."""
         rejected: list[Rejection] = []
-        with self._lock:
-            now_ms = self._clock.now_ms()
-            for index, event in enumerate(events):
-                reason = self._offer(stream, event, now_ms)
-                if reason is None:
-                    accepted += 1
-                else:
-                    rejected.append({"index": index, "reason": reason})
-            self._counters["accepted"] += accepted
-            self._counters["rejected"] += len(rejected)
-        return IngestResult(accepted, rejected)
+        deadline = self._monotonic() + self._budget_s
+        done = 0  # events offered so far
+        while done < len(events) and self._monotonic() <= deadline:
+            with self._lock:
+                done = self._ingest_chunk(stream, events, done, deadline, rejected)
+        rejected += [
+            {"index": index, "reason": "ingest time budget exceeded"}
+            for index in range(done, len(events))
+        ]
+        self._count("rejected", len(events) - done)
+        return IngestResult(len(events) - len(rejected), rejected)
+
+    def _ingest_chunk(
+        self,
+        stream: str,
+        events: Sequence[dict[str, Any]],
+        first: int,
+        deadline: float,
+        rejected: list[Rejection],
+    ) -> int:
+        """Offer up to ``INGEST_CHUNK`` events from ``first`` on; the index of the next one."""
+        now_ms = self._clock.now_ms()
+        failed_before = len(rejected)
+        index = first
+        while index < min(first + INGEST_CHUNK, len(events)) and self._monotonic() <= deadline:
+            reason = self._offer(stream, events[index], now_ms)
+            if reason is not None:
+                rejected.append({"index": index, "reason": reason})
+            index += 1
+        failed = len(rejected) - failed_before
+        self._count("accepted", index - first - failed)
+        self._count("rejected", failed)
+        self._copy_engine_stats()
+        return index
 
     def _offer(self, stream: str, event: dict[str, Any], now_ms: int) -> str | None:
         """Run one event through the engine; the rejection reason, or ``None``."""
-        # checked again under the lock: a regex rule may have been applied since the caller
+        # checked again under the engine lock, which every rule change holds: a regex rule may have been applied since the caller
         # validated the event against ``info()["regex_fields"]``
         if regex_field_too_long(event, self._regex_fields, self._max_regex_field_len):
             return "regex field value too long"
@@ -174,31 +271,35 @@ class EmbeddedBackend:
         except DecodeError as exc:
             return exc.reason
         self._event_seq += 1
+        event_id = f"api:{self.boot}:{self._event_seq}"
         try:
-            self._publish(self._engine.on_event(event, ts_ms, stream, f"api:{self._event_seq}"))
+            self._publish(self._engine.on_event(event, ts_ms, stream, event_id))
         except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
-            self._counters["ingest_errors"] += 1
+            self._count("ingest_errors")
             log.error("event processing failed: %s", type(exc).__name__)
             return "event could not be processed"
         return None
 
     def note_rejected(self, count: int) -> None:
         """Count events the API rejected before calling :meth:`ingest`."""
-        with self._lock:
-            self._counters["rejected"] += count
+        self._count("rejected", count)
 
     # ------------------------------------------------------------------ reads
     def alerts(self) -> AlertBuffer:
         return self._alerts
 
     def info(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "mode": "embedded",
-                "rules_loaded": len(self._rule_regex_fields),
-                "regex_fields": sorted(self._regex_fields),
-                **self._counters,
-                "alert_subscribers": self._alerts.subscriber_count,
-                "alert_subscribers_dropped": self._alerts.subscribers_dropped,
-                "engine": dict(self._engine.stats),
-            }
+        with self._rules_lock:
+            rules_loaded, regex_fields = len(self._rule_regex_fields), self._regex_fields
+        with self._counters_lock:
+            counters, engine_stats = dict(self._counters), dict(self._engine_stats)
+        return {
+            "mode": "embedded",
+            "rules_loaded": rules_loaded,
+            "regex_fields": sorted(regex_fields),
+            **counters,
+            "late_dropped": engine_stats["late_dropped"],
+            "alert_subscribers": self._alerts.subscriber_count,
+            "alert_subscribers_dropped": self._alerts.subscribers_dropped,
+            "engine": engine_stats,
+        }
