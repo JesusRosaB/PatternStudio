@@ -135,7 +135,7 @@ Program against `code`; messages may change.
 | 401 | `unauthorized` |
 | 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
 | 405 | `method_not_allowed` |
-| 409 | `rule_exists` (id **or** name taken), `rule_limit`, `partition_key_mismatch`, `stream_limit`, `webhook_limit` |
+| 409 | `rule_exists` (id **or** name taken), `rule_limit`, `partition_key_mismatch`, `streams_not_joinable`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
 | 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
@@ -243,6 +243,12 @@ if and only if
 Enabling, creating, replacing or restoring an enabled rule that does not fit answers 409
 `partition_key_mismatch`. A disabled rule can be stored. The default is no key fields; the compose
 file sets `sensor_id`, which v1 rules and the templates need.
+
+A topic is one stream and the workers match each topic separately, so a sequence, window or `all_of`
+that names several streams never matches there. The same requests answer 409 `streams_not_joinable`
+for such a rule (branches of an `any_of` are independent and may differ). Publish the events to one
+stream and tell them apart by a field instead. The template `order_payment_join`, tagged
+`embedded-only`, is such a rule: it works in the embedded backend only.
 
 - **Changing the key fields later is not safe by itself.** At the next start the stored rules that no
   longer fit are marked `failed`, but their last published version keeps running in the workers, on

@@ -548,6 +548,7 @@ def test_templates_are_valid_v2_rules(c: TestClient) -> None:
         j = c.post("/v2/rules/validate", json=copy.deepcopy(rule)).json()
         assert j["valid"] is True, (key, j)
     assert t["order_payment_join"]["pattern"]["kind"] == "sequence"
+    assert [k for k, rule in t.items() if "embedded-only" in rule["tags"]] == ["order_payment_join"]
     # templates can be instantiated as-is
     assert c.post("/v2/rules", json=t["high_temperature"]).status_code == 201
 

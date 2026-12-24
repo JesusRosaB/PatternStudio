@@ -25,6 +25,9 @@ use the same keys and the CRC32 partitioner of librdkafka. After changing ``even
 stored rules that no longer fit are marked failed at startup, and their last published version
 keeps running, on wrongly split events, until they are fixed, disabled or deleted.
 
+**Streams.** A worker matches each topic separately and a topic holds one stream, so a rule whose
+sequence, window or ``all_of`` names several streams is refused too.
+
 **Events** are accepted once the broker confirms them; the others are rejected by index, and if
 none was confirmed ``ingest`` raises. An unconfirmed event may still have been stored, so sending
 it again can duplicate it. An events topic holds one stream, the one the workers were given for
@@ -58,6 +61,7 @@ from patternstudio.api.backend import (
     IngestResult,
     PartitionKeyMismatch,
     Rejection,
+    SplitStreams,
 )
 from patternstudio.api.limits import (
     MAX_STRING_LEN,
@@ -80,6 +84,7 @@ from patternstudio.runtime.kafka import (
     _exc_code,
     _is_fatal,
 )
+from patternstudio.runtime.topics import split_streams
 
 log = logging.getLogger("patternstudio.api")
 
@@ -429,14 +434,22 @@ class KafkaBackend:
 
     # ------------------------------------------------------------------ rules
     def check_rule(self, rule: Rule) -> None:
+        streams = split_streams(rule)
+        if streams:
+            raise SplitStreams(streams)
+        self._check_key(rule)
+
+    def _check_key(self, rule: Rule) -> None:
         fields, partition_by = self._key_fields, tuple(rule.partition_by)
         if not set(fields) <= set(partition_by) or (partition_by and not fields):
             raise PartitionKeyMismatch(fields, partition_by)
 
     def rule_warnings(self, rule: Rule) -> list[str]:
         out = [EVENT_TIME_WARNING] if rule.time_semantics == "event" else []
+        if split_streams(rule):
+            out.append("the workers cannot join streams: a rule may use only one per pattern part")
         try:
-            self.check_rule(rule)
+            self._check_key(rule)
         except PartitionKeyMismatch:
             keys = ", ".join(self._key_fields) or "none, so partition_by must be empty"
             out.append(f"partition_by does not contain the event key fields ({keys})")

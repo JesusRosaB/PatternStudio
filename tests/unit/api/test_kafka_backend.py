@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
-from patternstudio.api.backend import BackendError, PartitionKeyMismatch
+from patternstudio.api.backend import BackendError, PartitionKeyMismatch, SplitStreams
 from patternstudio.api.kafka_backend import (
     MAX_ALERT_DEPTH,
     BackendStopped,
@@ -199,6 +199,56 @@ def test_partition_key_compatibility(
     assert cluster.sent == []
     (warning,) = b.rule_warnings(r)
     assert "partition_by" in warning and len(warning) <= 160
+
+
+def ev(stream: str) -> dict[str, Any]:
+    return {"kind": "event", "stream": stream}
+
+
+def seq(*streams: str) -> dict[str, Any]:
+    return {"kind": "sequence", "within_ms": 1000, "steps": [{"event": ev(s)} for s in streams]}
+
+
+@pytest.mark.parametrize(
+    ("pattern", "streams"),
+    [
+        (seq("default", "default"), None),
+        (seq("default", "other"), ["default", "other"]),
+        (seq("b", "a"), ["a", "b"]),  # no worker can run it, whatever it is fed
+        ({"kind": "any_of", "items": [ev("default"), ev("other")]}, None),
+        (
+            {"kind": "any_of", "items": [ev("default"), seq("default", "other")]},
+            ["default", "other"],
+        ),
+    ],
+)
+def test_a_rule_that_joins_streams_is_refused(
+    cluster: Cluster, pattern: dict[str, Any], streams: list[str] | None
+) -> None:
+    app = create_app(Settings(tokens=(TOKEN,)), backend=mk(cluster))
+    doc = {**threshold("r"), "pattern": pattern}
+    with TestClient(app, headers=H) as c:
+        warned = "cannot join" in str(c.post("/v2/rules/validate", json=doc).json()["warnings"])
+        r = c.post("/v2/rules", json=doc)
+        assert warned is (streams is not None)
+        if streams is None:
+            assert r.status_code == 201, r.text
+            return
+        assert r.status_code == 409, r.text
+        error = r.json()["error"]
+        assert (error["code"], error["details"]) == ("streams_not_joinable", {"streams": streams})
+        assert c.get("/v2/rules/r").status_code == 404
+    assert cluster.topic("ru") == []
+    with pytest.raises(SplitStreams):
+        mk(cluster).apply_rule(rule(doc))
+
+
+def test_the_join_template_is_refused_with_its_reason(cluster: Cluster) -> None:
+    app = create_app(Settings(tokens=(TOKEN,)), backend=mk(cluster, event_key_fields=("k",)))
+    with TestClient(app, headers=H) as c:
+        template = c.get("/v2/templates").json()["order_payment_join"]
+        r = c.post("/v2/rules", json=template)
+    assert r.json()["error"]["code"] == "streams_not_joinable"  # rather than the key mismatch
 
 
 def test_ingest_keys_events_by_configured_fields(cluster: Cluster) -> None:
@@ -429,9 +479,11 @@ def test_rule_warnings_name_the_worker_not_the_embedded_api(cluster: Cluster) ->
     doc = absence()
     doc["time_semantics"] = "event"
     doc["pattern"]["steps"][1]["event"]["stream"] = "alarms"
-    first, second = b.rule_warnings(rule(doc))
+    warnings = b.rule_warnings(rule(doc))
+    first, joined, unfed = warnings
     assert "--event-time" in first and "embedded" not in first
-    assert "alarms" in second and max(len(first), len(second)) <= 160
+    assert "cannot join" in joined
+    assert "alarms" in unfed and max(map(len, warnings)) <= 160
 
 
 def test_module_imports_without_confluent_kafka_and_the_constructor_says_what_to_install() -> None:

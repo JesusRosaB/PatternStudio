@@ -29,6 +29,14 @@ class PartitionKeyMismatch(BackendError):
         self.partition_by = partition_by
 
 
+class SplitStreams(BackendError):
+    """A part of the rule needs the events of several streams, which this backend never joins."""
+
+    def __init__(self, streams: Sequence[str]) -> None:
+        super().__init__("the rule needs the events of several streams together")
+        self.streams = tuple(streams)
+
+
 class Rejection(TypedDict):
     index: int
     reason: str
@@ -74,8 +82,8 @@ class Backend(Protocol):
     def stop(self) -> None: ...
 
     def check_rule(self, rule: Rule) -> None:
-        """Raise :class:`PartitionKeyMismatch` when this backend can never run ``rule``
-        correctly. No I/O: called before the rule is stored."""
+        """Raise :class:`PartitionKeyMismatch` or :class:`SplitStreams` when this backend can
+        never run ``rule`` correctly. No I/O: called before the rule is stored."""
         ...
 
     def rule_warnings(self, rule: Rule) -> list[str]:

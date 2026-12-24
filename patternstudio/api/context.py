@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
-from patternstudio.api.backend import Backend, PartitionKeyMismatch
+from patternstudio.api.backend import Backend, PartitionKeyMismatch, SplitStreams
 from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
 from patternstudio.api.metrics import Metrics
@@ -90,6 +90,14 @@ def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
                 "event_key_fields": list(exc.event_key_fields),
                 "partition_by": list(exc.partition_by),
             },
+        ) from None
+    except SplitStreams as exc:
+        raise ApiError(
+            409,
+            "streams_not_joinable",
+            "the workers match each topic, which is one stream, separately: publish these events "
+            "to one stream and tell them apart by a field",
+            {"streams": list(exc.streams)},
         ) from None
 
 

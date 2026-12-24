@@ -30,6 +30,14 @@ def _joined(node: PatternNode) -> Iterator[frozenset[str]]:
         yield _streams(node)
 
 
+def split_streams(rule: Rule) -> list[str]:
+    """The streams of the first part of ``rule`` that needs several of them together, or ``[]``.
+
+    A topic feeds exactly one stream, so no worker, whatever it consumes, can run such a rule.
+    """
+    return next((sorted(s) for s in _joined(rule.pattern) if len(s) > 1), [])
+
+
 def split_reason(rule: Rule, topics: Mapping[str, str]) -> str | None:
     """Why ``rule`` cannot work with ``topics`` (``topic -> stream``), or ``None``.
 

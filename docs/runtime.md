@@ -277,7 +277,9 @@ active. Rejected are rules in which a sequence, a window, an `all_of` or a coold
 - covers a stream that this worker is fed and another one that it is not.
 
 Branches of an `any_of` are independent, so each may use its own topic. A rule none of whose streams is
-fed is accepted and does nothing here, since other workers may share the rules topic.
+fed is accepted and does nothing here, since other workers may share the rules topic. The API is
+stricter: it answers 409 `streams_not_joinable` for any sequence, window or `all_of` over several
+streams, because no worker can run it.
 
 To correlate two kinds of events, publish both to **one topic**, mapped to one stream, with the same
 message key, and tell them apart by a field (`type == "order"`, `type == "payment"`). A topic has
