@@ -15,9 +15,15 @@ from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import BackendError, PartitionKeyMismatch
-from patternstudio.api.kafka_backend import BackendStopped, KafkaBackend, event_key
+from patternstudio.api.kafka_backend import (
+    MAX_ALERT_DEPTH,
+    BackendStopped,
+    KafkaBackend,
+    event_key,
+)
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
+from patternstudio.runtime.decode import MAX_DEPTH
 
 from .conftest import TOKEN
 from .fake_kafka import FATAL, MSG_TIMED_OUT, TOO_LARGE, Cluster, Err
@@ -324,6 +330,29 @@ def test_alert_consumer_fills_buffer_and_survives_poll_error(
     assert cluster.consumers[0].closed and not any(s in caplog.text for s in SECRETS)
     conf = cluster.consumers[0].conf
     assert conf["auto.offset.reset"] == "latest" and conf["enable.auto.commit"] is False
+
+
+def test_an_alert_nested_too_deeply_does_not_break_the_alerts_route(cluster: Cluster) -> None:
+    def nested(match_id: str, depth: int) -> bytes:
+        """An alert document whose deepest container is at ``depth``."""
+        value = "[" * (depth - 1) + "]" * (depth - 1)
+        return f'{{"match_id":"{match_id}","rule_id":"r","ts_ms":1,"x":{value}}}'.encode()
+
+    b = mk(cluster)
+    app = create_app(Settings(tokens=(TOKEN,)), backend=b)
+    with TestClient(app, headers=H, raise_server_exceptions=False) as c:
+        for depth in (MAX_ALERT_DEPTH + 1, 100, 300, 900, 20_000):
+            cluster.alerts.append(nested("bad", depth))
+        cluster.alerts.append(nested("deepest", MAX_ALERT_DEPTH))
+        event: Any = 1
+        for _ in range(MAX_DEPTH - 1):
+            event = [event]
+        cluster.alert("worker", events={"a": [{"x": event}]})  # the deepest event a worker takes
+        wait_until(lambda: len(ids(b)) == 2)
+        r = c.get("/v2/alerts")
+        assert r.status_code == 200, r.text
+        assert [a["match_id"] for a in r.json()["alerts"]] == ["deepest", "worker"]
+        assert b.info()["alerts_invalid"] == 5
 
 
 def test_a_fatal_consumer_error_reconnects_without_a_gap(

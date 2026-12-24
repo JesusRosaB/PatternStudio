@@ -59,10 +59,16 @@ from patternstudio.api.backend import (
     PartitionKeyMismatch,
     Rejection,
 )
-from patternstudio.api.limits import MAX_STRING_LEN, regex_field_too_long, regex_fields_of
+from patternstudio.api.limits import (
+    MAX_STRING_LEN,
+    exceeds_depth,
+    regex_field_too_long,
+    regex_fields_of,
+)
 from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.decode import MAX_DEPTH
 from patternstudio.runtime.kafka import (
     ERR_MSG_SIZE_TOO_LARGE,
     ERR_PARTITION_EOF,
@@ -80,6 +86,9 @@ THREAD_NAME = "patternstudio-alerts"
 STOP_TIMEOUT_S = 10.0
 CONSTANT_KEY = b"all"
 OFFSET_END = -1
+MAX_ALERT_DEPTH = MAX_DEPTH + 16
+"""Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
+levels; the alerts route cannot serialise much more than this (it fails near 100)."""
 _POLL_S = 0.05
 _ALERT_POLL_S = 0.25
 _WATERMARK_TIMEOUT_S = 5.0
@@ -587,6 +596,8 @@ class KafkaBackend:
     def _receive(self, value: bytes | None) -> None:
         try:
             alert = json.loads(value or b"")
+            if exceeds_depth(alert, MAX_ALERT_DEPTH):
+                raise ValueError("nested too deeply")
             # what cannot be written back as JSON would break every response that holds it
             json.dumps(alert, allow_nan=False, ensure_ascii=False).encode()
             valid = (
