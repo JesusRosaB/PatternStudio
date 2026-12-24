@@ -12,7 +12,7 @@ git clone https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python -m venv .venv
 source .venv/bin/activate        # PowerShell: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install -e ".[dev,kafka]"
 ```
 
 ## Checks
@@ -34,7 +34,6 @@ pytest -m "not integration and not benchmark"
 
   ```bash
   docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
-  pip install -e ".[dev,kafka]"
   PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration
   ```
 
