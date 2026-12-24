@@ -26,6 +26,7 @@ from patternstudio.api.store import (
 from patternstudio.api.streams import StreamRegistry
 from patternstudio.api.webhooks import WebhookRegistry
 from patternstudio.ir.models import Rule
+from patternstudio.nl.provider import NLProvider
 
 log = logging.getLogger("patternstudio.api")
 MAX_DEPLOY_ERROR = 500
@@ -40,6 +41,7 @@ class ApiContext:
     backend: Backend
     webhooks: WebhookRegistry
     alert_streams: AlertStreams
+    nl: NLProvider | None = None
     # one lock across store write + deployer call + mark_deploy for every rule mutation, so the
     # runtime always ends in the state of the last store write (and the rule limit holds).
     write_lock: threading.RLock = field(default_factory=threading.RLock)

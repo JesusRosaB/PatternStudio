@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 MIN_ALERT_BUFFER_BYTES = 1_048_576
+AI_PROVIDERS = frozenset({"", "gemini"})
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -42,6 +43,13 @@ class Settings:
     sse_send_timeout_s: float = 10.0  # a stream client that takes no data for this long is cut
     dryrun_timeout_s: float = 10.0
     dryrun_max_concurrent: int = 2
+    ai_provider: str = ""  # "" = none (503 ai_not_configured), "gemini"
+    ai_rate_per_min: int = 10  # per token id
+    ai_burst: int = 5
+    ai_max_attempts: int = 3
+    ai_timeout_s: float = 20.0
+    ai_max_text_chars: int = 2000
+    ai_max_concurrent: int = 4  # in-flight generations; more get 429 busy
     # test hook: replaces the dry-run child entry point (must be a picklable module-level function)
     dryrun_child_target: Callable[[Any, bytes], None] | None = field(
         default=None, repr=False, compare=False
@@ -58,6 +66,16 @@ class Settings:
             raise ValueError("sse_heartbeat_s must be a finite number > 0")
         if not math.isfinite(self.sse_send_timeout_s) or self.sse_send_timeout_s <= 0:
             raise ValueError("sse_send_timeout_s must be a finite number > 0")
+        if self.ai_provider not in AI_PROVIDERS:
+            raise ValueError(f"ai_provider must be one of {sorted(AI_PROVIDERS)}")
+        if self.ai_rate_per_min < 1 or self.ai_burst < 1 or self.ai_max_concurrent < 1:
+            raise ValueError("ai_rate_per_min, ai_burst and ai_max_concurrent must be >= 1")
+        if not 1 <= self.ai_max_attempts <= 5:
+            raise ValueError("ai_max_attempts must be between 1 and 5")
+        if not math.isfinite(self.ai_timeout_s) or self.ai_timeout_s <= 0:
+            raise ValueError("ai_timeout_s must be a finite number > 0")
+        if self.ai_max_text_chars < 1:
+            raise ValueError("ai_max_text_chars must be >= 1")
         if self.state_ttl_ms is not None and self.state_ttl_ms < 1:
             raise ValueError("state_ttl_ms must be >= 1 when set")
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
@@ -123,4 +141,11 @@ class Settings:
             sse_send_timeout_s=seconds("SSE_SEND_TIMEOUT_S", d.sse_send_timeout_s),
             dryrun_timeout_s=seconds("DRYRUN_TIMEOUT_S", d.dryrun_timeout_s),
             dryrun_max_concurrent=max_conc,
+            ai_provider=env.get(p + "AI_PROVIDER", d.ai_provider).strip().lower(),
+            ai_rate_per_min=num("AI_RATE_PER_MIN", d.ai_rate_per_min),
+            ai_burst=num("AI_BURST", d.ai_burst),
+            ai_max_attempts=num("AI_MAX_ATTEMPTS", d.ai_max_attempts),
+            ai_timeout_s=seconds("AI_TIMEOUT_S", d.ai_timeout_s),
+            ai_max_text_chars=num("AI_MAX_TEXT_CHARS", d.ai_max_text_chars),
+            ai_max_concurrent=num("AI_MAX_CONCURRENT", d.ai_max_concurrent),
         )

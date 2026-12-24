@@ -29,6 +29,7 @@ from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.routes_ai import build_ai_router
 from patternstudio.api.routes_alerts_stream import build_alerts_stream_router
 from patternstudio.api.routes_dryrun import build_dryrun_router
 from patternstudio.api.routes_events import build_events_router
@@ -42,6 +43,7 @@ from patternstudio.api.startup import republish_rules
 from patternstudio.api.store import RuleStore, SqliteRuleStore
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
 from patternstudio.api.webhooks import WebhookRegistry
+from patternstudio.nl.provider import NLProvider
 
 log = logging.getLogger("patternstudio.api")
 
@@ -162,12 +164,15 @@ def create_app(
     *,
     store: RuleStore | None = None,
     backend: Backend | None = None,
-    nl: object | None = None,
+    nl: NLProvider | None = None,
     deployer: Deployer | None = None,
     streams: StreamRegistry | None = None,
     webhooks: WebhookRegistry | None = None,
 ) -> FastAPI:
-    """Build the app. ``nl`` is accepted for a later task and ignored.
+    """Build the app.
+
+    ``nl`` is the provider behind ``POST /v2/ai-generate`` (``None``: built from
+    ``settings.ai_provider``, else the route answers 503 ``ai_not_configured``).
 
     ``backend`` (default: an :class:`EmbeddedBackend`) receives events and serves alerts, and
     rules are deployed to it unless ``deployer`` is given. The app lifespan re-publishes the
@@ -176,7 +181,6 @@ def create_app(
     Serve the app with :class:`patternstudio.api.server.ApiServer`, which does not wait for
     stream clients to leave.
     """
-    del nl
     if backend is None:
         backend = EmbeddedBackend(
             alert_buffer=settings.alert_buffer,
@@ -203,6 +207,7 @@ def create_app(
             )
         ),
         alert_streams=AlertStreams(settings.sse_heartbeat_s, settings.sse_send_timeout_s),
+        nl=nl,
     )
 
     @asynccontextmanager
@@ -275,6 +280,7 @@ def create_app(
     app.include_router(build_events_router(ctx))
     app.include_router(build_alerts_stream_router(ctx))
     app.include_router(build_webhooks_router(ctx))
+    app.include_router(build_ai_router(ctx))
 
     def _openapi() -> dict[str, Any]:
         if app.openapi_schema is None:
