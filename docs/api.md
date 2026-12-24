@@ -472,22 +472,26 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest -m "not integration and not benchmark"` | `1630 passed, 2 skipped, 12 xfailed in 121.92s` |
-| `mypy patternstudio` | `Success: no issues found in 85 source files` |
+| `pytest tests/unit` | `1832 passed, 14 xfailed in 149.07s` |
+| the same with Python 3.14.6 | `1832 passed, 14 xfailed in 154.19s` |
+| `mypy patternstudio` | `Success: no issues found in 86 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
-| `ruff format --check patternstudio scripts tests/unit examples` | `175 files already formatted` |
+| `ruff format --check patternstudio scripts tests/unit examples` | `184 files already formatted` |
 
-The 2 skipped are the Kafka integration tests, which need a broker. The suite includes
+The Kafka integration tests are not in this run, because they need a broker. The suite includes
 `tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real
-embedded server process. The ruff commands leave out other directories: v1 code and some tests have
+embedded server process. The quickstart of the README (curl, PowerShell and the Python client) also ran
+in a new environment with Python 3.14.6, installed with the command given there. The ruff commands leave out other directories: v1 code and some tests have
 older errors (92 with `ruff check .`).
 
 **Not verified:**
 
-- **The compose stack with the `api` image in its current state.** `tests/integration/test_api_kafka.py`
-  passed again on 2026-12-24 (`2 passed in 40.95s`, one `apache/kafka:3.8.0` broker, after the last
-  changes to `kafka_backend.py`, commit `f7e8350` included). The full compose stack with the built
-  `Dockerfile.api` image was tried by hand once, before those changes, and not repeated.
+- **The current code against a real broker, and the compose stack with the `api` image.**
+  `tests/integration/test_api_kafka.py` passed on 2026-12-24 at commit `f7e8350` (`2 passed in 40.95s`, one
+  `apache/kafka:3.8.0` broker). It was not repeated after later changes, among them the refusal of
+  rules that join streams, the connection timeouts and the pruning of versions. The full compose stack
+  with the built `Dockerfile.api` image was tried by hand once, earlier, and that image now also
+  contains the `ai` extra.
 - Kafka beyond that run: several brokers, a real fatal client error, startup with 1 000 rules, and
   the open risks of the workers in [runtime.md](runtime.md).
 - Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
