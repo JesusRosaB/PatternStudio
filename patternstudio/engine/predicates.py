@@ -323,11 +323,23 @@ def _compile_test(op: str, target: Any) -> Test:
         except re.error:
             return _generic(op, target)
 
+        # A sequence evaluates a step once per open run, with the same event each time: the last
+        # result is remembered, so that a slow search runs once per event and not once per run.
+        # One tuple, replaced as a whole: safe if two threads share the predicate.
+        last: tuple[str, bool] | None = None
+
         def regex(value: Any) -> bool:
+            nonlocal last
             try:
-                return search(str(value)) is not None
+                text = str(value)
+                known = last
+                if known is not None and known[0] == text:
+                    return known[1]
+                found = search(text) is not None
             except _CAUGHT:
                 return False
+            last = (text, found)
+            return found
 
         return regex
     if op == "in":
