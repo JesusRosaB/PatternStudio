@@ -19,6 +19,7 @@ from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorize
 from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer, NullDeployer
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.routes_dryrun import build_dryrun_router
 from patternstudio.api.routes_rules import build_rules_router
 from patternstudio.api.routes_streams import build_streams_router
 from patternstudio.api.routes_validate import build_validate_router
@@ -208,6 +209,7 @@ def create_app(
     app.include_router(build_rules_router(ctx))
     app.include_router(build_validate_router(ctx))
     app.include_router(build_streams_router(ctx))
+    app.include_router(build_dryrun_router(ctx))
 
     def _openapi() -> dict[str, Any]:
         if app.openapi_schema is None:

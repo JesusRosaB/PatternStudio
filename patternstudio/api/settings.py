@@ -21,6 +21,8 @@ class Settings:
     max_ingest_batch: int = 1000
     max_dryrun_events: int = 10_000
     max_rule_bytes: int = 262_144
+    max_event_bytes: int = 65_536
+    max_event_string_len: int = 256
     max_rules: int = 1000
     alert_buffer: int = 10_000
     v1_key_field: str = "sensor_id"
@@ -48,6 +50,8 @@ class Settings:
             max_ingest_batch=num("MAX_INGEST_BATCH", d.max_ingest_batch),
             max_dryrun_events=num("MAX_DRYRUN_EVENTS", d.max_dryrun_events),
             max_rule_bytes=num("MAX_RULE_BYTES", d.max_rule_bytes),
+            max_event_bytes=num("MAX_EVENT_BYTES", d.max_event_bytes),
+            max_event_string_len=num("MAX_EVENT_STRING_LEN", d.max_event_string_len),
             max_rules=num("MAX_RULES", d.max_rules),
             alert_buffer=num("ALERT_BUFFER", d.alert_buffer),
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
