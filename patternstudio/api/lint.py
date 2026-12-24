@@ -36,6 +36,21 @@ def _aliases(node: PatternNode, out: dict[str, str]) -> None:
             _aliases(item, out)
 
 
+def rule_streams(rule: Rule) -> frozenset[str]:
+    """The streams whose events ``rule`` looks at."""
+    out: set[str] = set()
+    nodes: list[PatternNode] = [rule.pattern]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, (EventNode, WindowNode)):
+            out.add(node.stream)
+        elif isinstance(node, SequenceNode):
+            out.update(step.event.stream for step in node.steps)
+        elif isinstance(node, (AllOf, AnyOf)):
+            nodes.extend(node.items)
+    return frozenset(out)
+
+
 class _Linter:
     def __init__(self, streams: StreamRegistry, aliases: dict[str, str]) -> None:
         self.streams = streams

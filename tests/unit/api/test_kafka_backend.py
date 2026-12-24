@@ -1,0 +1,397 @@
+"""``KafkaBackend`` over fake clients (no broker)."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from patternstudio.api.app import create_app
+from patternstudio.api.backend import BackendError, PartitionKeyMismatch
+from patternstudio.api.kafka_backend import BackendStopped, KafkaBackend, event_key
+from patternstudio.api.settings import Settings
+from patternstudio.api.store import MemoryRuleStore
+
+from .conftest import TOKEN
+from .fake_kafka import FATAL, MSG_TIMED_OUT, TOO_LARGE, Cluster, Err
+from .live_rules import absence, rule, threshold
+from .serving import wait_until
+
+H = {"Authorization": f"Bearer {TOKEN}"}
+SECRETS = ("broker-7", "hunter2")
+
+
+@pytest.fixture
+def cluster() -> Cluster:
+    return Cluster()
+
+
+def mk(cluster: Cluster, **kw: Any) -> KafkaBackend:
+    kw.setdefault("delivery_timeout_s", 0.1)
+    kw.setdefault("cooldown_s", 0.0)
+    kw.setdefault("start_timeout_s", 2.0)
+    kw.setdefault("retry_s", 0.01)
+    return KafkaBackend(
+        "broker-7:9092",
+        events_topic="ev",
+        rules_topic="ru",
+        alerts_topic="al",
+        producer_factory=cluster.producer,
+        consumer_factory=cluster.consumer,
+        **kw,
+    )
+
+
+@pytest.fixture
+def running(cluster: Cluster) -> Iterator[KafkaBackend]:
+    b = mk(cluster)
+    b.start()
+    yield b
+    b.stop()
+
+
+# ------------------------------------------------------------------------------------ rules
+
+
+def test_apply_rule_produces_keyed_json_and_flushes(cluster: Cluster) -> None:
+    b = mk(cluster)  # not started: the app re-publishes the rules before start
+    r = rule(threshold("hot"))
+    b.apply_rule(r)
+    assert cluster.topic("ru") == [(b"hot", r.model_dump(mode="json"))]
+    assert cluster.topic("ru")[0][1]["ir_version"] == 2
+    conf = cluster.producers[0].conf
+    assert conf["acks"] == "all" and conf["enable.idempotence"] is True
+    # a message the caller was told had failed must not be delivered much later
+    assert conf["message.timeout.ms"] < 100
+    assert b.info()["rules_loaded"] == 1
+
+
+def test_remove_rule_produces_tombstone(cluster: Cluster) -> None:
+    b = mk(cluster)
+    b.apply_rule(rule(threshold("hot")))
+    b.remove_rule("hot")
+    b.apply_rule(rule(threshold("off", enabled=False)))
+    assert cluster.sent[1:] == [("ru", b"hot", None), ("ru", b"off", None)]
+    assert b.info()["rules_loaded"] == 0
+
+
+@pytest.mark.parametrize("how", ["report", "raise", "stuck", "queue-full"])
+def test_produce_failure_raises_backend_error(
+    cluster: Cluster, how: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    b = mk(cluster)
+    if how == "report":
+        cluster.fail_all = MSG_TIMED_OUT
+    elif how == "raise":
+        cluster.produce_error = RuntimeError("broker-7 hunter2")
+    elif how == "stuck":
+        cluster.stuck = True
+    else:
+        cluster.capacity = 0
+    started = time.monotonic()
+    for call in (lambda: b.apply_rule(rule(threshold())), lambda: b.remove_rule("hot")):
+        with pytest.raises(BackendError) as info:
+            call()
+        assert not any(s in str(info.value) for s in SECRETS)
+    assert time.monotonic() - started < 2
+    assert b.info()["rules_loaded"] == 0
+    assert not any(s in caplog.text for s in SECRETS)
+
+
+def test_after_a_timeout_calls_fail_at_once_until_the_cooldown_ends(cluster: Cluster) -> None:
+    now = [0.0]
+    b = mk(cluster, cooldown_s=5.0, monotonic=lambda: now[0])
+    cluster.fail_all = MSG_TIMED_OUT
+    with pytest.raises(BackendError):
+        b.apply_rule(rule(threshold()))
+    cluster.fail_all = None
+    with pytest.raises(BackendError):  # 1000 stored rules must not wait one timeout each
+        b.apply_rule(rule(threshold()))
+    assert cluster.sent == []
+    now[0] = 5.1
+    b.apply_rule(rule(threshold()))
+    assert len(cluster.sent) == 1
+
+
+def test_a_fatal_producer_error_replaces_the_producer(cluster: Cluster) -> None:
+    b = mk(cluster)
+    before = len(cluster.producers)
+    cluster.fail_all = FATAL
+    with pytest.raises(BackendError):
+        b.apply_rule(rule(threshold()))
+    cluster.fail_all = None
+    b.apply_rule(rule(threshold()))
+    assert len(cluster.producers) == before + 1
+    cluster.producers[-1].conf["error_cb"](Err(FATAL, True))
+    b.apply_rule(rule(threshold()))
+    assert len(cluster.producers) == before + 2
+
+
+# ------------------------------------------------------------------------------------- keys
+
+
+@pytest.mark.parametrize(
+    ("fields", "partition_by", "ok"),
+    [
+        ((), [], True),
+        ((), ["k"], False),
+        (("k",), [], False),
+        (("k",), ["k"], True),
+        (("k",), ["j", "k"], True),
+        (("j", "k"), ["k"], False),
+    ],
+)
+def test_partition_key_compatibility(
+    cluster: Cluster, fields: tuple[str, ...], partition_by: list[str], ok: bool
+) -> None:
+    b = mk(cluster, event_key_fields=fields)
+    r = rule(threshold(partition_by=partition_by))
+    if ok:
+        b.check_rule(r)
+        b.apply_rule(r)
+        assert b.rule_warnings(r) == []
+        return
+    for call in (b.check_rule, b.apply_rule):
+        with pytest.raises(PartitionKeyMismatch):
+            call(r)
+    assert cluster.sent == []
+    (warning,) = b.rule_warnings(r)
+    assert "partition_by" in warning and len(warning) <= 160
+
+
+def test_ingest_keys_events_by_configured_fields(cluster: Cluster) -> None:
+    b = mk(cluster, event_key_fields=("plant", "line"))
+    events = [{"plant": "ñ", "line": 1, "t": 1}, {"plant": "ñ", "line": 1.0}, {"t": 2}]
+    res = b.ingest("default", events)
+    assert (res.accepted, res.rejected) == (3, [])
+    keys, docs = zip(*cluster.topic("ev"), strict=True)
+    assert list(docs) == events
+    assert keys[0] == keys[1] == '["ñ",1]'.encode() and keys[2] == b"[null,null]"
+
+
+def test_event_key_is_equal_whenever_the_engine_partition_is_and_never_empty() -> None:
+    def one(value: Any) -> bytes:
+        return event_key({"k": value}, ("k",))
+
+    assert one("s1") == b"s1"  # what other producers send as the key
+    assert one(1) == one(1.0) == one(True) and one(0) == one(-0.0)
+    assert one({"a": 1, "b": 2}) == one({"b": 2, "a": 1})
+    assert one(1.5) != one(2.5)
+    assert one(None) == event_key({}, ("k",))
+    assert one("") and one(None)  # librdkafka does not hash empty keys
+    assert event_key({"k": 1}, ()) == event_key({"k": 2}, ()) != b""
+
+
+# ----------------------------------------------------------------------------------- events
+
+
+def test_events_that_are_not_delivered_are_rejected_by_index(cluster: Cluster) -> None:
+    b = mk(cluster, event_key_fields=("k",))
+    cluster.codes = {b"big": TOO_LARGE, b"lost": 7}
+    res = b.ingest("default", [{"k": "a"}, {"k": "big"}, {"k": "b"}, {"k": "lost"}])
+    assert res.accepted == 2
+    assert [r["index"] for r in res.rejected] == [1, 3]
+    assert "too large" in res.rejected[0]["reason"]
+    assert not any(s in str(res.rejected) for s in SECRETS)
+    b.note_rejected(3)
+    info = b.info()
+    assert (info["accepted"], info["rejected"], info["mode"]) == (2, 5, "kafka")
+
+
+def test_ingest_rechecks_regex_fields_and_refuses_other_streams(cluster: Cluster) -> None:
+    b = mk(cluster, max_regex_field_len=5)
+    b.apply_rule(rule(threshold("rx", "a+", "regex")))
+    assert b.info()["regex_fields"] == ["t"]
+    res = b.ingest("default", [{"t": "aaaaaa"}, {"t": "aa"}])
+    assert res.accepted == 1
+    assert res.rejected == [{"index": 0, "reason": "regex field value too long"}]
+    res = b.ingest("alarms", [{"t": 1}])
+    assert res.accepted == 0 and "stream" in res.rejected[0]["reason"]
+    assert len(cluster.topic("ev")) == 1
+
+
+def test_regex_fields_of_an_unconfirmed_replace_cover_both_versions(cluster: Cluster) -> None:
+    b = mk(cluster)
+    b.apply_rule(rule(threshold("rx", "a+", "regex")))
+    doc = threshold("rx", "a+", "regex")
+    doc["pattern"]["where"]["field"] = "u"
+    cluster.fail_all = MSG_TIMED_OUT
+    with pytest.raises(BackendError):
+        b.apply_rule(rule(doc))
+    assert b.info()["regex_fields"] == ["t", "u"]
+    cluster.fail_all = None
+    b.apply_rule(rule(doc))
+    assert b.info()["regex_fields"] == ["u"]
+    cluster.fail_all = MSG_TIMED_OUT
+    with pytest.raises(BackendError):
+        b.remove_rule("rx")
+    assert b.info()["regex_fields"] == ["u"]  # it may still run
+
+
+def test_concurrent_batches_wait_for_their_own_events_only(cluster: Cluster) -> None:
+    b = mk(cluster, delivery_timeout_s=5.0)
+    results: list[int] = []
+
+    def send() -> None:
+        results.append(b.ingest("default", [{"n": n} for n in range(200)]).accepted)
+
+    cluster.capacity = 50  # the local queue fills up and is drained by whoever polls
+    threads = [threading.Thread(target=send) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert results == [200] * 6 and len(cluster.sent) == 1200
+
+
+def test_ingest_after_stop_fails_cleanly(cluster: Cluster) -> None:
+    b = mk(cluster)
+    app = create_app(Settings(tokens=(TOKEN,)), backend=b)
+    with TestClient(app, headers=H) as c:
+        assert c.post("/v2/events/default", json={"t": 1}).status_code == 202
+    with pytest.raises(BackendStopped):
+        b.ingest("default", [{"t": 1}])
+    r = TestClient(app, headers=H).post("/v2/events/default", json={"t": 1})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "backend_unavailable"
+    with TestClient(app, headers=H) as c:  # and it can be started again
+        assert c.post("/v2/events/default", json={"t": 1}).status_code == 202
+
+
+def test_broker_outage_is_503_for_events_and_502_for_rules(cluster: Cluster) -> None:
+    app = create_app(Settings(tokens=(TOKEN,)), backend=mk(cluster))
+    cluster.fail_all = MSG_TIMED_OUT
+    c = TestClient(app, headers=H)
+    r = c.post("/v2/events/default", json={"t": 1})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "backend_unavailable"
+    r = c.post("/v2/rules", json=threshold())
+    assert r.status_code == 502
+    got = c.get("/v2/rules/hot").json()
+    assert got["deploy_status"] == "failed"
+    assert not any(s in got["deploy_error"] for s in SECRETS)
+
+
+def test_stored_rules_and_pending_removals_are_published_before_start(cluster: Cluster) -> None:
+    store = MemoryRuleStore()
+    for rid in ("gone", "hot", "keyed"):
+        doc = threshold(rid, partition_by=["k"]) if rid == "keyed" else threshold(rid)
+        store.create(rule(doc))
+    store.delete("gone")
+    app = create_app(Settings(tokens=(TOKEN,)), store=store, backend=mk(cluster))
+    with TestClient(app, headers=H) as c:
+        assert [(k, v is None) for k, v in cluster.topic("ru")] == [
+            (b"gone", True),
+            (b"hot", False),
+        ]
+        assert store.pending_removals() == []
+        got = c.get("/v2/rules/keyed").json()  # event_key_fields changed since it was stored
+        assert got["deploy_status"] == "failed" and "PartitionKeyMismatch" in got["deploy_error"]
+
+
+# ----------------------------------------------------------------------------------- alerts
+
+
+def ids(b: KafkaBackend) -> list[str]:
+    return [a["match_id"] for a in b.alerts().query()]
+
+
+def test_alert_consumer_fills_buffer_and_survives_poll_error(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    cluster.alert("old")  # published before start: not history of this instance
+    b = mk(cluster)
+    b.start()
+    try:
+        cluster.alert("m1")
+        wait_until(lambda: ids(b) == ["m1"])
+        cluster.poll_script.extend([RuntimeError("hunter2"), Err(3)])
+        cluster.alerts.append(b"not json")
+        cluster.alerts.append(b'{"match_id": "x"}')
+        cluster.alerts.append(b'{"match_id": "x", "rule_id": "r", "ts_ms": 1, "v": 1e999}')
+        cluster.alert("m2")
+        wait_until(lambda: ids(b) == ["m1", "m2"])
+        info = b.info()
+        assert info["alerts"] == 2 and info["alerts_invalid"] == 3
+        assert info["alert_poll_errors"] == 2 and info["alert_consumer_ready"] is True
+    finally:
+        b.stop()
+    assert cluster.consumers[0].closed and not any(s in caplog.text for s in SECRETS)
+    conf = cluster.consumers[0].conf
+    assert conf["auto.offset.reset"] == "latest" and conf["enable.auto.commit"] is False
+
+
+def test_a_fatal_consumer_error_reconnects_without_a_gap(
+    cluster: Cluster, running: KafkaBackend
+) -> None:
+    cluster.alert("m1")
+    wait_until(lambda: ids(running) == ["m1"])
+    cluster.assignable = False
+    time.sleep(0.05)
+    cluster.poll_script.append(Err(FATAL, True))
+    cluster.alert("m2")  # published while no consumer reads
+    cluster.assignable = True
+    wait_until(lambda: ids(running) == ["m1", "m2"])
+    assert len(cluster.consumers) == 2 and cluster.consumers[0].closed
+
+
+def test_group_id_is_unique_per_instance(cluster: Cluster) -> None:
+    for _ in range(2):
+        b = mk(cluster)
+        b.start()
+        b.start()  # no-op
+        b.stop()
+        b.stop()
+    groups = [c.conf["group.id"] for c in cluster.consumers]
+    assert len(groups) == 2 and groups[0] != groups[1]
+
+
+def test_start_does_not_wait_forever_for_the_broker(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    cluster.assignable = False
+    b = mk(cluster, start_timeout_s=0.05)
+    started = time.monotonic()
+    b.start()
+    assert time.monotonic() - started < 1
+    assert b.info()["alert_consumer_ready"] is False and "not ready" in caplog.text
+    b.stop()
+
+
+# ---------------------------------------------------------------------------- misc
+
+
+def test_rule_warnings_name_the_worker_not_the_embedded_api(cluster: Cluster) -> None:
+    b = mk(cluster, event_key_fields=("k",))
+    doc = absence()
+    doc["time_semantics"] = "event"
+    doc["pattern"]["steps"][1]["event"]["stream"] = "alarms"
+    first, second = b.rule_warnings(rule(doc))
+    assert "--event-time" in first and "embedded" not in first
+    assert "alarms" in second and max(len(first), len(second)) <= 160
+
+
+def test_module_imports_without_confluent_kafka_and_the_constructor_says_what_to_install() -> None:
+    code = (
+        "import sys; sys.modules['confluent_kafka'] = None\n"
+        "from patternstudio.api.kafka_backend import KafkaBackend\n"
+        "from patternstudio.runtime.kafka import KafkaUnavailableError\n"
+        "try: KafkaBackend('b', events_topic='e', rules_topic='r', alerts_topic='a')\n"
+        "except KafkaUnavailableError as exc: print(exc)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    assert "patternstudio[kafka]" in out.stdout
+
+
+def test_nothing_is_logged_about_events(cluster: Cluster, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    b = mk(cluster)
+    cluster.fail_all = 7
+    with pytest.raises(BackendError):
+        b.ingest("default", [{"card": "4111-1111"}])
+    assert "4111" not in caplog.text
