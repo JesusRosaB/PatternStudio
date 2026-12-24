@@ -199,6 +199,21 @@ def test_restore_version_creates_new_version(c: TestClient, caplog: Any) -> None
     assert c.post("/v2/rules/ghost/versions/1/restore").status_code == 404
 
 
+def test_restore_keeps_current_enabled_flag() -> None:
+    c, d = mk()
+    c.post("/v2/rules", json=v2("a", description="first"))
+    c.put("/v2/rules/a", json=v2("a", description="second"))
+    c.post("/v2/rules/a/disable")
+    r = c.post("/v2/rules/a/versions/1/restore")
+    body = r.json()
+    assert body["rule"]["description"] == "first" and body["rule"]["enabled"] is False
+    assert d.removed[-1] == "a"
+    c.post("/v2/rules/a/enable")
+    c.put("/v2/rules/a", json=v2("a", description="third", enabled=False))
+    r = c.post("/v2/rules/a/versions/1/restore")  # v1 itself was enabled=True
+    assert r.json()["rule"]["enabled"] is False
+
+
 def test_enable_disable_idempotent_and_deploys() -> None:
     c, d = mk()
     c.post("/v2/rules", json=v2("a"))

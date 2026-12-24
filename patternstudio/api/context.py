@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
 from patternstudio.api.deploy import Deployer, DeployError
@@ -33,8 +33,12 @@ class ApiContext:
     store: RuleStore
     deployer: Deployer
     streams: StreamRegistry
-    # serialises count() + create() so the rule limit cannot be exceeded by racing requests
-    rule_lock: threading.Lock = field(default_factory=threading.Lock)
+    # one lock across store write + deployer call + mark_deploy for every rule mutation, so the
+    # runtime always ends in the state of the last store write (and the rule limit holds).
+    write_lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def exclusive(self) -> AbstractContextManager[object]:
+        return self.write_lock
 
 
 @contextmanager

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from patternstudio.api.errors import ApiError
 from patternstudio.api.settings import Settings
+from patternstudio.api.shape import check_payload_shape
 from patternstudio.api.store import StoredRule
 from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
@@ -50,28 +51,45 @@ def stored_out(s: StoredRule) -> StoredRuleOut:
     }
 
 
+MAX_DETAILS = 20
+MAX_TEXT = 160
+
+
+def _trunc(text: str) -> str:
+    return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 3] + "..."
+
+
 def _invalid(details: list[dict[str, str]]) -> ApiError:
-    return ApiError(422, "invalid_rule", "rule is invalid", details)
+    capped = [
+        {"path": _trunc(d["path"]), "message": _trunc(d["message"])} for d in details[:MAX_DETAILS]
+    ]
+    return ApiError(422, "invalid_rule", "rule is invalid", capped)
 
 
 def _details(exc: ValidationError) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    for e in exc.errors(include_input=False, include_url=False):
+    # include_input/include_url False: never echo the caller's values; ctx is not copied either
+    for e in exc.errors(include_input=False, include_url=False, include_context=False)[
+        :MAX_DETAILS
+    ]:
         path = ".".join(str(p) for p in e.get("loc", ())) or "$"
-        msg = str(e.get("msg", "invalid"))
-        msg = msg.removeprefix("Value error, ")
+        msg = str(e.get("msg", "invalid")).removeprefix("Value error, ")
         out.append({"path": path, "message": msg})
     return out
+
+
+_GENERIC = (ValueError, TypeError, OverflowError, RecursionError, AttributeError, KeyError)
 
 
 def parse_rule_payload(payload: object, settings: Settings) -> Rule:
     """v2 rule JSON or a v1 rule (``window_type``) -> validated ``Rule``; raises ``ApiError``."""
     if not isinstance(payload, dict):
         raise ApiError(422, "invalid_rule", "rule must be a JSON object")
+    check_payload_shape(payload)  # iterative, bounded: must precede anything recursive
     try:
-        size = len(json.dumps(payload))
-    except (RecursionError, ValueError):
-        raise _invalid([{"path": "$", "message": "rule is nested too deeply"}]) from None
+        size = len(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except _GENERIC:
+        raise _invalid([{"path": "$", "message": "rule could not be serialised"}]) from None
     if size > settings.max_rule_bytes:
         raise ApiError(413, "rule_too_large", f"rule JSON exceeds {settings.max_rule_bytes} bytes")
     try:
@@ -91,8 +109,8 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
         raise _invalid(_details(exc)) from None
     except RuleValidationError as exc:
         raise _invalid([{"path": "$", "message": str(exc)}]) from None
-    except RecursionError:
-        raise _invalid([{"path": "$", "message": "rule is nested too deeply"}]) from None
+    except _GENERIC:
+        raise _invalid([{"path": "$", "message": "rule could not be processed"}]) from None
     if _RULE_ID_RE.fullmatch(rule.id) is None:
         raise _invalid([{"path": "id", "message": "id must match [A-Za-z0-9_.:-]{1,128}"}])
     return rule
@@ -109,7 +127,7 @@ def _compile_v1(payload: dict[str, Any], settings: Settings) -> Rule:
         raise _invalid(
             [{"path": "$", "message": f"v1 rule is missing required key {exc}"}]
         ) from None
-    except (ValueError, TypeError, AttributeError):
+    except _GENERIC:
         raise _invalid([{"path": "$", "message": "v1 rule could not be compiled"}]) from None
 
 

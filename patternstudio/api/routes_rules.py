@@ -55,13 +55,14 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     def create_rule(payload: Payload, response: Response) -> StoredRuleOut:
         rule = parse_rule_payload(payload, ctx.settings)
         ensure_safe_regex(rule)
-        with ctx.rule_lock, store_errors():
-            if ctx.store.count() >= ctx.settings.max_rules:
-                raise ApiError(
-                    409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
-                )
-            stored = ctx.store.create(rule)
-        stored = deploy(ctx, stored)
+        with ctx.exclusive():
+            with store_errors():
+                if ctx.store.count() >= ctx.settings.max_rules:
+                    raise ApiError(
+                        409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
+                    )
+                stored = ctx.store.create(rule)
+            stored = deploy(ctx, stored)
         response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
         return stored_out(stored)
 
@@ -91,35 +92,38 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         if rule.id != rule_id:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
         ensure_safe_regex(rule)
-        with store_errors():
-            stored = ctx.store.replace(rule)
-        return stored_out(deploy(ctx, stored))
+        with ctx.exclusive():
+            with store_errors():
+                stored = ctx.store.replace(rule)
+            return stored_out(deploy(ctx, stored))
 
     @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
     def delete_rule(rule_id: RuleId) -> Response:
-        with store_errors():
-            ctx.store.delete(rule_id)
-        try:
-            ctx.deployer.remove(rule_id)
-        except Exception as exc:  # noqa: BLE001 - see deploy(): rule is already deleted
-            log.error("deployer remove failed for deleted rule: %s", type(exc).__name__)
-            raise ApiError(
-                502,
-                "deploy_failed",
-                "the rule was deleted but removing it from the runtime failed",
-                {
-                    "rule_id": rule_id,
-                    "deleted": True,
-                    "note": "the runtime may still hold the rule; the next startup republish "
-                    "repairs it",
-                },
-            ) from None
+        with ctx.exclusive():
+            with store_errors():
+                ctx.store.delete(rule_id)
+            try:
+                ctx.deployer.remove(rule_id)
+            except Exception as exc:  # noqa: BLE001 - see deploy(): rule is already deleted
+                log.error("deployer remove failed for deleted rule: %s", type(exc).__name__)
+                raise ApiError(
+                    502,
+                    "deploy_failed",
+                    "the rule was deleted but removing it from the runtime failed",
+                    {
+                        "rule_id": rule_id,
+                        "deleted": True,
+                        "note": "the runtime may still hold the rule; the next startup "
+                        "republish repairs it",
+                    },
+                ) from None
         return Response(status_code=204)
 
     def _set_enabled(rule_id: str, enabled: bool) -> StoredRuleOut:
-        with store_errors():
-            stored = ctx.store.set_enabled(rule_id, enabled)
-        return stored_out(deploy(ctx, stored))
+        with ctx.exclusive():
+            with store_errors():
+                stored = ctx.store.set_enabled(rule_id, enabled)
+            return stored_out(deploy(ctx, stored))
 
     @router.post("/rules/{rule_id}/enable", response_model=StoredRuleOut)
     def enable_rule(rule_id: RuleId) -> StoredRuleOut:
@@ -142,11 +146,15 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=StoredRuleOut)
     def restore_version(rule_id: RuleId, version: VersionNo) -> StoredRuleOut:
-        with store_errors():
-            old = ctx.store.get_version(rule_id, version)
-        ensure_safe_regex(old.rule)
-        with store_errors():
-            stored = ctx.store.replace(old.rule, note=f"restore of version {version}")
-        return stored_out(deploy(ctx, stored))
+        with ctx.exclusive():
+            with store_errors():
+                old = ctx.store.get_version(rule_id, version)
+                current = ctx.store.get(rule_id)
+            # restore the rule body only: the current enabled flag is kept
+            rule = old.rule.model_copy(update={"enabled": current.rule.enabled}, deep=True)
+            ensure_safe_regex(rule)
+            with store_errors():
+                stored = ctx.store.replace(rule, note=f"restore of version {version}")
+            return stored_out(deploy(ctx, stored))
 
     return router

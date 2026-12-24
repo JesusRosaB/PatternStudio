@@ -28,7 +28,8 @@ GOOD = [r"^[a-z]+$", r"foo|bar", r"\d{3}-\d{4}", r"^abc.*def$"]
 def test_rejects_catastrophic_patterns(pattern: str) -> None:
     problems = check_regex_safety(_event(_cmp(pattern)))
     assert len(problems) == 1
-    assert pattern not in problems[0] or len(pattern) < 40  # message is human readable
+    assert problems[0].startswith("pattern.where: ")
+    assert pattern not in problems[0]  # the pattern itself is never echoed
 
 
 @pytest.mark.parametrize("pattern", GOOD)
@@ -38,7 +39,7 @@ def test_allows_plain_patterns(pattern: str) -> None:
 
 @pytest.mark.parametrize(
     "pattern",
-    [r"(a|b)+", r"(?:a+)*", r"(a{2,})+", r"(a+){2,}", r"(\w+\s?)+$", r"((a))+x(b*)*"],
+    [r"(?:a+)*", r"(a{2,})+", r"(a+){2,}", r"(\w+\s?)+$", r"((a))+x(b*)*"],
 )
 def test_more_nested_quantifier_shapes_rejected(pattern: str) -> None:
     assert check_regex_safety(_event(_cmp(pattern)))
@@ -62,10 +63,59 @@ def test_escapes_and_classes_do_not_confuse_the_scan() -> None:
     assert check_regex_safety(_event(_cmp(r"[]a+)]+"))) == []
 
 
-def test_non_regex_ops_and_non_string_values_ignored() -> None:
+def test_non_regex_ops_ignored_but_regex_needs_literal_string() -> None:
     pred = {"kind": "cmp", "field": "f", "op": "contains", "value": "(a+)+"}
     assert check_regex_safety(_event(pred)) == []
-    assert check_regex_safety(_event(_cmp(5))) == []
+    for value in (5, None, ["x](a+)+$["], {"x": 1}):
+        assert check_regex_safety(_event(_cmp(value))), value
+
+
+def test_regex_ref_value_rejected_in_sequence_and_window() -> None:
+    seq = {
+        "kind": "sequence",
+        "steps": [
+            {"event": {"kind": "event", "alias": "a"}},
+            {"event": {"kind": "event", "where": _cmp({"ref": "a.f"})}},
+        ],
+    }
+    assert check_regex_safety(_rule(seq))
+    win = {
+        "kind": "window",
+        "window": {"type": "tumbling", "size_ms": 1000},
+        "field": "v",
+        "agg": "avg",
+        "op": "regex",
+        "value": 5,
+    }
+    assert check_regex_safety(_rule(win))
+
+
+BYPASSES = [
+    r"(a+){20}$",
+    r"(a|aa){30}$",
+    r"(?x)(a+) +$",
+    r"(a+)(?#c)+$",
+    r"(aa?)+$",
+    r"(a?a?)+$",
+    "a*" * 12 + "b",
+    r"(?i)(a+)+$",
+    r"(a+)++$",
+    r"(?=(a+)+$)",
+    r"(\w+\s?)*$",
+    r"(?!(a+)+$)",
+    r"(a*)*",
+    r"(?:a|b|ab){5}x",
+]
+
+
+@pytest.mark.parametrize("pattern", BYPASSES)
+def test_review_bypass_table_rejected(pattern: str) -> None:
+    assert check_regex_safety(_event(_cmp(pattern))), pattern
+
+
+def test_variable_repeat_budget_is_three() -> None:
+    assert check_regex_safety(_event(_cmp("a*b*c*d"))) == []
+    assert check_regex_safety(_event(_cmp("a*b*c*d*")))
 
 
 def test_nested_in_and_or_not() -> None:

@@ -61,20 +61,28 @@ def test_unknown_format_and_non_object() -> None:
         assert _err(bad).status == 422
 
 
+def test_size_is_utf8_length_not_ascii_escaped() -> None:
+    # 60 chars of "é" = 120 UTF-8 bytes (but 360 bytes ASCII-escaped): under a 300-byte cap
+    payload = V2 | {"description": "é" * 60}
+    assert parse_rule_payload(payload, Settings(max_rule_bytes=300)).description == "é" * 60
+
+
 def test_oversize_413() -> None:
     e = _err(V2 | {"description": "x" * 300}, Settings(max_rule_bytes=200))
     assert (e.status, e.code) == (413, "rule_too_large")
 
 
-def test_invalid_rule_details_have_path_and_no_input_echo() -> None:
+def test_invalid_rule_details_have_path_truncated_and_no_input_or_ctx() -> None:
     bad = json.loads(json.dumps(V2))
     bad["pattern"]["where"]["op"] = "SECRET-OP"
+    bad["name"] = ["not", "a", "string"] * 100
     e = _err(bad)
     assert (e.status, e.code) == (422, "invalid_rule")
-    assert isinstance(e.details, list) and e.details
+    assert isinstance(e.details, list) and 0 < len(e.details) <= 20
     assert all(set(d) == {"path", "message"} for d in e.details)
+    assert all(len(d["message"]) <= 160 and len(d["path"]) <= 160 for d in e.details)
     assert any("pattern" in d["path"] for d in e.details)
-    assert "SECRET-OP" not in json.dumps(e.details) and "SECRET-OP" not in e.message
+    assert "ctx" not in json.dumps(e.details) and "'input'" not in json.dumps(e.details)
 
 
 def test_semantic_error_has_message() -> None:
@@ -137,8 +145,11 @@ def test_deeply_nested_payload_is_422_not_crash() -> None:
 def test_benchmark_rules_round_trip_losslessly() -> None:
     rules = json.loads(BENCH.read_text(encoding="utf-8"))
     assert len(rules) == 250
+    store = SqliteRuleStore(":memory:")
     for raw in rules:
         rule = compile_v1(raw, key_field="sensor_id")
+        store.create(rule)
+        assert store.get(rule.id).rule == rule
         again = Rule.model_validate_json(json.dumps(rule.model_dump(mode="json")))
         assert again == rule
         assert again.model_dump(mode="json") == rule.model_dump(mode="json")

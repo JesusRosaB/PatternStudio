@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import threading
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -169,7 +168,6 @@ def create_app(
         store=store if store is not None else SqliteRuleStore(settings.db_path),
         deployer=deployer if deployer is not None else NullDeployer(),
         streams=streams,
-        rule_lock=threading.Lock(),
     )
 
     @app.exception_handler(ApiError)
