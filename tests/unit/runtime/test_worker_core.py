@@ -272,6 +272,8 @@ def test_worker_config_validation() -> None:
     with pytest.raises(ValueError):
         WorkerConfig(topics={"t": "s"}, state_ttl_ms=0)
     with pytest.raises(ValueError):
+        WorkerConfig(topics={"t": "s"}, max_run_events=0)
+    with pytest.raises(ValueError):
         WorkerConfig(topics={"t": ""})
     cfg = WorkerConfig(topics={"t": "s"}, state_ttl_ms=10)
     assert isinstance(cfg.watermark, ProcessingTimeWatermark)  # Task 5 default

@@ -26,6 +26,8 @@ from patternstudio.ir.models import EventNode, PatternNode, Rule
 
 S = TypeVar("S")
 
+DEFAULT_MAX_RUN_EVENTS = 200
+
 
 @dataclass
 class MatchContext:
@@ -40,11 +42,13 @@ class MatchContext:
     events in its state must keep their ids too (and snapshot/restore them).
 
     ``watermark`` is the engine's current watermark (``None`` before the first one).
+    ``max_run_events`` is the engine option of that name (cap on the events of a sequence run).
     """
 
     stats: dict[str, int]
     event_id: EventId = None
     watermark: int | None = None
+    max_run_events: int = DEFAULT_MAX_RUN_EVENTS
 
     def incr(self, name: str, n: int = 1) -> None:
         self.stats[name] = self.stats.get(name, 0) + n

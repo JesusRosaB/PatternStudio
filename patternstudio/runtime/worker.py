@@ -215,6 +215,7 @@ from types import MappingProxyType
 from typing import Any
 
 from patternstudio.engine.engine import Engine
+from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import Clock
 from patternstudio.runtime.contracts import (
@@ -328,7 +329,9 @@ class WorkerConfig:
     ``topics`` maps each consumed topic to the engine stream its events belong to.
     ``metrics_interval_ms`` (positive int or ``None``, the default: never) makes
     :meth:`Worker.step` publish the metrics text at most that often (see the module doc).
-    ``state_ttl_ms`` is passed to every partition engine. ``snapshot_every_events`` /
+    ``state_ttl_ms`` and ``max_run_events`` (positive int: the most events one sequence run may
+    bind; a run that needs more is dropped and counted in the engine's ``runs_capped``) are
+    passed to every partition engine. ``snapshot_every_events`` /
     ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max`` (records per poll) are
     positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
     ``ProcessingTimeWatermark()`` per config, i.e. the clock once a second); ``None`` disables
@@ -356,6 +359,7 @@ class WorkerConfig:
     fail_on_corrupt_snapshot: bool = False
     metrics_interval_ms: int | None = None
     metrics_lag_budget_ms: int = 2000
+    max_run_events: int = MAX_RUN_EVENTS
 
     def __post_init__(self) -> None:
         if not isinstance(self.topics, Mapping):
@@ -371,6 +375,7 @@ class WorkerConfig:
         _positive_int("snapshot_every_events", self.snapshot_every_events)
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
+        _positive_int("max_run_events", self.max_run_events)
         for flag in ("strict", "fail_on_corrupt_snapshot"):
             value = getattr(self, flag)
             if not isinstance(value, bool):
@@ -639,6 +644,7 @@ class Worker:
                 self.config.state_ttl_ms,
                 versions=self._versions,
                 strict=self.config.strict,
+                max_run_events=self.config.max_run_events,
             )
         except Exception as exc:  # noqa: BLE001  (any restore failure: corrupt snapshot)
             self._corrupt(tp, f"invalid snapshot: {exc}")
@@ -665,6 +671,7 @@ class Worker:
             versions=self._versions,
             next_offset=0 if committed is None else committed,
             strict=self.config.strict,
+            max_run_events=self.config.max_run_events,
         )
 
     def _corrupt(self, tp: TopicPartition, why: str) -> None:

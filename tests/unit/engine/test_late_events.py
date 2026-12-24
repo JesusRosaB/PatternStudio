@@ -141,9 +141,8 @@ def test_window_agrees_with_a_reference_model_for_every_accepted_event(
                 e.restore(snap)
         [slot] = e.snapshot()["partitions"]["w"]
         state = slot["state"]
-        entries = (
-            state["history"] if "history" in state else sum((b[1] for b in state["buckets"]), [])
-        )
+        histories = [state["history"]] if "history" in state else [b[1] for b in state["buckets"]]
+        entries = [h for history in histories for h in history]
         horizon = max(seen) - bound - lateness
         assert all(h[0] >= horizon - 25_000 for h in entries)  # old state is freed
     assert dropped > 0

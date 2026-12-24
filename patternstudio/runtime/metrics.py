@@ -20,7 +20,9 @@ job of the deployment layer (Plan 3 Task 7).
   ``semantics_mismatch``, ...);
 * gauges summed over the engines of the currently owned partitions (they follow the
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
-  ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_state_size``;
+  ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_runs_evicted`` and
+  ``engine_runs_capped`` (sequence runs dropped by the caps on runs per partition and on
+  events per run), ``engine_state_size``;
 * ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` gauges from the optional
   ``metrics()`` method of the worker's source / sink / rule feed (e.g.
   ``source_consumer_errors``, ``source_consumer_errors_transport``,
@@ -65,7 +67,14 @@ PREFIX = "patternstudio"
 _NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*\Z")
 _LABEL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*\Z")
 
-_ENGINE_STATS = ("late_dropped", "rule_errors", "evicted_partitions", "quarantined_slots")
+_ENGINE_STATS = (
+    "late_dropped",
+    "rule_errors",
+    "evicted_partitions",
+    "quarantined_slots",
+    "runs_evicted",
+    "runs_capped",
+)
 
 _HELP: dict[str, str] = {
     "records": "Records consumed (processed, dead-lettered or skipped).",
@@ -82,6 +91,8 @@ _HELP: dict[str, str] = {
     "commit_failures": "Offset commits that failed.",
     "partition_lag": "Log end offset minus the next offset to process.",
     "partition_next_offset": "Next offset to process.",
+    "engine_runs_evicted": "Sequence runs dropped: too many runs in one partition.",
+    "engine_runs_capped": "Sequence runs dropped: too many events bound to one run.",
     "engine_state_size": "Live partition states over the owned partitions.",
 }
 

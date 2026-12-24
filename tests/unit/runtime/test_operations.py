@@ -782,6 +782,8 @@ def test_prometheus_text_has_expected_counters_and_lag_gauge() -> None:
         "engine_rule_errors",
         "engine_evicted_partitions",
         "engine_quarantined_slots",
+        "engine_runs_evicted",
+        "engine_runs_capped",
         "engine_state_size",
         "partitions_owned",
         "partitions_backing_off",

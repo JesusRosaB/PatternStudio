@@ -86,6 +86,7 @@ from patternstudio.engine.matcher import (
     build_matcher,
 )
 from patternstudio.engine.predicates import Compiled
+from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.engine.threshold_index import ThresholdIndex, event_number
 from patternstudio.ir.models import Rule
 
@@ -340,9 +341,12 @@ class Engine:
         *,
         strict: bool = False,
         quarantine_after: int = 3,
+        max_run_events: int = MAX_RUN_EVENTS,
     ) -> None:
         if type(quarantine_after) is not int or quarantine_after <= 0:
             raise ValueError(f"quarantine_after must be a positive int, got {quarantine_after!r}")
+        if type(max_run_events) is not int or max_run_events <= 0:
+            raise ValueError(f"max_run_events must be a positive int, got {max_run_events!r}")
         self.state_ttl_ms = state_ttl_ms
         self.strict = bool(strict)
         self.quarantine_after = quarantine_after
@@ -358,7 +362,7 @@ class Engine:
         self._watermark: int | None = None
         self.stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
-        self._ctx = MatchContext(self.stats)
+        self._ctx = MatchContext(self.stats, max_run_events=max_run_events)
 
     # ------------------------------------------------------------------ rules
     def add_rule(self, rule: Rule) -> None:

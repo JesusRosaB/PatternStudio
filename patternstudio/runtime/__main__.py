@@ -71,6 +71,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.metrics_http import MetricsServer
@@ -181,6 +182,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="event-time idle rule; unsafe for backfills/lagging consumers (see module doc)",
     )
     w.add_argument("--state-ttl-ms", type=_positive, default=None)
+    w.add_argument(
+        "--max-run-events",
+        type=_positive,
+        default=MAX_RUN_EVENTS,
+        help="most events one sequence run may bind; a run that needs more is dropped "
+        "(metric engine_runs_capped; default %(default)s)",
+    )
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
     w.add_argument("--poll-max", type=_positive, default=500)
@@ -225,6 +233,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
     return WorkerConfig(
         topics=topics,
         state_ttl_ms=args.state_ttl_ms,
+        max_run_events=args.max_run_events,
         snapshot_every_events=args.snapshot_every_events,
         snapshot_every_ms=args.snapshot_every_ms,
         poll_max=args.poll_max,

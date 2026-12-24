@@ -37,9 +37,10 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
   event may still arrive, so the run stays and the event is invisible to it (not bound, not
   "between" for a guard, no effect on strict contiguity); the watermark expires the run. Before
   the first watermark there is nothing to wait for, so such a run is dropped by an event more
-  than ``within_ms + grace`` after its start. Runs also expire on the watermark: a run's deadline is ``start_ts +
-  within_ms + grace`` (``grace`` = ``allowed_lateness_ms`` for event-time rules, else 0, so
-  every event the lateness filter still accepts has had its chance); ``next_deadline`` is the
+  than ``within_ms + grace`` after its start. Runs also expire on the watermark: a run's
+  deadline is ``start_ts + within_ms + grace`` (``grace`` =
+  ``allowed_lateness_ms`` for event-time rules, else 0, so every event the lateness filter
+  still accepts has had its chance); ``next_deadline`` is the
   earliest one and ``on_watermark(wm)`` resolves runs whose deadline is ``<= wm`` (a watermark
   ``wm`` promises no further events with ``ts <= wm``). Both prunings count in
   ``stats["runs_expired"]``.
@@ -86,16 +87,22 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
 * **Skip** (after the matches of one event, in run start order): ``no_skip`` emits every
   completion and keeps all runs that can continue. ``skip_past_last`` emits only the
   earliest-started completion and drops every run that started at or before the match's last
-  event: all of them, except runs with a later ``start_ts`` when that event is late. ``skip_to_next`` emits the first completion per first event and
-  drops all runs sharing an emitted match's first event.
+  event: all of them, except runs with a later ``start_ts`` when that event is late.
+  ``skip_to_next`` emits the first completion per first event and drops all runs
+  sharing an emitted match's first event.
 * **Cap.** At most ``MAX_RUNS`` runs per partition; the oldest are evicted and counted in
-  ``stats["runs_evicted"]``.
+  ``stats["runs_evicted"]``. At most ``MAX_RUN_EVENTS`` events per run (the engine option
+  ``max_run_events``; never less than the events the rule itself requires): a run that would
+  bind one more is dropped and counted in ``stats["runs_capped"]``. Without it an unbounded
+  quantifier without ``within_ms`` grows for ever, and under ``no_skip`` each event costs
+  (and emits) the product of runs and events per run.
 
 State (JSON-safe): ``{"seq": int, "runs": [run, ...]}``; ``seq`` numbers this partition's events.
 A run is ``{"start_ts", "start_seq", "last_ts", "last_seq", "end_ts", "step", "count", "fresh",
 "pending", "events": {alias: [event]}, "ts": {alias: [ts]}, "ids": {alias: [event_id]}}``;
 ``last_seq``/``end_ts`` are the number and ts of the last event the run consumed (``last_ts``
-that of the last one it bound); ``step`` indexes the *match* steps only; the alias of a step is ``event.alias`` or
+that of the last one it bound); ``step`` indexes the *match* steps only; the alias of a step is
+``event.alias`` or
 ``f"step_{i}"`` with ``i`` its index in ``node.steps`` (``not`` steps included). ``ids`` holds
 the caller-given ``event_id`` of each bound event (``MatchContext.event_id``), parallel to
 ``ts``; a list may be shorter than its ``ts`` list (or the alias, or ``ids`` itself, missing, as
@@ -109,11 +116,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.engine.match import EventId, RawMatch
-from patternstudio.engine.matcher import MatchContext, register_matcher
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS, MatchContext, register_matcher
 from patternstudio.engine.predicates import Compiled, compile_predicate
 from patternstudio.ir.models import Rule, SequenceNode, Step
 
 MAX_RUNS = 1000
+
+MAX_RUN_EVENTS = DEFAULT_MAX_RUN_EVENTS
+"""Default cap on the events bound to one run (engine option ``max_run_events``)."""
 
 Run = dict[str, Any]
 Option = tuple[int, int, str]  # (step bound, its new count, contiguity of that step)
@@ -133,6 +143,13 @@ def _start_of(run: Run) -> tuple[int, int]:
     return run["start_ts"], run["start_seq"]
 
 
+def _end_of(run: Run) -> tuple[int, int]:
+    """Ts and number of the last event ``run`` consumed (with fallbacks for older snapshots)."""
+    old = {"end_ts": run.get("last_ts", run["start_ts"]), "last_seq": run["start_seq"]}
+    whole = {**old, **run}
+    return whole["end_ts"], whole["last_seq"]
+
+
 @dataclass(frozen=True)
 class SequenceMatcher:
     node: SequenceNode
@@ -148,6 +165,7 @@ class SequenceMatcher:
     guards: list[list[Guard]] = field(init=False, repr=False, compare=False)
     wheres: list[Compiled] = field(init=False, repr=False, compare=False)
     untils: list[Compiled | None] = field(init=False, repr=False, compare=False)
+    min_events: int = field(init=False, repr=False, compare=False)  # of a complete match
 
     def __post_init__(self) -> None:
         steps: list[Step] = []
@@ -171,6 +189,7 @@ class SequenceMatcher:
         object.__setattr__(self, "guards", guards)
         object.__setattr__(self, "wheres", wheres)
         object.__setattr__(self, "untils", untils)
+        object.__setattr__(self, "min_events", sum(_bounds(s)[0] for s in steps))
 
     @property
     def streams(self) -> frozenset[str]:
@@ -321,6 +340,8 @@ class SequenceMatcher:
             # the until event is offered to the next step(s) as a fresh move
             nxt = self._option(new["step"], 0, event, stream, new["events"], True)
             if nxt is not None:
+                if self._full(run, ctx):
+                    return []
                 return [(self._bind(new, nxt, event, ts_ms, event_id), True)]
             # nothing was bound: a run that was already accepting emitted this very match when
             # it bound its last event, so closing the loop is not a new completion
@@ -331,11 +352,20 @@ class SequenceMatcher:
                 return []
             run["fresh"] = False
             return [(run, False)]
+        if self._full(run, ctx):
+            return []
         out = [(self._bind(run, opt, event, ts_ms, event_id), True)]
         if opt[2] == "any" and not self._blocked(run, event, stream):
             run["fresh"] = False
             out.append((run, False))
         return out
+
+    def _full(self, run: Run, ctx: MatchContext) -> bool:
+        """True (and counted) if ``run`` cannot bind one more event: it must be dropped."""
+        if sum(map(len, run["ts"].values())) < max(ctx.max_run_events, self.min_events):
+            return False
+        ctx.incr("runs_capped")
+        return True
 
     def _start(
         self, event: dict[str, Any], ts_ms: int, stream: str, seq: int, event_id: EventId
@@ -464,8 +494,7 @@ class SequenceMatcher:
             for r in fired:
                 if cutoff is None or _start_of(r) > cutoff:
                     emitted.append(r)
-                    end = (r.get("end_ts", r.get("last_ts", r["start_ts"])),
-                           r.get("last_seq", r["start_seq"]))  # fmt: skip
+                    end = _end_of(r)
                     cutoff = end if cutoff is None else max(cutoff, end)
             if cutoff is not None:
                 rest = [r for r in rest if _start_of(r) > cutoff]

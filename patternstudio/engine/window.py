@@ -17,10 +17,10 @@ that match is not emitted; later events do see it. Processing-time rules expect 
 time: they keep one window (tumbling: the current and the previous bucket).
 
 History entries are ``[ts_ms, number | None]``: like v1, every event carrying the field is
-recorded in timestamp order (so ``rate`` spans first to last entry, non-numeric ones included), but only entries
-with a number feed the aggregate. v1 numeric rule: ``float(str(value))`` succeeds; booleans,
-lists, dicts and non-numeric strings are ignored. Deviation: non-finite results (nan/inf) are
-ignored too, to keep the state JSON-safe.
+recorded in timestamp order (so ``rate`` spans first to last entry, non-numeric ones included),
+but only entries with a number feed the aggregate. v1 numeric rule: ``float(str(value))``
+succeeds; booleans, lists, dicts and non-numeric strings are ignored. Deviation: non-finite
+results (nan/inf) are ignored too, to keep the state JSON-safe.
 
 An aggregate that cannot be computed on finite inputs (``OverflowError`` in ``fmean`` /
 ``variance`` on values near ``1e308``, ...) or whose result is not finite (``sum`` overflowing

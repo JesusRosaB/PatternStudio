@@ -42,6 +42,7 @@ from typing import Any
 
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
+from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.contracts import RuleUpdate
 
@@ -86,9 +87,10 @@ class PartitionRuntime:
     of each rule (missing: ``0``). An id present in ``versions`` but absent from ``rules`` is
     a tombstone: it is remembered (not applied to the engine) so a stale older upsert cannot
     create the rule later. ``next_offset`` is the next log offset to read (the caller advances
-    it after each processed record). ``strict`` is passed to the :class:`Engine` (rule errors
-    raise instead of being isolated); it is a construction parameter, never snapshotted, so
-    :meth:`restore` takes it again.
+    it after each processed record). ``strict`` (rule errors raise instead of being isolated)
+    and ``max_run_events`` (cap on the events bound to one sequence run) are passed to the
+    :class:`Engine`; they are construction parameters, never snapshotted, so :meth:`restore`
+    takes them again.
     """
 
     def __init__(
@@ -101,6 +103,7 @@ class PartitionRuntime:
         versions: Mapping[str, int] | None = None,
         next_offset: int = 0,
         strict: bool = False,
+        max_run_events: int = MAX_RUN_EVENTS,
     ) -> None:
         if not isinstance(topic, str):
             raise TypeError(f"topic must be a str, got {type(topic).__name__}")
@@ -112,7 +115,9 @@ class PartitionRuntime:
         self.partition = partition
         self.next_offset = next_offset
         self.watermark: int | None = None  # last value passed to ``engine.on_watermark``
-        self.engine = Engine(state_ttl_ms=state_ttl_ms, strict=strict)
+        self.engine = Engine(
+            state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
+        )
         self._versions: dict[str, int] = {}
         self._applied: dict[str, dict[str, Any]] = {}  # rule_id -> JSON dump of applied rule
         self._apply_rule_set(rules, versions)
@@ -230,6 +235,7 @@ class PartitionRuntime:
         *,
         versions: Mapping[str, int] | None = None,
         strict: bool = False,
+        max_run_events: int = MAX_RUN_EVENTS,
     ) -> PartitionRuntime:
         """Rebuild a runtime from :meth:`snapshot` data, then reconcile it with ``rules``.
 
@@ -252,7 +258,8 @@ class PartitionRuntime:
         snapshot's keeps its state, an edited one replaces it (so edited static rule configs
         take effect), and snapshot rules absent from ``rules`` are kept.
 
-        ``strict`` is the engine's strict mode (see the constructor; not part of ``data``).
+        ``strict`` and ``max_run_events`` are engine options (see the constructor; not part of
+        ``data``).
 
         Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
         keys (``watermark`` may be missing: ``None``), bad types, ``partition``/``next_offset``
@@ -287,7 +294,15 @@ class PartitionRuntime:
         if not isinstance(engine_snap, dict):
             raise _invalid(f"engine must be an object, got {type(engine_snap).__name__}")
 
-        rt = cls(topic, partition, {}, state_ttl_ms, next_offset=next_offset, strict=strict)
+        rt = cls(
+            topic,
+            partition,
+            {},
+            state_ttl_ms,
+            next_offset=next_offset,
+            strict=strict,
+            max_run_events=max_run_events,
+        )
         rt.engine.restore(engine_snap)  # ValueError (pydantic's included) on bad data
         # every rule dict was validated by ``Engine.restore``, so each has a str ``id``
         missing = sorted(r["id"] for r in engine_snap["rules"] if r["id"] not in rules_version)

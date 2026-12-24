@@ -216,6 +216,15 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   the engine raise on rule errors. Strict errors raised while firing deadlines (watermark advance)
   are not tied to a record, so they are never poisonable: the partition is reset and blocked with
   backoff until the rule is fixed or removed.
+- **Sequence bounds.** One partition key of a rule holds at most 1000 open runs (the oldest are dropped,
+  `engine_runs_evicted`), and one run binds at most `--max-run-events` events (default 200, or as many
+  as the rule itself requires if that is more). A run that would bind one more is **dropped without a
+  match** and counted in `engine_runs_capped`. This only concerns unbounded quantifiers: with
+  `A, one or more B, C`, a C that comes after 250 B's is missed at the default. Raise the option for such
+  rules, or give them a `within_ms`, an `until` or a `max`. The cost of raising it: with
+  `skip: "no_skip"` a rule such as "one or more B" emits up to `max-run-events` alerts per event, each
+  with up to that many events. In one measurement that took 5.5 ms per event and 0.65 MB of snapshot per
+  partition key at 200, and 108 ms and 16 MB at 1000.
 - **Memory bounds.** `MemoryDeadLetter` keeps at most 10 000 records by default (oldest dropped);
   pass `capacity=None` for an unbounded list.
 
@@ -243,7 +252,7 @@ python -m patternstudio.runtime worker --bootstrap kafka:9092 \
 Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`,
-`--state-ttl-ms`, `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
+`--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host`/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
 (0 = wait forever), `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties), `--log-level`. `--lateness-ms` is a deprecated alias of
@@ -280,7 +289,7 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
-  `engine_quarantined_slots`, `engine_state_size`, per partition `partition_next_offset` and
+  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_state_size`, per partition `partition_next_offset` and
   `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
