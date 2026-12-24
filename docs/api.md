@@ -62,6 +62,8 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
   only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it.
 - Unknown paths also answer 401 without a token. Tokens in the query string are ignored.
 - All tokens have the same rights. There are no roles, no per-rule permissions and no tenants.
+- Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of
+  an error code would alter `code`.
 - To change tokens, change the variable and restart.
 - The API does not do TLS. Put a reverse proxy in front of it, or keep it on a private network.
 
@@ -272,16 +274,23 @@ are therefore checked before they are stored or run (422 `unsafe_regex`):
 - at most 200 characters, and a literal text, not a reference to another event;
 - nothing variable inside a repeated group: `(a+)+` and `(foo|bar)+` are refused;
 - at most 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
+- no lookahead or lookbehind inside a repeated group: `(?:(?=ab)a)*c` is refused, `^(?!test)\w+$` is
+  not;
 - nested repeat counts whose product is at most 1 000: `(a{10}){200}` is refused;
-- at most 20 regex conditions in one rule, counting `where`, `until` and window comparisons.
+- at most 20 regex conditions in one rule, counting `where`, `until` and window comparisons;
+- at most 2 of them with all 3 variable elements. A rule with three patterns such as `\d+\.\d+\.\d+`
+  is refused: split it into several rules or use simpler patterns.
+
+Enabling a stored rule checks it again. The start of the server does not: a rule that is already
+enabled and was stored under older limits keeps running until it is replaced, disabled or deleted.
 
 **This is a heuristic, wrong in both directions.**
 
 - It refuses harmless patterns. The usual IPv4 pattern `^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$` has four
   variable elements. Split such a condition into several predicates, or loosen it: `^[\d.]{7,15}$`.
 - It accepts some slow ones. `a*a*a*b` passes and takes time up to the fourth power of the text length
-  on a long run of `a`. A lookahead inside a repeat, such as `(?:(?=ab)a)*c`, also passes
-  and multiplies the cost.
+  on a long run of `a`. A repeated group with a fixed count after the variable elements, as in
+  `a*a*a*(?:aa){30}$b`, also passes and multiplies the cost.
 
 What bounds the damage is the length limit on the text a regex reads (256 characters by default), so
 raising `MAX_EVENT_STRING_LEN` raises this risk steeply. Dry-runs are killed at their time limit.
@@ -289,9 +298,15 @@ raising `MAX_EVENT_STRING_LEN` raises this risk steeply. Dry-runs are killed at 
 Live matching is not. The cost of an event multiplies by the regex conditions of a rule and by the
 number of rules, and in embedded mode nothing limits the time of one event across all rules. A slow
 match also holds up the other requests of the process, `/v2/health` included, so a probe may take
-the API for dead. A single accepted rule is enough: with 20 conditions `a*a*a*$b` and a text of 256
-`a`, one event took 19 s here and a health request sent meanwhile waited 17 s. Use Kafka mode when
-people you do not trust can write rules.
+the API for dead.
+
+Measured on one idle machine with a text of 256 `a`; the figures vary with the machine and its load:
+
+- One event against a rule with 2 conditions `a*a*a*$b` and 18 `a*a*$b` took 2.1 s, and a health
+  request sent meanwhile waited 1.2 s.
+- **That is not the worst case.** A single search for `a*a*a*(?:aa){30}$b`, which is accepted, took 23 s.
+
+Use Kafka mode when people you do not trust can write rules.
 
 ## AI generation
 
@@ -354,7 +369,8 @@ with Client("http://127.0.0.1:8000", token) as client:
   is never retried: it could ingest, create or pay for something twice. Neither is a 429: catch
   `RateLimited` and wait `retry_after_s`.
 - **Ingestion.** `ingest` raises `IngestError` if a batch fails. `failed_from` is the first event that
-  is not confirmed; after a connection error or a 5xx that batch may still have been accepted.
+  is not confirmed; after a connection error, an `invalid_response` or a 5xx the server may still have
+  accepted that batch.
 - **Errors.** `AuthError`, `RateLimited` and `ApiConnectionError` are kinds of `ApiClientError`, which
   has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both. `status` is 0
   when there was no usable answer: `connection_error`, `invalid_response` (cannot be decompressed) or
@@ -379,7 +395,7 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest -m "not integration and not benchmark"` | `1567 passed, 2 skipped, 12 xfailed, 1 warning in 110.68s` |
+| `pytest -m "not integration and not benchmark"` | `1579 passed, 2 skipped, 12 xfailed, 1 warning in 110.16s` |
 | `mypy patternstudio` | `Success: no issues found in 84 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
 | `ruff format --check patternstudio scripts tests/unit examples` | `169 files already formatted` |
