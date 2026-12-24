@@ -278,3 +278,21 @@ def test_every_rule_route_refuses_too_many_regex_conditions() -> None:
     ai = TestClient(create_app(Settings(tokens=(TOKEN,)), nl=Fake(json.dumps(bad))), headers=H)
     body = ai.post("/v2/ai-generate", json={"text": "x"}).json()
     assert body["valid"] is False and any(message in e for e in body["errors"])
+
+
+def test_a_stored_rule_over_the_regex_caps_cannot_be_enabled() -> None:
+    cmp = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*a*$b"}
+    store = MemoryRuleStore()  # filled directly, as before the caps existed
+    for rid, n in (("total", 21), ("heavy", 3), ("fine", 2)):
+        where = {"kind": "or", "items": [cmp] * n}
+        old = {**rule({"kind": "event", "where": where}, rid), "enabled": False}
+        store.create(Rule.model_validate(old))
+    c = client(store)
+    for rid in ("total", "heavy"):
+        r = c.post(f"/v2/rules/{rid}/enable")
+        error = r.json()["error"]
+        assert (r.status_code, error["code"]) == (422, "unsafe_regex")
+        assert error["details"][0]["path"] == "pattern"
+        assert store.get(rid).rule.enabled is False
+        assert c.post(f"/v2/rules/{rid}/disable").status_code == 200  # always possible
+    assert c.post("/v2/rules/fine/enable").status_code == 200

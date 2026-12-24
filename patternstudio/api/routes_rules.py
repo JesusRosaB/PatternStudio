@@ -169,6 +169,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             if enabled:
                 with store_errors():
                     rule = ctx.store.get(rule_id).rule
+                ensure_safe_regex(rule)  # it may have been stored under older limits
                 ensure_runnable(ctx, rule)
             with store_errors():
                 stored = ctx.store.set_enabled(rule_id, enabled)
