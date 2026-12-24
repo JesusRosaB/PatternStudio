@@ -169,7 +169,7 @@ def _analyse(pattern: str, length: int) -> tuple[str | None, float]:
         return f"regex longer than {MAX_PATTERN_LEN} characters", 0.0
     try:
         re.compile(pattern)
-    except (re.error, RecursionError, OverflowError):
+    except (re.error, RuntimeError, OverflowError, MemoryError):  # RecursionError included
         return "invalid regex", 0.0
     if not _AVAILABLE:  # pragma: no cover
         return "regex safety analysis unavailable", 0.0
@@ -183,7 +183,7 @@ def _analyse(pattern: str, length: int) -> tuple[str | None, float]:
         if reason is not None:
             return f"unsafe regex (possible catastrophic backtracking): {reason}", 0.0
         return None, regexcost.worst_case_seconds(parsed, pattern, length)
-    except (re.error, RecursionError, OverflowError, ValueError, IndexError, TypeError):
+    except (re.error, RuntimeError, OverflowError, MemoryError, ValueError, IndexError, TypeError):
         return "regex could not be analysed", 0.0
 
 
