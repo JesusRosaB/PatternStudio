@@ -103,6 +103,9 @@ class RuleStore(Protocol):
         expected_generation: int | None = None,
     ) -> bool: ...
     def count(self) -> int: ...
+    def deploy_status_counts(self) -> dict[str, int]:
+        """Number of rules per deploy status (all three keys present)."""
+        ...
 
 
 def _now_ms() -> int:
@@ -288,6 +291,13 @@ class MemoryRuleStore:
     def count(self) -> int:
         with self._lock:
             return len(self._rules)
+
+    def deploy_status_counts(self) -> dict[str, int]:
+        counts = dict.fromkeys(_DEPLOY_STATUSES, 0)
+        with self._lock:
+            for s in self._rules.values():
+                counts[s.deploy_status] += 1
+        return counts
 
 
 _SCHEMA = (
@@ -583,3 +593,13 @@ class SqliteRuleStore:
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) FROM rules").fetchone()
         return int(row[0])
+
+    def deploy_status_counts(self) -> dict[str, int]:
+        counts = dict.fromkeys(_DEPLOY_STATUSES, 0)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT deploy_status, COUNT(*) FROM rules GROUP BY deploy_status"
+            ).fetchall()
+        for status, n in rows:
+            counts[_check_status(str(status))] = int(n)
+        return counts

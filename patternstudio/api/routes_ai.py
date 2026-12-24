@@ -128,13 +128,18 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
                 validator=validator,
             )
         except ProviderUnavailable:
+            ctx.metrics.ai_failure("provider_unavailable")
             _log(token, 0, False, started, "ProviderUnavailable")
             raise ApiError(503, "ai_not_configured", "the AI provider is not available") from None
         except Exception as exc:  # noqa: BLE001 - provider text must not reach the response
+            ctx.metrics.ai_failure("provider_error")
             _log(token, 0, False, started, type(exc).__name__)
             raise ApiError(502, "ai_provider_error", "the AI provider request failed") from None
         finally:
             slots.release()
+        ctx.metrics.ai_attempts(result.attempts)
+        if result.rule is None:
+            ctx.metrics.ai_failure("invalid")
         _log(token, result.attempts, result.rule is not None, started, None)
         e = result.explanation
         return {

@@ -1,0 +1,127 @@
+"""The OpenAPI document of the ``/v2`` API, committed as ``docs/api/openapi.json``.
+
+FastAPI describes the success responses; this module adds what it cannot see: the bearer
+scheme, the unified error body (``{"error": {"code", "message", "details"}}``) and the error
+statuses every route can answer. The output depends on the routes only (no settings, clock or
+environment), so ``python scripts/export_openapi.py`` is reproducible and a test compares it.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.openapi.utils import get_openapi
+
+ERROR_REF = {"$ref": "#/components/schemas/ErrorResponse"}
+ERROR_SCHEMAS: dict[str, Any] = {
+    "ErrorBody": {
+        "type": "object",
+        "title": "ErrorBody",
+        "required": ["code", "message", "details"],
+        "properties": {
+            "code": {"type": "string", "title": "Code", "description": "Stable machine code."},
+            "message": {"type": "string", "title": "Message"},
+            "details": {"title": "Details", "description": "Extra data, or null."},
+        },
+    },
+    "ErrorResponse": {
+        "type": "object",
+        "title": "ErrorResponse",
+        "required": ["error"],
+        "properties": {"error": {"$ref": "#/components/schemas/ErrorBody"}},
+    },
+}
+DESCRIPTIONS = {
+    "400": "Bad request.",
+    "401": "Missing or invalid bearer token.",
+    "404": "Not found.",
+    "409": "Conflict with the current state.",
+    "413": "Payload too large.",
+    "422": "Validation error.",
+    "429": "Rate limited or too busy; see Retry-After.",
+    "500": "Internal server error.",
+    "502": "The AI provider or the runtime failed.",
+    "503": "Backend unavailable or shutting down.",
+}
+# Statuses beyond the generic ones (401, 422 for inputs, 413 for bodies, 500), by route.
+EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
+    ("post", "/v2/rules"): ("409", "502"),
+    ("put", "/v2/rules/{rule_id}"): ("404", "409", "502"),
+    ("get", "/v2/rules/{rule_id}"): ("404",),
+    ("delete", "/v2/rules/{rule_id}"): ("404", "502"),
+    ("post", "/v2/rules/{rule_id}/enable"): ("404", "409", "502"),
+    ("post", "/v2/rules/{rule_id}/disable"): ("404", "502"),
+    ("get", "/v2/rules/{rule_id}/explain"): ("404",),
+    ("get", "/v2/rules/{rule_id}/versions"): ("404",),
+    ("get", "/v2/rules/{rule_id}/versions/{version}"): ("404",),
+    ("post", "/v2/rules/{rule_id}/versions/{version}/restore"): ("404", "409", "502"),
+    ("post", "/v2/dry-run"): ("404",),
+    ("put", "/v2/streams/{name}"): ("409",),
+    ("get", "/v2/streams/{name}"): ("404",),
+    ("delete", "/v2/streams/{name}"): ("404",),
+    ("post", "/v2/events"): ("503",),
+    ("post", "/v2/events/{stream}"): ("503",),
+    ("get", "/v2/alerts/stream"): ("503",),
+    ("post", "/v2/webhooks"): ("409",),
+    ("get", "/v2/webhooks/{webhook_id}"): ("404",),
+    ("delete", "/v2/webhooks/{webhook_id}"): ("404",),
+    ("post", "/v2/ai-generate"): ("429", "502", "503"),
+}
+OPEN = {("get", "/v2/health")}
+BODY_METHODS = {"post", "put", "patch"}
+
+
+def _error(code: str, headers: dict[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "description": DESCRIPTIONS[code],
+        "content": {"application/json": {"schema": ERROR_REF}},
+    }
+    if headers:
+        out["headers"] = headers
+    return out
+
+
+def build_openapi(app: FastAPI) -> dict[str, Any]:
+    schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
+    components = schema.setdefault("components", {})
+    components.setdefault("securitySchemes", {})["bearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+    }
+    components.setdefault("schemas", {}).update(ERROR_SCHEMAS)
+    for name in ("HTTPValidationError", "ValidationError"):
+        components["schemas"].pop(name, None)  # the real 422 body is ErrorResponse
+    schema["security"] = [{"bearerAuth": []}]
+    for path, item in schema["paths"].items():
+        for method, op in item.items():
+            codes: list[str] = ["500", *EXTRA.get((method, path), ())]
+            if (method, path) not in OPEN:
+                codes.append("401")
+            else:
+                op["security"] = []  # the only open route
+            if op.get("parameters") or op.get("requestBody"):
+                codes.append("422")
+            if method in BODY_METHODS and op.get("requestBody"):
+                codes.append("413")
+            responses = op["responses"]
+            for code in sorted(set(codes)):
+                responses[code] = _error(
+                    code,
+                    {
+                        "WWW-Authenticate": {
+                            "schema": {"type": "string"},
+                            "description": "Always Bearer.",
+                        }
+                    }
+                    if code == "401"
+                    else None,
+                )
+            op["summary"] = op.get("summary") or op["operationId"]
+    return schema
+
+
+def render_openapi(app: FastAPI) -> str:
+    """Deterministic text of the document: sorted keys, 2-space indent, LF, final newline."""
+    return json.dumps(build_openapi(app), indent=2, sort_keys=True, ensure_ascii=False) + "\n"

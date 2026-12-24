@@ -15,7 +15,6 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -29,10 +28,13 @@ from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.metrics import ObservabilityMiddleware, RouteTemplates
+from patternstudio.api.openapi import build_openapi
 from patternstudio.api.routes_ai import build_ai_router
 from patternstudio.api.routes_alerts_stream import build_alerts_stream_router
 from patternstudio.api.routes_dryrun import build_dryrun_router
 from patternstudio.api.routes_events import build_events_router
+from patternstudio.api.routes_metrics import build_metrics_router
 from patternstudio.api.routes_rules import build_rules_router
 from patternstudio.api.routes_streams import build_streams_router
 from patternstudio.api.routes_validate import build_validate_router
@@ -290,17 +292,11 @@ def create_app(
     app.include_router(build_alerts_stream_router(ctx))
     app.include_router(build_webhooks_router(ctx))
     app.include_router(build_ai_router(ctx))
+    app.include_router(build_metrics_router(ctx))
 
     def _openapi() -> dict[str, Any]:
         if app.openapi_schema is None:
-            schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
-            schema.setdefault("components", {}).setdefault("securitySchemes", {})["bearerAuth"] = {
-                "type": "http",
-                "scheme": "bearer",
-            }
-            schema["security"] = [{"bearerAuth": []}]
-            schema["paths"]["/v2/health"]["get"]["security"] = []  # the only open route
-            app.openapi_schema = schema
+            app.openapi_schema = build_openapi(app)
         return app.openapi_schema
 
     app.openapi = _openapi  # type: ignore[method-assign]
@@ -315,4 +311,5 @@ def create_app(
             allow_credentials=False,
         )
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
+    app.add_middleware(ObservabilityMiddleware, metrics=ctx.metrics, templates=RouteTemplates(app))
     return app

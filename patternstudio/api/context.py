@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from patternstudio.api.backend import Backend, PartitionKeyMismatch
 from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
+from patternstudio.api.metrics import Metrics
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.schemas import cap_details
 from patternstudio.api.settings import Settings
@@ -42,6 +43,7 @@ class ApiContext:
     webhooks: WebhookRegistry
     alert_streams: AlertStreams
     nl: NLProvider | None = None
+    metrics: Metrics = field(default_factory=Metrics)
     # one lock across store write + deployer call + mark_deploy for every rule mutation, so the
     # runtime always ends in the state of the last store write (and the rule limit holds).
     write_lock: threading.RLock = field(default_factory=threading.RLock)
