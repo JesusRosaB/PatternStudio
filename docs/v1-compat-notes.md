@@ -6,8 +6,8 @@ v2 `Engine`. `tests/unit/test_v1_parity.py` compares the alerts `(rule_id, ts_ms
 `tests/legacy/v1_oracle.py`): fixed scenarios per v1 rule type and a Hypothesis property over
 random multi-sensor streams.
 
-Everything not listed here is expected to match v1 exactly. Each accepted deviation below is
-pinned by a strict xfail test (`test_deviation_*`), so if v2 ever starts to match v1 on it the
+Everything not listed here is expected to match v1 exactly. Each accepted deviation below except D8
+is pinned by a strict xfail test (`test_deviation_*`), so if v2 ever starts to match v1 on it the
 suite fails and this page must be updated; `test_deviation_pins_exact_outputs` also pins the
 exact v2 output for D1, D3, D4, D5 and D7.
 
@@ -116,6 +116,18 @@ exact v2 output for D1, D3, D4, D5 and D7.
   events 100 s apart; v2 does not.
 - **Tests:** `test_deviation_window_out_of_order_event[sliding|session]`; random timestamps are
   non-decreasing.
+
+### D8. The running services measure rules in processing time with the clock
+
+- **v1:** windows and sequences use the event's `timestamp`, also for a backlog.
+- **v2:** the worker (without `--event-time`) and the embedded API give compiled v1 rules the time at
+  which the event is processed, as `time_semantics: "processing"` says. A device with a wrong clock
+  cannot disturb a window, but a backlog counts as happening now. The engine as a library, the
+  dry-run and a worker with `--event-time` use the event timestamps.
+- **Tests:** the parity suite drives the engine with event timestamps, so it does not cover this;
+  `test_processing_time_window_ignores_event_timestamps` and
+  `test_under_an_event_time_watermark_every_rule_uses_event_timestamps` in
+  `tests/unit/runtime/test_review_regressions.py` do.
 
 ## Not deviations (checked)
 

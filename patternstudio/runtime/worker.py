@@ -42,8 +42,17 @@ snapshot fires them again with the same ``match_id`` (ids derive from the bound 
 from the watermark that fired them). A watermark that fires nothing does not dirty the
 partition (an idle partition is not re-saved every tick). A sink ``emit`` failure on a
 watermark match resets the partition like a record failure. ``metrics["watermarks"]``
-counts applied advances. Event-time rules see the decoded event timestamp; processing-time
-rules too (the watermark is what follows the clock).
+counts applied advances. Event-time rules see the decoded event timestamp. Processing-time
+rules that keep state see the clock (read once per polled batch), whatever the event says, unless
+the policy is event-time (``EventTimeWatermark``): then the event timestamps are the only time
+there is, for every rule.
+
+**Timestamps ahead of the clock.** An event whose time is more than
+``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
+clock goes to the dead-letter path instead of the engine (``metrics["future_timestamps"]``, also in
+``metrics["dead_lettered"]``). Accepting it would move an event-time watermark ahead of every other
+producer: all their events would be late, also after a restart, since the watermark is saved. The
+check depends on the clock, so a replay long after may accept what the first run refused.
 
 **Rule versions.** The worker mirrors :meth:`PartitionRuntime.apply_rule`: an update older
 than the remembered version of its ``rule_id`` is ignored, and so is a same-version tombstone
@@ -229,7 +238,12 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
 )
 from patternstudio.runtime.deadletter import DeadLetterSink
-from patternstudio.runtime.decode import DecodeError, decode_record
+from patternstudio.runtime.decode import (
+    DEFAULT_MAX_FUTURE_SKEW_MS,
+    DecodeError,
+    check_future_skew,
+    decode_record,
+)
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.snapshot import SnapshotStore
 from patternstudio.runtime.topics import split_reason
@@ -247,6 +261,7 @@ METRIC_NAMES = (
     "rules_reconciled",
     "rules_reconcile_skipped",
     "dead_lettered",
+    "future_timestamps",
     "unknown_topic",
     "partitions_assigned",
     "partitions_revoked",
@@ -334,9 +349,10 @@ class WorkerConfig:
     :meth:`Worker.step` publish the metrics text at most that often (see the module doc).
     ``state_ttl_ms`` and ``max_run_events`` (positive int: the most events one sequence run may
     bind; a run that needs more is dropped and counted in the engine's ``runs_capped``) are
-    passed to every partition engine. ``snapshot_every_events`` /
-    ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max`` (records per poll) are
-    positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
+    passed to every partition engine. ``max_future_skew_ms`` (int ``>= 0`` or ``None``) is how far
+    ahead of the clock an event may be before it is dead-lettered (see the module doc).
+    ``snapshot_every_events`` / ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max``
+    (records per poll) are positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
     ``ProcessingTimeWatermark()`` per config, i.e. the clock once a second); ``None`` disables
     watermarks (no deadline ever fires, no TTL eviction). It must have an ``advance`` method
     and be deep-copyable (one copy per owned partition; checked here, ``TypeError``).
@@ -362,6 +378,7 @@ class WorkerConfig:
     fail_on_corrupt_snapshot: bool = False
     metrics_interval_ms: int | None = None
     metrics_lag_budget_ms: int = 2000
+    max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS
     max_run_events: int = MAX_RUN_EVENTS
 
     def __post_init__(self) -> None:
@@ -379,6 +396,9 @@ class WorkerConfig:
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
         _positive_int("max_run_events", self.max_run_events)
+        skew = self.max_future_skew_ms
+        if skew is not None and (type(skew) is not int or skew < 0):
+            raise ValueError(f"max_future_skew_ms must be None or an int >= 0, got {skew!r}")
         for flag in ("strict", "fail_on_corrupt_snapshot"):
             value = getattr(self, flag)
             if not isinstance(value, bool):
@@ -1206,6 +1226,9 @@ class Worker:
         poison = self._poison
         retry_at = self._retry_at
         now = self.clock.now_ms()
+        max_skew = self.config.max_future_skew_ms
+        # time of the stateful processing-time rules (None: the event timestamp)
+        rule_now = None if getattr(self.config.watermark, "event_time", False) is True else now
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
@@ -1246,9 +1269,14 @@ class Worker:
                 if poison and rec.offset in poison.get(tp, ()):
                     pass  # quarantined poison record: already dead-lettered, consumed
                 else:
+                    decoded = False
                     try:
                         event, ts_ms = decode_record(rec)
+                        decoded = True
+                        check_future_skew(ts_ms, now, max_skew)
                     except DecodeError as exc:
+                        if decoded:
+                            self.metrics["future_timestamps"] += 1
                         self._dead_letter(rec, exc.reason)
                     else:
                         event_id = f"{rec.topic}:{rec.partition}:{rec.offset}"
@@ -1257,7 +1285,9 @@ class Worker:
                         if seen is None or ts_ms > seen:
                             max_ts[tp] = ts_ms
                         try:
-                            matches = rt.engine.on_event(event, ts_ms, stream, event_id=event_id)
+                            matches = rt.engine.on_event(
+                                event, ts_ms, stream, event_id=event_id, now_ms=rule_now
+                            )
                         except Exception as exc:  # engine error: poisonable
                             logger.exception(
                                 "engine failed on %s offset %d; resetting", tp, rec.offset

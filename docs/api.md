@@ -103,7 +103,8 @@ The limit on text length applies to **every** text value of an event, not only t
 reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price described under
 [Regex safety](#regex-safety).
 
-Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `EVENT_KEY_FIELDS`,
+Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
+(3 600 000), `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
 `WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
 `serve` with exit code 2.
@@ -186,7 +187,12 @@ written again or the API restarts.
 event as the body. Both answer 202 with `{"accepted": n, "rejected": [{"index", "reason"}]}`. **A 202
 can contain rejections**; always check them.
 
-- An event's time is its `timestamp` field in epoch milliseconds, else the server's clock.
+- An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
+  processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
+  ignore it and use the clock when the event arrives, so old events sent now count as happening now.
+  Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
+- An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
+  worker decides (`--max-future-skew-ms`), after the API has answered 202.
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not
   processed. It is safe to send those events again, in the same order.
 - In Kafka mode `not confirmed by the broker in time` and a 503 are ambiguous: the event may be
@@ -198,8 +204,8 @@ can contain rejections**; always check them.
   `allowed_lateness_ms`, although they are reported as accepted, and a dry-run does not show this.
   Validation warns about it. Use a worker with `--event-time` for such rules.
 - State has no expiry unless `STATE_TTL_MS` is set. A rule partitioned by a field with many distinct
-  values grows memory. The TTL compares event timestamps with the clock, so leave it unset for
-  backfills.
+  values grows memory. For event-time rules the TTL compares event timestamps with the clock, so
+  leave it unset for backfills.
 - A batch is not atomic: rule changes and other batches can run in between.
 - Rules run in the API process, so slow rules slow the whole API. The time budget is checked between
   events, not within one: an event that many slow regex rules look at can exceed it by far.
@@ -239,7 +245,8 @@ file sets `sensor_id`, which v1 rules and the templates need.
 `POST /v2/dry-run` replays events through a fresh engine in a child process. It touches neither the
 stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `final_watermark_ms`.
 
-- An event without `timestamp` gets its index as its time, in milliseconds.
+- An event without `timestamp` gets its index as its time, in milliseconds. Every rule runs on these
+  times: a dry-run assumes that each event arrives when its `timestamp` says.
 - Time advances once, to `final_watermark_ms`, after the last event. Without it a trailing absence
   ("no payment within 10 minutes") cannot fire, and `stats.hint` says so.
 - The time limit bounds time only: there is no memory limit on the child.

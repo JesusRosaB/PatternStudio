@@ -75,7 +75,12 @@ stores (`snapshot.py`).
   and checkpoints partitions that are due. `Worker.run(stop)` loops `step` and checkpoints on stop.
 - Events are UTF-8 strict-JSON objects (no `NaN`/`Infinity`, nesting at most 64 levels). The event
   timestamp is the `timestamp` field (int or float, **epoch milliseconds**) or, if absent, the
-  record timestamp.
+  record timestamp. An event more than `--max-future-skew-ms` (default one hour) ahead of the worker's
+  clock is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
+  a device with a wrong clock or a producer that sends microseconds, would otherwise move the
+  event-time watermark ahead of everybody else, and every later event would be dropped as late, also
+  after a restart. An event under the limit still moves the watermark ahead by up to that much, so
+  lower the limit if your producers' clocks are reliable.
 - The worker is single threaded. The metrics endpoint runs in a separate daemon thread but only
   serves a string the worker thread published.
 
@@ -169,14 +174,20 @@ step a result greater than the partition's last watermark goes to `engine.on_wat
 deadlines (absence, `within`) fire and state TTL eviction runs. It never moves backwards.
 
 - **Processing time** (`ProcessingTimeWatermark`, the **default**): the watermark is the worker
-  clock, at most once per `tick_ms` (1000). **It is unsafe for event-time rules**
+  clock, at most once per `tick_ms` (1000). Processing-time rules that keep state (sequences, windows,
+  composites, cooldowns) take the clock at the moment the event is processed as its time and ignore the
+  event timestamp, so a backlog read after an outage counts as happening now. After a crash or a
+  partition reset the events since the last snapshot are read again, and their windows and deadlines
+  start then: an absence alert can come up to one `within_ms` later. A single-event rule
+  reports the event's timestamp. **It is unsafe for event-time rules**
   (`time_semantics="event"`): such rules drop as late every event older than the clock minus
   `allowed_lateness_ms`, and their deadlines fire by wall clock; the worker warns and counts
   `semantics_mismatch` once per such rule. Its **match sets are not replay-deterministic**: they depend
   on the wall clock and batching, so a replay after a crash may produce a different set (ids of a
   given match stay stable).
 - **Event time** (`EventTimeWatermark`, CLI `--event-time`): watermark = greatest event timestamp seen
-  in the partition minus `--max-out-of-orderness-ms` minus 1; it moves only when events arrive. Use it
+  in the partition minus `--max-out-of-orderness-ms` minus 1; it moves only when events arrive. All
+  rules then run on event timestamps, those in processing time too. Use it
   for event-time rules and when replays must reproduce the same matches. `--idle-timeout-ms` lets an
   idle partition's watermark follow the clock, but **it is hazardous for backfill or lag**: a lagging
   partition can look idle, its watermark jumps to "now" and the queued old events are dropped as
@@ -199,7 +210,7 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   `FatalSinkError` (for example a fatal Kafka producer error) is the exception: it propagates out of
   `step`/`run` without a checkpoint and the process must restart (CLI exit 4).
 - **Dead letter.** Undecodable records (not UTF-8, not strict JSON, not an object, bad `timestamp`,
-  nesting too deep, Kafka tombstones on the events topic) and poison records go to the optional
+  timestamp too far ahead, nesting too deep, Kafka tombstones on the events topic) and poison records go to the optional
   `DeadLetterSink.put(record, reason)` and are counted (`dead_lettered`); the record is consumed
   either way. A failing `put` is counted (`dead_letter_failures`) and the record is still consumed.
   The shipped implementation is the in-memory `MemoryDeadLetter`; **the CLI does not configure a
@@ -272,7 +283,7 @@ Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. A 
 `--events` adds an independent topic, not a join (see
 [Rules over several topics](#rules-over-several-topics)). Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
-(`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`,
+(`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host`/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
 (0 = wait forever), `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
@@ -302,7 +313,7 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
 `patternstudio_<name>`.
 
 - Counters: `records`, `events`, `matches`, `rule_updates`, `rule_rejected`, `rule_errors`,
-  `rules_reconciled`, `dead_lettered`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
+  `rules_reconciled`, `dead_lettered`, `future_timestamps`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
   `partitions_assigned`, `partitions_revoked`, `assign_failures`, `assign_existing`,
   `snapshots_restored`, `snapshot_corrupt`, `partition_resets`, `partition_backoffs`,
   `records_discarded`, `checkpoints`, `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
@@ -317,7 +328,7 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
-  `semantics_mismatch`, and a growing `partition_lag` (the worker falls behind).
+  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), and a growing `partition_lag` (the worker falls behind).
 
 ## Docker compose
 

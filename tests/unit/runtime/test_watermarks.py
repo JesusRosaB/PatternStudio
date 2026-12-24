@@ -201,10 +201,12 @@ def test_watermark_never_decreases_on_clock_jump_back() -> None:
     assert policy.advance(0, None, 6000) == 6000
 
     broker = _broker(_absent_rule())
-    clock = ManualClock(5000)
+    clock = ManualClock(4000)
     sink = MemorySink()
     w = _worker(broker, clock, sink, cfg=_cfg(watermark=ProcessingTimeWatermark(tick_ms=1)))
-    broker.produce("t", None, _val(t="A", k="x"), ts_ms=4000)  # deadline 7000
+    broker.produce("t", None, _val(t="A", k="x"))  # arrives at 4000: deadline 7000
+    _drain(w)
+    clock.set(5000)
     _drain(w)
     rt = w.partition_runtimes[("t", 0)]
     assert rt.watermark == 5000
@@ -514,6 +516,10 @@ def test_sink_failure_on_watermark_match_resets_partition() -> None:
     clock.advance(5000)
     _drain(w)
     assert w.metrics["partition_resets"] == 1
+    # no checkpoint held the event: it was read again at 5000, so its window starts there
+    assert sink.matches == []
+    clock.advance(5000)
+    _drain(w)
     assert [m.event_ids for m in sink.matches] == [("t:0:0",)]
 
 

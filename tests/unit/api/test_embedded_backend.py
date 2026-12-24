@@ -304,3 +304,29 @@ def test_concurrent_ingest_and_rule_changes_no_exception_no_deadlock() -> None:
     assert errors == []
     info = b.info()
     assert info["alerts"] > 0 and info["ingest_errors"] == 0
+
+
+def test_events_too_far_ahead_of_the_clock_are_rejected_and_counted() -> None:
+    b, clock = mk(max_future_skew_ms=500)
+    b.apply_rule(rule(threshold()))
+    res = b.ingest("default", [{"t": 40, "timestamp": ts} for ts in (1_500, 1_501, 2**62)])
+    assert res.accepted == 1
+    assert [r["index"] for r in res.rejected] == [1, 2]
+    assert all("ahead of the clock" in r["reason"] for r in res.rejected)
+    assert b.info()["rejected"] == 2
+    clock.advance(1)
+    assert b.ingest("default", [{"t": 40, "timestamp": 1_501}]).accepted == 1
+    b, _ = mk(max_future_skew_ms=None)
+    assert b.ingest("default", [{"t": 40, "timestamp": 2**62}]).accepted == 1
+
+
+def test_processing_time_window_uses_the_clock() -> None:
+    window = {"type": "sliding", "size_ms": 60_000}
+    pattern = {"kind": "window", "window": window, "field": "t", "agg": "max"}
+    b, clock = mk()
+    b.apply_rule(rule(threshold(pattern={**pattern, "op": ">", "value": 80})))
+    b.ingest("default", [{"t": 99, "timestamp": 1_800_000}])
+    clock.advance(61_000)
+    b.ingest("default", [{"t": 10}])
+    (only,) = b.alerts().query()
+    assert only["ts_ms"] == 1_000

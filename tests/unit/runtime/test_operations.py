@@ -642,7 +642,9 @@ def test_strict_deadline_error_blocks_the_partition_with_backoff_never_poison(
         matcher_mod._REGISTRY, "event", lambda rule, node: _DeadlineRaisingMatcher()
     )
     broker = MemoryBroker({"t": 1})
-    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 1))
+    # event time: the replayed event keeps its deadline, so every retry fails at once
+    rule = _event_rule("r", "A").model_copy(update={"time_semantics": "event"})
+    broker.publish_rule(RuleUpdate("r", rule, 1))
     broker.produce("t", None, _val(t="A", timestamp=1000))
     dl, clock = MemoryDeadLetter(), ManualClock(1000)
     worker = _worker(

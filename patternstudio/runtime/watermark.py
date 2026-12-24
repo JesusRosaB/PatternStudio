@@ -14,6 +14,10 @@ never carries stale state and two topics with the same partition number never sh
 After a restore the worker's own guard (never below the snapshot's ``watermark``) makes the
 watermark resume from the snapshot even though the fresh policy copy starts empty.
 
+**Time domain.** A policy with the class attribute ``event_time = True`` derives its watermark
+from event timestamps, so the worker runs every rule on them, processing-time rules included (one
+engine has one watermark). With any other policy, or none, processing-time rules use the clock.
+
 **Monotonic.** Both policies below never return a value lower than or equal to one they
 returned before for the same partition (``None`` instead); the worker checks again against
 the partition's last watermark (which also covers a restored one).
@@ -22,7 +26,7 @@ the partition's last watermark (which also covers a restored one).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import ClassVar, Protocol, runtime_checkable
 
 _MIN_INT64 = -(2**63)
 _MAX_INT64 = 2**63 - 1
@@ -107,6 +111,8 @@ class EventTimeWatermark:
     decoded records are). A backwards clock jump restarts the idle interval. Results are
     clamped to the int64 range.
     """
+
+    event_time: ClassVar[bool] = True
 
     max_out_of_orderness_ms: int = 0
     idle_timeout_ms: int | None = None

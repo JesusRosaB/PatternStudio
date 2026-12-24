@@ -103,6 +103,9 @@ def test_cli_event_time_and_cadence_options() -> None:
         _args("--events", "t=s", "--strict")
     assert config.state_ttl_ms == 60000
     assert config.max_run_events == 200
+    assert config.max_future_skew_ms == 3_600_000
+    skewed = build_config(_args("--events", "t=s", "--max-future-skew-ms", "0"))
+    assert skewed.max_future_skew_ms == 0
     assert build_config(_args("--events", "t=s", "--max-run-events", "50")).max_run_events == 50
     assert args.metrics_port == 9100
     same = _args("--events", "t=s", "--event-time", "--max-out-of-orderness-ms", "250")

@@ -79,6 +79,7 @@ from typing import Any
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
+from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
 from patternstudio.runtime.metrics_http import MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore
@@ -187,6 +188,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="event-time idle rule; unsafe for backfills/lagging consumers (see module doc)",
     )
+    w.add_argument(
+        "--max-future-skew-ms",
+        type=_non_negative,
+        default=DEFAULT_MAX_FUTURE_SKEW_MS,
+        help="skip events whose time is further ahead of the clock than this (metric "
+        "future_timestamps; default %(default)s)",
+    )
     w.add_argument("--state-ttl-ms", type=_positive, default=None)
     w.add_argument(
         "--max-run-events",
@@ -240,6 +248,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         topics=topics,
         state_ttl_ms=args.state_ttl_ms,
         max_run_events=args.max_run_events,
+        max_future_skew_ms=args.max_future_skew_ms,
         snapshot_every_events=args.snapshot_every_events,
         snapshot_every_ms=args.snapshot_every_ms,
         poll_max=args.poll_max,

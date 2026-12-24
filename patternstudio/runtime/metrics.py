@@ -13,7 +13,7 @@ job of the deployment layer (Plan 3 Task 7).
 :meth:`Metrics.from_worker` builds the registry of a :class:`~patternstudio.runtime.worker.Worker`:
 
 * every counter of ``worker.metrics`` (``records``, ``events``, ``matches``,
-  ``rule_updates``, ``rule_rejected``, ``rule_errors``, ``dead_lettered``,
+  ``rule_updates``, ``rule_rejected``, ``rule_errors``, ``dead_lettered``, ``future_timestamps``,
   ``dead_letter_failures``, ``records_quarantined``, ``unknown_topic``, ``partition_resets``,
   ``partition_backoffs``, ``checkpoints``, ``checkpoint_failures``, ``commit_failures``,
   ``snapshot_corrupt``, ``assign_failures``, ``watermarks``, ``watermark_errors``,
@@ -82,6 +82,7 @@ _HELP: dict[str, str] = {
     "matches": "Matches emitted to the sink.",
     "rule_errors": "Rule errors isolated by the engines.",
     "dead_lettered": "Records handed to the dead-letter path.",
+    "future_timestamps": "Records refused because their time is too far ahead of the clock.",
     "dead_letter_failures": "Dead-letter puts that raised (record consumed anyway).",
     "records_quarantined": "Poison records skipped after repeated failures.",
     "partition_resets": "Partitions rebuilt from their last good snapshot.",

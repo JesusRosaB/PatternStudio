@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.nl.gemini import DEFAULT_MODEL as DEFAULT_AI_MODEL
+from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
 
 MIN_ALERT_BUFFER_BYTES = 1_048_576
 AI_PROVIDERS = frozenset({"", "gemini"})
@@ -46,6 +47,8 @@ class Settings:
     alert_buffer_bytes: int = 64 * 1024 * 1024
     ingest_batch_budget_s: float = 5.0
     state_ttl_ms: int | None = None  # embedded engine: drop partitions idle for this long
+    # embedded engine: reject events whose time is further ahead of the clock than this
+    max_future_skew_ms: int = DEFAULT_MAX_FUTURE_SKEW_MS
     v1_key_field: str = "sensor_id"
     # Kafka backend: the event fields that make the message key. A rule runs only if its
     # partition_by contains all of them; () gives every event one constant key (one partition,
@@ -102,6 +105,8 @@ class Settings:
             raise ValueError("ai_max_text_chars must be >= 1")
         if self.state_ttl_ms is not None and self.state_ttl_ms < 1:
             raise ValueError("state_ttl_ms must be >= 1 when set")
+        if self.max_future_skew_ms < 0:
+            raise ValueError("max_future_skew_ms must be >= 0")
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
             raise ValueError(f"alert_buffer_bytes must be >= {MIN_ALERT_BUFFER_BYTES}")
 
@@ -138,6 +143,9 @@ class Settings:
         ttl = num("STATE_TTL_MS", 0) if env.get(p + "STATE_TTL_MS", "").strip() else None
         if ttl is not None and ttl < 1:
             raise ValueError(f"{p}STATE_TTL_MS must be >= 1")
+        skew = num("MAX_FUTURE_SKEW_MS", d.max_future_skew_ms)
+        if skew < 0:
+            raise ValueError(f"{p}MAX_FUTURE_SKEW_MS must be >= 0")
         buffer_bytes = num("ALERT_BUFFER_BYTES", d.alert_buffer_bytes)
         if buffer_bytes < MIN_ALERT_BUFFER_BYTES:
             raise ValueError(f"{p}ALERT_BUFFER_BYTES must be >= {MIN_ALERT_BUFFER_BYTES}")
@@ -156,6 +164,7 @@ class Settings:
             alert_buffer_bytes=buffer_bytes,
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
             state_ttl_ms=ttl,
+            max_future_skew_ms=skew,
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),

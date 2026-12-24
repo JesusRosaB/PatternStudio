@@ -3,19 +3,19 @@
 For tests, embedding and single-node use. State (partitions, alerts, counters) lives in memory
 and is lost on restart; the app re-publishes the stored rules at startup.
 
-**Time.** An event's time is its ``timestamp`` field, else the clock. The watermark is
-processing time: a daemon thread calls :meth:`EmbeddedBackend.tick` every
-``watermark_interval_ms``. Two consequences for events whose ``timestamp`` lags the clock:
+**Time.** An event's time is its ``timestamp`` field, else the clock. An event more than
+``max_future_skew_ms`` ahead of the clock is rejected. The watermark is processing time: a daemon
+thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
 
 * *Event-time rules* drop as late every event older than the clock minus their
   ``allowed_lateness_ms``. ``ingest`` still reports such an event as accepted;
   ``info()["late_dropped"]`` counts the drops (once per rule). Applying an event-time rule logs
   a warning and counts in ``info()["semantics_mismatch"]``. Run those rules on a worker with an
   event-time watermark policy; a configurable event-time watermark here is a later item.
-* *Processing-time rules* never drop events, but their deadlines are ``timestamp`` based and
-  fire by the clock: after a tick, a lagging event can start a ``within`` window that is already
-  over, so a sequence misses its match or an absence fires although the cancelling event is on
-  its way. The worker's default watermark behaves the same.
+* *Processing-time rules* that keep state (sequences, windows, composites, cooldowns) use the
+  clock at arrival and ignore ``timestamp``: old events sent now count as happening now. Their
+  alerts carry that time. A single-event rule reports the event's ``timestamp``. The worker's
+  default watermark behaves the same.
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole
@@ -29,8 +29,8 @@ counts from 1, so a ``match_id`` is not repeated after a restart.
 **Memory.** Without ``state_ttl_ms`` (the default) a stateful rule keeps one state per partition
 key until it matches, expires or is replaced, so high-cardinality ``partition_by`` fields grow
 memory. With it, a tick drops partitions whose last event is older than the clock minus the TTL.
-Idleness is measured on event timestamps: a backfill of events older than the TTL loses its
-state at the next tick, so leave it unset for backfills.
+Idleness of event-time rules is measured on event timestamps: a backfill of events older than the
+TTL loses its state at the next tick, so leave it unset for backfills.
 
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
@@ -58,7 +58,12 @@ from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import Clock, SystemClock
-from patternstudio.runtime.decode import DecodeError, event_timestamp
+from patternstudio.runtime.decode import (
+    DEFAULT_MAX_FUTURE_SKEW_MS,
+    DecodeError,
+    check_future_skew,
+    event_timestamp,
+)
 from patternstudio.runtime.serialize import match_to_dict
 
 log = logging.getLogger("patternstudio.api")
@@ -92,6 +97,7 @@ class EmbeddedBackend:
         max_regex_field_len: int = MAX_STRING_LEN,
         ingest_budget_s: float = 5.0,
         state_ttl_ms: int | None = None,
+        max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
         boot: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -103,10 +109,13 @@ class EmbeddedBackend:
             raise ValueError("ingest_budget_s must be a finite number > 0")
         if state_ttl_ms is not None and state_ttl_ms < 1:
             raise ValueError("state_ttl_ms must be >= 1 when set")
+        if max_future_skew_ms is not None and max_future_skew_ms < 0:
+            raise ValueError("max_future_skew_ms must be >= 0 when set")
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._interval_s = watermark_interval_ms / 1000
         self._max_regex_field_len = max_regex_field_len
         self._budget_s = ingest_budget_s
+        self._max_future_skew_ms = max_future_skew_ms
         self._monotonic = monotonic
         self.boot = boot if boot is not None else secrets.token_hex(4)
         self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
@@ -280,12 +289,13 @@ class EmbeddedBackend:
             return "regex field value too long"
         try:
             ts_ms = event_timestamp(event, now_ms)
+            check_future_skew(ts_ms, now_ms, self._max_future_skew_ms)
         except DecodeError as exc:
             return exc.reason
         self._event_seq += 1
         event_id = f"api:{self.boot}:{self._event_seq}"
         try:
-            self._publish(self._engine.on_event(event, ts_ms, stream, event_id))
+            self._publish(self._engine.on_event(event, ts_ms, stream, event_id, now_ms))
         except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
             self._count("ingest_errors")
             log.error("event processing failed: %s", type(exc).__name__)

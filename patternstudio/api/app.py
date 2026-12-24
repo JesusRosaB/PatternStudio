@@ -216,6 +216,7 @@ def create_app(
             max_regex_field_len=settings.max_event_string_len,
             ingest_budget_s=settings.ingest_batch_budget_s,
             state_ttl_ms=settings.state_ttl_ms,
+            max_future_skew_ms=settings.max_future_skew_ms,
         )
     if streams is None:
         in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")

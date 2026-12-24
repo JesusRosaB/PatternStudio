@@ -188,13 +188,18 @@ def test_live_path_settings_from_env_and_defaults() -> None:
         {
             p + "INGEST_BATCH_BUDGET_S": "1.5",
             p + "STATE_TTL_MS": "60000",
+            p + "MAX_FUTURE_SKEW_MS": "0",
             p + "ALERT_BUFFER_BYTES": "2097152",
         }
     )
     assert (s.ingest_batch_budget_s, s.state_ttl_ms, s.alert_buffer_bytes) == (1.5, 60_000, 2**21)
+    assert (d.max_future_skew_ms, s.max_future_skew_ms) == (3_600_000, 0)
 
 
-@pytest.mark.parametrize(("field", "bad"), [("state_ttl_ms", 0), ("alert_buffer_bytes", 1000)])
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [("state_ttl_ms", 0), ("max_future_skew_ms", -1), ("alert_buffer_bytes", 1000)],
+)
 def test_invalid_live_path_settings(field: str, bad: int) -> None:
     with pytest.raises(ValueError, match=field):
         Settings(**{field: bad})  # type: ignore[arg-type]

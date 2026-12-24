@@ -7,6 +7,12 @@ Time model (Task 8):
   and returns ``[]``). A watermark ``W`` promises no further events with ``ts <= W``: deadlines
   ``<= W`` are final (absence fires, ``within`` runs expire). The same watermark drives
   processing-time rules (the caller passes its clock).
+* **Event time and processing time of an event.** ``on_event(event, ts_ms, now_ms=...)``: rules
+  with ``time_semantics="event"`` use ``ts_ms``. Processing-time rules that keep state (sequences,
+  windows, composites, a cooldown) use ``now_ms``, the caller's clock, so an event with a wrong
+  timestamp cannot disturb them; their matches and ``event_ts`` carry that time. Without
+  ``now_ms`` they use ``ts_ms`` too: the caller states that events happen when they arrive.
+  Single-event rules without a cooldown keep no state and report ``ts_ms``.
 * **Lateness.** For ``time_semantics="event"`` rules an event with ``ts < W -
   allowed_lateness_ms`` is dropped for that rule (not offered to its matcher) and counted in
   ``stats["late_dropped"]`` once per dropping rule. Processing-time rules skip the check.
@@ -426,8 +432,12 @@ class Engine:
         ts_ms: int,
         stream: str = "default",
         event_id: EventId = None,
+        now_ms: int | None = None,
     ) -> list[Match]:
         """Offer one event of ``stream`` at ``ts_ms``; return the matches it completes.
+
+        ``now_ms`` is the caller's clock, the time of stateful processing-time rules (default
+        ``ts_ms``; see the module doc).
 
         ``event_id`` (optional, ``str`` or ``int``) identifies the event, e.g. a Kafka
         ``topic:partition:offset``. It is recorded in ``Match.event_ids`` (also for events a
@@ -455,27 +465,28 @@ class Engine:
         if not steps:
             return []
         wm = self._watermark
+        event_ts = ts_ms
         hits: list[tuple[int, list[Match]]] = []  # (position in rule order, matches)
         for pos, step in steps:
             if (
                 step.time_semantics == "event"
                 and wm is not None
-                and ts_ms < wm - step.allowed_lateness_ms
+                and event_ts < wm - step.allowed_lateness_ms
             ):
                 n = 1 if isinstance(step, RuleEntry) else len(step.members)
                 self.stats["late_dropped"] += n  # once per dropping rule
                 continue
             if isinstance(step, PredicateGroup):
-                self._run_group(step, event, ts_ms, event_id, hits)
+                self._run_group(step, event, event_ts, event_id, hits)
                 continue
             if isinstance(step, ThresholdGroup):
-                self._run_index(step, event, ts_ms, event_id, hits)
+                self._run_index(step, event, event_ts, event_id, hits)
                 continue
             entry = step
             rule_id, rule, matcher = entry.rule_id, entry.rule, entry.matcher
             if entry.stateless:
                 try:
-                    raw = cast(StatelessMatcher, matcher).match_stateless(event, ts_ms, stream)
+                    raw = cast(StatelessMatcher, matcher).match_stateless(event, event_ts, stream)
                 except Exception:  # isolate, as on the stateful path
                     if self.strict:
                         raise
@@ -485,6 +496,7 @@ class Engine:
                     key = partition_key(event, entry.partition_by)  # only when matched
                     hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
                 continue
+            ts_ms = event_ts if now_ms is None or entry.time_semantics == "event" else now_ms
             key = partition_key(event, entry.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
             slot = parts.get(key)

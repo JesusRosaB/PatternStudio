@@ -3,8 +3,9 @@
 The worker hands a record to its dead-letter sink when it cannot be processed and is skipped:
 
 * records whose value does not decode (:class:`~patternstudio.runtime.decode.DecodeError`:
-  not UTF-8, not strict JSON, not an object, bad ``timestamp``, nesting too deep); the reason
-  is the error's ``reason``;
+  not UTF-8, not strict JSON, not an object, bad ``timestamp``, nesting too deep) or whose
+  timestamp is too far ahead of the clock (``WorkerConfig.max_future_skew_ms``); the reason is
+  the error's ``reason``;
 * **poison** records: a record on which the **engine** raised (``WorkerConfig.strict``)
   ``WorkerConfig.quarantine_after_resets`` consecutive times at the same offset (see the
   worker module doc); the reason is ``"poison: <exception class>: <repr of the message>"``,
