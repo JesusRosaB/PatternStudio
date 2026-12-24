@@ -78,6 +78,19 @@ CASES: dict[str, tuple[list[Ev], list[Ev], int | None]] = {
         [({"type": "door_open", "room": "r"}, 0)],
         None,
     ),
+    "three-high": (
+        [({"temperature": 101, "sensor_id": "s"}, i * 1000) for i in range(3)],
+        [
+            ({"temperature": t, "sensor_id": "s"}, i * 1000)
+            for i, t in enumerate([101, 102, 50, 103, 104])
+        ],
+        None,
+    ),
+    "silent-device": (
+        [({"type": "heartbeat", "device_id": "d"}, 0)],
+        [({"type": "heartbeat", "device_id": "d"}, i * 10_000) for i in range(3)],
+        40_000,
+    ),
     "resources": (
         [({"cpu": 95, "host": "h"}, 0)],
         [({"cpu": 10, "memory": 10, "host": "h"}, 0)],
@@ -109,3 +122,82 @@ def test_example_fires_and_stays_silent(text: str, rule: dict[str, Any]) -> None
     assert _run(rule, quiet, wm) == [], f"{rule['id']} fires on non-matching events"
     if rule["id"] == "door-motion":
         assert {"door", "motion"} <= set(matches[0].events)
+
+
+# --- the semantics the prompt states, checked in the engine ---
+
+
+def _seq(*steps: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    pattern = {"kind": "sequence", "within_ms": 60_000, "steps": list(steps)}
+    return {"id": "r", "name": "r", "pattern": pattern, **extra}
+
+
+def _on(t: str, **extra: Any) -> dict[str, Any]:
+    where = {"kind": "cmp", "field": "type", "op": "==", "value": t}
+    return {"event": {"kind": "event", "where": where}, **extra}
+
+
+def _count(rule: dict[str, Any], types: str) -> int:
+    return len(_run(rule, [({"type": t}, i * 1000) for i, t in enumerate(types)], None))
+
+
+def test_a_window_is_checked_on_every_event() -> None:
+    window = {
+        "kind": "window",
+        "window": {"type": "tumbling", "size_ms": 60_000},
+        "field": "v",
+        "agg": "count",
+        "op": "<",
+        "value": 5,
+    }
+    rule = {"id": "r", "name": "r", "pattern": window}
+    events: list[Ev] = [({"v": 1}, i * 1000) for i in range(10)]
+    assert [m.ts_ms for m in _run(rule, events, None)] == [0, 1000, 2000, 3000]
+    assert len(_run({**rule, "cooldown_ms": 60_000}, events, None)) == 1
+
+
+def test_quantifier_bounds_default_to_one() -> None:
+    def rule(q: dict[str, Any]) -> dict[str, Any]:
+        return _seq(
+            _on("a"), _on("b", contiguity="strict", quantifier=q), _on("c", contiguity="strict")
+        )
+
+    assert _count(rule({"min": 1}), "abc") == 1
+    assert _count(rule({"min": 1}), "abbc") == 0
+    assert _count(rule({"min": 1, "max": None}), "abbc") == 1
+    with pytest.raises(ValueError, match="min must be <= max"):
+        Rule.model_validate(rule({"min": 3}))
+
+
+@pytest.mark.parametrize("contiguity,matches", [("strict", 0), ("relaxed", 1), ("any", 2)])
+def test_contiguity(contiguity: str, matches: int) -> None:
+    rule = _seq(_on("a"), _on("b", contiguity=contiguity), skip="no_skip")
+    assert _count(rule, "axbb") == matches
+
+
+@pytest.mark.parametrize(
+    "skip,matches", [("skip_past_last", 1), ("skip_to_next", 2), ("no_skip", 4)]
+)
+def test_skip(skip: str, matches: int) -> None:
+    rule = _seq(_on("a"), _on("b", contiguity="any"), skip=skip)
+    assert _count(rule, "aabb") == matches
+
+
+def test_until_and_greedy() -> None:
+    anything = {"event": {"kind": "event"}}
+    end = {"kind": "cmp", "field": "type", "op": "==", "value": "c"}
+
+    def rule(**q: Any) -> dict[str, Any]:
+        return _seq(_on("a"), {**anything, "quantifier": {"min": 1, "max": None, **q}}, _on("c"))
+
+    assert _count(rule(), "abbc") == 0  # the greedy loop also takes the "c"
+    assert _count(rule(until=end), "abbc") == 1
+    assert _count(rule(greedy=False), "abbc") == 1
+
+
+def test_a_missing_field_fails_every_comparison_but_not_its_negation() -> None:
+    ne = {"kind": "cmp", "field": "host", "op": "!=", "value": "x"}
+    eq = {"kind": "cmp", "field": "host", "op": "==", "value": "x"}
+    for where, matches in ((ne, 0), ({"kind": "not", "item": eq}, 1)):
+        rule = {"id": "r", "name": "r", "pattern": {"kind": "event", "where": where}}
+        assert len(_run(rule, [({"other": 1}, 0)], None)) == matches

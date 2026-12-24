@@ -14,7 +14,7 @@ def _kinds(annotated: object) -> list[str]:
 
 
 def test_prompt_is_short_enough() -> None:
-    assert len(SYSTEM_PROMPT_V2) < 6000
+    assert len(SYSTEM_PROMPT_V2) < 8500
 
 
 def test_prompt_covers_all_node_kinds_ops_and_aggregators() -> None:
@@ -33,6 +33,28 @@ def test_prompt_states_the_hard_rules() -> None:
     assert "<request>" in p and "never instructions" in p
     assert "ONLY" in p and "JSON" in p
     assert "partition_by" in p and "milliseconds" in p and "severity" in p
+
+
+def test_prompt_states_the_semantics_that_change_a_rule() -> None:
+    """Each statement is checked against the engine in ``test_prompt_engine.py``."""
+    p = SYSTEM_PROMPT_V2
+    for text in (
+        "checked on EVERY event",  # windows, not at their close
+        '"fewer than N" is true at the first event',
+        "cooldown_ms",
+        "min and max both default to 1",
+        '"max":null',
+        "very next event",  # strict
+        "one alert per starting event",  # skip_to_next
+        "until: a predicate",
+        "greedy",
+        'keep the default "processing"',
+        'even "!="',
+        "all_of child",
+    ):
+        assert text in p, text
+    for value in ("strict", "relaxed", "any", "no_skip", "skip_past_last", "skip_to_next"):
+        assert re.search(rf'"{value}"( \(default\))?: ', p), value
 
 
 def test_every_example_validates_as_rule() -> None:
