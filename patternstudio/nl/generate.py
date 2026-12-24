@@ -30,7 +30,7 @@ MAX_ERROR_CHARS = 300
 MAX_ERRORS = 10
 _MAX_START_POINTS = 20  # how many '{' are tried as the start of the object (prose with braces)
 _DELIMITER_TAGS = re.compile(
-    r"<(/?\s*(?:request|previous_output|validation_errors)\b)", re.IGNORECASE
+    r"<(\s*/?\s*(?:request|previous_output|validation_errors)\b)", re.IGNORECASE
 )
 
 Validator = Callable[[dict[str, Any]], Rule]

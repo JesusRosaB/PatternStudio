@@ -56,6 +56,8 @@ def _clean_text(text: str, max_chars: int) -> str:
     for ch in cleaned:
         if ch not in _ALLOWED_CONTROL and unicodedata.category(ch) == "Cc":
             raise ApiError(422, "validation_error", "text contains control characters")
+        if unicodedata.category(ch) == "Cs":
+            raise ApiError(422, "validation_error", "text contains invalid unicode")
     return cleaned
 
 
@@ -101,14 +103,6 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
     def ai_generate(body: AiBody, token: Annotated[str, Depends(require_token)]) -> AiOut:
         text = _clean_text(body.text, s.ai_max_text_chars)
         nl = provider()
-        allowed, retry = bucket.allow(token)  # before any provider call
-        if not allowed:
-            raise ApiError(
-                429,
-                "rate_limited",
-                "too many AI generation requests",
-                headers={"Retry-After": str(max(1, math.ceil(retry)))},
-            )
         if not slots.acquire(blocking=False):
             raise ApiError(
                 429,
@@ -118,6 +112,15 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
             )
         started = time.monotonic()
         try:
+            # inside the slot, so that a busy answer costs no token; before any provider call
+            allowed, retry = bucket.allow(token)
+            if not allowed:
+                raise ApiError(
+                    429,
+                    "rate_limited",
+                    "too many AI generation requests",
+                    headers={"Retry-After": str(max(1, math.ceil(retry)))},
+                )
             result = generate_rule(
                 nl,
                 text,
@@ -127,6 +130,8 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
                 timeout_s=s.ai_timeout_s,
                 validator=validator,
             )
+        except ApiError:
+            raise
         except ProviderUnavailable:
             ctx.metrics.ai_failure("provider_unavailable")
             _log(token, 0, False, started, "ProviderUnavailable")

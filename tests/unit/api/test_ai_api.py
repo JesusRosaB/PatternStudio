@@ -226,6 +226,41 @@ def test_concurrency_cap_429_busy() -> None:
     assert gen(c).status_code == 200  # the slot is free again
 
 
+def test_busy_does_not_spend_a_rate_limit_token() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Slow(Fake):
+        def complete(self, system: str, user: str, *, timeout_s: float) -> str:
+            entered.set()
+            release.wait(10)
+            return GOOD
+
+    c, _ = mk(nl=Slow(), ai_max_concurrent=1, ai_burst=2, ai_rate_per_min=1)
+    t = threading.Thread(target=lambda: gen(c))
+    t.start()
+    assert entered.wait(5)
+    codes = [gen(c).json()["error"]["code"] for _ in range(5)]
+    release.set()
+    t.join(10)
+    assert codes == ["busy"] * 5
+    assert gen(c).status_code == 200  # the second token of the burst is still there
+    # a rate limited request gives its slot back
+    assert [gen(c).json()["error"]["code"] for _ in range(3)] == ["rate_limited"] * 3
+
+
+def test_lone_surrogates_in_the_text_are_422() -> None:
+    fake = Fake()
+    c, _ = mk(nl=fake)
+    r = c.post(
+        "/v2/ai-generate",
+        content=b'{"text": "a \\ud800 b"}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 422 and r.json()["error"]["code"] == "validation_error"
+    assert fake.calls == []
+
+
 def test_slot_released_after_provider_error() -> None:
     c, _ = mk(nl=Fake(error=ProviderError("x")), ai_max_concurrent=1)
     assert gen(c).status_code == 502

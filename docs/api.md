@@ -302,7 +302,7 @@ It is off (503 `ai_not_configured`) until `PATTERNSTUDIO_API_AI_PROVIDER=gemini`
 the `ai` extra are there. Limits: 10 requests per minute and token with bursts of 5
 (`AI_RATE_PER_MIN`, `AI_BURST`), 4 at once (`AI_MAX_CONCURRENT`), 2 000 characters
 (`AI_MAX_TEXT_CHARS`), 3 model attempts of 20 s each (`AI_MAX_ATTEMPTS`, `AI_TIMEOUT_S`). A request
-that ends in `busy` or a provider error still counts.
+that ends in a provider error still counts; one that ends in `busy` does not.
 
 - **The provider may not work as shipped.** The adapter uses the `google-generativeai` package, which
   is deprecated, and the model `gemini-2.0-flash`, which may have been retired. Neither was checked,
