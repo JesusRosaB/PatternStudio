@@ -8,7 +8,7 @@ different runtime state (``uvicorn --workers 1``, the default).
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -59,6 +59,15 @@ _HTTP_CODES = {
     422: "validation_error",
     429: "rate_limited",
 }
+
+
+async def _lifespan_step(what: str, step: Callable[..., None], *args: Any) -> None:
+    """Run a blocking step; a failure is logged by type here, as servers log it with its text."""
+    try:
+        await run_in_threadpool(step, *args)
+    except Exception as exc:
+        log.error("%s failed: %s", what, type(exc).__name__)
+        raise
 
 
 class _TooLarge(Exception):
@@ -215,15 +224,15 @@ def create_app(
         ctx.alert_streams.reopen()
         await run_in_threadpool(republish_rules, ctx)
         try:
-            await run_in_threadpool(ctx.backend.start)
-            await run_in_threadpool(ctx.webhooks.start, ctx.backend.alerts())
+            await _lifespan_step("backend start", ctx.backend.start)
+            await _lifespan_step("webhooks start", ctx.webhooks.start, ctx.backend.alerts())
             yield
         finally:
             ctx.alert_streams.close_all()
             try:
-                await run_in_threadpool(ctx.backend.stop)
+                await _lifespan_step("backend stop", ctx.backend.stop)
             finally:
-                await run_in_threadpool(ctx.webhooks.stop)
+                await _lifespan_step("webhooks stop", ctx.webhooks.stop)
 
     app = FastAPI(
         lifespan=lifespan,

@@ -191,6 +191,45 @@ def test_graceful_timeout_outlasts_a_dry_run() -> None:
     assert graceful_timeout_s(Settings(dryrun_timeout_s=30.5)) == 36
 
 
+@pytest.mark.parametrize("step", ["start", "stop"])
+def test_a_failing_backend_logs_neither_traceback_nor_error_text(step: str) -> None:
+    code = (
+        "import sys, threading, time\n"
+        "import patternstudio.api.__main__ as m\n"
+        "from patternstudio.api.embedded import EmbeddedBackend\n"
+        "from patternstudio.api.server import ApiServer\n"
+        "from patternstudio.api.settings import Settings\n"
+        "def fail(self): raise RuntimeError('broker-7:9092 password=hunter2')\n"
+        f"setattr(EmbeddedBackend, {step!r}, fail)\n"
+        "run = ApiServer.run\n"
+        "def run_briefly(self):\n"
+        "    def leave():\n"
+        "        while not self.started: time.sleep(0.01)\n"
+        "        self.should_exit = True\n"
+        "    threading.Thread(target=leave, daemon=True).start()\n"
+        "    run(self)\n"
+        "ApiServer.run = run_briefly\n"
+        "args = m.build_parser().parse_args(['serve', '--embedded', '--port', '0'])\n"
+        "sys.exit(m.serve(args, Settings(tokens=('t',))))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, env=env()
+    )
+    text = out.stdout + out.stderr
+    if step == "start":
+        assert out.returncode == EXIT_FAILURE == 1, text
+    assert f"backend {step} failed: RuntimeError" in text
+    for leak in ("hunter2", "broker-7", "Traceback", ".py", "site-packages"):
+        assert leak not in text, text
+
+
+def test_a_traceback_in_the_message_itself_is_dropped() -> None:
+    message = "oops\n  + Exception Group Traceback (most recent call last):\n  File C:/x.py"
+    record = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 1, "%s", (message,), None)
+    line = SafeFormatter().format(record)
+    assert "x.py" not in line and "Traceback" not in line and "traceback omitted" in line
+
+
 def test_log_lines_hold_the_error_type_but_no_traceback() -> None:
     try:
         raise ValueError("body: 4111-1111")

@@ -53,10 +53,15 @@ EXIT_USAGE = 2
 EXIT_NO_EXTRA = 3
 LIMIT_CONCURRENCY = 256
 DEFAULT_STREAM = "default"
+TRACEBACK = "Traceback (most recent call last)"
 
 
 class SafeFormatter(logging.Formatter):
-    """One line per record; of an exception only its type, never message or traceback."""
+    """One line per record; of an exception only its type, never message or traceback.
+
+    Starlette hands uvicorn a failed lifespan as a formatted traceback, which is then the log
+    *message*: such a message is dropped whole. The app's lifespan logs the error type itself.
+    """
 
     def __init__(self) -> None:
         super().__init__("%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -64,6 +69,8 @@ class SafeFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         error = record.exc_info[0] if record.exc_info else None
         clean = logging.makeLogRecord(record.__dict__)
+        if TRACEBACK in clean.getMessage():
+            clean.msg, clean.args = "an error was logged (traceback omitted)", None
         clean.exc_info = clean.exc_text = clean.stack_info = None
         line = " ".join(super().format(clean).split("\n")).rstrip()
         return line if error is None else f"{line} [{error.__name__}]"
@@ -187,7 +194,10 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), on_signal)
-    server.run()  # exits with 1 by itself when it cannot bind
+    try:
+        server.run()
+    except SystemExit:  # uvicorn's own codes for a failed bind or startup; its 3 is not ours
+        return EXIT_FAILURE
     return EXIT_OK if server.started else EXIT_FAILURE
 
 
