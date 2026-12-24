@@ -50,6 +50,7 @@ class StoredRule:
     updated_at_ms: int
     deploy_status: DeployStatus
     deploy_error: str | None
+    generation: int = 1  # bumped on every write except mark_deploy
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,14 @@ class RuleStore(Protocol):
     def get_version(self, rule_id: str, version: int) -> RuleVersion: ...
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule: ...
     def delete(self, rule_id: str) -> None: ...
-    def mark_deploy(self, rule_id: str, status: str, error: str | None = None) -> None: ...
+    def mark_deploy(
+        self,
+        rule_id: str,
+        status: str,
+        error: str | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool: ...
     def count(self) -> int: ...
 
 
@@ -95,7 +103,7 @@ def _check_status(status: str) -> DeployStatus:
         return "deployed"
     if status == "failed":
         return "failed"
-    raise ValueError(f"invalid deploy status: expected one of {_DEPLOY_STATUSES}")
+    raise StoreError(f"invalid deploy status: expected one of {_DEPLOY_STATUSES}")
 
 
 def _copy(rule: Rule) -> Rule:
@@ -117,6 +125,7 @@ class MemoryRuleStore:
             s.updated_at_ms,
             s.deploy_status,
             s.deploy_error,
+            s.generation,
         )
 
     def create(self, rule: Rule, note: str = "") -> StoredRule:
@@ -140,7 +149,9 @@ class MemoryRuleStore:
                 raise RuleExists("rule name already exists")
             now = self._clock()
             version = cur.version + 1
-            stored = StoredRule(_copy(rule), version, cur.created_at_ms, now, "pending", None)
+            stored = StoredRule(
+                _copy(rule), version, cur.created_at_ms, now, "pending", None, cur.generation + 1
+            )
             self._rules[rule.id] = stored
             self._history[rule.id].append(RuleVersion(version, _copy(rule), now, note))
             return self._out(stored)
@@ -203,6 +214,7 @@ class MemoryRuleStore:
                 self._clock(),
                 "pending",
                 None,
+                cur.generation + 1,
             )
             self._rules[rule_id] = stored
             return self._out(stored)
@@ -214,15 +226,31 @@ class MemoryRuleStore:
             del self._rules[rule_id]
             del self._history[rule_id]
 
-    def mark_deploy(self, rule_id: str, status: str, error: str | None = None) -> None:
+    def mark_deploy(
+        self,
+        rule_id: str,
+        status: str,
+        error: str | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
         checked = _check_status(status)
         with self._lock:
             cur = self._rules.get(rule_id)
             if cur is None:
                 raise RuleNotFound(rule_id)
+            if expected_generation is not None and cur.generation != expected_generation:
+                return False
             self._rules[rule_id] = StoredRule(
-                cur.rule, cur.version, cur.created_at_ms, cur.updated_at_ms, checked, error
+                cur.rule,
+                cur.version,
+                cur.created_at_ms,
+                cur.updated_at_ms,
+                checked,
+                error,
+                cur.generation,
             )
+            return True
 
     def count(self) -> int:
         with self._lock:
@@ -242,7 +270,8 @@ _SCHEMA = (
         updated_at_ms INTEGER NOT NULL,
         deploy_status TEXT NOT NULL
             CHECK (deploy_status IN ('pending', 'deployed', 'failed')),
-        deploy_error TEXT
+        deploy_error TEXT,
+        generation INTEGER NOT NULL DEFAULT 1
     )""",
     "CREATE UNIQUE INDEX IF NOT EXISTS rules_name_uq ON rules (name)",
     """CREATE TABLE IF NOT EXISTS rule_versions (
@@ -255,18 +284,33 @@ _SCHEMA = (
     )""",
 )
 
-_RULE_COLS = "id, rule_json, version, created_at_ms, updated_at_ms, deploy_status, deploy_error"
+_RULE_COLS = (
+    "id, rule_json, version, created_at_ms, updated_at_ms, deploy_status, deploy_error, generation"
+)
 
 
 def _parse_rule(text: str, rule_id: str) -> Rule:
     try:
         return Rule.model_validate_json(text)
     except ValidationError as exc:
-        raise StoreError(f"stored rule {rule_id!r} is unreadable") from exc
+        # Do not chain or echo the pydantic text: it embeds snippets of the stored input.
+        kinds = sorted({str(e["type"]) for e in exc.errors(include_input=False)})
+        raise StoreError(
+            f"stored rule {rule_id!r} is unreadable ({exc.error_count()} errors: {kinds})"
+        ) from None
 
 
 def _dump(rule: Rule) -> str:
     return json.dumps(rule.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
+
+
+def _map_integrity(exc: sqlite3.IntegrityError, what: str) -> StoreError:
+    msg = str(exc)
+    if msg.startswith("UNIQUE constraint failed: rules.") and (
+        "rules.name" in msg or "rules.id" in msg
+    ):
+        return RuleExists(what)
+    return StoreError("integrity constraint violated")
 
 
 class SqliteRuleStore:
@@ -305,7 +349,7 @@ class SqliteRuleStore:
 
     @staticmethod
     def _stored(row: tuple[object, ...]) -> StoredRule:
-        rule_id, rule_json, version, created, updated, status, error = row
+        rule_id, rule_json, version, created, updated, status, error, generation = row
         return StoredRule(
             _parse_rule(str(rule_json), str(rule_id)),
             int(version),  # type: ignore[call-overload]
@@ -313,6 +357,7 @@ class SqliteRuleStore:
             int(updated),  # type: ignore[call-overload]
             _check_status(str(status)),
             None if error is None else str(error),
+            int(generation),  # type: ignore[call-overload]
         )
 
     def _get_unlocked(self, rule_id: str) -> StoredRule:
@@ -349,7 +394,7 @@ class SqliteRuleStore:
                         (rule.id, text, now, note),
                     )
             except sqlite3.IntegrityError as exc:
-                raise RuleExists("rule id or name already exists") from exc
+                raise _map_integrity(exc, "rule id or name already exists") from None
             return self._get_unlocked(rule.id)
 
     def replace(self, rule: Rule, note: str = "") -> StoredRule:
@@ -361,7 +406,7 @@ class SqliteRuleStore:
                     cur = self._conn.execute(
                         "UPDATE rules SET name = ?, rule_json = ?, enabled = ?, tags_json = ?,"
                         " version = version + 1, updated_at_ms = ?, deploy_status = 'pending',"
-                        " deploy_error = NULL WHERE id = ?",
+                        " deploy_error = NULL, generation = generation + 1 WHERE id = ?",
                         (rule.name, text, int(rule.enabled), json.dumps(rule.tags), now, rule.id),
                     )
                     if cur.rowcount == 0:
@@ -372,7 +417,7 @@ class SqliteRuleStore:
                         (text, now, note, rule.id),
                     )
             except sqlite3.IntegrityError as exc:
-                raise RuleExists("rule name already exists") from exc
+                raise _map_integrity(exc, "rule name already exists") from None
             return self._get_unlocked(rule.id)
 
     def get(self, rule_id: str) -> StoredRule:
@@ -433,15 +478,21 @@ class SqliteRuleStore:
         return RuleVersion(r[0], _parse_rule(r[1], rule_id), r[2], r[3])
 
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule:
+        # One UPDATE: the stored JSON is patched in place, so a concurrent writer in another
+        # process cannot be overwritten by a stale read-modify-write.
         with self._lock:
-            cur = self._get_unlocked(rule_id)
-            text = _dump(cur.rule.model_copy(update={"enabled": enabled}))
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE rules SET rule_json = ?, enabled = ?, updated_at_ms = ?,"
-                    " deploy_status = 'pending', deploy_error = NULL WHERE id = ?",
-                    (text, int(enabled), self._clock(), rule_id),
-                )
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        "UPDATE rules SET rule_json = json_set(rule_json, '$.enabled', json(?)),"
+                        " enabled = ?, updated_at_ms = ?, deploy_status = 'pending',"
+                        " deploy_error = NULL, generation = generation + 1 WHERE id = ?",
+                        ("true" if enabled else "false", int(enabled), self._clock(), rule_id),
+                    )
+            except sqlite3.OperationalError:
+                raise StoreError(f"stored rule {rule_id!r} is unreadable") from None
+            if cur.rowcount == 0:
+                raise RuleNotFound(rule_id)
             return self._get_unlocked(rule_id)
 
     def delete(self, rule_id: str) -> None:
@@ -450,15 +501,28 @@ class SqliteRuleStore:
             if cur.rowcount == 0:
                 raise RuleNotFound(rule_id)
 
-    def mark_deploy(self, rule_id: str, status: str, error: str | None = None) -> None:
+    def mark_deploy(
+        self,
+        rule_id: str,
+        status: str,
+        error: str | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
         checked = _check_status(status)
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "UPDATE rules SET deploy_status = ?, deploy_error = ? WHERE id = ?",
-                (checked, error, rule_id),
-            )
-            if cur.rowcount == 0:
-                raise RuleNotFound(rule_id)
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE rules SET deploy_status = ?, deploy_error = ?"
+                    " WHERE id = ? AND (? IS NULL OR generation = ?)",
+                    (checked, error, rule_id, expected_generation, expected_generation),
+                )
+            if cur.rowcount > 0:
+                return True
+            exists = self._conn.execute("SELECT 1 FROM rules WHERE id = ?", (rule_id,)).fetchone()
+        if exists is None:
+            raise RuleNotFound(rule_id)
+        return False
 
     def count(self) -> int:
         with self._lock:

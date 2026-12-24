@@ -141,7 +141,7 @@ class TestRuleStoreContract:
 
     def test_mark_deploy_validates_status(self, store: RuleStore) -> None:
         store.create(make_rule("r1"))
-        with pytest.raises(ValueError):
+        with pytest.raises(StoreError):
             store.mark_deploy("r1", "bogus")
 
     def test_get_version_missing(self, store: RuleStore) -> None:
@@ -226,6 +226,50 @@ class TestRuleStoreContract:
         assert [s.rule.id for s in store.list(tag=evil, after="y' OR 1=1 --")] == []
         assert [s.rule.id for s in store.list(tag=evil)] == [evil]
         assert store.count() == 1
+
+    def test_generation_bumps_on_every_write_but_not_mark_deploy(self, store: RuleStore) -> None:
+        assert store.create(make_rule("r1")).generation == 1
+        assert store.replace(make_rule("r1")).generation == 2
+        out = store.set_enabled("r1", False)
+        assert (out.generation, out.version) == (3, 2)
+        assert store.replace(store.get_version("r1", 1).rule).generation == 4
+        assert store.mark_deploy("r1", "deployed") is True
+        assert store.get("r1").generation == 4
+
+    def test_mark_deploy_compare_and_set_ignores_stale_generation(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        gen1 = store.get("r1").generation
+        store.set_enabled("r1", False)  # no version bump, still invalidates in-flight deploys
+        assert store.mark_deploy("r1", "deployed", expected_generation=gen1) is False
+        got = store.get("r1")
+        assert (got.deploy_status, got.deploy_error) == ("pending", None)
+        assert store.mark_deploy("r1", "failed", "e", expected_generation=got.generation) is True
+        got = store.get("r1")
+        assert (got.deploy_status, got.deploy_error) == ("failed", "e")
+        assert store.mark_deploy("r1", "deployed") is True  # unconditional
+        with pytest.raises(RuleNotFound):
+            store.mark_deploy("nope", "deployed", expected_generation=1)
+
+    def test_concurrent_replaces_give_gapless_versions(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        errors: list[BaseException] = []
+
+        def work() -> None:
+            try:
+                for _ in range(5):
+                    store.replace(make_rule("r1"))
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert errors == []
+        assert [v.version for v in store.versions("r1")] == list(range(1, 42))
+        assert store.get("r1").version == 41
+        assert store.get("r1").generation == 41
 
     def test_concurrent_creates_from_threads_no_lost_rows(self, store: RuleStore) -> None:
         errors: list[BaseException] = []
@@ -327,6 +371,67 @@ class TestSqliteSpecific:
         con.close()
         with pytest.raises(StoreError):
             s.get("r2")
+
+    def test_failed_history_insert_rolls_back_whole_write(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "rules.db")
+        s = SqliteRuleStore(path)
+        s.create(make_rule("r1"))
+        con = sqlite3.connect(path)
+        con.execute(
+            "INSERT INTO rule_versions (rule_id, version, rule_json, created_at_ms, note)"
+            " VALUES ('r1', 2, '{}', 0, 'conflict')"
+        )
+        con.commit()
+        con.close()
+        before = s.get("r1")
+        with pytest.raises(StoreError) as ei:
+            s.replace(make_rule("r1", severity="critical"))
+        assert not isinstance(ei.value, RuleExists)
+        after = s.get("r1")
+        assert after == before
+        s.close()
+
+    def test_corrupt_row_error_does_not_leak_input(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "rules.db")
+        s = SqliteRuleStore(path)
+        s.create(make_rule("r1"))
+        con = sqlite3.connect(path)
+        con.execute(
+            "UPDATE rules SET rule_json = ? WHERE id = 'r1'",
+            ('{"id": "r1", "name": "n", "pattern": "SECRETVAL"}',),
+        )
+        con.commit()
+        con.close()
+        with pytest.raises(StoreError) as ei:
+            s.get("r1")
+        assert "SECRETVAL" not in str(ei.value)
+        assert ei.value.__cause__ is None and ei.value.__suppress_context__
+        assert "r1" in str(ei.value)
+        s.close()
+
+    def test_set_enabled_is_a_single_json_update_preserving_rest(self, tmp_path: Path) -> None:
+        s = SqliteRuleStore(str(tmp_path / "rules.db"))
+        rule = make_rule("r1")
+        s.create(rule)
+        out = s.set_enabled("r1", False)
+        assert dump(out.rule) == {**dump(rule), "enabled": False}
+        s.close()
+
+    def test_non_unique_integrity_error_is_store_error_not_rule_exists(
+        self, tmp_path: Path
+    ) -> None:
+        s = SqliteRuleStore(str(tmp_path / "rules.db"))
+        s._conn.execute("DROP TABLE rule_versions")
+        s._conn.execute(
+            "CREATE TABLE rule_versions (rule_id TEXT NOT NULL, version INTEGER NOT NULL,"
+            " rule_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL,"
+            " note TEXT NOT NULL CHECK (note != 'bad'))"
+        )
+        with pytest.raises(StoreError) as ei:
+            s.create(make_rule("r1"), note="bad")
+        assert not isinstance(ei.value, RuleExists)
+        assert s.count() == 0
+        s.close()
 
     def test_error_hierarchy(self) -> None:
         for exc in (RuleExists, RuleNotFound, VersionNotFound):
