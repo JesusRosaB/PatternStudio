@@ -40,10 +40,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from pydantic import ValidationError
+
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.ir.models import Rule
+from patternstudio.ir.validate import refusal
 from patternstudio.runtime.contracts import RuleUpdate
 
 SNAPSHOT_VERSION = 1
@@ -80,6 +83,29 @@ def _invalid(msg: str) -> ValueError:
     return ValueError(f"invalid partition snapshot: {msg}")
 
 
+def _refused_rules(engine_snap: dict[str, Any]) -> dict[str, str]:
+    """``rule_id -> reason`` of the rules that :func:`validate_rule` refuses. Anything else wrong
+    with the snapshot is left for ``Engine.restore`` to report."""
+    refused: dict[str, str] = {}
+    rules = engine_snap.get("rules")
+    for data in rules if isinstance(rules, list) else ():
+        try:
+            Rule.model_validate(data)
+        except ValidationError as exc:
+            reason = refusal(exc)
+            if reason is not None and isinstance(data, dict) and isinstance(data.get("id"), str):
+                refused[data["id"]] = reason
+    return refused
+
+
+def _without_rules(engine_snap: dict[str, Any], ids: Mapping[str, str]) -> dict[str, Any]:
+    partitions = engine_snap.get("partitions")
+    if isinstance(partitions, dict):
+        partitions = {k: v for k, v in partitions.items() if k not in ids}
+    rules = [r for r in engine_snap["rules"] if not isinstance(r, dict) or r.get("id") not in ids]
+    return {**engine_snap, "rules": rules, "partitions": partitions}
+
+
 class PartitionRuntime:
     """The engine of one ``(topic, partition)`` plus its read position and rule versions.
 
@@ -114,6 +140,7 @@ class PartitionRuntime:
         self.topic = topic
         self.partition = partition
         self.next_offset = next_offset
+        self.skipped_rules: dict[str, str] = {}  # rule_id -> why ``restore`` left it out
         self.watermark: int | None = None  # last value passed to ``engine.on_watermark``
         self.engine = Engine(
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
@@ -270,6 +297,10 @@ class PartitionRuntime:
         ``strict`` and ``max_run_events`` are engine options (see the constructor; not part of
         ``data``).
 
+        A rule of the snapshot that is well formed but that :func:`validate_rule` refuses (the
+        checks grew stricter since it was saved) is left out with its state and version, so that
+        the other rules keep theirs; :attr:`skipped_rules` says which and why.
+
         Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
         keys (``watermark`` may be missing: ``None``), bad types, ``partition``/``next_offset``
         outside ``0..2**63-1``, a ``watermark`` neither ``None`` nor an int64, a negative or
@@ -312,6 +343,10 @@ class PartitionRuntime:
             strict=strict,
             max_run_events=max_run_events,
         )
+        rt.skipped_rules = _refused_rules(engine_snap)
+        if rt.skipped_rules:
+            engine_snap = _without_rules(engine_snap, rt.skipped_rules)
+            rules_version = {k: v for k, v in rules_version.items() if k not in rt.skipped_rules}
         rt.engine.restore(engine_snap)  # ValueError (pydantic's included) on bad data
         # every rule dict was validated by ``Engine.restore``, so each has a str ``id``
         missing = sorted(r["id"] for r in engine_snap["rules"] if r["id"] not in rules_version)

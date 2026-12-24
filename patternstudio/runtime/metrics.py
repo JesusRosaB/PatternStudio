@@ -90,6 +90,7 @@ _HELP: dict[str, str] = {
     "partition_resets": "Partitions rebuilt from their last good snapshot.",
     "partition_backoffs": "Partition rebuilds delayed by a backoff.",
     "snapshot_corrupt": "Corrupt snapshots (open runs lost).",
+    "snapshot_rules_skipped": "Rules left out of a restored snapshot: validation refuses them.",
     "checkpoint_failures": "Checkpoints abandoned (flush or save failed).",
     "commit_failures": "Offset commits that failed.",
     "partition_lag": "Log end offset minus the next offset to process.",

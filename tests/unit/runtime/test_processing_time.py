@@ -329,3 +329,54 @@ def test_backlog_matches_do_not_depend_on_batches_or_crashes() -> None:
         assert len(reference) > 20
         assert ids(log, 7) == ids(log, 500) == reference
         assert ids(log, 5, crashes=(4, 3)) == reference
+
+
+# ------------------------------------------------------- refused rules and records are reported
+def _with_refused_rule(d: _Deployment) -> None:
+    """Edit the stored snapshot: add a rule that validation refuses now, with open state."""
+    [(key, doc)] = d.store._docs.items()
+    snap = json.loads(doc)
+    bad = json.loads(json.dumps(snap["engine"]["rules"][0]))
+    bad["id"] = "old"
+    bad["pattern"]["steps"][0]["event"]["where"] = {"kind": "or", "items": []}
+    snap["engine"]["rules"].insert(0, bad)
+    snap["engine"]["partitions"]["old"] = snap["engine"]["partitions"]["r"]
+    snap["rules_version"]["old"] = 1
+    d.store._docs[key] = json.dumps(snap)
+
+
+def test_a_refused_rule_does_not_cost_the_other_rules_their_runs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    d = _Deployment(PAIR)
+    d.start()
+    d.produce(0, t="A")
+    d.worker.step()
+    d.stop()
+    _with_refused_rule(d)
+    d.produce(2000, t="B")
+    d.start()
+    d.run()
+    assert d.alerts == [2000]
+    assert d.worker.metrics["snapshot_corrupt"] == 0
+    assert d.worker.metrics["snapshot_rules_skipped"] == 1
+    [text] = [r.getMessage() for r in caplog.records if "'old'" in r.getMessage()]
+    assert "at least one condition" in text
+    [rt] = d.worker.partition_runtimes.values()
+    assert set(rt.rules_version) == {"r"}
+
+
+def test_skipped_records_are_logged_once_per_partition_and_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    d = _Deployment(PAIR)
+    d.start()
+    for _ in range(3):
+        d.produce(0, timestamp=T0 + 2 * HOUR)
+        d.broker.produce("t", None, b"not json", ts_ms=T0)
+    d.run()
+    texts = [r.getMessage() for r in caplog.records if "skipped" in r.getMessage()]
+    assert len(texts) == 2
+    assert "ahead of the clock" in texts[0] and "offset 0" in texts[0]
+    assert "not JSON" in texts[1]
+    assert d.worker.metrics["dead_lettered"] == 6

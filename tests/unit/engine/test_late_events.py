@@ -277,3 +277,21 @@ def test_all_of_remembers_the_latest_match_of_a_child() -> None:
     )
     [m] = _feed(_engine(rule), [("A", 1000), ("A", 500), ("B", 1200)])
     assert m.event_ts == {"a": [1000], "b": [1200]}
+
+
+@pytest.mark.parametrize(("skip", "matches"), [("skip_past_last", 1), ("skip_to_next", 2)])
+def test_a_match_ends_older_runs_that_a_late_event_could_complete(skip: str, matches: int) -> None:
+    """The exception that docs/runtime.md states for the default skip."""
+
+    def step(t: str) -> dict[str, Any]:
+        where = {"kind": "cmp", "field": "t", "op": "==", "value": t}
+        return {"event": {"kind": "event", "where": where}}
+
+    pattern = {"kind": "sequence", "within_ms": 10_000, "steps": [step("A"), step("B")]}
+    rule = {"id": "r", "name": "r", "pattern": pattern, "skip": skip}
+    rule |= {"time_semantics": "event", "allowed_lateness_ms": 60_000}
+    e = Engine(strict=True)
+    e.add_rule(Rule.model_validate(rule))
+    e.on_watermark(0)
+    log = [("A", 0), ("A", 11_000), ("B", 12_000), ("B", 5000)]
+    assert sum(len(e.on_event({"t": t}, ts)) for t, ts in log) == matches

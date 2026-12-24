@@ -121,7 +121,9 @@ discarded until a retry at the start of each following step succeeds
 document for another ``(topic, partition)``, a document ``PartitionRuntime.restore`` rejects,
 or a ``next_offset`` past the log end when the source has an ``end_offset(topic, partition)``
 method returning an int ``>= 0``; a negative end, e.g. confluent's ``-1001``, means unknown)
-is counted in ``metrics["snapshot_corrupt"]`` and logged. By default the partition restarts
+is counted in ``metrics["snapshot_corrupt"]`` and logged. (A single rule that validation refuses by
+now is no corruption: it is left out with its state, logged and counted in
+``metrics["snapshot_rules_skipped"]``.) By default the partition restarts
 from the committed offset with a fresh runtime: this **loses the open runs** of that
 partition (the events before the committed offset are not replayed). With
 ``WorkerConfig.fail_on_corrupt_snapshot=True`` (fail closed) the assignment fails instead
@@ -286,6 +288,7 @@ METRIC_NAMES = (
     "assign_existing",
     "snapshots_restored",
     "snapshot_corrupt",
+    "snapshot_rules_skipped",
     "partition_resets",
     "records_discarded",
     "checkpoints",
@@ -515,6 +518,7 @@ class Worker:
         self._lost: set[TopicPartition] = set()  # checkpoint skipped: no longer owned
         self._rejected: dict[str, str] = {}  # rule_id -> last rejection reason (bounded)
         self._dl_failure_logged = False
+        self._skips_logged: set[tuple[TopicPartition, str]] = set()  # kinds of skipped records
         self._paused: set[TopicPartition] = set()  # paused on the source while pending
         # partitions sought by the worker whose first record at/after next_offset is checked;
         # value: whether the worker already re-sought it because of a gap
@@ -719,6 +723,15 @@ class Worker:
                 self._corrupt(tp, f"snapshot next_offset {rt.next_offset} past log end {end}")
                 return self._fresh_runtime(tp)
         self.metrics["snapshots_restored"] += 1
+        for rule_id, why in rt.skipped_rules.items():
+            self.metrics["snapshot_rules_skipped"] += 1
+            logger.error(
+                "partition %s: rule %r of the snapshot is refused now and was left out with its "
+                "state: %s",
+                tp,
+                rule_id,
+                why[:_MAX_REASON],
+            )
         if self._rules_ready:
             self._reconcile(rt)
         return rt
@@ -763,6 +776,7 @@ class Worker:
         self._failures.pop(tp, None)
         self._retry_at.pop(tp, None)
         self._poison.pop(tp, None)
+        self._skips_logged = {s for s in self._skips_logged if s[0] != tp}
         self._lost.discard(tp)
         self._resume(tp)
 
@@ -1376,6 +1390,7 @@ class Worker:
                     except DecodeError as exc:
                         if decoded:
                             self.metrics["future_timestamps"] += 1
+                        self._log_skip(rec, "future" if decoded else "invalid", exc.reason)
                         self._dead_letter(rec, exc.reason)
                     else:
                         event_id = f"{rec.topic}:{rec.partition}:{rec.offset}"
@@ -1493,6 +1508,21 @@ class Worker:
             now = rt.engine.stats["rule_errors"]
             self.metrics["rule_errors"] += now - self._rule_errors_seen.get(tp, 0)
             self._rule_errors_seen[tp] = now
+
+    def _log_skip(self, rec: Record, kind: str, reason: str) -> None:
+        """Log the first record of each ``kind`` skipped in a partition; the rest are counted."""
+        tp = (rec.topic, rec.partition)
+        if (tp, kind) in self._skips_logged:
+            return
+        self._skips_logged.add((tp, kind))
+        logger.warning(
+            "partition %s offset %d skipped: %s (the next ones of this kind are only counted, in "
+            "metrics[%r])",
+            tp,
+            rec.offset,
+            reason[:_MAX_REASON],
+            "future_timestamps" if kind == "future" else "dead_lettered",
+        )
 
     def _dead_letter(self, rec: Record, reason: str) -> None:
         """Hand a skipped record to the dead-letter sink; a failing ``put`` is counted (and

@@ -80,7 +80,9 @@ stores (`snapshot.py`).
   a device with a wrong clock or a producer that sends microseconds, would otherwise move the
   event-time watermark ahead of everybody else, and every later event would be dropped as late, also
   after a restart. An event under the limit still moves the watermark ahead by up to that much, so
-  lower the limit if your producers' clocks are reliable.
+  lower the limit if your producers' clocks are reliable. The first refusal of each partition is logged.
+  The worker's own clock matters too: if it is more than the limit behind, every current event is
+  refused and its offset committed, so keep it synchronised.
 - The worker is single threaded. The metrics endpoint runs in a separate daemon thread but only
   serves a string the worker thread published.
 
@@ -222,8 +224,10 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   - *Windows* place it by its timestamp and evaluate the window it belongs to. Sliding windows that end
     at events already processed are not evaluated again: if the late event was the one missing for a
     match there, that match is not emitted.
-  - *Sequences* bind in arrival order. It can complete or cancel a run that started before it, but a
-    `B` that arrives before its `A` is missed.
+  - *Sequences* bind in arrival order. A late event can complete or cancel a run that started before it, but a
+    `B` that arrives before its `A` is missed. With the default `skip: "skip_past_last"` a match also
+    ends every run that started before the match's last event, so a late `B` for one of those is missed:
+    `A@0, A@11, B@12`, then a late `B@5`, gives one match, and two with `skip_to_next` or `no_skip`.
   - *`all_of`* remembers the latest match of each branch, so a late event may find that its partner was
     replaced.
 
@@ -247,7 +251,11 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   `DeadLetterSink.put(record, reason)` and are counted (`dead_lettered`); the record is consumed
   either way. A failing `put` is counted (`dead_letter_failures`) and the record is still consumed.
   The shipped implementation is the in-memory `MemoryDeadLetter`; **the CLI does not configure a
-  dead-letter sink**, so under the CLI bad records are only counted and logged, not stored.
+  dead-letter sink**, so under the CLI bad records are not stored: they are counted, and the first one of each partition is
+  logged (undecodable and too far ahead separately).
+- **Rules that validation refuses by now.** If a snapshot holds a rule that a newer release refuses, that
+  rule is left out with its open runs, logged and counted (`snapshot_rules_skipped`). The other rules keep
+  theirs.
 - **Corrupt snapshots.** A corrupt snapshot (unreadable, wrong partition, rejected restore, or
   `next_offset` past the log end) is counted (`snapshot_corrupt`) and by default the partition
   restarts fresh from the committed offset, **losing its open runs**. With
@@ -295,7 +303,7 @@ The worker keeps one engine per `(topic, partition)`, so **events of different t
 rule**. A rule that needs them together would miss its matches, and "order without payment" would
 alert although the payment arrived. The worker therefore rejects such a rule when it arrives, with the
 reason in the log, `rule_rejected` and `Worker.rejected_rules()`; a previous version of it stays
-active. Rejected are rules in which a sequence, a window, an `all_of` or a cooldown
+active until the worker restarts. Rejected are rules in which a sequence, a window, an `all_of` or a cooldown
 
 - covers streams that come from more than one topic (one stream fed by two topics counts), or
 - covers a stream that this worker is fed and another one that it is not.
