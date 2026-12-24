@@ -85,6 +85,9 @@ def test_cli_parses_events_mapping() -> None:
     assert parse_key_values(None, "c") == {}
     with pytest.raises(ValueError, match="key=value"):
         parse_key_values(["novalue"], "--consumer-config")
+    with pytest.raises(ValueError) as info:  # a typo must not print a password
+        parse_key_values(["sasl.passwordhunter2"], "--consumer-config")
+    assert "hunter2" not in str(info.value)
 
 
 def test_cli_event_time_and_cadence_options() -> None:
@@ -246,6 +249,17 @@ def test_metrics_endpoint_serves_published_text() -> None:
     finally:
         server.stop()
     server.stop()  # idempotent
+
+
+def test_metrics_endpoint_closes_silent_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("patternstudio.runtime.metrics_http.REQUEST_TIMEOUT_S", 0.2)
+    server = MetricsServer(lambda: "x\n", host="127.0.0.1", port=0)
+    server.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as silent:
+            assert silent.recv(1) == b""  # closed by the server, not by our timeout
+    finally:
+        server.stop()
 
 
 def test_metrics_endpoint_never_renders_on_the_http_thread(

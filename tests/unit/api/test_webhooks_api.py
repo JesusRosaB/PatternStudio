@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from patternstudio.api.alerts import AlertBuffer, Subscription
 from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
-from patternstudio.api.webhooks import WebhookRegistry
+from patternstudio.api.webhooks import MAX_REGISTRATIONS, WebhookRegistry
 
 from .conftest import TOKEN
 from .live_rules import threshold
@@ -340,3 +340,35 @@ def test_env_proxy_setting_from_env() -> None:
     assert Settings.from_env({}).webhook_use_env_proxy is False
     env = {"PATTERNSTUDIO_API_WEBHOOK_USE_ENV_PROXY": "1"}
     assert Settings.from_env(env).webhook_use_env_proxy is True
+
+
+def test_registrations_that_wait_for_dns_leave_room_for_other_requests() -> None:
+    release = threading.Event()
+    waiting = threading.Semaphore(0)
+
+    def slow(host: str, port: Any, *args: Any, **kw: Any) -> list[Any]:
+        waiting.release()
+        assert release.wait(30)
+        return public(host, port)
+
+    client = mk(WebhookRegistry(resolver=slow, sender=Recorder()))
+    statuses: list[int] = []
+
+    def register() -> None:
+        statuses.append(client.post("/v2/webhooks", json={"url": URL}).status_code)
+
+    threads = [threading.Thread(target=register) for _ in range(MAX_REGISTRATIONS)]
+    try:
+        for t in threads:
+            t.start()
+        for _ in threads:
+            assert waiting.acquire(timeout=30)
+        r = client.post("/v2/webhooks", json={"url": URL})
+        assert (r.status_code, r.json()["error"]["code"]) == (429, "busy")
+        assert r.headers["Retry-After"] == "1"
+    finally:
+        release.set()
+        for t in threads:
+            t.join(30)
+    assert statuses == [201] * MAX_REGISTRATIONS
+    assert client.post("/v2/webhooks", json={"url": URL}).status_code == 201  # the slots are free

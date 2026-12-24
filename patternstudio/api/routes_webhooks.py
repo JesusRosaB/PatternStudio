@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from patternstudio.api.context import ApiContext
 from patternstudio.api.errors import ApiError
 from patternstudio.api.schemas import RULE_ID_PATTERN
-from patternstudio.api.webhooks import Webhook, WebhookLimit, WebhookNotFound, WebhookOut
+from patternstudio.api.webhooks import (
+    RegistrationsBusy,
+    Webhook,
+    WebhookLimit,
+    WebhookNotFound,
+    WebhookOut,
+)
 
 HeaderName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,64}$")]
 HeaderValue = Annotated[str, Field(max_length=1024)]
@@ -56,6 +62,10 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
             raise ApiError(422, "invalid_webhook", str(exc)) from None
         except WebhookLimit:
             raise ApiError(409, "webhook_limit", "too many webhooks; delete one first") from None
+        except RegistrationsBusy:
+            raise ApiError(
+                429, "busy", "too many registrations at once", headers={"Retry-After": "1"}
+            ) from None
         response.headers["Location"] = f"/v2/webhooks/{webhook.id}"
         return webhook.describe()
 

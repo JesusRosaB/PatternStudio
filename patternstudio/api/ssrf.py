@@ -37,6 +37,7 @@ _BLOCKED = [
     ipaddress.ip_network(n)
     for n in ("192.0.0.0/24", "192.88.99.0/24", "2001::/23", "2001:db8::/32", "2002::/16")
     + ("3fff::/20",)
+    + ("168.63.129.16/32",)  # public by its number, but the host agent inside an Azure VM
 ]
 
 

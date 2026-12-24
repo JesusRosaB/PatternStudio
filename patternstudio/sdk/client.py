@@ -103,8 +103,9 @@ class Client:
             raise ValueError("base_url must be an http(s) URL")
         if parts.username is not None or parts.password is not None:
             raise ValueError("base_url must not contain credentials; pass the token instead")
-        if not isinstance(token, str) or not token or not token.isprintable():
-            raise ValueError("token must be a non-empty string without control characters")
+        printable = isinstance(token, str) and token.isascii() and token.isprintable()
+        if not printable or not token:  # httpx would raise an error that contains the header
+            raise ValueError("token must be a non-empty string of printable ASCII characters")
         if max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
         self._base = base_url.rstrip("/")

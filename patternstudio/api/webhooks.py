@@ -32,6 +32,7 @@ from patternstudio.runtime.webhook_http import parse_target
 log = logging.getLogger("patternstudio.api")
 
 MAX_WEBHOOKS = 20
+MAX_REGISTRATIONS = 4  # at the same time
 THREAD_NAME = "patternstudio-webhook-dispatch"
 DRAIN_S = 2.0
 """How long :meth:`WebhookRegistry.stop` lets the webhooks finish, all together."""
@@ -87,6 +88,10 @@ def _redact(url: str) -> str:
     return f"{target.scheme}://{host}{port}/..."
 
 
+class RegistrationsBusy(Exception):
+    """Too many registrations are waiting for DNS already."""
+
+
 class WebhookRegistry:
     """Thread-safe. ``resolver`` and ``sender`` (the HTTP transport) are injectable for tests."""
 
@@ -106,6 +111,7 @@ class WebhookRegistry:
         self._queue_size = queue_size
         self._resolver = resolver
         self._sender = sender
+        self._registering = threading.BoundedSemaphore(MAX_REGISTRATIONS)
         self._lock = threading.Lock()
         self._webhooks: dict[str, Webhook] = {}  # in registration order
         self._dispatcher: tuple[threading.Thread, threading.Event] | None = None
@@ -120,8 +126,14 @@ class WebhookRegistry:
         description: str = "",
     ) -> Webhook:
         """Register a webhook; ``ValueError`` (safe to show) for a bad URL or header."""
-        # may wait for DNS: not under the lock
-        validate_webhook_url(url, allow_private=self._allow_private, resolver=self._resolver)
+        # may wait for DNS: not under the lock, and only a few at a time, because each one holds a
+        # thread of the pool that all routes share
+        if not self._registering.acquire(blocking=False):
+            raise RegistrationsBusy
+        try:
+            validate_webhook_url(url, allow_private=self._allow_private, resolver=self._resolver)
+        finally:
+            self._registering.release()
         webhook_id = f"wh_{secrets.token_hex(6)}"
         with self._lock:
             if len(self._webhooks) >= self._max_webhooks:

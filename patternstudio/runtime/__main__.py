@@ -119,7 +119,8 @@ def parse_key_values(values: Sequence[str] | None, option: str) -> dict[str, str
     for value in values or ():
         key, sep, val = value.partition("=")
         if not sep or not key.strip():
-            raise ValueError(f"{option} expects key=value, got {value!r}")
+            # without the value: these options can hold passwords
+            raise ValueError(f"{option} expects key=value; one of its values has no key or no '='")
         out[key.strip()] = val.strip()
     return out
 

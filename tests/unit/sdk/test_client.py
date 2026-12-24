@@ -72,6 +72,13 @@ def test_versions_are_read_page_by_page(api: Client) -> None:
         api.rules.versions("r1", limit=0)
 
 
+def test_a_token_that_cannot_be_a_header_is_refused_without_showing_it() -> None:
+    for token in ("", "a\nb", "clé-secrète"):
+        with pytest.raises(ValueError, match="printable ASCII") as info:
+            Client("http://api.test", token)
+        assert not token or token not in str(info.value)
+
+
 def test_a_repeated_version_cursor_is_an_error(sleeps: Sleeps) -> None:
     page = {"versions": [{"version": 3}], "next_before": 3}
     client = mock_client(lambda _: json_response(200, page), sleeps)

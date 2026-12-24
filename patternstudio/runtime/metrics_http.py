@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 logger = logging.getLogger(__name__)
 
+REQUEST_TIMEOUT_S = 5.0
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
@@ -54,6 +55,8 @@ class MetricsServer:
         health = self._health
 
         class _Handler(BaseHTTPRequestHandler):
+            timeout = REQUEST_TIMEOUT_S  # else a silent client keeps its thread for ever
+
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 if path in ("/metrics", "/"):

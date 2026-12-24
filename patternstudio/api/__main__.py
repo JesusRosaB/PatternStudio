@@ -55,6 +55,7 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_NO_EXTRA = 3
+MIN_TOKEN_CHARS = 16  # shorter ones only give a warning
 DEFAULT_STREAM = "default"
 TOPIC_RE = re.compile(r"[A-Za-z0-9._-]{1,249}")  # what Kafka allows
 TRACEBACK = "Traceback (most recent call last)"
@@ -191,6 +192,10 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     _configure_logging()
     if not settings.tokens and not settings.auth_disabled:
         log.warning("PATTERNSTUDIO_API_TOKENS is not set: every request but health gets 401")
+    if settings.auth_disabled:
+        log.warning("PATTERNSTUDIO_API_AUTH_DISABLED is set: every route is open, without a token")
+    elif any(len(token) < MIN_TOKEN_CHARS for token in settings.tokens):
+        log.warning("a token has less than %d characters: use long random ones", MIN_TOKEN_CHARS)
     if settings.db_path == ":memory:":
         log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
     try:

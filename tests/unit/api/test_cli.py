@@ -27,6 +27,7 @@ from patternstudio.api.__main__ import (
     build_parser,
     graceful_timeout_s,
     main,
+    serve,
 )
 from patternstudio.api.settings import Settings
 
@@ -136,6 +137,9 @@ POSITIVE = [
     "MAX_EVENT_BYTES",
     "MAX_EVENT_STRING_LEN",
     "MAX_RULES",
+    "MAX_RULE_VERSIONS",
+    "MAX_CONNECTIONS",
+    "KEEP_ALIVE_S",
     "ALERT_BUFFER",
 ]
 
@@ -264,6 +268,33 @@ def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     build_backend(args, Settings())
     assert (seen["events_topic"], seen["stream"]) == ("patternstudio.events", "default")
     assert build_backend(build_parser().parse_args(["serve", "--embedded"]), Settings()) is None
+
+
+@pytest.mark.parametrize(
+    ("settings", "warning"),
+    [
+        (Settings(auth_disabled=True, tokens=("t" * 32,)), "every route is open"),
+        (Settings(tokens=("t" * 32, "short-token")), "less than 16 characters"),
+        (Settings(), "every request but health gets 401"),
+        (Settings(tokens=("t" * 32,)), None),
+    ],
+)
+def test_weak_authentication_is_logged(
+    settings: Settings,
+    warning: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr("patternstudio.api.server.ApiServer.run", lambda self: None)
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+    monkeypatch.setattr("patternstudio.api.__main__.signal.signal", lambda *_: None)
+    serve(build_parser().parse_args(["serve", "--embedded"]), settings)
+    messages = [r.getMessage() for r in caplog.records if "--db" not in r.getMessage()]
+    assert "short-token" not in caplog.text
+    if warning is None:
+        assert messages == []
+    else:
+        assert len(messages) == 1 and warning in messages[0]
 
 
 def test_graceful_timeout_outlasts_a_dry_run() -> None:

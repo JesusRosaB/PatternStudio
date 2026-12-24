@@ -3286,6 +3286,16 @@
             },
             "description": "Validation error."
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Rate limited or too busy; see Retry-After."
+          },
           "500": {
             "content": {
               "application/json": {
