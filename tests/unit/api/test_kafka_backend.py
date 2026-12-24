@@ -140,6 +140,34 @@ def test_a_fatal_producer_error_replaces_the_producer(cluster: Cluster) -> None:
     assert len(cluster.producers) == before + 2
 
 
+def test_a_fatal_error_raised_by_produce_replaces_the_producer(cluster: Cluster) -> None:
+    b = mk(cluster)
+    before = len(cluster.producers)
+    cluster.produce_error = Exception(Err(FATAL, True))  # shaped like a KafkaException
+    with pytest.raises(BackendError):
+        b.ingest("default", [{"t": 1}])
+    cluster.produce_error = Exception(Err(TOO_LARGE))  # not fatal: this producer stays
+    with pytest.raises(BackendError):
+        b.ingest("default", [{"t": 1}])
+    cluster.produce_error = None
+    assert b.ingest("default", [{"t": 1}]).accepted == 1
+    assert len(cluster.producers) == before + 1
+
+
+def test_a_fatal_error_while_idle_is_noticed_before_sending(cluster: Cluster) -> None:
+    b = mk(cluster)
+    before = len(cluster.producers)
+    for p in list(cluster.producers):  # librdkafka reports it at the next poll only
+
+        def poll(timeout: float = 0, p: Any = p) -> int:
+            p.conf["error_cb"](Err(FATAL, True))
+            return 0
+
+        p.poll = poll  # type: ignore[method-assign]
+    assert b.ingest("default", [{"t": 1}]).accepted == 1
+    assert len(cluster.producers) == before + 1
+
+
 # ------------------------------------------------------------------------------------- keys
 
 

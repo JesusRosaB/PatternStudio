@@ -70,6 +70,7 @@ from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.decode import MAX_DEPTH
 from patternstudio.runtime.kafka import (
+    ERR_FATAL,
     ERR_MSG_SIZE_TOO_LARGE,
     ERR_PARTITION_EOF,
     KAFKA_ERROR_CODES,
@@ -253,7 +254,8 @@ class _Publisher:
 
     def send(self, messages: Sequence[tuple[bytes, bytes | None]]) -> list[str | None]:
         """Why each message was not delivered (``None``: it was). Raises when none was."""
-        producer = self._current()
+        self._current().poll(0)  # reports a fatal error that happened since the last call...
+        producer = self._current()  # ...which replaced the producer
         deadline = time.monotonic() + self._timeout_s
         batch = _Batch(len(messages))
         for index, (key, value) in enumerate(messages):
@@ -297,7 +299,10 @@ class _Publisher:
                     return False
                 producer.poll(_POLL_S)  # delivery reports free the queue
             except Exception as exc:  # noqa: BLE001 - KafkaException: this message only
-                batch.fail(index, _exc_code(exc), type(exc).__name__)
+                code = _exc_code(exc)
+                if code == ERR_FATAL or any(_is_fatal(arg) for arg in exc.args):
+                    batch.fatal = True
+                batch.fail(index, code, type(exc).__name__)
                 return True
 
     def drain(self) -> None:
