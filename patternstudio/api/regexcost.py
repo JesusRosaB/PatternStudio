@@ -57,7 +57,7 @@ CHAR = 2.0  # test one literal, or any character
 CLASS = 4.5  # look up a table of literals and ranges
 CATEGORY = 10.0  # test one category (``\w`` is up to four table lookups), or fold the case
 STEP = 3.0  # an anchor, a group boundary, a lookaround
-BOUNDARY = 22.0  # ``\b`` and ``\B``: test the characters on both sides
+BOUNDARY = 30.0  # ``\b`` and ``\B``: test the characters on both sides
 LOOP = 25.0  # one iteration of a repeated group
 MARK = 0.2  # saved and restored per capturing group of the pattern, by loops and alternations
 

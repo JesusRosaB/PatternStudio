@@ -54,6 +54,7 @@ KNOWN = [
     r"(a*)a*\1$b",
     r"(?i)(a*)a*\1$b",
     r"\d+\.\d+\.\d+",
+    r"\w*\w*" + r"\B" * 8 + "$b",
 ]
 
 # Characters whose tests are slow (numeric only, special case folding, outside the first plane).
