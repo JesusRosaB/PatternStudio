@@ -12,6 +12,8 @@ Before a rule is stored or evaluated every ``regex`` predicate must pass this ch
   ``(a+){20}``, ``(\\w+\\s?)*``);
 * a repeat whose body is empty or zero width (``(?:){9999}``, ``(?=a){5}``, ``(?:a{0}){3}``) is
   rejected, and the product of nested repeat maxima is capped at ``MAX_REPEAT_PRODUCT``;
+* a repeat (max > 1) contains no lookaround at any depth: it would run again at every step, which
+  multiplies the cost; elsewhere lookarounds are allowed;
 * at most ``MAX_VARIABLE_ELEMENTS`` variable-width elements (variable repeats, i.e. min != max,
   plus every alternation and conditional group, repeated or not) in one pattern;
 * at most ``MAX_REGEX_PER_RULE`` ``regex`` conditions in one rule (predicates, ``until`` and the
@@ -110,7 +112,7 @@ class _Scan:
         self.variable = 0
         self.reason: str | None = None
 
-    def walk(self, sub: Any, mult: int = 1) -> None:
+    def walk(self, sub: Any, mult: int = 1, repeated: bool = False) -> None:
         for op, av in sub.data:
             if self.reason is not None:
                 return
@@ -128,22 +130,25 @@ class _Scan:
                 if mult * factor > MAX_REPEAT_PRODUCT:
                     self.reason = f"nested repeat counts exceed {MAX_REPEAT_PRODUCT}"
                     return
-                self.walk(inner, mult * max(factor, 1))
+                self.walk(inner, mult * max(factor, 1), repeated or hi > 1)
             elif op == _SUBPATTERN:
-                self.walk(av[-1], mult)
+                self.walk(av[-1], mult, repeated)
             elif op == _BRANCH:
                 self.variable += 1
                 for branch in av[1]:
-                    self.walk(branch, mult)
+                    self.walk(branch, mult, repeated)
             elif op in _ASSERTS:
+                if repeated:
+                    self.reason = "lookaround inside a repeat"
+                    return
                 self.walk(av[1], mult)
             elif op == _ATOMIC:
-                self.walk(av, mult)
+                self.walk(av, mult, repeated)
             elif op == _GROUPREF_EXISTS:
                 self.variable += 1
-                self.walk(av[1], mult)
+                self.walk(av[1], mult, repeated)
                 if av[2] is not None:
-                    self.walk(av[2], mult)
+                    self.walk(av[2], mult, repeated)
 
 
 def _pattern_problem(pattern: str) -> str | None:

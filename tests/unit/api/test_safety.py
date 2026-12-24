@@ -212,3 +212,24 @@ def test_regex_cap_counts_every_place_of_the_rule() -> None:
     one_more = {"kind": "event", "where": _cmp("a")}
     items = [until, window, one_more]
     assert check_regex_safety(_rule({"kind": "any_of", "items": items})) == [TOO_MANY]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"(?:(?=ab)a)*c",
+        r"(?:(?!b)a)+c",
+        r"(?:(?<=a)a){2}",
+        r"(?:(?<!b)a){0,5}",
+        r"(?:((?=a)a)b)*",  # deeper inside the repeated group
+        r"(?:(?:(?=a)a){3})*",
+    ],
+)
+def test_lookaround_inside_a_repeat_is_refused(pattern: str) -> None:
+    problems = check_regex_safety(_event(_cmp(pattern)))
+    assert len(problems) == 1 and problems[0].endswith("lookaround inside a repeat")
+
+
+@pytest.mark.parametrize("pattern", [r"^(?!test)\w+$", r"(?=a*b)a", r"a(?<=a)b", r"(?:(?=a)a)?b"])
+def test_lookaround_outside_repeats_stays_allowed(pattern: str) -> None:
+    assert check_regex_safety(_event(_cmp(pattern))) == []
