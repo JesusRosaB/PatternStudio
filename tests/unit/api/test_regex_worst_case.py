@@ -47,6 +47,18 @@ def test_saved_groups_are_charged_inside_a_repeated_group(pattern: str, measured
     assert regexcost.worst_case_seconds(parsed, pattern, 256) >= measured
 
 
+def test_the_known_shapes_are_judged_by_their_structure_or_cost() -> None:
+    """All of them compile: "invalid" would mean that the guard did not understand them, and that
+    the search never timed them."""
+    for pattern in adversary.KNOWN:
+        re.compile(pattern)
+        problem = safety._analyse(pattern, 256)[0]
+        assert problem is None or problem.startswith("unsafe regex"), pattern
+    assert (
+        sum(p.count("()") > 12 and adversary.estimate(p) is not None for p in adversary.KNOWN) > 2
+    )
+
+
 def test_a_rule_is_timed_with_all_its_searches() -> None:
     """The first condition is false for "warm" too, so a shared engine would skip the others."""
     pattern = "a*a*$b|warm"

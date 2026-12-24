@@ -366,7 +366,8 @@ def compile_work(parsed: Any) -> int:
     stack: list[Any] = [parsed.data]
     while stack:
         for item in stack.pop():
-            if isinstance(item, tuple) and item and item[0] == _c.IN:
+            # by identity: opcodes are integers, and a repeat count or group number may equal one
+            if isinstance(item, tuple) and item and item[0] is _c.IN:
                 work += _compiled_class(item[1])
             elif isinstance(item, (tuple, list)):
                 stack.append(item)

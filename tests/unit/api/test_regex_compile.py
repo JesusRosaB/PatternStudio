@@ -71,6 +71,43 @@ def test_every_route_refuses_a_pattern_that_breaks_the_compiler() -> None:
 
 TOO_LARGE = "character classes too large"
 
+# every repeat count and number of groups, because the parser's opcodes are small integers too
+SIMPLE = {
+    "digits": lambda n: rf"^\d{{{n}}}$",
+    "open range": lambda n: f"a{{{n},}}",
+    "range": lambda n: f"[ab]{{{n},{n + 27}}}",
+    "lazy": lambda n: f"a{{{n},{n + 1}}}?",
+    "possessive": lambda n: f"a{{{n}}}+",
+    "repeated group": lambda n: f"(a){{{n}}}",
+    "lookbehind": lambda n: f"(?<=a{{{n}}})b",
+}
+
+
+@pytest.mark.parametrize("shape", SIMPLE)
+def test_simple_repeats_are_accepted_with_any_count(shape: str) -> None:
+    patterns = [SIMPLE[shape](n) for n in range(301)]
+    problems = {p: found for p in patterns if (found := _check(p))}
+    if shape in ("repeated group", "lookbehind"):  # an empty body is refused on purpose
+        problems.pop(patterns[0], None)
+    assert problems == {}
+
+
+@pytest.mark.parametrize(
+    "group", ["(a)", "(?:a)", "()", "[ab]", "(?i:a)", "(?=a)", r"(?P<g@>a)", "(?>a)"]
+)
+def test_simple_patterns_are_accepted_with_any_number_of_groups(group: str) -> None:
+    for n in range(1, 100):
+        pattern = "".join(group.replace("@", str(k)) for k in range(n))
+        if len(pattern) <= 200:
+            re.compile(pattern)
+            assert _check(pattern) == [], pattern
+
+
+@pytest.mark.parametrize("n", [13, 14, 20, 60])
+def test_references_to_any_group_are_analysed(n: int) -> None:
+    for tail in (rf"\{n}", f"(?({n})a|b)"):
+        assert _check("(a)" * n + tail) == [], (n, tail)
+
 
 @pytest.mark.parametrize(
     "pattern",
