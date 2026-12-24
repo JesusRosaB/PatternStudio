@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from patternstudio.api.alerts import AlertBuffer
+from patternstudio.api.alerts import AlertBuffer, Subscription
 from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
 from patternstudio.api.webhooks import WebhookRegistry
@@ -294,3 +294,49 @@ def test_private_webhooks_setting_reaches_the_default_registry() -> None:
         with TestClient(app, headers=H) as c:
             r = c.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"})
             assert r.status_code == status
+
+
+def test_no_false_missed_warning_for_an_alert_published_while_starting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Racing(AlertBuffer):
+        def subscribe(self) -> Subscription:
+            self.publish({"rule_id": "r", "ts_ms": 1})
+            return super().subscribe()
+
+    recorder = Recorder()
+    registry = WebhookRegistry(resolver=public, sender=recorder)
+    buf = Racing(10)
+    registry.start(buf)
+    registry.add(URL)
+    buf.publish({"rule_id": "r", "ts_ms": 2})
+    registry.stop()
+    assert [body["seq"] for _, _, body in recorder.calls] == [2]
+    assert "missed" not in caplog.text
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_env_proxy_setting_reaches_the_sender(
+    enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoint, proxy = _Endpoint(), _Endpoint()
+    monkeypatch.setenv("HTTP_PROXY", proxy.url.removesuffix("/in"))
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    settings = Settings(tokens=(TOKEN,), allow_private_webhooks=True, webhook_use_env_proxy=enabled)
+    try:
+        with TestClient(create_app(settings), headers=H) as c:
+            add(c, url=endpoint.url)
+            put_rule(c, threshold())
+            send(c, 50)
+            wait_until(lambda: len(endpoint.bodies) + len(proxy.bodies) == 1)
+        assert len(proxy.bodies) == enabled
+    finally:
+        endpoint.close()
+        proxy.close()
+
+
+def test_env_proxy_setting_from_env() -> None:
+    assert Settings.from_env({}).webhook_use_env_proxy is False
+    env = {"PATTERNSTUDIO_API_WEBHOOK_USE_ENV_PROXY": "1"}
+    assert Settings.from_env(env).webhook_use_env_proxy is True

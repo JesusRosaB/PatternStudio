@@ -197,9 +197,12 @@ def create_app(
         webhooks=(
             webhooks
             if webhooks is not None
-            else WebhookRegistry(allow_private=settings.allow_private_webhooks)
+            else WebhookRegistry(
+                allow_private=settings.allow_private_webhooks,
+                use_env_proxy=settings.webhook_use_env_proxy,
+            )
         ),
-        alert_streams=AlertStreams(settings.sse_heartbeat_s),
+        alert_streams=AlertStreams(settings.sse_heartbeat_s, settings.sse_send_timeout_s),
     )
 
     @asynccontextmanager

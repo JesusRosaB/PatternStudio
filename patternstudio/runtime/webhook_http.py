@@ -161,14 +161,16 @@ def _post_direct(
     deadline = time.monotonic() + timeout
     sock = _connect(addresses, target.port, deadline)
     try:
+        conn: http.client.HTTPConnection
         if target.scheme == "https":
             sock.settimeout(_left(deadline))
             context = ssl.create_default_context()
             # certificate and SNI are checked for the name in the URL, not for the address
             sock = context.wrap_socket(sock, server_hostname=target.host.removesuffix("."))
+            conn = http.client.HTTPSConnection(target.host, target.port, context=context)
+        else:
+            conn = http.client.HTTPConnection(target.host, target.port)
         sock.settimeout(_left(deadline))
-        kind = http.client.HTTPSConnection if target.scheme == "https" else None
-        conn = (kind or http.client.HTTPConnection)(target.host, target.port)
         conn.sock = sock  # already connected: ``request`` does not open another one
         conn.request("POST", target.path, body, {**headers, "Connection": "close"})
         response = http.client.HTTPResponse(
@@ -186,6 +188,8 @@ def post_json(
     body: bytes,
     timeout: float,
     addresses: Sequence[str] | None = None,
+    *,
+    use_env_proxy: bool = False,
 ) -> int:
     """POST ``body`` and return the status; every connection or protocol error is ``OSError``.
 
@@ -193,12 +197,14 @@ def post_json(
     host name for the ``Host`` header and for TLS. ``timeout`` bounds the whole exchange except
     name resolution. Redirects are not followed.
 
-    A proxy is used only when ``http_proxy``/``https_proxy`` (and ``no_proxy``) in the
-    environment say so. The proxy then opens the connection: ``addresses`` is not used, and
-    ``timeout`` bounds each socket operation instead of the exchange.
+    Proxies are ignored unless ``use_env_proxy`` is set and ``http_proxy``/``https_proxy`` (and
+    ``no_proxy``) in the environment say so. The proxy then resolves the host and opens the
+    connection: ``addresses`` is not used, so a check made on them no longer protects against DNS
+    rebinding, and ``timeout`` bounds each socket operation instead of the exchange.
     """
     target = parse_target(url)
-    proxy = urllib.request.getproxies_environment().get(target.scheme)
+    proxies = urllib.request.getproxies_environment() if use_env_proxy else {}
+    proxy = proxies.get(target.scheme)
     try:
         if proxy and not urllib.request.proxy_bypass_environment(target.host):  # type: ignore[attr-defined]
             return _post_by_proxy(url, target.scheme, proxy, headers, body, timeout)

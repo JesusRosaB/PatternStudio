@@ -2,6 +2,7 @@
 
 :class:`AlertStream` turns one subscription into SSE frames; it blocks, so the response runs it
 in a thread of its own limiter: open streams never take threads from the other routes.
+A client that stops reading is cut when one send takes longer than the send timeout.
 :class:`AlertStreams` knows every open stream and ends them at shutdown.
 
 Frames::
@@ -15,6 +16,7 @@ Frames::
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -26,10 +28,12 @@ from typing import Any
 import anyio
 import anyio.to_thread
 from starlette.responses import StreamingResponse
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from patternstudio.api.alerts import MAX_SUBSCRIBERS, Subscription, TooManySubscribers
 from patternstudio.api.backend import AlertFeed
+
+log = logging.getLogger("patternstudio.api")
 
 KEEPALIVE = b": keepalive\n\n"
 DROPPED = b"event: dropped\ndata: {}\n\n"
@@ -39,6 +43,10 @@ MAX_WAIT_S = 60.0
 
 class StreamsClosed(Exception):
     """The app is shutting down: no new streams."""
+
+
+class _Stalled(Exception):
+    """The client did not take a message within the send timeout."""
 
 
 def _alert_frame(alert: dict[str, Any]) -> bytes:
@@ -124,12 +132,19 @@ class AlertStream:
 class AlertStreams:
     """The open streams of one app."""
 
-    def __init__(self, heartbeat_s: float, max_streams: int = MAX_SUBSCRIBERS) -> None:
+    def __init__(
+        self,
+        heartbeat_s: float,
+        send_timeout_s: float = 10.0,
+        max_streams: int = MAX_SUBSCRIBERS,
+    ) -> None:
         self._heartbeat_s = heartbeat_s
+        self.send_timeout_s = send_timeout_s
         self._max_streams = max_streams
         self._lock = threading.Lock()
         self._open: set[Subscription] = set()
         self._closing = False
+        self._stalled_dropped = 0
         # each stream uses one thread at most and streams are bounded: nothing more to limit
         self.limiter = anyio.CapacityLimiter(math.inf)
 
@@ -137,6 +152,16 @@ class AlertStreams:
     def active(self) -> int:
         with self._lock:
             return len(self._open)
+
+    def stats(self) -> dict[str, int]:
+        """``active`` streams, and ``stalled_dropped``: clients cut because they stopped
+        reading."""
+        with self._lock:
+            return {"active": len(self._open), "stalled_dropped": self._stalled_dropped}
+
+    def note_stalled(self) -> None:
+        with self._lock:
+            self._stalled_dropped += 1
 
     def open(
         self, feed: AlertFeed, *, rule_id: str | None, last_event_id: int | None
@@ -184,8 +209,8 @@ class AlertStreams:
 
 
 class AlertStreamResponse(StreamingResponse):
-    """Ends as soon as the client leaves, also while no alert arrives, and always releases the
-    subscription."""
+    """Ends as soon as the client leaves (also while no alert arrives) or stops reading, and
+    always releases the subscription."""
 
     media_type = "text/event-stream"
 
@@ -209,6 +234,14 @@ class AlertStreamResponse(StreamingResponse):
             yield chunk
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        timeout_s = self._streams.send_timeout_s
+
+        async def bounded_send(message: Message) -> None:
+            with anyio.move_on_after(timeout_s) as limit:
+                await send(message)
+            if limit.cancelled_caught:
+                raise _Stalled
+
         try:
             async with anyio.create_task_group() as tasks:
 
@@ -218,8 +251,13 @@ class AlertStreamResponse(StreamingResponse):
                     tasks.cancel_scope.cancel()
 
                 tasks.start_soon(watch)
-                with suppress(OSError):  # the client is gone
-                    await self.stream_response(send)
+                try:
+                    await self.stream_response(bounded_send)
+                except OSError:
+                    pass  # the client is gone
+                except _Stalled:
+                    self._streams.note_stalled()
+                    log.warning("alert stream ended: the client stopped reading")
                 tasks.cancel_scope.cancel()
         finally:
             self._streams.release(self._sub)

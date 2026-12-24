@@ -35,7 +35,11 @@ class Settings:
     db_path: str = ":memory:"
     cors_origins: tuple[str, ...] = ()
     allow_private_webhooks: bool = False  # let webhooks reach loopback and private addresses
+    # True: webhooks go through http_proxy/https_proxy of the environment. This weakens the
+    # protection against DNS rebinding: the proxy resolves the host again, after our check.
+    webhook_use_env_proxy: bool = False
     sse_heartbeat_s: float = 15.0
+    sse_send_timeout_s: float = 10.0  # a stream client that takes no data for this long is cut
     dryrun_timeout_s: float = 10.0
     dryrun_max_concurrent: int = 2
     # test hook: replaces the dry-run child entry point (must be a picklable module-level function)
@@ -52,6 +56,8 @@ class Settings:
             raise ValueError("ingest_batch_budget_s must be a finite number > 0")
         if not math.isfinite(self.sse_heartbeat_s) or self.sse_heartbeat_s <= 0:
             raise ValueError("sse_heartbeat_s must be a finite number > 0")
+        if not math.isfinite(self.sse_send_timeout_s) or self.sse_send_timeout_s <= 0:
+            raise ValueError("sse_send_timeout_s must be a finite number > 0")
         if self.state_ttl_ms is not None and self.state_ttl_ms < 1:
             raise ValueError("state_ttl_ms must be >= 1 when set")
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
@@ -61,6 +67,9 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
         d = cls()
         p = "PATTERNSTUDIO_API_"
+
+        def flag(name: str) -> bool:
+            return env.get(p + name, "").strip().lower() in _TRUE
 
         def num(name: str, default: int) -> int:
             raw = env.get(p + name)
@@ -93,7 +102,7 @@ class Settings:
 
         return cls(
             tokens=_csv(env.get(p + "TOKENS", "")),
-            auth_disabled=env.get(p + "AUTH_DISABLED", "").strip().lower() in _TRUE,
+            auth_disabled=flag("AUTH_DISABLED"),
             max_body_bytes=num("MAX_BODY_BYTES", d.max_body_bytes),
             max_ingest_batch=num("MAX_INGEST_BATCH", d.max_ingest_batch),
             max_dryrun_events=num("MAX_DRYRUN_EVENTS", d.max_dryrun_events),
@@ -108,10 +117,10 @@ class Settings:
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             db_path=env.get(p + "DB", d.db_path),
             cors_origins=_csv(env.get(p + "CORS", "")),
-            allow_private_webhooks=(
-                env.get(p + "ALLOW_PRIVATE_WEBHOOKS", "").strip().lower() in _TRUE
-            ),
+            allow_private_webhooks=flag("ALLOW_PRIVATE_WEBHOOKS"),
+            webhook_use_env_proxy=flag("WEBHOOK_USE_ENV_PROXY"),
             sse_heartbeat_s=seconds("SSE_HEARTBEAT_S", d.sse_heartbeat_s),
+            sse_send_timeout_s=seconds("SSE_SEND_TIMEOUT_S", d.sse_send_timeout_s),
             dryrun_timeout_s=seconds("DRYRUN_TIMEOUT_S", d.dryrun_timeout_s),
             dryrun_max_concurrent=max_conc,
         )

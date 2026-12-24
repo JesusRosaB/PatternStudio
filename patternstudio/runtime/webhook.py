@@ -57,7 +57,7 @@ class WebhookSender:
     """POSTs JSON payloads to one URL from its own thread (see the module doc).
 
     ``resolve`` runs before every attempt, so a destination can be checked again right before it
-    is used. ``sender`` replaces the HTTP transport and ``sleep`` the backoff wait (tests); the
+    is used; ``use_env_proxy`` weakens that, see :func:`~.webhook_http.post_json`. ``sender`` replaces the HTTP transport and ``sleep`` the backoff wait (tests); the
     default wait ends early when ``close`` gives up.
     """
 
@@ -74,6 +74,7 @@ class WebhookSender:
         sender: Sender | None = None,
         sleep: Callable[[float], object] = time.sleep,
         resolve: Resolve | None = None,
+        use_env_proxy: bool = False,
         name: str | None = None,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -96,6 +97,7 @@ class WebhookSender:
         self._backoff_s = backoff_s
         self._sender = sender
         self._resolve = resolve
+        self._use_env_proxy = use_env_proxy
         self._abort = threading.Event()  # close() ran out of time: give up at once
         self._sleep = self._abort.wait if sleep is time.sleep else sleep
         self._cond = threading.Condition()  # guards everything below
@@ -218,7 +220,14 @@ class WebhookSender:
                 raise _Blocked from None
         if self._sender is not None:
             return self._sender(self._url, self._headers, payload, self._timeout_s)
-        return post_json(self._url, self._headers, payload, self._timeout_s, addresses)
+        return post_json(
+            self._url,
+            self._headers,
+            payload,
+            self._timeout_s,
+            addresses,
+            use_env_proxy=self._use_env_proxy,
+        )
 
 
 class WebhookSink(WebhookSender):

@@ -94,12 +94,14 @@ class WebhookRegistry:
         self,
         *,
         allow_private: bool = False,
+        use_env_proxy: bool = False,
         max_webhooks: int = MAX_WEBHOOKS,
         queue_size: int = 1000,
         resolver: Resolver = socket.getaddrinfo,
         sender: Sender | None = None,
     ) -> None:
         self._allow_private = allow_private
+        self._use_env_proxy = use_env_proxy
         self._max_webhooks = max_webhooks
         self._queue_size = queue_size
         self._resolver = resolver
@@ -134,6 +136,7 @@ class WebhookRegistry:
                     allow_private=self._allow_private,
                     resolver=self._resolver,
                 ),
+                use_env_proxy=self._use_env_proxy,
                 name=f"{webhook_id}@{parse_target(url).host}",
             )
             webhook = Webhook(
@@ -184,10 +187,11 @@ class WebhookRegistry:
             if self._dispatcher is not None:
                 return
             stopping = threading.Event()
-            seen = feed.latest_seq
+            sub = feed.subscribe()
+            seen = feed.latest_seq  # after subscribing: no alert falls in between unseen
             thread = threading.Thread(
                 target=self._dispatch,
-                args=(feed, feed.subscribe(), seen, stopping),
+                args=(feed, sub, seen, stopping),
                 name=THREAD_NAME,
                 daemon=True,
             )

@@ -138,7 +138,11 @@ def test_unresolvable_name_is_invalid_at_registration_and_transient_at_send() ->
     def fail(*args: Any, **kw: Any) -> Any:
         raise socket.gaierror("no such host")
 
-    with pytest.raises(ValueError, match="resolve"):
-        validate_webhook_url("http://a.example/", allow_private=False, resolver=fail)
+    messages = []
+    for resolve in (fail, resolver("10.0.0.1"), resolver()):
+        with pytest.raises(ValueError, match="resolve") as err:
+            validate_webhook_url("http://a.example/", allow_private=False, resolver=resolve)
+        messages.append(str(err.value))
+    assert len(set(messages)) == 1  # does not tell which internal names exist
     with pytest.raises(OSError):
         resolve_webhook_url("http://a.example/", allow_private=False, resolver=fail)

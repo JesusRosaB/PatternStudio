@@ -8,9 +8,8 @@ A name is refused when **any** of its addresses is.
 
 **DNS rebinding.** :func:`resolve_webhook_url` runs before every delivery attempt and returns the
 addresses it checked; the transport connects to those, for http and https, and does not resolve
-the name again. The one remaining gap is an outgoing proxy configured in the environment
-(``http_proxy``/``https_proxy``): the proxy resolves the name itself, so it must refuse internal
-destinations.
+the name again. Proxies of the environment are ignored unless ``Settings.webhook_use_env_proxy`` is
+set; such a proxy resolves the name itself, so it must refuse internal destinations.
 """
 
 from __future__ import annotations
@@ -22,6 +21,9 @@ from collections.abc import Callable
 from typing import Any
 
 from patternstudio.runtime.webhook_http import Target, parse_target
+
+# one message for both outcomes: it must not tell which internal names exist
+_UNREACHABLE = "url host does not resolve to an allowed address"
 
 Resolver = Callable[..., Any]
 """``socket.getaddrinfo`` or a stand-in with its signature and result."""
@@ -89,7 +91,7 @@ def resolve_webhook_url(
         return [target.host.removesuffix(".")]
     addresses = _lookup(target, resolver)
     if not addresses or not all(_is_public(a) for a in addresses):
-        raise ValueError("url host resolves to an address that is not allowed")
+        raise ValueError(_UNREACHABLE)
     return addresses
 
 
@@ -105,4 +107,4 @@ def validate_webhook_url(
     try:
         resolve_webhook_url(url, allow_private=False, resolver=resolver)
     except OSError:
-        raise ValueError("url host does not resolve") from None
+        raise ValueError(_UNREACHABLE) from None

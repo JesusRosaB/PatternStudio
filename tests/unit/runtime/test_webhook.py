@@ -373,6 +373,11 @@ def test_https_checks_the_certificate_for_the_name_not_the_address(
 ) -> None:
     names: list[str] = []
 
+    def second_context(*args: Any, **kw: Any) -> Any:
+        raise AssertionError("one TLS context per attempt is enough")
+
+    monkeypatch.setattr("ssl._create_default_https_context", second_context)
+
     class Context:
         def wrap_socket(self, sock: Any, server_hostname: str) -> Any:
             names.append(server_hostname)
@@ -390,12 +395,33 @@ def test_https_refuses_an_untrusted_or_plain_endpoint(receiver: Receiver) -> Non
     assert receiver.requests == []
 
 
-def test_proxy_only_from_the_environment_and_redirects_still_not_followed(
+def test_env_proxy_is_ignored_by_default(
+    receiver: Receiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = Receiver()
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.port}")
+    url = f"http://hook.invalid:{receiver.port}/in"
+    try:
+        s = WebhookSender(url, resolve=lambda _: ["127.0.0.1"])
+        s.submit_bytes(b"{}")
+        s.close()
+        assert s.stats()["sent"] == 1 and proxy.requests == []
+        assert [r[0] for r in receiver.requests] == ["/in"]
+        s = WebhookSender(url, resolve=lambda _: ["127.0.0.1"], use_env_proxy=True)
+        s.submit_bytes(b"{}")
+        s.close()
+        assert [r[0] for r in proxy.requests] == [url] and len(receiver.requests) == 1
+    finally:
+        proxy.close()
+
+
+def test_env_proxy_when_enabled_still_does_not_follow_redirects(
     receiver: Receiver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{receiver.port}")
     receiver.status, receiver.location = 302, "http://other.invalid/"
-    assert post_json("http://hook.invalid/in", {"X-Key": "v"}, b"{}", 5) == 302
+    status = post_json("http://hook.invalid/in", {"X-Key": "v"}, b"{}", 5, use_env_proxy=True)
+    assert status == 302
     assert [r[0] for r in receiver.requests] == ["http://hook.invalid/in"]
 
 
