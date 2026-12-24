@@ -27,6 +27,25 @@ A v2 rewrite (pure-Python CEP engine and partitioned Kafka runtime) is in develo
 `v2` branch and is not released. It is not described by the rest of this README, which covers v1.
 See [docs/runtime.md](docs/runtime.md) for the v2 runtime guide, including what is not yet verified.
 
+### v2 API
+
+The `/v2` REST API manages rules (with versions, validation, explanation and dry-run), takes events
+and serves alerts by query, live stream or webhook. It runs on its own, matching events in its own
+process, or in front of the Kafka workers. There is a Python client and an optional AI rule generator.
+The web interface does not use it yet. From a clone of the `v2` branch:
+
+```bash
+pip install -e .[api,sdk]
+export PATTERNSTUDIO_API_TOKENS=dev-token
+python -m patternstudio.api serve --embedded
+# in another terminal
+PATTERNSTUDIO_TOKEN=dev-token python examples/api_quickstart.py
+```
+
+[docs/api.md](docs/api.md) is the guide, with the limits, the known risks and what is not verified.
+To match events in your own program without a server, see
+[examples/embedded_library.py](examples/embedded_library.py).
+
 ---
 
 ## ✨ Key Features

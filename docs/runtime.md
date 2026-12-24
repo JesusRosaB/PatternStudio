@@ -54,8 +54,8 @@ Risks still **not** checked against a real broker (the run above did not exercis
   decides which events are dropped as late, it does not reorder (spec section 9).
 - **Holding the processing-time watermark while the worker lags.** The processing-time watermark
   follows the wall clock even when the consumer is behind.
-- **MQTT, HTTP/WebSocket sources, webhook and SSE sinks.** The HTTP/WebSocket source and the webhook
-  and SSE sinks belong to the API plan.
+- **MQTT and WebSocket sources.** HTTP ingestion, webhooks and the SSE alert stream are part of the
+  `/v2` API ([api.md](api.md)); the worker CLI itself only reads from and writes to Kafka.
 
 ## Worker model
 
@@ -138,7 +138,8 @@ open runs. Partition ownership lost without a callback (`on_lost`) is never save
 
 Rules live in a compacted topic (default `patternstudio.rules`, one partition recommended). Key =
 `rule_id`, value = rule JSON (an IR v2 document with `ir_version` 2, or a v1 rule compiled by
-`compile_v1`); an empty value is a delete tombstone. Every worker reads the topic from the beginning
+`compile_v1`); an empty value is a delete tombstone. `kind` is required on every pattern node and
+predicate of an IR v2 document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule without it is rejected. Every worker reads the topic from the beginning
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
 authoritative and rules restored from a snapshot that the feed does not know ("zombie" rules whose

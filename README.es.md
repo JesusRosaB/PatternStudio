@@ -21,6 +21,34 @@
 
 ---
 
+## v2 (en desarrollo, privada)
+
+En la rama `v2` se está desarrollando una reescritura (motor CEP en Python puro y runtime
+particionado sobre Kafka) que no se ha publicado. El resto de este README describe la v1. La guía del
+runtime, que indica también lo que no se ha verificado, está en [docs/runtime.md](docs/runtime.md)
+(en inglés).
+
+### API v2
+
+La API REST `/v2` gestiona reglas (con versiones, validación, explicación y simulación), recibe
+eventos y sirve las alertas por consulta, en directo o por webhook. Funciona por sí sola, evaluando
+los eventos en su propio proceso, o delante de los workers de Kafka. Hay un cliente de Python y un
+generador opcional de reglas con IA. La interfaz web todavía no la usa. Desde un clon de la rama `v2`:
+
+```bash
+pip install -e .[api,sdk]
+export PATTERNSTUDIO_API_TOKENS=dev-token
+python -m patternstudio.api serve --embedded
+# en otra terminal
+PATTERNSTUDIO_TOKEN=dev-token python examples/api_quickstart.py
+```
+
+La guía es [docs/api.md](docs/api.md) (en inglés), con los límites, los riesgos conocidos y lo que no
+se ha verificado. Para evaluar eventos dentro de tu propio programa, sin servidor, mira
+[examples/embedded_library.py](examples/embedded_library.py).
+
+---
+
 ## ✨ Características Principales
 
 ### 🎨 **Interfaz Visual Intuitiva**

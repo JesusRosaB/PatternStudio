@@ -110,7 +110,7 @@ One process type, `worker`, run as one or many instances (same image):
 **Status after Plan 3** (details: `docs/runtime.md`, `docs/decisions/2026-runtime-throughput.md`):
 - **Delivered**: distribution (one worker type, consumer groups, eager rebalance), hot deploy through the compacted rules topic (version = topic offset), snapshots plus offset commit (flush, save, commit) with recovery, timers driven by processing-time or event-time watermarks, Kafka source/rule feed/sink, and the embedded in-memory mode.
 - **Decision, snapshot per partition**: one `Engine` per assigned partition, one snapshot per `(topic, partition)` holding `next_offset`, engine state, rule versions and watermark; a rebalance moves state by snapshot and offset, never by key migration. Workers share one state directory.
-- **Limit, co-partitioning**: the worker does not repartition; a rule is only correct if the producer keys events by (a superset of) its `partition_by`. Not detected at runtime.
+- **Limit, co-partitioning**: the worker does not repartition; a rule is only correct if the producer keys events by a non-empty subset of its `partition_by` (or by one constant key). Not detected by the worker; the API's Kafka mode refuses rules that break it.
 - **Not delivered**: exactly-once (non-goal), repartitioning, MQTT; the HTTP/WebSocket source and the webhook/SSE sinks are left for the API plan.
 - **Verified once, not soaked**: the integration test, compose stack and image build passed one smoke run against a single real broker (2026-12-24); fault injection, sustained load and the risks listed in `docs/runtime.md` remain unchecked.
 
@@ -119,6 +119,15 @@ One process type, `worker`, run as one or many instances (same image):
 - The UI is just a client of this API; no UI-only functionality.
 - API versioned under `/v2`; v1 rule payloads are accepted and compiled.
 - Auth by API token; Python SDK in `sdk/`.
+
+**Status after Plan 4** (details, limits and what was not verified: `docs/api.md`; contract: `docs/api/openapi.json`):
+- **Delivered**: rules CRUD with versions and restore, enable/disable, validate, explain (EN/ES), dry-run in a child process, HTTP event ingestion (single and batch), alert query, SSE stream and webhooks, stream registry (validation warnings only), token auth, `ai-generate` with a minimal prompt, a validation loop and a rate limit, health, metrics, JSON access log, OpenAPI document, Python SDK, examples.
+- **Decision, location**: the code is in `patternstudio/api` and `patternstudio/sdk` (extras `api` and `sdk`), not in top-level `api/` and `sdk/` as sketched in 5.1. The v1 `api/main.py` stays until the frontend moves.
+- **Decision, two backends**: embedded (engine in the API process) and Kafka (Plan 3 workers) behind one protocol. One API process per rule database file.
+- **Limit**: the alert buffer and the webhook registry are in memory, per API instance.
+- **Limit, regexes**: the safety check is a heuristic; the residual risk is described in `docs/api.md`.
+- **Not delivered**: reference tables and joins, WebSocket ingestion, NL prompt work and gold set, UI on `/v2`, per-rule permissions, tenants.
+- **Not verified**: the Kafka integration test and the compose stack passed once, before the last changes to the Kafka backend, and were not run again; no load, multi-instance or real-model test.
 
 ### 5.5 NL layer
 - Prompt/grammar targets IR v2; output validated by Pydantic + semantic checks (aliases defined, windows positive, referenced fields exist if a schema is registered).
@@ -150,7 +159,9 @@ One process type, `worker`, run as one or many instances (same image):
 - M3: absence/not, and/or, skip strategies, event time + watermarks, state TTL.
 - M4: worker runtime (Kafka consumer groups, rules topic, state store + snapshots, timers, sinks); v1 parity verified against the 1.0 benchmark rule sets; multi-worker test; benchmarks vs 1.0.
 - M5: NL layer v2 + back-explanation + gold set; `/v2` API, SDK, dry-run, ingestion endpoints.
+  - *Partly done (Plan 4)*: `/v2` API, SDK, dry-run, ingestion, back-explanation and a minimal `ai-generate`. Remaining: the NL prompt work, the gold set and the step where the user confirms the explanation.
 - M6: joins/reference tables, schemas, frontend, auth, metrics, connectors.
+  - *Partly done (Plan 4)*: token auth, API metrics, stream registry (warnings only), webhook and SSE alerts. Remaining: the v2 frontend, joins/reference tables, MQTT.
 - M7: docs, examples, release `v2.0.0`, public GitHub repo.
 
 ## 7. Left to the builder
