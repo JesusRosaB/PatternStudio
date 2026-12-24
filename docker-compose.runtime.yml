@@ -11,6 +11,14 @@
 #   # metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
 #   # API:     http://localhost:8000/v2/health
 #
+# Every port is published on 127.0.0.1 only, because the broker and the worker metrics have no
+# authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
+# check of the API. To use them from other machines, do not just remove the address. Give Kafka a
+# listener with TLS and SASL (KAFKA_LISTENERS, KAFKA_ADVERTISED_LISTENERS) and pass the credentials
+# to the workers with --consumer-config, --rules-config and --producer-config (the API has no
+# options for them yet); put a reverse proxy with TLS in front of the API. Ports that Docker
+# publishes usually bypass the firewall of the host.
+#
 # The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
 # environment. There is no default: when it is unset the API answers 401 to everything but
 # /v2/health. PATTERNSTUDIO_API_EVENT_KEY_FIELDS (default sensor_id) are the event fields that make
@@ -38,6 +46,8 @@ x-worker: &worker
   restart: unless-stopped
   stop_signal: SIGTERM
   stop_grace_period: 30s
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
   volumes:
     - worker-state:/state
 
@@ -60,7 +70,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     ports:
-      - "29092:29092"
+      - "127.0.0.1:29092:29092"
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
       interval: 5s
@@ -95,7 +105,7 @@ services:
       - --metrics-port=9100
       - --consumer-config=session.timeout.ms=10000
     ports:
-      - "9101:9100"
+      - "127.0.0.1:9101:9100"
 
   worker-2:
     <<: *worker
@@ -108,7 +118,7 @@ services:
       - --metrics-port=9100
       - --consumer-config=session.timeout.ms=10000
     ports:
-      - "9102:9100"
+      - "127.0.0.1:9102:9100"
 
   api:
     build:
@@ -122,6 +132,8 @@ services:
     stop_signal: SIGTERM
     # longer than the server's graceful timeout (15 s) plus stopping the backend and the webhooks
     stop_grace_period: 45s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       PATTERNSTUDIO_API_TOKENS:  # passed through from the environment, no default on purpose
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}
@@ -137,7 +149,7 @@ services:
     volumes:
       - api-data:/data  # one API process per database file: do not scale this service
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
 volumes:
   worker-state:
