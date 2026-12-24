@@ -287,10 +287,11 @@ What bounds the damage is the length limit on the text a regex reads (256 charac
 raising `MAX_EVENT_STRING_LEN` raises this risk steeply. Dry-runs are killed at their time limit.
 
 Live matching is not. The cost of an event multiplies by the regex conditions of a rule and by the
-number of rules, and in embedded mode nothing limits the time of one event across all rules: a few
-accepted rules with slow patterns can block the engine for many seconds. A slow match also holds up
-the other requests of the process, `/v2/health` included, so a probe may take the API for dead. Use
-Kafka mode when people you do not trust can write rules.
+number of rules, and in embedded mode nothing limits the time of one event across all rules. A slow
+match also holds up the other requests of the process, `/v2/health` included, so a probe may take
+the API for dead. A single accepted rule is enough: with 20 conditions `a*a*a*$b` and a text of 256
+`a`, one event took 19 s here and a health request sent meanwhile waited 17 s. Use Kafka mode when
+people you do not trust can write rules.
 
 ## AI generation
 
@@ -378,7 +379,7 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest -m "not integration and not benchmark"` | `1507 passed, 2 skipped, 12 xfailed, 1 warning in 106.04s` |
+| `pytest -m "not integration and not benchmark"` | `1567 passed, 2 skipped, 12 xfailed, 1 warning in 110.68s` |
 | `mypy patternstudio` | `Success: no issues found in 84 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
 | `ruff format --check patternstudio scripts tests/unit examples` | `169 files already formatted` |
