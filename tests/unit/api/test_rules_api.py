@@ -1,0 +1,498 @@
+from __future__ import annotations
+
+import copy
+import logging
+import threading
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from patternstudio.api.app import create_app
+from patternstudio.api.deploy import DeployError
+from patternstudio.api.settings import Settings
+from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore, StoredRule, StoreError
+from patternstudio.ir.models import Rule
+
+from .conftest import TOKEN
+
+H = {"Authorization": f"Bearer {TOKEN}"}
+
+
+class FakeDeployer:
+    def __init__(self) -> None:
+        self.applied: list[StoredRule] = []
+        self.removed: list[str] = []
+        self.fail: str | None = None
+
+    def apply(self, stored: StoredRule) -> None:
+        if self.fail:
+            raise DeployError(self.fail)
+        self.applied.append(stored)
+
+    def remove(self, rule_id: str) -> None:
+        if self.fail:
+            raise DeployError(self.fail)
+        self.removed.append(rule_id)
+
+
+def mk(
+    settings: Settings | None = None, store: Any = None, deployer: Any = None
+) -> tuple[TestClient, FakeDeployer]:
+    d = deployer or FakeDeployer()
+    app = create_app(settings or Settings(tokens=(TOKEN,)), store=store, deployer=d)
+    return TestClient(app, raise_server_exceptions=False, headers=H), d
+
+
+@pytest.fixture
+def c() -> TestClient:
+    return mk()[0]
+
+
+def v2(rid: str = "r1", name: str | None = None, **extra: Any) -> dict[str, Any]:
+    return {
+        "ir_version": 2,
+        "id": rid,
+        "name": name or f"name-{rid}",
+        "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "t", "op": ">", "value": 1}},
+        **extra,
+    }
+
+
+def _code(r: Any) -> str:
+    return str(r.json()["error"]["code"])
+
+
+def test_create_v2_rule_201_and_get_equal(c: TestClient) -> None:
+    r = c.post("/v2/rules", json=v2("r1", tags=["a"]))
+    assert r.status_code == 201
+    assert r.headers["location"] == "/v2/rules/r1"
+    body = r.json()
+    assert set(body) == {
+        "rule",
+        "version",
+        "deploy_status",
+        "deploy_error",
+        "created_at_ms",
+        "updated_at_ms",
+    }
+    assert body["version"] == 1 and body["deploy_status"] == "deployed"
+    assert body["deploy_error"] is None
+    assert body["rule"] == Rule.model_validate(v2("r1", tags=["a"])).model_dump(mode="json")
+    g = c.get("/v2/rules/r1")
+    assert g.status_code == 200 and g.json() == body
+
+
+def test_create_v1_payload_is_compiled_and_stored_as_v2(c: TestClient) -> None:
+    v1 = {
+        "id": "old",
+        "name": "old rule",
+        "window_type": "sliding",
+        "severity": "warning",
+        "logic": {
+            "field": "temperature",
+            "window_seconds": 60,
+            "aggregator": "avg",
+            "operator": ">",
+            "value": 75,
+        },
+    }
+    r = c.post("/v2/rules", json=v1)
+    assert r.status_code == 201
+    rule = r.json()["rule"]
+    assert rule["ir_version"] == 2 and rule["pattern"]["kind"] == "window"
+    assert rule["partition_by"] == ["sensor_id"] and rule["severity"] == "warning"
+    assert c.get("/v2/rules/old").json()["rule"] == rule
+
+
+def test_unknown_payload_422_with_code(c: TestClient) -> None:
+    r = c.post("/v2/rules", json={"id": "x", "name": "y"})
+    assert r.status_code == 422 and _code(r) == "unknown_rule_format"
+    r = c.post("/v2/rules", json=[1, 2])
+    assert r.status_code == 422
+    r = c.post("/v2/rules", content=b"{nope", headers={"Content-Type": "application/json"})
+    assert r.status_code == 422
+
+
+def test_semantic_error_surfaces_as_422_with_path(c: TestClient) -> None:
+    bad = v2("seq")
+    bad["pattern"] = {
+        "kind": "sequence",
+        "steps": [
+            {"event": {"kind": "event", "alias": "a"}},
+            {
+                "event": {
+                    "kind": "event",
+                    "where": {"kind": "cmp", "field": "f", "op": "==", "value": {"ref": "q.f"}},
+                }
+            },
+        ],
+    }
+    r = c.post("/v2/rules", json=bad)
+    assert r.status_code == 422 and _code(r) == "invalid_rule"
+    details = r.json()["error"]["details"]
+    assert details and set(details[0]) == {"path", "message"}
+    assert "unknown or later alias" in details[0]["message"]
+    assert c.get("/v2/rules/seq").status_code == 404
+
+    typo = v2("t")
+    typo["pattern"]["where"]["op"] = "LEAKY"
+    r = c.post("/v2/rules", json=typo)
+    assert r.status_code == 422 and "LEAKY" not in r.text
+
+
+def test_unsafe_regex_422_on_create_replace_and_validate(c: TestClient) -> None:
+    bad = v2("re1")
+    bad["pattern"]["where"] = {"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"}
+    r = c.post("/v2/rules", json=bad)
+    assert r.status_code == 422 and _code(r) == "unsafe_regex"
+    assert c.get("/v2/rules/re1").status_code == 404
+    c.post("/v2/rules", json=v2("re1"))
+    r = c.put("/v2/rules/re1", json=bad)
+    assert r.status_code == 422 and _code(r) == "unsafe_regex"
+    assert c.get("/v2/rules/re1").json()["version"] == 1
+    r = c.post("/v2/rules/validate", json=bad)
+    assert r.status_code == 200 and r.json()["valid"] is False
+    assert any("regex" in e["message"] for e in r.json()["errors"])
+
+
+def test_duplicate_id_409_duplicate_name_409(c: TestClient) -> None:
+    assert c.post("/v2/rules", json=v2("a", "same")).status_code == 201
+    r = c.post("/v2/rules", json=v2("a", "other"))
+    assert r.status_code == 409 and _code(r) == "rule_exists"
+    r = c.post("/v2/rules", json=v2("b", "same"))
+    assert r.status_code == 409 and _code(r) == "rule_exists"
+
+
+def test_put_id_mismatch_422(c: TestClient) -> None:
+    c.post("/v2/rules", json=v2("a"))
+    r = c.put("/v2/rules/a", json=v2("zzz"))
+    assert r.status_code == 422 and _code(r) == "id_mismatch"
+    assert c.put("/v2/rules/ghost", json=v2("ghost")).status_code == 404
+
+
+def test_put_creates_new_version_and_versions_listed_newest_first(c: TestClient) -> None:
+    c.post("/v2/rules", json=v2("a"))
+    r = c.put("/v2/rules/a", json=v2("a", description="second"))
+    assert r.status_code == 200 and r.json()["version"] == 2
+    c.put("/v2/rules/a", json=v2("a", description="third"))
+    vs = c.get("/v2/rules/a/versions").json()["versions"]
+    assert [v["version"] for v in vs] == [3, 2, 1]
+    assert vs[0]["rule"]["description"] == "third"
+    one = c.get("/v2/rules/a/versions/2").json()
+    assert one["version"] == 2 and one["rule"]["description"] == "second"
+    assert c.get("/v2/rules/a/versions/9").status_code == 404
+    assert c.get("/v2/rules/a/versions/0").status_code == 422
+    assert c.get("/v2/rules/nope/versions").status_code == 404
+
+
+def test_restore_version_creates_new_version(c: TestClient, caplog: Any) -> None:
+    c.post("/v2/rules", json=v2("a", description="first"))
+    c.put("/v2/rules/a", json=v2("a", description="second"))
+    r = c.post("/v2/rules/a/versions/1/restore")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["version"] == 3 and body["rule"]["description"] == "first"
+    vs = c.get("/v2/rules/a/versions").json()["versions"]
+    assert [v["version"] for v in vs] == [3, 2, 1] and "restore" in vs[0]["note"]
+    assert c.post("/v2/rules/a/versions/42/restore").status_code == 404
+    assert c.post("/v2/rules/ghost/versions/1/restore").status_code == 404
+
+
+def test_enable_disable_idempotent_and_deploys() -> None:
+    c, d = mk()
+    c.post("/v2/rules", json=v2("a"))
+    for _ in range(2):
+        r = c.post("/v2/rules/a/disable")
+        assert r.status_code == 200 and r.json()["rule"]["enabled"] is False
+    assert d.removed == ["a", "a"]
+    for _ in range(2):
+        r = c.post("/v2/rules/a/enable")
+        assert r.status_code == 200 and r.json()["rule"]["enabled"] is True
+    assert len(d.applied) == 3  # create + two enables
+    assert c.get("/v2/rules/a").json()["deploy_status"] == "deployed"
+    assert c.post("/v2/rules/ghost/enable").status_code == 404
+
+
+def test_disabled_rule_is_removed_not_applied() -> None:
+    c, d = mk()
+    r = c.post("/v2/rules", json=v2("a", enabled=False))
+    assert r.status_code == 201 and r.json()["deploy_status"] == "deployed"
+    assert d.applied == [] and d.removed == ["a"]
+
+
+def test_delete_then_404() -> None:
+    c, d = mk()
+    c.post("/v2/rules", json=v2("a"))
+    r = c.delete("/v2/rules/a")
+    assert r.status_code == 204 and r.content == b""
+    assert d.removed == ["a"]
+    assert c.get("/v2/rules/a").status_code == 404
+    assert c.delete("/v2/rules/a").status_code == 404
+    assert c.get("/v2/rules/a/versions").status_code == 404
+
+
+def test_deploy_failure_502_marks_failed_but_keeps_rule() -> None:
+    c, d = mk()
+    d.fail = "x" * 900
+    r = c.post("/v2/rules", json=v2("a"))
+    assert r.status_code == 502 and _code(r) == "deploy_failed"
+    g = c.get("/v2/rules/a").json()
+    assert g["deploy_status"] == "failed" and len(g["deploy_error"]) == 500
+    r = c.put("/v2/rules/a", json=v2("a", description="n"))
+    assert r.status_code == 502
+    assert c.get("/v2/rules/a").json()["version"] == 2
+    r = c.post("/v2/rules/a/disable")
+    assert r.status_code == 502
+    d.fail = None
+    r = c.post("/v2/rules/a/enable")
+    assert r.status_code == 200 and r.json()["deploy_status"] == "deployed"
+    d.fail = "down"
+    r = c.delete("/v2/rules/a")
+    assert r.status_code == 502 and _code(r) == "deploy_failed"
+    assert "runtime may still hold" in str(r.json()["error"]["details"])
+    assert c.get("/v2/rules/a").status_code == 404
+
+
+def test_unexpected_deployer_exception_marks_failed_without_leaking() -> None:
+    class Boom:
+        def apply(self, stored: StoredRule) -> None:
+            raise RuntimeError("secret C:\\path")
+
+        def remove(self, rule_id: str) -> None:
+            raise RuntimeError("secret C:\\path")
+
+    c, _ = mk(deployer=Boom())
+    r = c.post("/v2/rules", json=v2("a"))
+    assert r.status_code == 502 and "secret" not in r.text
+    assert c.get("/v2/rules/a").json()["deploy_status"] == "failed"
+
+
+def test_rule_count_limit_409_rule_limit() -> None:
+    c, _ = mk(Settings(tokens=(TOKEN,), max_rules=2))
+    assert c.post("/v2/rules", json=v2("a")).status_code == 201
+    assert c.post("/v2/rules", json=v2("b")).status_code == 201
+    r = c.post("/v2/rules", json=v2("c"))
+    assert r.status_code == 409 and _code(r) == "rule_limit"
+    c.delete("/v2/rules/a")
+    assert c.post("/v2/rules", json=v2("c")).status_code == 201
+
+
+def test_rule_limit_holds_under_concurrency() -> None:
+    store = MemoryRuleStore()
+    c, _ = mk(Settings(tokens=(TOKEN,), max_rules=5), store=store)
+    results: list[int] = []
+
+    def go(i: int) -> None:
+        results.append(c.post("/v2/rules", json=v2(f"r{i}")).status_code)
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(201) == 5 and results.count(409) == 15
+    assert store.count() == 5
+
+
+def test_oversize_rule_413() -> None:
+    c, _ = mk(Settings(tokens=(TOKEN,), max_rule_bytes=300))
+    r = c.post("/v2/rules", json=v2("a", description="x" * 400))
+    assert r.status_code == 413 and _code(r) == "rule_too_large"
+    r = c.put("/v2/rules/a", json=v2("a", description="x" * 400))
+    assert r.status_code == 413
+
+
+def test_deeply_nested_json_body_is_not_a_500(c: TestClient) -> None:
+    body = b'{"a":' * 5000 + b"1" + b"}" * 5000
+    r = c.post("/v2/rules", content=body, headers={"Content-Type": "application/json"})
+    assert r.status_code in (400, 413, 422)
+
+
+def test_validate_reports_errors_not_exceptions_and_never_stores(c: TestClient) -> None:
+    r = c.post("/v2/rules/validate", json=v2("ok"))
+    assert r.status_code == 200
+    j = r.json()
+    assert j["valid"] is True and j["errors"] == [] and j["warnings"] == []
+    assert j["rule"] == Rule.model_validate(v2("ok")).model_dump(mode="json")
+    v1 = {"id": "v", "name": "v", "window_type": "simple", "logic": {"field": "f", "operator": ">"}}
+    j = c.post("/v2/rules/validate", json=v1).json()
+    assert j["valid"] is True and j["rule"]["ir_version"] == 2
+    for bad in (
+        {"id": "x"},
+        {"ir_version": 2, "id": "x", "name": "n", "pattern": {"kind": "nope"}},
+        [1],
+        "str",
+    ):
+        r = c.post("/v2/rules/validate", json=bad)
+        assert r.status_code == 200, bad
+        j = r.json()
+        assert j["valid"] is False and j["rule"] is None
+        assert j["errors"] and set(j["errors"][0]) == {"path", "message"}
+    assert c.get("/v2/rules").json()["rules"] == []
+    r = c.post("/v2/rules/validate", content=b"{x", headers={"Content-Type": "application/json"})
+    assert r.status_code == 422  # not JSON at all
+
+
+def test_validate_warns_on_unregistered_field(c: TestClient) -> None:
+    c.put("/v2/streams/default", json={"fields": {"temp": "number"}})
+    rule = v2("w")
+    rule["pattern"]["where"] = {"kind": "cmp", "field": "humidity", "op": ">", "value": 1}
+    j = c.post("/v2/rules/validate", json=rule).json()
+    assert j["valid"] is True
+    assert len(j["warnings"]) == 1 and "humidity" in j["warnings"][0]
+    rule["pattern"]["where"]["field"] = "temp"
+    assert c.post("/v2/rules/validate", json=rule).json()["warnings"] == []
+    # stream not registered -> no warning
+    seq = v2("s")
+    seq["pattern"] = {
+        "kind": "sequence",
+        "steps": [
+            {
+                "event": {
+                    "kind": "event",
+                    "stream": "orders",
+                    "alias": "o",
+                    "where": {"kind": "cmp", "field": "zzz", "op": "==", "value": 1},
+                }
+            },
+            {
+                "event": {
+                    "kind": "event",
+                    "stream": "default",
+                    "where": {"kind": "cmp", "field": "temp", "op": "==", "value": {"ref": "o.q"}},
+                }
+            },
+        ],
+    }
+    j = c.post("/v2/rules/validate", json=seq).json()
+    assert j["valid"] is True and j["warnings"] == []
+    c.put("/v2/streams/orders", json={"fields": {"id": "string"}})
+    j = c.post("/v2/rules/validate", json=seq).json()
+    assert any("zzz" in w for w in j["warnings"]) and any("'q'" in w for w in j["warnings"])
+    # creating a rule with warnings still works
+    assert c.post("/v2/rules", json=seq).status_code == 201
+
+
+def test_list_pagination_and_filters(c: TestClient) -> None:
+    for i in range(5):
+        c.post(
+            "/v2/rules",
+            json=v2(f"r{i}", tags=["even"] if i % 2 == 0 else ["odd"], enabled=i != 2),
+        )
+    j = c.get("/v2/rules?limit=2").json()
+    assert [x["rule"]["id"] for x in j["rules"]] == ["r0", "r1"]
+    assert j["next_after"] == "r1"
+    j = c.get("/v2/rules?limit=2&after=r1").json()
+    assert [x["rule"]["id"] for x in j["rules"]] == ["r2", "r3"]
+    j = c.get("/v2/rules?limit=2&after=r3").json()
+    assert [x["rule"]["id"] for x in j["rules"]] == ["r4"] and j["next_after"] is None
+    assert len(c.get("/v2/rules?tag=even").json()["rules"]) == 3
+    assert [x["rule"]["id"] for x in c.get("/v2/rules?enabled=false").json()["rules"]] == ["r2"]
+    assert len(c.get("/v2/rules?enabled=true&tag=even").json()["rules"]) == 2
+    assert c.get("/v2/rules?limit=0").status_code == 422
+    assert c.get("/v2/rules?limit=100000").status_code == 422
+    assert c.get("/v2/rules?enabled=maybe").status_code == 422
+
+
+def test_rule_id_in_path_validated(c: TestClient) -> None:
+    for bad in ("a b", "x" * 129, "a%2Fb", "a%00b", "ä"):
+        r = c.get(f"/v2/rules/{bad}")
+        assert r.status_code == (404 if bad == "a%2Fb" else 422), bad  # slash: no route
+    assert c.get("/v2/rules/a:b.c_d-e").status_code == 404
+    c.post("/v2/rules", json=v2("a:b.c_d-e"))
+    assert c.get("/v2/rules/a%3Ab.c_d-e").status_code == 200
+
+
+def test_create_with_bad_body_id_422(c: TestClient) -> None:
+    r = c.post("/v2/rules", json=v2("bad id"))
+    assert r.status_code == 422 and _code(r) == "invalid_rule"
+
+
+def test_corrupt_store_row_is_500_store_corrupt_and_logged(caplog: Any) -> None:
+    store = SqliteRuleStore(":memory:")
+    c, _ = mk(store=store)
+    c.post("/v2/rules", json=v2("a"))
+    bad = '{"id":"a","TOPSECRET":1}'
+    store._conn.execute("UPDATE rules SET rule_json = ? WHERE id = 'a'", (bad,))
+    store._conn.execute("UPDATE rule_versions SET rule_json = ? WHERE rule_id = 'a'", (bad,))
+    with caplog.at_level(logging.ERROR, logger="patternstudio.api"):
+        for url in ("/v2/rules/a", "/v2/rules", "/v2/rules/a/versions"):
+            r = c.get(url)
+            assert r.status_code == 500 and _code(r) == "store_corrupt", url
+            assert "TOPSECRET" not in r.text
+    assert any("store" in rec.getMessage() for rec in caplog.records)
+    assert "TOPSECRET" not in caplog.text
+    assert c.get("/v2/rules/missing").status_code == 404
+
+
+def test_other_store_error_is_500_not_404() -> None:
+    class Broken(MemoryRuleStore):
+        def get(self, rule_id: str) -> StoredRule:
+            raise StoreError("boom")
+
+    c, _ = mk(store=Broken())
+    assert c.get("/v2/rules/a").status_code == 500
+
+
+def test_auth_required_on_all_rule_routes() -> None:
+    c = TestClient(create_app(Settings(tokens=(TOKEN,))), raise_server_exceptions=False)
+    for method, url in [
+        ("get", "/v2/rules"),
+        ("post", "/v2/rules"),
+        ("get", "/v2/rules/a"),
+        ("put", "/v2/rules/a"),
+        ("delete", "/v2/rules/a"),
+        ("post", "/v2/rules/validate"),
+        ("get", "/v2/templates"),
+        ("get", "/v2/streams"),
+    ]:
+        assert c.request(method, url, json={}).status_code == 401, (method, url)
+
+
+def test_templates_are_valid_v2_rules(c: TestClient) -> None:
+    r = c.get("/v2/templates")
+    assert r.status_code == 200
+    t = r.json()
+    assert set(t) == {"high_temperature", "rapid_spike", "order_payment_join", "user_journey"}
+    for key, rule in t.items():
+        parsed = Rule.model_validate(rule)
+        assert parsed.id == f"tpl_{key}"
+        assert rule["ir_version"] == 2
+        j = c.post("/v2/rules/validate", json=copy.deepcopy(rule)).json()
+        assert j["valid"] is True, (key, j)
+    assert t["order_payment_join"]["pattern"]["kind"] == "sequence"
+    # templates can be instantiated as-is
+    assert c.post("/v2/rules", json=t["high_temperature"]).status_code == 201
+
+
+def test_openapi_has_all_routes_with_security_scheme() -> None:
+    app = create_app(Settings(tokens=(TOKEN,)))
+    spec = app.openapi()
+    paths = spec["paths"]
+    expected = {
+        ("/v2/rules", "post"),
+        ("/v2/rules", "get"),
+        ("/v2/rules/{rule_id}", "get"),
+        ("/v2/rules/{rule_id}", "put"),
+        ("/v2/rules/{rule_id}", "delete"),
+        ("/v2/rules/{rule_id}/enable", "post"),
+        ("/v2/rules/{rule_id}/disable", "post"),
+        ("/v2/rules/{rule_id}/versions", "get"),
+        ("/v2/rules/{rule_id}/versions/{version}", "get"),
+        ("/v2/rules/{rule_id}/versions/{version}/restore", "post"),
+        ("/v2/rules/validate", "post"),
+        ("/v2/templates", "get"),
+        ("/v2/streams", "get"),
+        ("/v2/streams/{name}", "put"),
+        ("/v2/streams/{name}", "get"),
+        ("/v2/streams/{name}", "delete"),
+        ("/v2/health", "get"),
+    }
+    have = {(p, m) for p, item in paths.items() for m in item}
+    assert expected <= have
+    assert "/v2/_whoami" not in paths
+    schemes = spec["components"]["securitySchemes"]
+    assert schemes["bearerAuth"]["type"] == "http" and schemes["bearerAuth"]["scheme"] == "bearer"
+    assert spec["security"] == [{"bearerAuth": []}]
+    assert paths["/v2/health"]["get"]["security"] == []

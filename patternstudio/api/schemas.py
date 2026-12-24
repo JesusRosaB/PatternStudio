@@ -7,12 +7,12 @@ import re
 from typing import Annotated, Any, TypedDict
 
 from fastapi import Path
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from patternstudio.api.errors import ApiError
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import StoredRule
-from patternstudio.api.streams import FieldType
+from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
 from patternstudio.ir.models import Rule
 from patternstudio.ir.validate import RuleValidationError
@@ -117,6 +117,13 @@ class StreamBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fields: dict[Annotated[str, Field(min_length=1, max_length=128)], FieldType] = {}
     description: Annotated[str, Field(max_length=1000)] = ""
+
+    @field_validator("fields")
+    @classmethod
+    def _limit(cls, v: dict[str, str]) -> dict[str, str]:
+        if len(v) > MAX_FIELDS:
+            raise ValueError(f"at most {MAX_FIELDS} fields per stream")
+        return v
 
 
 class StreamOut(TypedDict):

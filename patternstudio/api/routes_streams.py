@@ -1,0 +1,55 @@
+"""``/v2/streams``: declared event fields per stream (used for validation warnings)."""
+
+from __future__ import annotations
+
+from typing import TypedDict
+
+from fastapi import APIRouter, Response
+
+from patternstudio.api.context import ApiContext
+from patternstudio.api.errors import ApiError
+from patternstudio.api.schemas import StreamBody, StreamName, StreamOut
+from patternstudio.api.streams import MAX_STREAMS, StreamLimitError, StreamSchema
+
+
+class StreamListOut(TypedDict):
+    streams: list[StreamOut]
+
+
+def _out(name: str, s: StreamSchema) -> StreamOut:
+    return {"name": name, "fields": dict(s.fields), "description": s.description}
+
+
+def build_streams_router(ctx: ApiContext) -> APIRouter:
+    router = APIRouter(prefix="/v2", tags=["streams"])
+
+    @router.get("/streams", response_model=StreamListOut)
+    def list_streams() -> StreamListOut:
+        return {"streams": [_out(n, s) for n, s in ctx.streams.list()]}
+
+    @router.put("/streams/{name}", response_model=StreamOut)
+    def put_stream(name: StreamName, body: StreamBody, response: Response) -> StreamOut:
+        schema = StreamSchema(dict(body.fields), body.description)
+        try:
+            created = ctx.streams.put(name, schema)
+        except StreamLimitError:
+            raise ApiError(
+                409, "stream_limit", f"at most {MAX_STREAMS} streams can be registered"
+            ) from None
+        response.status_code = 201 if created else 200
+        return _out(name, schema)
+
+    @router.get("/streams/{name}", response_model=StreamOut)
+    def get_stream(name: StreamName) -> StreamOut:
+        s = ctx.streams.get(name)
+        if s is None:
+            raise ApiError(404, "stream_not_found", "stream not found")
+        return _out(name, s)
+
+    @router.delete("/streams/{name}", status_code=204, response_class=Response)
+    def delete_stream(name: StreamName) -> Response:
+        if not ctx.streams.delete(name):
+            raise ApiError(404, "stream_not_found", "stream not found")
+        return Response(status_code=204)
+
+    return router

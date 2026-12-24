@@ -1,0 +1,101 @@
+"""Shared state and helpers for the rule routes."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+from patternstudio.api.deploy import Deployer, DeployError
+from patternstudio.api.errors import ApiError
+from patternstudio.api.safety import check_regex_safety
+from patternstudio.api.settings import Settings
+from patternstudio.api.store import (
+    RuleExists,
+    RuleNotFound,
+    RuleStore,
+    StoredRule,
+    StoreError,
+    VersionNotFound,
+)
+from patternstudio.api.streams import StreamRegistry
+from patternstudio.ir.models import Rule
+
+log = logging.getLogger("patternstudio.api")
+MAX_DEPLOY_ERROR = 500
+
+
+@dataclass
+class ApiContext:
+    settings: Settings
+    store: RuleStore
+    deployer: Deployer
+    streams: StreamRegistry
+    # serialises count() + create() so the rule limit cannot be exceeded by racing requests
+    rule_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@contextmanager
+def store_errors() -> Iterator[None]:
+    """Map store exceptions to API errors; unreadable rows are 500 ``store_corrupt``, not 404."""
+    try:
+        yield
+    except RuleNotFound:
+        raise ApiError(404, "rule_not_found", "rule not found") from None
+    except VersionNotFound:
+        raise ApiError(404, "version_not_found", "rule version not found") from None
+    except RuleExists:
+        raise ApiError(409, "rule_exists", "rule id or name already exists") from None
+    except StoreError as exc:
+        log.error("rule store error: %s: %s", type(exc).__name__, exc)
+        raise ApiError(500, "store_corrupt", "stored rule data could not be read") from None
+
+
+def ensure_safe_regex(rule: Rule) -> None:
+    problems = check_regex_safety(rule)
+    if problems:
+        raise ApiError(
+            422, "unsafe_regex", "rule contains an unsafe regex", problem_details(problems)
+        )
+
+
+def problem_details(problems: list[str]) -> list[dict[str, str]]:
+    out = []
+    for p in problems:
+        path, _, message = p.partition(": ")
+        out.append({"path": path, "message": message})
+    return out
+
+
+def deploy(ctx: ApiContext, stored: StoredRule) -> StoredRule:
+    """Push ``stored`` to the runtime and record the outcome; 502 when it fails."""
+    rule_id = stored.rule.id
+    try:
+        if stored.rule.enabled:
+            ctx.deployer.apply(stored)
+        else:
+            ctx.deployer.remove(rule_id)
+    except DeployError as exc:
+        error = str(exc)[:MAX_DEPLOY_ERROR]
+    except Exception as exc:  # noqa: BLE001 - any deployer failure must not 500 a saved rule
+        log.error("deployer raised %s for rule %s", type(exc).__name__, rule_id)
+        error = "deployer raised an unexpected error"
+    else:
+        try:
+            ctx.store.mark_deploy(rule_id, "deployed", None, expected_generation=stored.generation)
+        except StoreError as exc:
+            log.error("mark_deploy failed: %s", type(exc).__name__)
+        with store_errors():
+            return ctx.store.get(rule_id)
+    try:
+        ctx.store.mark_deploy(rule_id, "failed", error, expected_generation=stored.generation)
+    except StoreError as exc:
+        log.error("mark_deploy failed: %s", type(exc).__name__)
+    raise ApiError(
+        502,
+        "deploy_failed",
+        "the rule was saved but deploying it to the runtime failed",
+        {"rule_id": rule_id, "saved": True, "version": stored.version},
+    )

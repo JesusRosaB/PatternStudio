@@ -35,23 +35,23 @@ def test_health_open_without_token_and_reports_version(client: TestClient) -> No
 
 def test_protected_route_401_when_no_tokens_configured() -> None:
     c = TestClient(create_app(Settings()), raise_server_exceptions=False)
-    r = c.get("/v2/_whoami")
+    r = c.get("/v2/rules")
     assert r.status_code == 401
-    r = c.get("/v2/_whoami", headers={"Authorization": "Bearer "})
+    r = c.get("/v2/rules", headers={"Authorization": "Bearer "})
     assert r.status_code == 401
-    r = c.get("/v2/_whoami", headers={"Authorization": "Bearer anything"})
+    r = c.get("/v2/rules", headers={"Authorization": "Bearer anything"})
     assert r.status_code == 401
 
 
 def test_wrong_malformed_missing_bearer_all_401_same_body(client: TestClient) -> None:
     cases: list[tuple[str, dict[str, str]]] = [
-        ("/v2/_whoami", {}),
-        ("/v2/_whoami", {"Authorization": f"Basic {TOKEN}"}),
-        ("/v2/_whoami", {"Authorization": "Bearer"}),
-        ("/v2/_whoami", {"Authorization": "Bearer wrong"}),
-        ("/v2/_whoami", {"Authorization": f"Bearer  {TOKEN}"}),  # two spaces
-        (f"/v2/_whoami?token={TOKEN}", {}),
-        (f"/v2/_whoami?access_token={TOKEN}", {}),
+        ("/v2/rules", {}),
+        ("/v2/rules", {"Authorization": f"Basic {TOKEN}"}),
+        ("/v2/rules", {"Authorization": "Bearer"}),
+        ("/v2/rules", {"Authorization": "Bearer wrong"}),
+        ("/v2/rules", {"Authorization": f"Bearer  {TOKEN}"}),  # two spaces
+        (f"/v2/rules?token={TOKEN}", {}),
+        (f"/v2/rules?access_token={TOKEN}", {}),
     ]
     bodies = []
     for url, headers in cases:
@@ -64,30 +64,28 @@ def test_wrong_malformed_missing_bearer_all_401_same_body(client: TestClient) ->
 
 
 def test_valid_token_passes(client: TestClient, auth: Auth) -> None:
-    r = client.get("/v2/_whoami", headers=auth(TOKEN))
+    r = client.get("/v2/rules", headers=auth(TOKEN))
     assert r.status_code == 200
-    token_id = r.json()["token_id"]
-    assert len(token_id) == 8
     assert TOKEN not in r.text
     # scheme is case-insensitive
-    r = client.get("/v2/_whoami", headers={"Authorization": f"bearer {TOKEN}"})
+    r = client.get("/v2/rules", headers={"Authorization": f"bearer {TOKEN}"})
     assert r.status_code == 200
-    r = client.get("/v2/_whoami", headers={"Authorization": f"BEARER {TOKEN}"})
+    r = client.get("/v2/rules", headers={"Authorization": f"BEARER {TOKEN}"})
     assert r.status_code == 200
 
 
 def test_multiple_tokens() -> None:
     c = TestClient(create_app(Settings(tokens=("a1", "b2"))))
-    assert c.get("/v2/_whoami", headers={"Authorization": "Bearer b2"}).status_code == 200
-    assert c.get("/v2/_whoami", headers={"Authorization": "Bearer a1"}).status_code == 200
-    assert c.get("/v2/_whoami", headers={"Authorization": "Bearer c3"}).status_code == 401
+    assert c.get("/v2/rules", headers={"Authorization": "Bearer b2"}).status_code == 200
+    assert c.get("/v2/rules", headers={"Authorization": "Bearer a1"}).status_code == 200
+    assert c.get("/v2/rules", headers={"Authorization": "Bearer c3"}).status_code == 401
 
 
 def test_auth_disabled_flag_opens_routes_only_when_explicit() -> None:
     open_c = TestClient(create_app(Settings(auth_disabled=True)))
-    assert open_c.get("/v2/_whoami").status_code == 200
+    assert open_c.get("/v2/rules").status_code == 200
     closed = TestClient(create_app(Settings()), raise_server_exceptions=False)
-    assert closed.get("/v2/_whoami").status_code == 401
+    assert closed.get("/v2/rules").status_code == 401
     assert Settings().auth_disabled is False
 
 
@@ -173,11 +171,11 @@ def test_cors_off_by_default_and_exact_origin_when_configured() -> None:
     assert "access-control-allow-origin" not in r.headers
     # preflight does not bypass auth of the real request
     r = on.options(
-        "/v2/_whoami",
+        "/v2/rules",
         headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
     )
     assert r.headers["access-control-allow-origin"] == origin
-    assert on.get("/v2/_whoami", headers={"Origin": origin}).status_code == 401
+    assert on.get("/v2/rules", headers={"Origin": origin}).status_code == 401
 
 
 def test_settings_from_env_and_repr_masks_tokens() -> None:
@@ -248,7 +246,7 @@ def test_default_deny_invalid_json_401_not_422() -> None:
 
 def test_default_deny_route_without_depends_and_unknown_path() -> None:
     c = _unauth_app()
-    ref = c.get("/v2/_whoami").json()
+    ref = c.get("/v2/rules").json()
     for method, url in [
         ("post", "/v2/_open_by_mistake"),
         ("get", "/v2/does-not-exist"),

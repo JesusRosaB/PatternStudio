@@ -1,0 +1,152 @@
+"""``/v2/rules`` CRUD, enable/disable and version history."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, TypedDict
+from urllib.parse import quote
+
+from fastapi import APIRouter, Body, Query, Response
+from fastapi import Path as PathParam
+
+from patternstudio.api.context import (
+    ApiContext,
+    deploy,
+    ensure_safe_regex,
+    log,
+    store_errors,
+)
+from patternstudio.api.errors import ApiError
+from patternstudio.api.schemas import (
+    RuleId,
+    StoredRuleOut,
+    VersionOut,
+    parse_rule_payload,
+    stored_out,
+)
+from patternstudio.api.store import RuleVersion
+
+
+class RuleListOut(TypedDict):
+    rules: list[StoredRuleOut]
+    next_after: str | None
+
+
+class VersionListOut(TypedDict):
+    versions: list[VersionOut]
+
+
+Payload = Annotated[Any, Body()]
+VersionNo = Annotated[int, PathParam(ge=1, le=2_147_483_647)]
+
+
+def _version_out(v: RuleVersion) -> VersionOut:
+    return {
+        "version": v.version,
+        "created_at_ms": v.created_at_ms,
+        "note": v.note,
+        "rule": v.rule.model_dump(mode="json"),
+    }
+
+
+def build_rules_router(ctx: ApiContext) -> APIRouter:
+    router = APIRouter(prefix="/v2", tags=["rules"])
+
+    @router.post("/rules", status_code=201, response_model=StoredRuleOut)
+    def create_rule(payload: Payload, response: Response) -> StoredRuleOut:
+        rule = parse_rule_payload(payload, ctx.settings)
+        ensure_safe_regex(rule)
+        with ctx.rule_lock, store_errors():
+            if ctx.store.count() >= ctx.settings.max_rules:
+                raise ApiError(
+                    409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
+                )
+            stored = ctx.store.create(rule)
+        stored = deploy(ctx, stored)
+        response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
+        return stored_out(stored)
+
+    @router.get("/rules", response_model=RuleListOut)
+    def list_rules(
+        enabled: bool | None = None,
+        tag: Annotated[str | None, Query(max_length=128)] = None,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+        after: Annotated[str | None, Query(max_length=128)] = None,
+    ) -> RuleListOut:
+        with store_errors():
+            items = ctx.store.list(enabled=enabled, tag=tag, limit=limit, after=after)
+        more = len(items) == limit
+        return {
+            "rules": [stored_out(s) for s in items],
+            "next_after": items[-1].rule.id if more and items else None,
+        }
+
+    @router.get("/rules/{rule_id}", response_model=StoredRuleOut)
+    def get_rule(rule_id: RuleId) -> StoredRuleOut:
+        with store_errors():
+            return stored_out(ctx.store.get(rule_id))
+
+    @router.put("/rules/{rule_id}", response_model=StoredRuleOut)
+    def replace_rule(rule_id: RuleId, payload: Payload) -> StoredRuleOut:
+        rule = parse_rule_payload(payload, ctx.settings)
+        if rule.id != rule_id:
+            raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
+        ensure_safe_regex(rule)
+        with store_errors():
+            stored = ctx.store.replace(rule)
+        return stored_out(deploy(ctx, stored))
+
+    @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
+    def delete_rule(rule_id: RuleId) -> Response:
+        with store_errors():
+            ctx.store.delete(rule_id)
+        try:
+            ctx.deployer.remove(rule_id)
+        except Exception as exc:  # noqa: BLE001 - see deploy(): rule is already deleted
+            log.error("deployer remove failed for deleted rule: %s", type(exc).__name__)
+            raise ApiError(
+                502,
+                "deploy_failed",
+                "the rule was deleted but removing it from the runtime failed",
+                {
+                    "rule_id": rule_id,
+                    "deleted": True,
+                    "note": "the runtime may still hold the rule; the next startup republish "
+                    "repairs it",
+                },
+            ) from None
+        return Response(status_code=204)
+
+    def _set_enabled(rule_id: str, enabled: bool) -> StoredRuleOut:
+        with store_errors():
+            stored = ctx.store.set_enabled(rule_id, enabled)
+        return stored_out(deploy(ctx, stored))
+
+    @router.post("/rules/{rule_id}/enable", response_model=StoredRuleOut)
+    def enable_rule(rule_id: RuleId) -> StoredRuleOut:
+        return _set_enabled(rule_id, True)
+
+    @router.post("/rules/{rule_id}/disable", response_model=StoredRuleOut)
+    def disable_rule(rule_id: RuleId) -> StoredRuleOut:
+        return _set_enabled(rule_id, False)
+
+    @router.get("/rules/{rule_id}/versions", response_model=VersionListOut)
+    def list_versions(rule_id: RuleId) -> VersionListOut:
+        with store_errors():
+            versions = ctx.store.versions(rule_id)
+        return {"versions": [_version_out(v) for v in sorted(versions, key=lambda v: -v.version)]}
+
+    @router.get("/rules/{rule_id}/versions/{version}", response_model=VersionOut)
+    def get_version(rule_id: RuleId, version: VersionNo) -> VersionOut:
+        with store_errors():
+            return _version_out(ctx.store.get_version(rule_id, version))
+
+    @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=StoredRuleOut)
+    def restore_version(rule_id: RuleId, version: VersionNo) -> StoredRuleOut:
+        with store_errors():
+            old = ctx.store.get_version(rule_id, version)
+        ensure_safe_regex(old.rule)
+        with store_errors():
+            stored = ctx.store.replace(old.rule, note=f"restore of version {version}")
+        return stored_out(deploy(ctx, stored))
+
+    return router

@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated
+import threading
+from typing import Any
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import patternstudio
-from patternstudio.api.auth import ANONYMOUS, authenticate, digests, require_token, unauthorized
+from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorized
+from patternstudio.api.context import ApiContext
+from patternstudio.api.deploy import Deployer, NullDeployer
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.routes_rules import build_rules_router
+from patternstudio.api.routes_streams import build_streams_router
+from patternstudio.api.routes_validate import build_validate_router
 from patternstudio.api.settings import Settings
+from patternstudio.api.store import RuleStore, SqliteRuleStore
+from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
 
 log = logging.getLogger("patternstudio.api")
 
@@ -135,12 +144,14 @@ class AuthMiddleware:
 def create_app(
     settings: Settings,
     *,
-    store: object | None = None,
+    store: RuleStore | None = None,
     backend: object | None = None,
     nl: object | None = None,
+    deployer: Deployer | None = None,
+    streams: StreamRegistry | None = None,
 ) -> FastAPI:
-    """Build the app. ``store``/``backend``/``nl`` are accepted for later tasks and ignored."""
-    del store, backend, nl
+    """Build the app. ``backend``/``nl`` are accepted for later tasks and ignored."""
+    del backend, nl
     app = FastAPI(
         title="PatternStudio API",
         version=patternstudio.__version__,
@@ -150,6 +161,16 @@ def create_app(
     )
     app.state.settings = settings
     app.state.token_digests = digests(settings.tokens)
+    if streams is None:
+        in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
+        streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
+    ctx = ApiContext(
+        settings=settings,
+        store=store if store is not None else SqliteRuleStore(settings.db_path),
+        deployer=deployer if deployer is not None else NullDeployer(),
+        streams=streams,
+        rule_lock=threading.Lock(),
+    )
 
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
@@ -173,6 +194,10 @@ def create_app(
         ]
         return error_response(422, "validation_error", "request validation failed", details)
 
+    @app.exception_handler(RecursionError)
+    async def _too_deep(_: Request, exc: RecursionError) -> JSONResponse:
+        return error_response(422, "invalid_json", "request body is nested too deeply")
+
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         log.error("unhandled %s on %s %s", type(exc).__name__, request.method, request.url.path)
@@ -182,9 +207,23 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": patternstudio.__version__}
 
-    @app.get("/v2/_whoami")
-    async def whoami(token_id: Annotated[str, Depends(require_token)]) -> dict[str, str]:
-        return {"token_id": token_id}
+    app.include_router(build_rules_router(ctx))
+    app.include_router(build_validate_router(ctx))
+    app.include_router(build_streams_router(ctx))
+
+    def _openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
+            schema.setdefault("components", {}).setdefault("securitySchemes", {})["bearerAuth"] = {
+                "type": "http",
+                "scheme": "bearer",
+            }
+            schema["security"] = [{"bearerAuth": []}]
+            schema["paths"]["/v2/health"]["get"]["security"] = []  # the only open route
+            app.openapi_schema = schema
+        return app.openapi_schema
+
+    app.openapi = _openapi  # type: ignore[method-assign]
 
     app.add_middleware(AuthMiddleware, settings=settings, cors=bool(settings.cors_origins))
     if settings.cors_origins:
