@@ -5,6 +5,8 @@ Before a rule is stored or evaluated every ``regex`` predicate must pass this ch
 
 * the value must be a literal ``str`` (never a ``Ref`` or another type), at most
   ``MAX_PATTERN_LEN`` characters, and compile;
+* the classes of all patterns of the rule cover at most ``MAX_CLASS_CHARS`` characters: the
+  compiler visits them one by one, so this is checked on the parsed form, before compiling;
 * the pattern is analysed on the PARSED form (``re._parser``), so verbose mode, comments, inline
   flags and escapes cannot desynchronise the analysis from what the engine runs;
 * a repeated sub-pattern (any max > 1, including ``{n}``) must be fixed width: it may contain no
@@ -62,6 +64,7 @@ MAX_PATTERN_LEN = 200
 MAX_VARIABLE_ELEMENTS = 3
 MAX_REPEAT_PRODUCT = 1000
 MAX_REGEX_PER_RULE = 20
+MAX_CLASS_CHARS = 500_000  # in the classes of all conditions of a rule: 7 x every character
 MAX_REGEX_SECONDS = 1.0  # estimated worst case of all regex conditions of a rule for one event
 _WIDTH_CAP = 1_000_000
 
@@ -163,28 +166,45 @@ class _Scan:
                     self.walk(av[2], mult, repeated)
 
 
-def _analyse(pattern: str, length: int) -> tuple[str | None, float]:
-    """The problem of ``pattern``, or None and the estimated seconds of its slowest search."""
+# what parsing, compiling and walking a pattern can raise; RuntimeError includes RecursionError
+_ERRORS = (re.error, RuntimeError, OverflowError, MemoryError, ValueError, IndexError, TypeError)
+
+
+def _analyse(
+    pattern: str, length: int, class_chars: int = MAX_CLASS_CHARS
+) -> tuple[str | None, float, int]:
+    """The problem of ``pattern``, or None; the estimated seconds of its slowest search; and the
+    part of ``class_chars``, the characters its classes may cover, that it used."""
     if len(pattern) > MAX_PATTERN_LEN:
-        return f"regex longer than {MAX_PATTERN_LEN} characters", 0.0
-    try:
-        re.compile(pattern)
-    except (re.error, RuntimeError, OverflowError, MemoryError):  # RecursionError included
-        return "invalid regex", 0.0
+        return f"regex longer than {MAX_PATTERN_LEN} characters", 0.0, 0
     if not _AVAILABLE:  # pragma: no cover
-        return "regex safety analysis unavailable", 0.0
+        return "regex safety analysis unavailable", 0.0, 0
     try:
         parsed = _parser.parse(pattern, 0)
+        used = regexcost.compile_work(parsed)
+        if used > class_chars:  # before compiling, which is what takes long
+            return (
+                (
+                    "character classes too large: those of one rule may cover "
+                    f"{MAX_CLASS_CHARS} characters in total"
+                ),
+                0.0,
+                0,
+            )
+        re.compile(pattern)
+    except _ERRORS:
+        return "invalid regex", 0.0, 0
+    try:
         scan = _Scan()
         scan.walk(parsed)
         reason = scan.reason
         if reason is None and scan.variable > MAX_VARIABLE_ELEMENTS:
             reason = f"more than {MAX_VARIABLE_ELEMENTS} variable-width elements"
         if reason is not None:
-            return f"unsafe regex (possible catastrophic backtracking): {reason}", 0.0
-        return None, regexcost.worst_case_seconds(parsed, pattern, length)
-    except (re.error, RuntimeError, OverflowError, MemoryError, ValueError, IndexError, TypeError):
-        return "regex could not be analysed", 0.0
+            return f"unsafe regex (possible catastrophic backtracking): {reason}", 0.0, used
+        return None, regexcost.worst_case_seconds(parsed, pattern, length), used
+    except _ERRORS:
+        return "regex could not be analysed", 0.0, used
 
 
 # The walk collects (path, value, texts) of every regex condition before any pattern is analysed;
@@ -240,11 +260,13 @@ def check_regex_safety(rule: Rule, max_text_len: int = MAX_STRING_LEN) -> list[s
         return [f"pattern: more than {MAX_REGEX_PER_RULE} regex conditions in one rule"]
     problems: list[str] = []
     total = 0.0
+    class_chars = MAX_CLASS_CHARS
     for path, value, texts in found:
         if not isinstance(value, str):
             problems.append(f"{path}: regex value must be a literal string")
             continue
-        problem, seconds = _analyse(value, max_text_len)
+        problem, seconds, used = _analyse(value, max_text_len, class_chars)
+        class_chars -= used
         if problem is None and seconds * texts > MAX_REGEX_SECONDS:
             problem = (
                 f"regex too slow: worst case estimated at {_seconds(seconds * texts)} s per "

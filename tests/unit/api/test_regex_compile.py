@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
 import pytest
 
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.ir.models import Rule
+from scripts.regex_worst_case import slowness
 
 from .test_ai_api import Fake, mk
 
+# 59 ranges of about 65 000 characters each: 0.2 s to compile, and seconds on a busy machine
+WIDE_RANGES = "".join(f"{chr(k)}-{chr(0xFFEF - k)}" for k in range(0x100, 0x100 + 59))
 HUGE_LOOKBEHIND = "(?<=a{4294967294})"
 
 
@@ -61,3 +65,52 @@ def test_every_route_refuses_a_pattern_that_breaks_the_compiler() -> None:
     assert (r.status_code, r.json()["valid"]) == (200, False)
     r = client.post("/v2/ai-generate", json={"text": "alert on a"})
     assert (r.status_code, r.json()["valid"]) == (200, False)
+
+
+TOO_LARGE = "character classes too large"
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        f"[{WIDE_RANGES}]",
+        f"(?i)[{WIDE_RANGES}]",
+        f"a(?:b|(?=[^{WIDE_RANGES}]))?c",  # wherever the class is
+        "(?i)" + "[\x01-\uffff]" * 39,
+    ],
+)
+def test_huge_classes_are_refused_before_compiling(
+    monkeypatch: pytest.MonkeyPatch, pattern: str
+) -> None:
+    rule = Rule.model_validate(_rule(pattern))
+    compiled: list[str] = []
+    monkeypatch.setattr(re, "compile", compiled.append)
+    problems = check_regex_safety(rule)
+    monkeypatch.undo()
+    assert compiled == []
+    assert len(problems) == 1
+    assert problems[0].startswith(f"pattern.where.items[0]: {TOO_LARGE}")
+
+
+def test_the_class_limit_is_for_all_conditions_of_a_rule() -> None:
+    patterns = [f"[\x01-\uffff]{k}" for k in range(20)]
+    assert _check(*patterns[:7]) == []
+    problems = _check(*patterns)
+    assert problems and all(TOO_LARGE in p for p in problems)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["(?i)[\u4e00-\u9fff]+", "[^\x00-\x7f]", "[а-яё]+", "[\U0001f300-\U0001faff]", r"[\w.-]+"],
+)
+def test_ordinary_classes_fit_in_every_condition(pattern: str) -> None:
+    assert _check(*[pattern] * 20) == []
+
+
+def test_the_check_of_a_rule_at_the_limits_is_fast() -> None:
+    patterns = ["(?i)" + "[\x01-\uffff]" * 7] + [f"{'[ab]' * 49}{chr(97 + k)}" for k in range(19)]
+    rule = Rule.model_validate(_rule(*patterns))
+    re.purge()
+    started = time.perf_counter()
+    assert check_regex_safety(rule) == []
+    assert time.perf_counter() - started < 0.25 * slowness()

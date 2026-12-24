@@ -137,7 +137,7 @@ def _mutate(rng: random.Random, parts: list[str]) -> list[str]:
 
 def estimate(pattern: str) -> float | None:
     """Estimated seconds of one search; None when no rule may contain the pattern."""
-    problem, seconds = safety._analyse(pattern, MAX_STRING_LEN)
+    problem, seconds, _ = safety._analyse(pattern, MAX_STRING_LEN)
     return None if problem is not None or seconds > safety.MAX_REGEX_SECONDS else seconds
 
 
@@ -203,6 +203,53 @@ def time_rule(job: tuple[list[str], str]) -> tuple[float, str]:
         engine.on_event({"f": text}, 0, "default", None)
         best = min(best, time.perf_counter() - started)
     return best, text
+
+
+def _class(rng: random.Random) -> str:
+    """A class of a random number of random ranges, which is what takes long to compile."""
+
+    def char(code: int) -> str:
+        return f"\\x{code:02x}" if code < 0x80 else chr(code)
+
+    out = []
+    for _ in range(rng.choice([1, 1, 2, 5, 20, 60])):
+        low = rng.choice([1, 0x61, 0x100, 0x4E00, 0xF000, 0x10000]) + rng.randrange(200)
+        high = rng.choice([low, low + 1, low + 300, 0xFFFF, 0x10FFFF])
+        out.append(char(low) if high <= low else f"{char(low)}-{char(high)}")
+    return f"[{rng.choice(['', '^'])}{''.join(out)}]"
+
+
+def search_checks(seconds: float, seed: int) -> tuple[int, int, float, list[str]]:
+    """Time the guard itself, compilation included, on rules full of large classes.
+
+    Returns the rules tried, those accepted, and the slowest accepted check with its patterns.
+    """
+    rng = random.Random(seed)
+    tried = accepted = 0
+    slowest: tuple[float, list[str]] = (0.0, [])
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        patterns = []
+        for _ in range(rng.choice([1, 5, 20])):
+            pattern = rng.choice(["", "(?i)"])
+            while len(pattern) < rng.choice([10, 100, 200]):
+                part = _class(rng) if rng.random() < 0.7 else _fixed(rng, "a")
+                if len(pattern) + len(part) > safety.MAX_PATTERN_LEN:
+                    break
+                pattern += part
+            patterns.append(pattern)
+        rule = rule_of(patterns)
+        took = float("inf")
+        for _ in range(2):
+            re.purge()
+            started = time.perf_counter()
+            problems = safety.check_regex_safety(rule)
+            took = min(took, time.perf_counter() - started)
+        tried += 1
+        accepted += not problems
+        if not problems and took > slowest[0]:
+            slowest = took, patterns
+    return tried, accepted, *slowest
 
 
 def _child(conn: Any) -> None:
@@ -339,6 +386,9 @@ def main() -> int:
     print("slowest rules filled up to the limit, one event through the engine:")
     for took, patterns in result.rules[:10]:
         print(f"  {took:.3f} s  {len(patterns)} x {patterns[0]!a:.100}")
+    tried, accepted, took, patterns = search_checks(args.seconds / 10, args.seed)
+    print(f"checks of rules with large classes: {tried} tried, {accepted} accepted")
+    print(f"  slowest accepted check: {took:.3f} s  {len(patterns)} patterns, {patterns!a:.100}")
     problems = result.problems()
     for line in problems:
         print("PROBLEM:", line)

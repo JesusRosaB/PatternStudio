@@ -63,6 +63,8 @@ MARK = 0.2  # saved and restored per capturing group of the pattern, by loops an
 # and inside a repeated group (``{1}`` included) also at every exit of a repeat
 
 _MAX_ENUMERATED = 256  # characters of a class that are compared one by one
+_BMP = 0xFFFF  # characters above it are never expanded by the compiler
+_WIDE_TABLE = 1200  # characters visited in the time it takes to compress a table of 65 536
 _FLAGS = re.compile(r"\(\?([aiLmsux-]+)[:)]")
 
 Paths = list[int]
@@ -340,6 +342,37 @@ class _Walk:
             out = _add(out, paths)
         self.charge(out, self.resume_weight())
         return _State(out)
+
+
+def _compiled_class(members: list[Any]) -> int:
+    """Characters that the compiler visits one by one for a class, plus the cost of its table."""
+    work, wide = 0, False
+    for op, av in members:
+        if op == _c.RANGE:
+            work += max(0, min(av[1], _BMP) - av[0] + 1)
+            wide = wide or av[1] > 0xFF
+        elif op == _c.LITERAL:
+            wide = wide or av > 0xFF
+    return work + (_WIDE_TABLE if wide else 0)
+
+
+def compile_work(parsed: Any) -> int:
+    """How many characters ``re.compile`` has to visit for the classes of a parsed pattern.
+
+    The compiler expands every range below 65 536 character by character, so a class of many wide
+    ranges takes it far longer than any other pattern of the same length.
+    """
+    work = 0
+    stack: list[Any] = [parsed.data]
+    while stack:
+        for item in stack.pop():
+            if isinstance(item, tuple) and item and item[0] == _c.IN:
+                work += _compiled_class(item[1])
+            elif isinstance(item, (tuple, list)):
+                stack.append(item)
+            elif hasattr(item, "data"):
+                stack.append(item.data)
+    return work
 
 
 def _single_path(sub: Any) -> bool:
