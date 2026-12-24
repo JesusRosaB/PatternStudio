@@ -50,8 +50,8 @@ Risks still **not** checked against a real broker (the run above did not exercis
 
 - **Exactly-once.** Non-goal: delivery is at-least-once.
 - **Repartitioning.** The worker never repartitions; see the co-partitioning limit.
-- **Event-time reorder buffer.** Event-time rules match in arrival order; `allowed_lateness_ms` only
-  decides which events are dropped as late, it does not reorder (spec section 9).
+- **Event-time reorder buffer.** Event-time sequences match in arrival order; `allowed_lateness_ms` only
+  decides which events are dropped as late, it does not reorder (see "Out-of-order events" below).
 - **Holding the processing-time watermark while the worker lags.** The processing-time watermark
   follows the wall clock even when the consumer is behind.
 - **MQTT and WebSocket sources.** HTTP ingestion, webhooks and the SSE alert stream are part of the

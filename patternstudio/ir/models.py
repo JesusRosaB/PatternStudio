@@ -126,7 +126,7 @@ class Rule(_Base):
     allowed_lateness_ms: int = 0
     skip: Literal["no_skip", "skip_past_last", "skip_to_next"] = "skip_past_last"
     cooldown_ms: int = 0
-    output: dict[str, Any] | None = None
+    output: dict[str, Any] | None = None  # reserved: stored and returned, not used by the engine
 
     @model_validator(mode="after")
     def _validate_ir(self) -> Rule:

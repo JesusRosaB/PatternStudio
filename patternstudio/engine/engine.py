@@ -18,8 +18,8 @@ Time model (Task 8):
   ``stats["late_dropped"]`` once per dropping rule. Processing-time rules skip the check.
   For event-time sequence rules every deadline (absence, ``within`` expiry) is extended by
   ``allowed_lateness_ms`` so an accepted late event can still cancel an absence.
-  **Known limitation:** event-time rules match in arrival order; ``allowed_lateness_ms`` only
-  bounds dropping, it does not reorder (no reorder buffer; see spec section 9).
+  **Known limitation:** there is no reorder buffer. Windows place a late event by its timestamp,
+  but sequences match in arrival order (``B, A`` never completes ``A -> B``; see spec section 9).
 * **Deadlines.** Per rule, a min-heap of ``(deadline, tick, key)`` is kept in step with
   ``matcher.next_deadline`` after every matcher call (lazy invalidation: popped entries are
   re-checked against the slot's current deadline). Stale entries are compacted away when a
