@@ -269,44 +269,73 @@ because the proxy resolves the host name again.
 ## Regex safety
 
 Python cannot interrupt a running regular expression, so a bad pattern could block a process. Rules
-are therefore checked before they are stored or run (422 `unsafe_regex`):
+are therefore checked before they are stored or run (422 `unsafe_regex`).
 
-- at most 200 characters, and a literal text, not a reference to another event;
-- nothing variable inside a repeated group: `(a+)+` and `(foo|bar)+` are refused;
-- at most 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
-- no lookahead or lookbehind inside a repeated group: `(?:(?=ab)a)*c` is refused, `^(?!test)\w+$` is
-  not;
-- nested repeat counts whose product is at most 1 000: `(a{10}){200}` is refused;
-- at most 20 regex conditions in one rule, counting `where`, `until` and window comparisons;
-- at most 2 of them with all 3 variable elements. A rule with three patterns such as `\d+\.\d+\.\d+`
-  is refused: split it into several rules or use simpler patterns.
+**The guarantee.** The regex conditions of one accepted rule take at most about **1 second together
+for one event**, on a machine like the one measured below, for texts up to `MAX_EVENT_STRING_LEN`.
+The check computes an upper bound of the work from the pattern and the length limit, and refuses the
+rule when that estimate is above 1 s. The message gives the estimate:
 
-Enabling a stored rule checks it again. The start of the server does not: a rule that is already
-enabled and was stored under older limits keeps running until it is replaced, disabled or deleted.
+```
+regex too slow: worst case estimated at 2.5 s per event, limit 1 s
+```
 
-**This is a heuristic, wrong in both directions.**
+- The limit is on the sum over all conditions of the rule (`where`, `until`, window comparisons).
+- It follows `MAX_EVENT_STRING_LEN` (256 by default): with a higher limit, fewer patterns are
+  accepted. `a*a*$b` passes at 256 characters and is refused at 1 024.
+- A condition on the field of an earlier step (`a.msg`) can read a different text for each open
+  sequence, so it counts 1 001 times. Simple patterns such as `^\w+@\w+$` still pass.
 
-- It refuses harmless patterns. The usual IPv4 pattern `^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$` has four
-  variable elements. Split such a condition into several predicates, or loosen it: `^[\d.]{7,15}$`.
-- It accepts some slow ones. `a*a*a*b` passes and takes time up to the fourth power of the text length
-  on a long run of `a`. A repeated group with a fixed count after the variable elements, as in
-  `a*a*a*(?:aa){30}$b`, also passes and multiplies the cost.
+The bound holds only for patterns with a simple structure, so these are refused as well:
 
-What bounds the damage is the length limit on the text a regex reads (256 characters by default), so
-raising `MAX_EVENT_STRING_LEN` raises this risk steeply. Dry-runs are killed at their time limit.
+- more than 200 characters, or a reference to another event instead of a literal text;
+- anything variable inside a repeated group: `(a+)+` and `(foo|bar)+`;
+- more than 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
+- a lookahead or lookbehind inside a repeated group: `(?:(?=ab)a)*c`, but not `^(?!test)\w+$`;
+- nested repeat counts whose product is above 1 000: `(a{10}){200}`;
+- more than 20 regex conditions in one rule.
 
-Live matching is not. The cost of an event multiplies by the regex conditions of a rule and by the
-number of rules, and in embedded mode nothing limits the time of one event across all rules. A slow
-match also holds up the other requests of the process, `/v2/health` included, so a probe may take
-the API for dead.
+**When a pattern is refused as too slow**, several wildcards usually overlap. In `.*a.*b.*c` each `.*`
+can take what the next one wants. Drop the leading `.*`, which changes nothing in a search, start
+with `^`, or separate the parts by a character that they cannot contain: `\d+\.\d+\.\d+` costs 2 ms.
 
-Measured on one idle machine with a text of 256 `a`; the figures vary with the machine and its load:
+The check refuses harmless patterns too. The usual IPv4 pattern
+`^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$` has four variable elements. Split such a condition into several
+predicates, or loosen it: `^[\d.]{7,15}$`.
 
-- One event against a rule with 2 conditions `a*a*a*$b` and 18 `a*a*$b` took 2.1 s, and a health
-  request sent meanwhile waited 1.2 s.
-- **That is not the worst case.** A single search for `a*a*a*(?:aa){30}$b`, which is accepted, took 23 s.
+**What is not bounded:**
 
-Use Kafka mode when people you do not trust can write rules.
+- **The sum over rules.** An event can cost (enabled rules that look at it) x 1 s, so in theory 1 000 s
+  with the 1 000 rules of `MAX_RULES`. In embedded mode this also holds up the other requests of the
+  process, `/v2/health` included. Use Kafka mode when people you do not trust can write rules.
+- **Rules that are already running.** Enabling a stored rule checks it again. The start of the server
+  does not: an enabled rule that was stored under older or looser limits, a lower
+  `MAX_EVENT_STRING_LEN` included, keeps running until it is replaced, disabled or deleted.
+- **Events that do not come through this API.** The API refuses events with longer texts, on ingestion
+  and in dry-runs. The Kafka workers have no such limit and do not check rules: another producer on
+  the events topic can send a longer text, and the time grows up to the fourth power of its length.
+  The engine does not skip long texts, because a condition that is silently false becomes true under
+  a `not` and would raise false alerts.
+- **A slower machine.** The amount of work is bounded, the seconds are those of the machine below.
+
+**How it was measured** (2026-12-24, Intel i7-13620H, Windows 11, Python 3.12.0, texts of 256
+characters). `python scripts/regex_worst_case.py` generates patterns from the whole regex syntax,
+mutates them towards the highest measured time relative to the estimate, and sends one event through
+the engine with rules filled up to the limit.
+
+| Run with `--seconds 900 --seed 3 --rules 60` | |
+|---|---|
+| Patterns tried, accepted and timed | 29 460, 10 571 |
+| Accepted searches above their estimate | none; the closest took 0.79 of it |
+| Slowest single search | 0.49 s |
+| **Slowest full rule, one event** | **0.74 s** |
+
+Patterns built by hand to come close to the limit reached 0.70 s. In a sequence with 1 000 open runs,
+one event took 0.38 s with 20 such conditions on its own text and 0.32 s with 2 on an earlier step.
+
+Before this check, `a*a*a*(?:aa){30}$b` was accepted and took 22.8 s for one search. A short version of
+the search runs in the test suite. It is a search, not a proof: a shape that nobody has tried could
+exceed its estimate, although none came close.
 
 ## AI generation
 
@@ -402,10 +431,10 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest -m "not integration and not benchmark"` | `1583 passed, 2 skipped, 12 xfailed in 115.16s` |
-| `mypy patternstudio` | `Success: no issues found in 84 source files` |
+| `pytest -m "not integration and not benchmark"` | `1630 passed, 2 skipped, 12 xfailed in 121.92s` |
+| `mypy patternstudio` | `Success: no issues found in 85 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
-| `ruff format --check patternstudio scripts tests/unit examples` | `170 files already formatted` |
+| `ruff format --check patternstudio scripts tests/unit examples` | `175 files already formatted` |
 
 The 2 skipped are the Kafka integration tests, which need a broker. The suite includes
 `tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real

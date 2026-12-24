@@ -138,8 +138,8 @@ and the fault; the per-phase e2e figures above come from the alerts topic.
 - **Windows with Docker Desktop**: not Linux; the broker runs in a VM.
 - **One broker**, replication factor 1, `acks` as the API sets them: no broker failure, no
   broker restart, no leader change.
-- **Only simple rules.** No regex-heavy or slow rules (the API docs measure 2 s for one event against 20
-  of them), no rule changes during load, no dry-runs, webhooks or many SSE clients (one was used).
+- **Only simple rules.** No regex-heavy or slow rules (the API docs allow a rule up to about 1 s per
+  event), no rule changes during load, no dry-runs, webhooks or many SSE clients (one was used).
 - **Bounded state.** 5 000 users: engine state is bounded by design. An unbounded set of keys without
   `STATE_TTL_MS` would grow memory (documented in `api.md`); not tested here.
 - **A single 5-minute soak** per mode. A slope of 0.1-0.2 MB/min over 4 minutes excludes a leak of
