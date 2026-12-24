@@ -1,7 +1,5 @@
 # PatternStudio 2.0 — Plan 2: Engine Performance
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Make the pure-Python engine fast enough that the benchmark gate passes without changing semantics: compiled predicates, per-stream rule dispatch, a stateless fast path for single-event rules, predicate deduplication, a numeric threshold index, and cheaper match emission.
 
 **Architecture:** All changes are inside `patternstudio/engine/` behind the existing `Engine` API. Semantics stay exactly as proven by the v1 parity suite. A rule keeps its insertion-order position for emitted matches. A rule without per-partition state (single `EventNode`, `cooldown_ms == 0`) never creates a partition slot.
@@ -11,7 +9,7 @@
 **Spec:** `docs/superpowers/specs/2026-12-13-patternstudio-v2-design.md` (§5.3, §9.1) and the decision record `docs/decisions/2026-engine-benchmark.md` (profile + hypotheses 1-3). Predecessor: `docs/superpowers/plans/2026-12-13-engine-foundation.md` (all tasks done; branch `v2`).
 
 ## Global Constraints
-- Continue on branch `v2`; do not push; v2 is a pre-release (2.0.0.dev0).
+- Continue on branch `v2` (pre-release, 2.0.0.dev0).
 - No semantic change: `pytest tests/unit` (254 passed, 12 xfailed at start) must stay green at every commit; the 12 strict xfails stay xfail; the v1 parity suite is the safety net.
 - `patternstudio/ir` and `patternstudio/engine` must not import kafka/flink/fastapi/requests. ruff line-length 100; mypy strict on `patternstudio.*`.
 - Matches are emitted in rule-insertion order (the order of `Engine._rules`), then per-rule match order, exactly as today.

@@ -1,7 +1,5 @@
 # PatternStudio 2.0 — Plan 1: IR v2, Engine Core, v1 Parity, Benchmark Gate
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Build the pure-Python `patternstudio` package (IR v2 + CEP engine), prove it reproduces v1 behavior with differential tests, and measure it against v1 so we can decide the next steps with data.
 
 **Architecture:** Pydantic IR v2 models compiled into per-partition NFA runs inside an `Engine` with an explicit clock/watermark. No Kafka, Flink or HTTP in this plan. v1 rules compile to v2. A legacy oracle (the 1.0 evaluator loaded with pyflink stubbed) is used only in tests.
@@ -17,7 +15,7 @@
 - IR carries `"ir_version": 2`. Skip strategies: `no_skip`, `skip_past_last`, `skip_to_next`. Contiguity: `strict`, `relaxed`, `any`.
 - Delivery semantics are at-least-once; match ids are deterministic.
 - Repo docs/comments in English. Commit messages Conventional Commits, without attribution trailers.
-- Do not push; do not commit anything under `.env*` or real API keys.
+- Do not commit anything under `.env*` or real API keys.
 
 ## Review Focus
 1. Event with missing field, `null`, or non-numeric string in a numeric comparison → predicate is `False`, never an exception (Task 3).
