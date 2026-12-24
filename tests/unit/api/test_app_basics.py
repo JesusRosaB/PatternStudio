@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 from fastapi import FastAPI, Request, WebSocket
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -336,3 +337,27 @@ def test_cors_methods_headers_restricted_and_no_credentials() -> None:
         },
     )
     assert bad.status_code == 400
+
+
+def test_validation_error_body_is_bounded(client: TestClient, auth: Auth) -> None:
+    fields = {f"k{i}": "z" for i in range(70_000)}
+    r = client.put("/v2/streams/x", json={"fields": fields}, headers=auth())
+    assert r.status_code == 422 and len(r.content) < 20_000
+    details = r.json()["error"]["details"]
+    assert len(details) == 20
+    assert set(details[0]) == {"loc", "msg", "type"} and details[0]["loc"][:2] == ["body", "fields"]
+
+
+def test_validation_error_texts_and_loc_are_truncated() -> None:
+    app = create_app(Settings(tokens=(TOKEN,)))
+
+    @app.get("/v2/_bad")
+    async def bad() -> None:
+        loc = ("body", "k" * 5000, *range(300))
+        raise RequestValidationError([{"loc": loc, "msg": "m" * 5000, "type": "t"}] * 50)
+
+    r = TestClient(app).get("/v2/_bad", headers={"Authorization": f"Bearer {TOKEN}"})
+    details = r.json()["error"]["details"]
+    assert r.status_code == 422 and len(details) == 20 and len(r.content) < 20_000
+    assert len(details[0]["msg"]) == 160 and len(details[0]["loc"][1]) == 160
+    assert len(details[0]["loc"]) == 10

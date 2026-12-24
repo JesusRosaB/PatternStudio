@@ -39,6 +39,7 @@ from patternstudio.api.routes_rules import build_rules_router
 from patternstudio.api.routes_streams import build_streams_router
 from patternstudio.api.routes_validate import build_validate_router
 from patternstudio.api.routes_webhooks import build_webhooks_router
+from patternstudio.api.schemas import MAX_DETAILS, trunc
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
@@ -48,6 +49,8 @@ from patternstudio.api.webhooks import WebhookRegistry
 from patternstudio.nl.provider import NLProvider
 
 log = logging.getLogger("patternstudio.api")
+
+MAX_LOC_PARTS = 10  # of the location of one validation error
 
 _HTTP_CODES = {
     400: "bad_request",
@@ -276,11 +279,11 @@ def create_app(
     async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         details = [
             {
-                "loc": [str(p) for p in e.get("loc", ())],
-                "msg": str(e.get("msg", "")),
+                "loc": [trunc(str(p)) for p in e.get("loc", ())[:MAX_LOC_PARTS]],
+                "msg": trunc(str(e.get("msg", ""))),
                 "type": str(e.get("type", "")),
             }
-            for e in exc.errors()
+            for e in exc.errors()[:MAX_DETAILS]
         ]
         return error_response(422, "validation_error", "request validation failed", details)
 

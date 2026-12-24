@@ -129,7 +129,7 @@ Program against `code`; messages may change.
 | 503 | `backend_unavailable`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
 For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
-entries.
+entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
 
 ## Rules
 

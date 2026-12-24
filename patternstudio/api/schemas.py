@@ -56,14 +56,14 @@ MAX_DETAILS = 20
 MAX_TEXT = 160
 
 
-def _trunc(text: str) -> str:
+def trunc(text: str) -> str:
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 3] + "..."
 
 
 def cap_details(details: list[dict[str, str]]) -> list[dict[str, str]]:
     """At most ``MAX_DETAILS`` entries, each field at most ``MAX_TEXT`` characters."""
     return [
-        {"path": _trunc(d["path"]), "message": _trunc(d["message"])} for d in details[:MAX_DETAILS]
+        {"path": trunc(d["path"]), "message": trunc(d["message"])} for d in details[:MAX_DETAILS]
     ]
 
 
