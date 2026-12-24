@@ -169,7 +169,8 @@ class AuthMiddleware:
             if method == "GET" and scope["path"] == "/v2/health":
                 await self.app(scope, receive, send)
                 return
-            if self.cors and method == "OPTIONS" and "access-control-request-method" in headers:
+            preflight = "origin" in headers and "access-control-request-method" in headers
+            if self.cors and method == "OPTIONS" and preflight:
                 await self.app(scope, receive, send)
                 return
         tid = authenticate(headers.get("authorization"), self.known)

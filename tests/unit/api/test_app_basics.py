@@ -313,6 +313,15 @@ def test_from_env_bad_int_names_the_variable() -> None:
         Settings.from_env({"PATTERNSTUDIO_API_MAX_BODY_BYTES": "lots"})
 
 
+def test_preflight_bypasses_auth_only_with_an_origin() -> None:
+    origin = "https://ui.example.com"
+    c = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
+    preflight = {"Access-Control-Request-Method": "GET"}
+    assert c.options("/v2/rules", headers={**preflight, "Origin": origin}).status_code == 200
+    for path in ("/v2/rules", "/v2/nope"):  # not a browser: no route information without a token
+        assert c.options(path, headers=preflight).status_code == 401
+
+
 def test_cors_methods_headers_restricted_and_no_credentials() -> None:
     origin = "https://ui.example.com"
     c = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
