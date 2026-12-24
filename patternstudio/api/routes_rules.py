@@ -14,6 +14,7 @@ from patternstudio.api.context import (
     deploy,
     ensure_safe_regex,
     log,
+    remove_deleted,
     store_errors,
 )
 from patternstudio.api.errors import ApiError
@@ -24,7 +25,7 @@ from patternstudio.api.schemas import (
     parse_rule_payload,
     stored_out,
 )
-from patternstudio.api.store import RuleVersion
+from patternstudio.api.store import RuleNotFound, RuleVersion
 from patternstudio.explain import Explanation, explain
 
 
@@ -132,11 +133,17 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
     def delete_rule(rule_id: RuleId) -> Response:
+        """Delete the rule. After a 502 the rule is gone from the store but its removal from
+        the runtime is still pending: the same DELETE tries again, and so does every startup."""
         with ctx.exclusive():
             with store_errors():
-                ctx.store.delete(rule_id)
+                try:
+                    ctx.store.delete(rule_id)
+                except RuleNotFound:
+                    if rule_id not in ctx.store.pending_removals():
+                        raise
             try:
-                ctx.deployer.remove(rule_id)
+                remove_deleted(ctx, rule_id)
             except Exception as exc:  # noqa: BLE001 - see deploy(): rule is already deleted
                 log.error("deployer remove failed for deleted rule: %s", type(exc).__name__)
                 raise ApiError(
@@ -146,8 +153,8 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                     {
                         "rule_id": rule_id,
                         "deleted": True,
-                        "note": "the runtime may still hold the rule; the next startup "
-                        "republish repairs it",
+                        "note": "the runtime may still hold the rule; repeat the DELETE to "
+                        "retry (the next startup retries too)",
                     },
                 ) from None
         return Response(status_code=204)

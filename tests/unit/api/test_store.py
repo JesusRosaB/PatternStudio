@@ -185,9 +185,20 @@ class TestRuleStoreContract:
             store.get("r1")
         with pytest.raises(RuleNotFound):
             store.versions("r1")
+        assert store.pending_removals() == ["r1"]
         # name and id are reusable, history starts fresh
         store.create(make_rule("r1"))
         assert [v.version for v in store.versions("r1")] == [1]
+        assert store.pending_removals() == []  # the new rule supersedes the removal
+
+    def test_pending_removals_are_kept_until_cleared(self, store: RuleStore) -> None:
+        for rid in ("b", "a"):
+            store.create(make_rule(rid))
+            store.delete(rid)
+        assert store.pending_removals() == ["a", "b"]
+        store.clear_removal("a")
+        store.clear_removal("unknown")
+        assert store.pending_removals() == ["b"]
 
     def test_list_filters_and_keyset_pagination_is_stable_under_inserts(
         self, store: RuleStore
@@ -335,12 +346,32 @@ class TestSqliteSpecific:
         SqliteRuleStore(path).close()
         SqliteRuleStore(path).close()
         con = sqlite3.connect(path)
-        assert con.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
-        con.execute("UPDATE schema_version SET version = 2")
+        assert con.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+        con.execute("UPDATE schema_version SET version = 3")
         con.commit()
         con.close()
         with pytest.raises(StoreError):
             SqliteRuleStore(path)
+
+    def test_version_1_database_is_migrated(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "rules.db")
+        old = SqliteRuleStore(path)
+        old.create(make_rule("r1"))
+        old.close()
+        con = sqlite3.connect(path)
+        con.execute("DROP TABLE pending_removals")
+        con.execute("UPDATE schema_version SET version = 1")
+        con.commit()
+        con.close()
+        s = SqliteRuleStore(path)
+        s.delete("r1")
+        s.close()
+        s = SqliteRuleStore(path)  # survives a restart
+        assert s.pending_removals() == ["r1"]
+        s.close()
+        con = sqlite3.connect(path)
+        assert con.execute("SELECT MAX(version) FROM schema_version").fetchone() == (2,)
+        con.close()
 
     @pytest.mark.parametrize("table", ["rules", "rule_versions"])
     def test_corrupt_row_raises_store_error_not_validation_crash(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from patternstudio.api.context import ApiContext, deploy, log
+from patternstudio.api.context import ApiContext, deploy, log, remove_deleted
 from patternstudio.api.errors import ApiError
 from patternstudio.api.store import StoreError
 
@@ -12,11 +12,14 @@ PAGE = 200
 def republish_rules(ctx: ApiContext) -> None:
     """Deploy every enabled stored rule and record the outcome; never raises.
 
+    First it repeats the removals of deleted rules that the runtime did not confirm.
+
     A disabled rule is only touched when its last deploy did not succeed (the runtime may
     still hold it): it is removed again. Runs under the rule write lock. Rules are read one by
     one, so an unreadable row is marked failed without hiding the rows after it.
     """
     with ctx.exclusive():
+        _retry_removals(ctx)
         after: str | None = None
         try:
             while ids := ctx.store.ids(after=after, limit=PAGE):
@@ -25,6 +28,19 @@ def republish_rules(ctx: ApiContext) -> None:
                 after = ids[-1]
         except Exception as exc:  # noqa: BLE001 - e.g. sqlite errors: serve what was loaded
             log.error("startup: reading the rule store failed: %s", type(exc).__name__)
+
+
+def _retry_removals(ctx: ApiContext) -> None:
+    try:
+        pending = ctx.store.pending_removals()
+    except Exception as exc:  # noqa: BLE001
+        log.error("startup: reading the pending removals failed: %s", type(exc).__name__)
+        return
+    for rule_id in pending:
+        try:
+            remove_deleted(ctx, rule_id)
+        except Exception as exc:  # noqa: BLE001 - stays pending
+            log.error("startup: deleted rule %s not removed: %s", rule_id, type(exc).__name__)
 
 
 def _republish(ctx: ApiContext, rule_id: str) -> None:

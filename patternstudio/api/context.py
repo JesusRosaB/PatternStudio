@@ -82,8 +82,25 @@ def problem_details(problems: list[str]) -> list[dict[str, str]]:
     return cap_details(out)
 
 
+def remove_deleted(ctx: ApiContext, rule_id: str) -> None:
+    """Remove a rule the store no longer has from the runtime; raises what the deployer raises,
+    and then the removal stays pending in the store."""
+    ctx.deployer.remove(rule_id)
+    try:
+        ctx.store.clear_removal(rule_id)
+    except Exception as exc:  # noqa: BLE001 - harmless: the removal is just repeated later
+        log.error("clear_removal failed: %s", type(exc).__name__)
+
+
 def deploy(ctx: ApiContext, stored: StoredRule) -> StoredRule:
-    """Push ``stored`` to the runtime and record the outcome; 502 when it fails."""
+    """Push ``stored`` to the runtime and record the outcome; 502 when it fails.
+
+    ``deploy_status`` compares the runtime with the *stored* rule. ``failed`` means the runtime
+    did not confirm the stored version, not that nothing runs: after a failed create usually
+    nothing does, after a failed replace or restore the previous version keeps running, and after
+    a failed disable the rule keeps firing. When a networked backend timed out the change may
+    still have been taken. Repeating the write, or restarting the API, deploys it again.
+    """
     rule_id = stored.rule.id
     try:
         if stored.rule.enabled:

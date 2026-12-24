@@ -22,7 +22,7 @@ from patternstudio.ir.models import Rule
 
 DeployStatus = Literal["pending", "deployed", "failed"]
 _DEPLOY_STATUSES: tuple[str, ...] = ("pending", "deployed", "failed")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: pending_removals (created on open, so 1 upgrades in place)
 MAX_LIST_LIMIT = 1000
 
 
@@ -80,7 +80,20 @@ class RuleStore(Protocol):
     def versions(self, rule_id: str) -> builtins.list[RuleVersion]: ...
     def get_version(self, rule_id: str, version: int) -> RuleVersion: ...
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule: ...
-    def delete(self, rule_id: str) -> None: ...
+    def delete(self, rule_id: str) -> None:
+        """Forget the rule and, atomically, remember that the runtime must still drop it."""
+        ...
+
+    def pending_removals(self) -> builtins.list[str]:
+        """Ids of deleted rules not yet confirmed as removed from the runtime, ascending.
+
+        Creating a rule with the same id supersedes its pending removal."""
+        ...
+
+    def clear_removal(self, rule_id: str) -> None:
+        """The runtime dropped ``rule_id`` (no-op when nothing is pending)."""
+        ...
+
     def mark_deploy(
         self,
         rule_id: str,
@@ -120,6 +133,7 @@ class MemoryRuleStore:
         self._lock = threading.RLock()
         self._rules: dict[str, StoredRule] = {}
         self._history: dict[str, list[RuleVersion]] = {}
+        self._removals: set[str] = set()
 
     def _out(self, s: StoredRule) -> StoredRule:
         return StoredRule(
@@ -142,6 +156,7 @@ class MemoryRuleStore:
             stored = StoredRule(_copy(rule), 1, now, now, "pending", None)
             self._rules[rule.id] = stored
             self._history[rule.id] = [RuleVersion(1, _copy(rule), now, note)]
+            self._removals.discard(rule.id)
             return self._out(stored)
 
     def replace(self, rule: Rule, note: str = "") -> StoredRule:
@@ -234,6 +249,15 @@ class MemoryRuleStore:
                 raise RuleNotFound(rule_id)
             del self._rules[rule_id]
             del self._history[rule_id]
+            self._removals.add(rule_id)
+
+    def pending_removals(self) -> builtins.list[str]:
+        with self._lock:
+            return sorted(self._removals)
+
+    def clear_removal(self, rule_id: str) -> None:
+        with self._lock:
+            self._removals.discard(rule_id)
 
     def mark_deploy(
         self,
@@ -291,6 +315,7 @@ _SCHEMA = (
         note TEXT NOT NULL,
         PRIMARY KEY (rule_id, version)
     )""",
+    "CREATE TABLE IF NOT EXISTS pending_removals (rule_id TEXT PRIMARY KEY)",
 )
 
 _RULE_COLS = (
@@ -343,7 +368,7 @@ class SqliteRuleStore:
                 self._conn.execute(stmt)
             row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
             current = row[0] if row else None
-            if current is None:
+            if current is None or current < SCHEMA_VERSION:
                 self._conn.execute(
                     "INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,)
                 )
@@ -402,6 +427,7 @@ class SqliteRuleStore:
                         " note) VALUES (?, 1, ?, ?, ?)",
                         (rule.id, text, now, note),
                     )
+                    self._conn.execute("DELETE FROM pending_removals WHERE rule_id = ?", (rule.id,))
             except sqlite3.IntegrityError as exc:
                 raise _map_integrity(exc, "rule id or name already exists") from None
             return self._get_unlocked(rule.id)
@@ -517,6 +543,18 @@ class SqliteRuleStore:
             cur = self._conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
             if cur.rowcount == 0:
                 raise RuleNotFound(rule_id)
+            self._conn.execute("INSERT OR IGNORE INTO pending_removals VALUES (?)", (rule_id,))
+
+    def pending_removals(self) -> builtins.list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rule_id FROM pending_removals ORDER BY rule_id"
+            ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def clear_removal(self, rule_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM pending_removals WHERE rule_id = ?", (rule_id,))
 
     def mark_deploy(
         self,

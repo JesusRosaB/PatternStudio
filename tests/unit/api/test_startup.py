@@ -141,6 +141,29 @@ def test_startup_repairs_a_disable_that_failed_to_reach_the_backend() -> None:
         assert fire(c) == []
 
 
+def test_failed_delete_is_retried_by_startup_and_by_a_second_delete(tmp_path: Path) -> None:
+    db = str(tmp_path / "rules.db")
+    backend = SpyBackend()
+    with mk(backend=backend, db_path=db) as c:
+        for rid in ("a", "b"):
+            assert c.post("/v2/rules", json=threshold(rid)).status_code == 201
+        backend.failing = {"a", "b"}
+        r = c.delete("/v2/rules/a")
+        assert r.status_code == 502 and "repeat the DELETE" in str(r.json()["error"]["details"])
+        assert c.delete("/v2/rules/a").status_code == 502  # still pending, not a 404
+        assert c.delete("/v2/rules/b").status_code == 502
+        assert c.get("/v2/rules/a").status_code == 404
+        backend.failing = {"b"}
+        assert c.delete("/v2/rules/a").status_code == 204
+        assert c.delete("/v2/rules/a").status_code == 404
+    with mk(backend=backend, db_path=db):  # fails again: stays pending
+        assert "remove b" not in backend.calls
+    backend.failing = set()
+    with mk(backend=backend, db_path=db) as c:
+        assert backend.calls[-2:] == ["remove b", "start"]
+        assert c.delete("/v2/rules/b").status_code == 404
+
+
 def test_unreadable_stored_rule_does_not_hide_the_others(tmp_path: Path) -> None:
     db = str(tmp_path / "rules.db")
     store = SqliteRuleStore(db)
