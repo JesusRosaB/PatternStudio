@@ -27,7 +27,11 @@ def build_streams_router(ctx: ApiContext) -> APIRouter:
     def list_streams() -> StreamListOut:
         return {"streams": [_out(n, s) for n, s in ctx.streams.list()]}
 
-    @router.put("/streams/{name}", response_model=StreamOut)
+    @router.put(
+        "/streams/{name}",
+        response_model=StreamOut,
+        responses={201: {"model": StreamOut, "description": "The stream was created."}},
+    )
     def put_stream(name: StreamName, body: StreamBody, response: Response) -> StreamOut:
         schema = StreamSchema(dict(body.fields), body.description)
         try:

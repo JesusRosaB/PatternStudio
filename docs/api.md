@@ -149,8 +149,7 @@ current enabled or disabled state.
 
 `POST /v2/rules/validate` answers 200 also for an invalid rule: look at `valid` and `errors`. Its
 `warnings` cover fields that a registered stream does not declare and problems of this deployment.
-Registered streams (`/v2/streams`) only produce these warnings: events are not checked against them. `PUT /v2/streams/{name}` answers
-201 when it creates the stream; the OpenAPI document lists only 200.
+Registered streams (`/v2/streams`) only produce these warnings: events are not checked against them.
 
 ### What `deploy_status` means
 
@@ -371,7 +370,7 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest -m "not integration and not benchmark"` | `1506 passed, 2 skipped, 12 xfailed, 1 warning in 106.92s` |
+| `pytest -m "not integration and not benchmark"` | `1507 passed, 2 skipped, 12 xfailed, 1 warning in 106.04s` |
 | `mypy patternstudio` | `Success: no issues found in 84 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
 | `ruff format --check patternstudio scripts tests/unit examples` | `169 files already formatted` |

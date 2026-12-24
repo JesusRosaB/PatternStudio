@@ -417,6 +417,15 @@ def test_dry_run_documents_busy_and_failed() -> None:
         assert code in responses
 
 
+def test_put_stream_documents_created_and_replaced() -> None:
+    responses = _spec()["paths"]["/v2/streams/{name}"]["put"]["responses"]
+    schemas = [responses[c]["content"]["application/json"]["schema"] for c in ("200", "201")]
+    assert schemas[0] == schemas[1] == {"$ref": "#/components/schemas/StreamOut"}
+    c = mk()
+    statuses = [c.put("/v2/streams/s", headers=H, json={}).status_code for _ in range(2)]
+    assert statuses == [201, 200]
+
+
 def test_served_access_log_line_is_bare_json_and_other_records_stay_prefixed() -> None:
     import io
 

@@ -2894,6 +2894,16 @@
             },
             "description": "Successful Response"
           },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamOut"
+                }
+              }
+            },
+            "description": "The stream was created."
+          },
           "401": {
             "content": {
               "application/json": {
