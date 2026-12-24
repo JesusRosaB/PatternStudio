@@ -130,14 +130,14 @@ EXAMPLES: list[tuple[str, dict[str, Any]]] = [
         ),
     ),
     (
-        "cuenta eventos hasta 30 segundos de inactividad y avisa si hay más de 100",
+        "cuenta las lecturas hasta 30 segundos de inactividad y avisa si hay más de 100",
         _rule(
             "session-burst",
             "Sesión con muchos eventos",
             {
                 "kind": "window",
                 "window": {"type": "session", "gap_ms": 30000},
-                "field": "event_id",
+                "field": "reading",
                 "agg": "count",
                 "op": ">",
                 "value": 100,
@@ -176,7 +176,10 @@ EXAMPLES: list[tuple[str, dict[str, Any]]] = [
             {
                 "kind": "all_of",
                 "within_ms": 30000,
-                "items": [_ev(_cmp(_TYPE, "==", "door_open")), _ev(_cmp(_TYPE, "==", "motion"))],
+                "items": [
+                    _ev(_cmp(_TYPE, "==", "door_open"), alias="door"),
+                    _ev(_cmp(_TYPE, "==", "motion"), alias="motion"),
+                ],
             },
             partition_by=["room"],
         ),
@@ -186,7 +189,13 @@ EXAMPLES: list[tuple[str, dict[str, Any]]] = [
         _rule(
             "resources",
             "CPU or memory",
-            {"kind": "any_of", "items": [_ev(_cmp("cpu", ">", 90)), _ev(_cmp("memory", ">", 95))]},
+            {
+                "kind": "any_of",
+                "items": [
+                    _ev(_cmp("cpu", ">", 90), alias="cpu"),
+                    _ev(_cmp("memory", ">", 95), alias="mem"),
+                ],
+            },
             partition_by=["host"],
         ),
     ),
@@ -219,8 +228,12 @@ PATTERN kinds: {nodes}.
 step must be "match"; a trailing "not" step needs within_ms. A "ref" may only point to an \
 alias of an EARLIER step of the same sequence.
 - "window": window {{type "tumbling"|"sliding"|"session", size_ms | gap_ms}}, field, agg, op, \
-value, where.
-- "all_of": items, within_ms. "any_of": items.
+value, where. \
+Aggregators (even count and distinct_count) only see events where "field" is present and \
+numeric (numbers or numeric strings): to count events, "field" must be a numeric field that \
+every counted event carries.
+- "all_of": items, within_ms. "any_of": items. Give EVERY all_of/any_of child event a unique \
+"alias" (unaliased children overwrite each other).
 PREDICATE kinds: {preds}. "cmp": field, op, value (a literal or {{"ref": "alias.field"}}); \
 "and"/"or": items; "not": item.
 ops: {ops} ("between" takes [low, high], "in" a list, "exists" no value).
