@@ -127,18 +127,27 @@ class PartitionRuntime:
         """Copy of ``rule_id -> version of the last applied update`` (tombstones included)."""
         return dict(self._versions)
 
-    def advance_watermark(self, wm: int) -> list[Match]:
+    def advance_watermark(self, wm: int, *, every_event: bool = False) -> list[Match]:
         """Move time to ``wm`` if it is strictly greater than :attr:`watermark`.
 
         Returns the matches of the deadlines that fired (``engine.on_watermark``; state TTL
         eviction runs on the same call), or ``[]`` when ``wm`` is not newer. ``wm`` must be
-        an exact ``int`` in the int64 range (``ValueError`` otherwise, nothing changed)."""
+        an exact ``int`` in the int64 range (``ValueError`` otherwise, nothing changed).
+
+        ``every_event``: the caller moves the watermark after each event, so the eviction,
+        which scans every state, only runs when the watermark enters a new tenth of the TTL.
+        That depends on the two watermarks alone, so a replay evicts at the same events."""
         if not is_watermark(wm):
             raise ValueError(f"watermark must be an int in the int64 range, got {wm!r}")
         if self.watermark is not None and wm <= self.watermark:
             return []
-        self.watermark = wm
-        return self.engine.on_watermark(wm)
+        previous, self.watermark = self.watermark, wm
+        ttl = self.engine.state_ttl_ms
+        evict = True
+        if every_event and ttl is not None and previous is not None:
+            part = max(1, ttl // 10)
+            evict = wm // part > previous // part
+        return self.engine.on_watermark(wm, evict=evict)
 
     def apply_rule(self, update: RuleUpdate) -> None:
         """Apply an upsert or tombstone if it is newer than the applied update.

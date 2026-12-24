@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import random
 from typing import Any
 
 import pytest
 
+from patternstudio.engine.match import Match
 from patternstudio.ir.models import Rule
 from patternstudio.runtime import (
     DedupSink,
@@ -303,3 +305,146 @@ def test_under_an_event_time_watermark_every_rule_uses_event_timestamps() -> Non
         broker.produce("t", None, _val(v=1, timestamp=ts))
     worker.step()
     assert [m.ts_ms for m in sink.matches] == [100, 60_100]
+
+
+# ------------------------------------------------- event-time matches and poll batches
+def _disorder_rules() -> list[Rule]:
+    def step(t: str, **extra: Any) -> dict[str, Any]:
+        return {"event": {"kind": "event", "where": _is(t)}, **extra}
+
+    seq = {"kind": "sequence", "within_ms": 2000}
+    patterns = {
+        "event": {"kind": "event", "where": _is("A")},
+        "absence": {**seq, "steps": [step("A"), step("B", mode="not")]},
+        "pair": {**seq, "steps": [step("A"), step("B")]},
+        "window": _value_window("sliding", "count", ">=", 4),
+        "both": {
+            "kind": "all_of",
+            "within_ms": 1000,
+            "items": [
+                {"kind": "event", "alias": "a", "where": _is("A")},
+                {"kind": "event", "alias": "b", "where": _is("B")},
+            ],
+        },
+    }
+    patterns["window"]["window"]["size_ms"] = 1500
+    return [
+        Rule.model_validate(
+            {
+                "id": f"{name}-{lateness}",
+                "name": name,
+                "pattern": pattern,
+                "partition_by": ["k"],
+                "time_semantics": "event",
+                "allowed_lateness_ms": lateness,
+            }
+        )
+        for name, pattern in patterns.items()
+        for lateness in (0, 700)
+    ]
+
+
+def _ids(
+    events: list[dict[str, Any]], poll_max: int, crashes: tuple[int, ...] = (), **config: Any
+) -> set[str]:
+    """Ids of all matches; the process is killed after each number of steps in ``crashes``."""
+    broker = MemoryBroker({"t": 1})
+    for rule in _disorder_rules():
+        broker.publish_rule(RuleUpdate(rule.id, rule, 1))
+    for event in events:
+        broker.produce("t", None, _val(**event))
+    sink, store, clock = MemorySink(), MemorySnapshotStore(), ManualClock(10**6)
+    cfg = WorkerConfig(
+        topics={"t": "default"},
+        watermark=EventTimeWatermark(max_out_of_orderness_ms=500),
+        poll_max=poll_max,
+        snapshot_every_events=7,
+        **config,
+    )
+    for life, steps in enumerate((*crashes, None)):
+        source = broker.join("g", f"w{life}")
+        worker = Worker(source, MemoryRuleFeed(broker), sink, store, clock, cfg)
+        n = 0
+        while (steps is None or n < steps) and (worker.step() or n < 3):
+            n += 1
+        if steps is not None:
+            broker.leave("g", f"w{life}", graceful=False)
+    return {m.match_id for m in sink.matches}
+
+
+@pytest.mark.parametrize("disorder", [0, 400, 3000])
+@pytest.mark.parametrize("ttl", [None, 1500])
+def test_event_time_matches_do_not_depend_on_batches_or_crashes(
+    disorder: int, ttl: int | None
+) -> None:
+    rng = random.Random(disorder)
+    total = 0
+    for _ in range(12):
+        events, now = [], 10_000
+        for _ in range(60):
+            now += rng.choice([0, 100, 300, 900])
+            ts = now - (rng.randint(0, disorder) if disorder else 0)
+            events.append(
+                {"t": rng.choice("AABX"), "k": rng.randint(0, 1), "v": 1, "timestamp": ts}
+            )
+        reference = _ids(events, 1, state_ttl_ms=ttl)
+        total += len(reference)
+        for poll_max in (2, 7, 500):
+            assert _ids(events, poll_max, state_ttl_ms=ttl) == reference, poll_max
+        assert _ids(events, 5, crashes=(4, 3), state_ttl_ms=ttl) == reference
+    assert total > 100
+
+
+def test_late_event_is_late_within_its_own_batch() -> None:
+    rule = _rule({"kind": "event"}, time_semantics="event")
+    for poll_max in (1, 500):
+        policy = EventTimeWatermark(max_out_of_orderness_ms=500)
+        worker, broker, sink, _ = _one_topic_worker(
+            rule, ManualClock(10_000), watermark=policy, poll_max=poll_max
+        )
+        for ts in (10_000, 1000):
+            broker.produce("t", None, _val(timestamp=ts))
+        worker.step()
+        worker.step()
+        assert [m.ts_ms for m in sink.matches] == [10_000]
+
+
+def test_checkpoint_after_a_record_includes_the_watermark_it_caused() -> None:
+    rule = _rule({"kind": "event"}, time_semantics="event")
+    worker, broker, _, _ = _one_topic_worker(
+        rule, ManualClock(10_000), watermark=EventTimeWatermark(), snapshot_every_events=1
+    )
+    broker.produce("t", None, _val(timestamp=5000))
+    worker.step()
+    snap = worker.store.load("t", 0)
+    assert snap is not None
+    assert (snap["next_offset"], snap["watermark"]) == (1, 4999)
+
+
+def test_sink_failure_on_a_watermark_match_inside_a_batch_loses_nothing() -> None:
+    class FailOnce(MemorySink):
+        failed = False
+
+        def emit(self, m: Match) -> None:
+            if not self.failed and m.details.get("absent"):
+                self.failed = True
+                raise RuntimeError("sink down")
+            super().emit(m)
+
+    steps = [
+        {"event": {"kind": "event", "where": _is("A")}},
+        {"event": {"kind": "event", "where": _is("B")}, "mode": "not"},
+    ]
+    pattern = {"kind": "sequence", "within_ms": 1000, "steps": steps}
+    rule = _rule(pattern, time_semantics="event")
+    policy = EventTimeWatermark()
+    worker, broker, _, _ = _one_topic_worker(rule, ManualClock(10_000), watermark=policy)
+    worker.sink = sink = FailOnce()
+    for t, ts in (("A", 0), ("X", 5000), ("A", 6000), ("X", 9000)):
+        broker.produce("t", None, _val(t=t, timestamp=ts))
+    for _ in range(4):
+        worker.step()
+    assert worker.metrics["partition_resets"] == 1
+    assert [m.ts_ms for m in sink.matches] == [1000, 7000]
+    [rt] = worker.partition_runtimes.values()
+    assert rt.next_offset == 4

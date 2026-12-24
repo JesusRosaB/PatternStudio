@@ -590,8 +590,11 @@ class Engine:
                 continue
             hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
 
-    def on_watermark(self, ts_ms: int) -> list[Match]:
+    def on_watermark(self, ts_ms: int, *, evict: bool = True) -> list[Match]:
         """Advance time to ``ts_ms``: fire due deadlines, then evict idle slots (TTL).
+
+        ``evict=False`` leaves out the eviction, which looks at every slot: a caller that moves
+        the watermark after each event can run it less often.
 
         ``matcher.on_watermark`` is called for a slot only when ``matcher.next_deadline`` is
         not None and ``<= ts_ms``. Eviction is a separate pass over copies, outside that loop.
@@ -601,10 +604,12 @@ class Engine:
         self._watermark = self._ctx.watermark = ts_ms
         self._ctx.event_id = None  # no event is being offered
         out: list[Match] = []
-        for entry in self._enabled:  # immutable tuple: safe to iterate while firing
-            if not entry.stateless:  # stateless rules never hold deadlines
-                out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
-        if self.state_ttl_ms is not None:
+        enabled = self._enabled  # immutable tuple: safe to iterate while firing
+        if any(heap and heap[0][0] <= ts_ms for heap in self._deadlines.values()):
+            for entry in enabled:
+                if not entry.stateless:  # stateless rules never hold deadlines
+                    out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
+        if evict and self.state_ttl_ms is not None:
             self._evict(ts_ms)
         return out
 

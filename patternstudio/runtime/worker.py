@@ -25,10 +25,14 @@ Each :meth:`Worker.step`:
 **Watermarks and timers.** ``WorkerConfig.watermark`` (default
 :class:`~patternstudio.runtime.watermark.ProcessingTimeWatermark`, ``None`` disables
 watermarks) is a prototype: each owned partition gets a private ``copy.deepcopy`` on
-assignment, dropped on revoke and on a partition reset. After every step (also one that polled
-nothing) each runtime of a configured topic asks its policy ``advance(partition, event_ts,
-clock.now_ms())`` with the greatest event timestamp the partition processed in that step
-(``None`` if none). A result strictly greater than the partition's last watermark
+assignment, dropped on revoke and on a partition reset. An event-time policy is asked after every
+record, before the checkpoint that may follow it: whether an event is late and when a deadline
+fires depend only on the partition's records, never on ``poll_max`` or on where a restart resumed.
+(With ``state_ttl_ms``, idle state is then evicted up to a tenth of the TTL later.) After every
+step (also one that polled nothing) each runtime of a configured topic asks its policy
+``advance(partition, event_ts, clock.now_ms())`` with the greatest event
+timestamp the partition processed in that step (``None`` if none). A result strictly
+greater than the partition's last watermark
 (:attr:`PartitionRuntime.watermark`, restored from the snapshot) goes to
 :meth:`PartitionRuntime.advance_watermark` (``engine.on_watermark``: deadlines fire, state TTL
 eviction runs); anything else is ignored, so the watermark never moves backwards (a clock
@@ -352,7 +356,8 @@ class WorkerConfig:
     passed to every partition engine. ``max_future_skew_ms`` (int ``>= 0`` or ``None``) is how far
     ahead of the clock an event may be before it is dead-lettered (see the module doc).
     ``snapshot_every_events`` / ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max``
-    (records per poll) are positive ints. ``watermark`` is the watermark policy prototype (default: a fresh
+    (records per poll) are positive ints. ``watermark`` is the watermark policy prototype
+    (default: a fresh
     ``ProcessingTimeWatermark()`` per config, i.e. the clock once a second); ``None`` disables
     watermarks (no deadline ever fires, no TTL eviction). It must have an ``advance`` method
     and be deep-copyable (one copy per owned partition; checked here, ``TypeError``).
@@ -485,6 +490,9 @@ class Worker:
         # partitions sought by the worker whose first record at/after next_offset is checked;
         # value: whether the worker already re-sought it because of a gap
         self._seek_check: dict[TopicPartition, bool] = {}
+        # the policy follows event timestamps: they are the time of every rule, and the
+        # watermark moves after every record
+        self._event_time = getattr(config.watermark, "event_time", False) is True
         self._metrics_text = ""
         self._monotonic: Callable[[], float] = time.monotonic  # lag time budget (wall time)
         self._metrics_published_ms: int | None = None
@@ -1149,49 +1157,67 @@ class Worker:
             return
         now = self.clock.now_ms()
         topics = self.config.topics
-        emit = self.sink.emit
         touched: set[TopicPartition] = set()
-        n_matches = 0
         try:
             for tp in sorted(self._wm_policies):
                 rt = self._runtimes.get(tp)
                 policy = self._wm_policies.get(tp)
                 if rt is None or policy is None or rt.topic not in topics:
                     continue  # dropped by a reset earlier in this loop / unconfigured topic
-                event_ts = max_ts.pop(tp, None)
-                try:
-                    wm = policy.advance(rt.partition, event_ts, now)
-                except Exception as exc:  # noqa: BLE001  (counted, logged once per failure)
-                    self._watermark_error(tp, f"raised {type(exc).__name__}: {exc}", exc)
-                    continue
-                if wm is None:
-                    continue
-                if not is_watermark(wm):
-                    self._watermark_error(tp, f"returned a {type(wm).__name__}, not an int64")
-                    continue
-                if rt.watermark is not None and wm <= rt.watermark:
-                    continue  # never backwards (e.g. clock jump, restored watermark)
-                touched.add(tp)
-                try:
-                    matches = rt.advance_watermark(wm)
-                    for m in matches:
-                        emit(m)
-                        n_matches += 1
-                except FatalSinkError:
-                    raise
-                except Exception as exc:
-                    logger.exception("watermark %d of partition %s failed; resetting", wm, tp)
-                    self._failed(tp, None, exc, poisonable=False)
-                    continue
-                if self._failures:
-                    self._progress(tp, "watermark")
-                self.metrics["watermarks"] += 1
-                if matches:
-                    self._dirty.add(tp)  # unsaved work: flushed and saved at the checkpoint
+                wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), now)
+                if wm is not None:
+                    touched.add(tp)
+                    self._apply_watermark(tp, rt, wm)
         finally:
             max_ts.clear()
-            self.metrics["matches"] += n_matches
             self._collect_rule_errors(touched)
+
+    def _next_watermark(
+        self,
+        tp: TopicPartition,
+        rt: PartitionRuntime,
+        policy: WatermarkPolicy,
+        event_ts: int | None,
+        now: int,
+    ) -> int | None:
+        """The policy's watermark if it is valid and newer than the partition's."""
+        try:
+            wm = policy.advance(rt.partition, event_ts, now)
+        except Exception as exc:  # noqa: BLE001  (counted, logged once per failure)
+            self._watermark_error(tp, f"raised {type(exc).__name__}: {exc}", exc)
+            return None
+        if wm is None:
+            return None
+        if not is_watermark(wm):
+            self._watermark_error(tp, f"returned a {type(wm).__name__}, not an int64")
+            return None
+        if rt.watermark is not None and wm <= rt.watermark:
+            return None  # never backwards (e.g. clock jump, restored watermark)
+        return wm
+
+    def _apply_watermark(self, tp: TopicPartition, rt: PartitionRuntime, wm: int) -> bool:
+        """Advance ``tp`` to ``wm`` and emit what fires; ``False`` if that failed and the
+        partition was reset."""
+        n_matches = 0
+        try:
+            matches = rt.advance_watermark(wm, every_event=self._event_time)
+            for m in matches:
+                self.sink.emit(m)
+                n_matches += 1
+        except FatalSinkError:
+            raise
+        except Exception as exc:
+            logger.exception("watermark %d of partition %s failed; resetting", wm, tp)
+            self._failed(tp, None, exc, poisonable=False)
+            return False
+        finally:
+            self.metrics["matches"] += n_matches
+        if self._failures:
+            self._progress(tp, "watermark")
+        self.metrics["watermarks"] += 1
+        if matches:
+            self._dirty.add(tp)  # unsaved work: flushed and saved at the checkpoint
+        return True
 
     def _watermark_error(
         self, tp: TopicPartition, what: str, exc: BaseException | None = None
@@ -1228,7 +1254,7 @@ class Worker:
         now = self.clock.now_ms()
         max_skew = self.config.max_future_skew_ms
         # time of the stateful processing-time rules (None: the event timestamp)
-        rule_now = None if getattr(self.config.watermark, "event_time", False) is True else now
+        rule_now = None if self._event_time else now
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
@@ -1266,6 +1292,7 @@ class Worker:
                     rt.next_offset = rec.offset + 1
                     n_records += 1
                     continue
+                event_ts: int | None = None  # of the event the engine processed
                 if poison and rec.offset in poison.get(tp, ()):
                     pass  # quarantined poison record: already dead-lettered, consumed
                 else:
@@ -1307,6 +1334,7 @@ class Worker:
                             )
                             self._failed(tp, rec, exc, poisonable=False)
                             continue
+                        event_ts = ts_ms
                 if failures:
                     self._progress(tp, "record", rec.offset)
                 rt.next_offset = rec.offset + 1
@@ -1314,6 +1342,11 @@ class Worker:
                 dirty.add(tp)
                 n = since.get(tp, 0) + 1
                 since[tp] = n
+                # before the checkpoint, so that a snapshot holds the watermark of its records
+                if event_ts is not None and self._event_time:
+                    wm = self._next_watermark(tp, rt, self._wm_policies[tp], event_ts, now)
+                    if wm is not None and not self._apply_watermark(tp, rt, wm):
+                        continue  # reset: the rest of the batch is redelivered
                 if n >= every:
                     self._checkpoint(tp)
         finally:  # counters stay exact if a crash (BaseException) escapes mid-batch

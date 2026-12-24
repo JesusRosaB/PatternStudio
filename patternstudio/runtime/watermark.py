@@ -1,11 +1,11 @@
 """Watermark policies of the worker.
 
-After every step the worker asks the partition's policy for a new watermark
-(:meth:`WatermarkPolicy.advance`) and calls ``engine.on_watermark`` with it when it is
-strictly greater than that partition's last watermark: deadlines (absence, ``within``
-expiry) fire and state TTL eviction runs on that call. A policy is pure with respect to time:
-it reads the clock only through the explicit ``now_ms`` argument, so it is testable without
-a clock.
+After every step (for an event-time policy, also after every record, see Time domain) the worker
+asks the partition's policy for a new watermark (:meth:`WatermarkPolicy.advance`) and calls
+``engine.on_watermark`` with it when it is strictly greater than that partition's last watermark:
+deadlines (absence, ``within`` expiry) fire and state TTL eviction runs on that call. A policy is
+pure with respect to time: it reads the clock only through the explicit ``now_ms`` argument, so it
+is testable without a clock.
 
 **Per-partition state.** A policy keeps its state keyed by ``partition``. The worker treats
 the configured policy as a *prototype*: every owned ``(topic, partition)`` gets its own
@@ -16,7 +16,10 @@ watermark resume from the snapshot even though the fresh policy copy starts empt
 
 **Time domain.** A policy with the class attribute ``event_time = True`` derives its watermark
 from event timestamps, so the worker runs every rule on them, processing-time rules included (one
-engine has one watermark). With any other policy, or none, processing-time rules use the clock.
+engine has one watermark), and asks for the watermark after every record. An event is then late, and
+a deadline due, depending on the records before it in the partition and nothing else: not on how
+many records a poll returned, nor on where a crash made the worker start again. With any other
+policy, or none, processing-time rules use the clock and the watermark moves once per step.
 
 **Monotonic.** Both policies below never return a value lower than or equal to one they
 returned before for the same partition (``None`` instead); the worker checks again against
@@ -39,9 +42,10 @@ class WatermarkPolicy(Protocol):
     def advance(self, partition: int, event_ts: int | None, now_ms: int) -> int | None:
         """New watermark for ``partition`` or ``None`` (no change).
 
-        ``event_ts`` is the greatest event timestamp the partition processed during the step
-        (``None`` when it processed no event), ``now_ms`` the worker clock. The result must
-        be an ``int`` in the int64 range; the worker ignores anything else."""
+        ``event_ts`` is the greatest event timestamp the partition processed during the step, or
+        the timestamp of the record just processed (``None`` when there was no event), ``now_ms``
+        the worker clock. The result must be an ``int`` in the int64 range; the worker
+        ignores anything else."""
         ...
 
 

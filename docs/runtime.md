@@ -170,7 +170,7 @@ instead of running with an empty rule set.
 ## Watermarks and timers
 
 `WorkerConfig.watermark` is a policy prototype (a private deep copy per owned partition); after each
-step a result greater than the partition's last watermark goes to `engine.on_watermark`, where
+step (event time: after each record) a result greater than the partition's last watermark goes to `engine.on_watermark`, where
 deadlines (absence, `within`) fire and state TTL eviction runs. It never moves backwards.
 
 - **Processing time** (`ProcessingTimeWatermark`, the **default**): the watermark is the worker
@@ -188,11 +188,24 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
 - **Event time** (`EventTimeWatermark`, CLI `--event-time`): watermark = greatest event timestamp seen
   in the partition minus `--max-out-of-orderness-ms` minus 1; it moves only when events arrive. All
   rules then run on event timestamps, those in processing time too. Use it
-  for event-time rules and when replays must reproduce the same matches. `--idle-timeout-ms` lets an
+  for event-time rules and when replays must reproduce the same matches. **The matches of event-time
+  rules depend only on the order of the records in the partition**: not on `--poll-max`, nor on crashes
+  and restarts, also when events arrive out of order. This does not cover: `--idle-timeout-ms` (it
+  reads the clock), events near the `--max-future-skew-ms` limit, a rule deployed while events flow (it
+  applies from whatever record comes next), and a restart without the partition's snapshot. With
+  `--state-ttl-ms`, idle state is evicted up to a tenth of the TTL late. `--idle-timeout-ms` lets an
   idle partition's watermark follow the clock, but **it is hazardous for backfill or lag**: a lagging
   partition can look idle, its watermark jumps to "now" and the queued old events are dropped as
   late. Leave it unset for backfills and whenever lag can exceed the timeout.
-- Event-time rules match in arrival order (no reorder buffer).
+- **Out-of-order events.** There is no reorder buffer. An event is accepted unless it is older than the
+  watermark minus the rule's `allowed_lateness_ms`. What an accepted late event does:
+  - *Windows* place it by its timestamp and evaluate the window it belongs to. Sliding windows that end
+    at events already processed are not evaluated again: if the late event was the one missing for a
+    match there, that match is not emitted.
+  - *Sequences* bind in arrival order. It can complete or cancel a run that started before it, but a
+    `B` that arrives before its `A` is missed.
+  - *`all_of`* remembers the latest match of each branch, so a late event may find that its partner was
+    replaced.
 
 ## Failure handling
 
