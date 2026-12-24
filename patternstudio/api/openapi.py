@@ -57,7 +57,7 @@ EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
     ("get", "/v2/rules/{rule_id}/versions"): ("404",),
     ("get", "/v2/rules/{rule_id}/versions/{version}"): ("404",),
     ("post", "/v2/rules/{rule_id}/versions/{version}/restore"): ("404", "409", "502"),
-    ("post", "/v2/dry-run"): ("404",),
+    ("post", "/v2/dry-run"): ("404", "429", "502"),
     ("put", "/v2/streams/{name}"): ("409",),
     ("get", "/v2/streams/{name}"): ("404",),
     ("delete", "/v2/streams/{name}"): ("404",),

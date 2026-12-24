@@ -1064,6 +1064,16 @@
             },
             "description": "Validation error."
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Rate limited or too busy; see Retry-After."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -1073,6 +1083,16 @@
               }
             },
             "description": "Internal server error."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The AI provider or the runtime failed."
           }
         },
         "summary": "Dry Run",

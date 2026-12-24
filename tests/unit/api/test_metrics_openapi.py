@@ -360,3 +360,56 @@ def test_every_route_has_summary_and_error_responses_documented() -> None:
     assert count >= 28
     assert "HTTPValidationError" not in spec["components"]["schemas"]
     assert spec["paths"]["/v2/health"]["get"]["security"] == []
+
+
+def _raised(*files: str) -> set[str]:
+    """Statuses a module raises through ``ApiError(<literal>, ...)`` (found in its source)."""
+    found: set[str] = set()
+    for name in files:
+        text = (ROOT / "patternstudio" / "api" / name).read_text(encoding="utf-8")
+        found |= set(re.findall(r"ApiError\(\s*(\d{3})\b", text))
+    return found
+
+
+# route group -> (path predicate, source files whose ApiError statuses the routes can answer)
+GROUPS: dict[str, tuple[Any, tuple[str, ...]]] = {
+    "rules": (
+        lambda p: p.startswith(("/v2/rules", "/v2/explain")),
+        ("routes_rules.py", "context.py", "schemas.py", "shape.py"),
+    ),
+    "validate": (lambda p: p == "/v2/templates", ("routes_validate.py",)),
+    "streams": (lambda p: p.startswith("/v2/streams"), ("routes_streams.py",)),
+    "dryrun": (
+        lambda p: p == "/v2/dry-run",
+        ("routes_dryrun.py", "sandbox.py", "schemas.py", "shape.py"),
+    ),
+    "events": (
+        lambda p: p in ("/v2/events", "/v2/events/{stream}", "/v2/alerts"),
+        ("routes_events.py",),
+    ),
+    "alerts_stream": (lambda p: p == "/v2/alerts/stream", ("routes_alerts_stream.py",)),
+    "webhooks": (lambda p: p.startswith("/v2/webhooks"), ("routes_webhooks.py",)),
+    "ai": (lambda p: p == "/v2/ai-generate", ("routes_ai.py", "schemas.py")),
+}
+
+
+def test_every_status_the_code_raises_is_documented_for_its_route_group() -> None:
+    paths = _spec()["paths"]
+    for group, (belongs, files) in GROUPS.items():
+        documented = {
+            code
+            for path, item in paths.items()
+            if belongs(path)
+            for op in item.values()
+            for code in op["responses"]
+        }
+        missing = _raised(*files) - documented
+        assert not missing, f"{group}: statuses raised but not documented: {sorted(missing)}"
+    grouped = {p for p in paths if any(b(p) for b, _ in GROUPS.values())}
+    assert grouped >= set(paths) - {"/v2/health", "/v2/metrics"}, "a route belongs to no group"
+
+
+def test_dry_run_documents_busy_and_failed() -> None:
+    responses = _spec()["paths"]["/v2/dry-run"]["post"]["responses"]
+    for code in ("404", "413", "422", "429", "502"):
+        assert code in responses
