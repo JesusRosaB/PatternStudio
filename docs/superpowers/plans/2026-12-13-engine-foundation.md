@@ -16,7 +16,7 @@
 - `patternstudio/engine/` and `patternstudio/ir/` must not import kafka, flink, fastapi or requests.
 - IR carries `"ir_version": 2`. Skip strategies: `no_skip`, `skip_past_last`, `skip_to_next`. Contiguity: `strict`, `relaxed`, `any`.
 - Delivery semantics are at-least-once; match ids are deterministic.
-- Repo docs/comments in English. Commit messages Conventional Commits, ending with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`.
+- Repo docs/comments in English. Commit messages Conventional Commits, without attribution trailers.
 - Do not push; do not commit anything under `.env*` or real API keys.
 
 ## Review Focus
