@@ -17,6 +17,7 @@ from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
 from patternstudio.api.webhooks import MAX_REGISTRATIONS, WebhookRegistry
 
+from ..timing import within
 from .conftest import TOKEN
 from .live_rules import threshold
 from .serving import H, wait_until
@@ -262,7 +263,7 @@ def test_hung_endpoint_does_not_slow_ingest_and_overflow_is_counted() -> None:
             started = time.monotonic()
             for _ in range(5):
                 send(c, *[50] * 100)
-            assert time.monotonic() - started < 4
+            assert within(time.monotonic() - started, 4)
 
             def stats() -> dict[str, int]:
                 return dict(c.get(f"/v2/webhooks/{wid}").json()["stats"])
@@ -270,7 +271,7 @@ def test_hung_endpoint_does_not_slow_ingest_and_overflow_is_counted() -> None:
             wait_until(lambda: stats()["dropped_overflow"] == 449)
             assert stats()["queue_depth"] == 50
             leaving = time.monotonic()
-        assert time.monotonic() - leaving < 4  # shutdown is bounded as well
+        assert within(time.monotonic() - leaving, 4)  # shutdown is bounded as well
     finally:
         endpoint.close()
 

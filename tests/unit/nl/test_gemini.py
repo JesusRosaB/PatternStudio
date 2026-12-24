@@ -13,6 +13,8 @@ import pytest
 from patternstudio.nl.gemini import GeminiProvider
 from patternstudio.nl.provider import NLProvider, ProviderError, ProviderUnavailable
 
+from ..timing import within
+
 KEY = "AIza-distinctive-fake-key-123"
 
 
@@ -149,7 +151,7 @@ def test_hung_sdk_call_is_cut_at_the_deadline(
     try:
         with pytest.raises(ProviderError, match="provider request failed"):
             GeminiProvider().complete("s", "u", timeout_s=0.2)
-        assert time.monotonic() - started < 3
+        assert within(time.monotonic() - started, 3)
     finally:
         release.set()
 

@@ -14,6 +14,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.runtime.clock import ManualClock
 
+from ..timing import within
 from .live_rules import absence, cmp, rule, threshold
 
 SECRET = r"C:\secret\rules.db token=abc"
@@ -151,7 +152,7 @@ def test_embedded_backend_stop_joins_thread() -> None:
     assert thread.daemon
     started = time.monotonic()
     b.stop()
-    assert time.monotonic() - started < 5  # wakes at once, does not wait for the interval
+    assert within(time.monotonic() - started, 5)  # wakes at once, does not wait for the interval
     assert not thread.is_alive() and _ticker_threads() == []
     b.start()  # restartable
     assert len(_ticker_threads()) == 1

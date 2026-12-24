@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from patternstudio.api.errors import ApiError
 from patternstudio.api.settings import Settings
 
+from ..timing import within
 from . import dryrun_hooks
 from .conftest import TOKEN
 from .test_dryrun import seq_rule
@@ -39,7 +40,7 @@ def test_pathological_regex_times_out_and_api_survives() -> None:
     r = cl.post("/v2/dry-run", json={"rule": rule, "events": events})
     assert r.status_code == 422 and r.json()["error"]["code"] == "dryrun_timeout"
     assert "1.5 seconds" in r.json()["error"]["message"]
-    assert time.monotonic() - t0 < 1.5 + 3
+    assert within(time.monotonic() - t0, 1.5 + 3)
     assert cl.get("/v2/health").status_code == 200
     assert multiprocessing.active_children() == []
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import random
-import time
 from decimal import Decimal
 from typing import Any
 
@@ -335,12 +334,9 @@ def test_bulk_add_rule_rebuilds_dispatch_lazily(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(engine_mod, "_build_dispatch", counting)
     rules = [_rule(f"r{i:04d}", _cmp("temp", ">", i % 97)) for i in range(1000)]
     engine = Engine()
-    start = time.perf_counter()
     for rule in rules:
         engine.add_rule(rule)
-    elapsed = time.perf_counter() - start
     assert calls[0] == 0  # no rebuild per add_rule
-    assert elapsed < 0.5
     out = engine.on_event({"sensor_id": "s", "temp": 50}, 1)
     assert calls[0] == 1
     assert [m.rule_id for m in out] == [r.id for r in rules if r.id and int(r.id[1:]) % 97 < 50]

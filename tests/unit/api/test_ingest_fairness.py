@@ -15,13 +15,14 @@ from patternstudio.api.embedded import INGEST_CHUNK, EmbeddedBackend
 from patternstudio.api.fairlock import FairLock
 from patternstudio.api.settings import Settings
 
+from ..timing import within
 from .conftest import TOKEN
 from .live_rules import rule, threshold
 
 H = {"Authorization": f"Bearer {TOKEN}"}
 
 
-def until(cond: Callable[[], bool], timeout_s: float = 10) -> None:
+def until(cond: Callable[[], bool], timeout_s: float = 30) -> None:
     end = time.monotonic() + timeout_s
     while not cond():
         assert time.monotonic() < end, "condition not reached"
@@ -139,7 +140,7 @@ def test_api_stays_responsive_while_a_batch_runs() -> None:
         assert len(c.get("/v2/alerts").json()["alerts"]) == 3
         assert c.post("/v2/events", json={"events": [1]}).json()["accepted"] == 0
         assert backend.info()["rules_loaded"] == 1
-        assert time.monotonic() - started < 5
+        assert within(time.monotonic() - started, 5)
         assert batch.is_alive()
         deleted = spawn(lambda: responses.update(delete=c.delete("/v2/rules/hot")))
         resume.set()

@@ -14,6 +14,7 @@ from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.ir.models import Rule
 
+from ..timing import within
 from .conftest import TOKEN
 from .test_ai_api import Fake
 
@@ -80,7 +81,7 @@ def v1_not(depth: int) -> dict[str, Any]:
 def _timed(fn: Any, *args: Any, **kwargs: Any) -> Any:
     t0 = time.perf_counter()
     r = fn(*args, **kwargs)
-    assert time.perf_counter() - t0 < 0.5
+    assert within(time.perf_counter() - t0, 0.5)
     assert len(r.content) < 20_000
     return r
 
@@ -174,7 +175,7 @@ def test_wide_flat_rule_of_3000_comparisons_validates() -> None:
     t0 = time.perf_counter()
     r = c.post("/v2/rules/validate", content=json.dumps(p))
     assert r.status_code == 200 and r.json()["valid"] is True
-    assert time.perf_counter() - t0 < 2.0
+    assert within(time.perf_counter() - t0, 2.0)
 
 
 def test_unknown_shape_raw_depth_and_node_caps() -> None:

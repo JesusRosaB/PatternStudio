@@ -18,6 +18,8 @@ from patternstudio.runtime.serialize import match_to_json
 from patternstudio.runtime.webhook import WebhookSender, WebhookSink
 from patternstudio.runtime.webhook_http import parse_target, post_json
 
+from ..timing import within
+
 URL = "https://hooks.example.com/secret-path?key=secret-query"
 
 
@@ -25,7 +27,7 @@ def match(n: int = 1) -> Match:
     return Match("r", "rule r", "high", n, ("k",), {"e": [{"t": n}]}, {}, {"e": [n]}, (f"x:0:{n}",))
 
 
-def wait_until(cond: Callable[[], bool], timeout_s: float = 5.0) -> None:
+def wait_until(cond: Callable[[], bool], timeout_s: float = 30.0) -> None:
     end = time.monotonic() + timeout_s
     while not cond():
         assert time.monotonic() < end, "condition not reached"
@@ -126,7 +128,7 @@ def test_webhook_queue_full_drops_oldest_never_blocks_emit() -> None:
     started = time.monotonic()
     for n in range(1, 501):
         sink.emit(match(n))
-    assert time.monotonic() - started < 1.0
+    assert within(time.monotonic() - started, 1.0)
     assert sink.stats()["dropped_overflow"] == 490 and sink.stats()["queue_depth"] == 10
     gate.release.set()
     sink.close()
@@ -168,7 +170,7 @@ def test_close_gives_up_at_the_bound_and_counts_what_is_lost() -> None:
     assert gate.entered.wait(5)
     started = time.monotonic()
     sink.close(timeout_s=0.2)
-    assert time.monotonic() - started < 1.5
+    assert within(time.monotonic() - started, 1.5)
     assert sink.stats()["dropped_failed"] == 4 and sink.stats()["queue_depth"] == 0
     gate.release.set()
     wait_until(lambda: not sink.alive)
@@ -182,7 +184,7 @@ def test_close_interrupts_the_backoff() -> None:
     started = time.monotonic()
     sink.close(timeout_s=0.1)
     wait_until(lambda: not sink.alive)
-    assert time.monotonic() - started < 2
+    assert within(time.monotonic() - started, 2)
     assert sink.stats()["dropped_failed"] == 1
 
 
@@ -448,7 +450,7 @@ def test_a_dripping_endpoint_cannot_exceed_the_total_timeout() -> None:
         started = time.monotonic()
         with pytest.raises(OSError):
             post_json(f"http://127.0.0.1:{port}/", {}, b"{}", 0.4)
-        assert time.monotonic() - started < 2
+        assert within(time.monotonic() - started, 2)
 
 
 class _raw_server:

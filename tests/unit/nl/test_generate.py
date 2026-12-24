@@ -12,6 +12,8 @@ from patternstudio.nl.generate import generate_rule
 from patternstudio.nl.prompt import SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import ProviderError
 
+from ..timing import within
+
 
 class Scripted:
     """Fake provider returning scripted outputs in order (the last one repeats)."""
@@ -155,7 +157,7 @@ def test_huge_or_non_json_output_handled(out: str) -> None:
     t0 = time.monotonic()
     res = generate_rule(Scripted(out), "x", max_attempts=2)
     assert res.rule is None and res.attempts == 2 and res.errors
-    assert time.monotonic() - t0 < 5
+    assert within(time.monotonic() - t0, 5)
     assert len(res.raw) <= 20_000
 
 
@@ -229,7 +231,7 @@ def test_deeply_nested_output_rejected_fast() -> None:
     deep = rule_dict(pattern={"kind": "event", "where": node})
     t0 = time.monotonic()
     res = generate_rule(Scripted(json.dumps(deep)), "x", max_attempts=1, validator=validator)
-    assert res.rule is None and time.monotonic() - t0 < 2
+    assert res.rule is None and within(time.monotonic() - t0, 2)
 
 
 @pytest.mark.parametrize("tag", ["< /request>", "<\t/ request>", "<\n/REQUEST >", "< request>"])

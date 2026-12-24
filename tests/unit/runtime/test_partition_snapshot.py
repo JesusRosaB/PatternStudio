@@ -19,6 +19,8 @@ from patternstudio.runtime import (
     SnapshotStore,
 )
 
+from ..timing import within
+
 TOPIC = "t"
 PART = 3
 
@@ -500,7 +502,7 @@ def test_store_key_check_does_not_rewalk_shared_objects(store: SnapshotStore) ->
 
     start = time.perf_counter()
     snapshot._check_keys({"root": node})
-    assert time.perf_counter() - start < 1.0
+    assert within(time.perf_counter() - start, 1.0)
     bad: Any = {1: "x"}
     for _ in range(40):
         bad = {"l": bad, "r": bad}

@@ -23,11 +23,11 @@ HEAD_S, BODY_S, LIMIT = 0.5, 0.7, 5
 AUTH = f"Authorization: Bearer {TOKEN}\r\n".encode()
 
 
-def _server(app: FastAPI) -> ApiServer:
+def _server(app: FastAPI, head_s: float = HEAD_S) -> ApiServer:
     config = uvicorn.Config(
         app, log_config=None, lifespan="on", limit_concurrency=LIMIT, timeout_keep_alive=1
     )
-    return ApiServer(config, head_timeout_s=HEAD_S, body_timeout_s=BODY_S)
+    return ApiServer(config, head_timeout_s=head_s, body_timeout_s=BODY_S)
 
 
 @pytest.fixture
@@ -69,16 +69,19 @@ def _closed_while_sending(sock: socket.socket, data: bytes, every_s: float = 0.0
     return False
 
 
-def test_silent_connections_are_closed_and_the_server_recovers(served: Served) -> None:
-    silent = [_connect(served) for _ in range(LIMIT)]
-    try:
-        wait_until(lambda: _open_connections(served) == LIMIT)
-        assert _health(served) == 503  # the limit counts connections that never sent a byte
-        wait_until(lambda: _open_connections(served) == 0, timeout_s=10)
-        assert _health(served) == 200
-    finally:
-        for sock in silent:
-            sock.close()
+def test_silent_connections_are_closed_and_the_server_recovers() -> None:
+    app = create_app(Settings(tokens=(TOKEN,)))
+    # a longer time, so that all connections are open at once on a slow machine too
+    with serving(app, lambda a: _server(a, 3.0)) as served:
+        silent = [_connect(served) for _ in range(LIMIT)]
+        try:
+            wait_until(lambda: _open_connections(served) == LIMIT)
+            assert _health(served) == 503  # the limit counts connections that never sent a byte
+            wait_until(lambda: _open_connections(served) == 0)
+            assert _health(served) == 200
+        finally:
+            for sock in silent:
+                sock.close()
 
 
 def test_a_head_sent_byte_by_byte_does_not_extend_the_time(served: Served) -> None:

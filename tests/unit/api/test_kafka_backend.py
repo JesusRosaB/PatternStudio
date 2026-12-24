@@ -25,6 +25,7 @@ from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.runtime.decode import MAX_DEPTH
 
+from ..timing import within
 from .conftest import TOKEN
 from .fake_kafka import FATAL, MSG_TIMED_OUT, TOO_LARGE, Cluster, Err
 from .live_rules import absence, rule, threshold
@@ -106,7 +107,7 @@ def test_produce_failure_raises_backend_error(
         with pytest.raises(BackendError) as info:
             call()
         assert not any(s in str(info.value) for s in SECRETS)
-    assert time.monotonic() - started < 2
+    assert within(time.monotonic() - started, 2)
     assert b.info()["rules_loaded"] == 0
     assert not any(s in caplog.text for s in SECRETS)
 
@@ -415,7 +416,7 @@ def test_start_does_not_wait_forever_for_the_broker(
     b = mk(cluster, start_timeout_s=0.05)
     started = time.monotonic()
     b.start()
-    assert time.monotonic() - started < 1
+    assert within(time.monotonic() - started, 1)
     assert b.info()["alert_consumer_ready"] is False and "not ready" in caplog.text
     b.stop()
 

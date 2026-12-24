@@ -11,8 +11,8 @@ import pytest
 
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.ir.models import Rule
-from scripts.regex_worst_case import slowness
 
+from ..timing import within
 from .test_ai_api import Fake, mk
 
 # 59 ranges of about 65 000 characters each: 0.2 s to compile, and seconds on a busy machine
@@ -113,4 +113,4 @@ def test_the_check_of_a_rule_at_the_limits_is_fast() -> None:
     re.purge()
     started = time.perf_counter()
     assert check_regex_safety(rule) == []
-    assert time.perf_counter() - started < 0.25 * slowness()
+    assert within(time.perf_counter() - started, 0.25)

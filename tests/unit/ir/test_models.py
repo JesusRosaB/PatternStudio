@@ -16,6 +16,8 @@ from patternstudio.ir.models import (
 )
 from patternstudio.ir.validate import RuleValidationError
 
+from ..timing import within
+
 
 def ev(alias: str | None = None, where: Cmp | None = None) -> EventNode:
     return EventNode(alias=alias, where=where)
@@ -304,7 +306,7 @@ def test_nested_and_or_depth_30_validates_fast() -> None:
     }
     t0 = time.perf_counter()
     rule = Rule.model_validate(payload)
-    assert time.perf_counter() - t0 < 0.5
+    assert within(time.perf_counter() - t0, 0.5)
     assert rule.pattern.kind == "event"  # type: ignore[union-attr]
 
 

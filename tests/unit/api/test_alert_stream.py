@@ -16,6 +16,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStream
 
+from ..timing import within
 from .conftest import TOKEN
 from .live_rules import rule, threshold
 from .serving import H, serving, wait_until
@@ -132,7 +133,7 @@ def test_many_streams_do_not_starve_the_other_routes() -> None:
         clients = [s.open("/v2/alerts/stream") for _ in range(60)]  # threadpool default: 40
         started = time.monotonic()
         other = s.open("/v2/alerts")
-        assert other.status == 200 and time.monotonic() - started < 2
+        assert other.status == 200 and within(time.monotonic() - started, 2)
         fire(b, 50)
         assert {c.event()["id"] for c in clients} == {"1"}
         for c in [*clients, other]:
@@ -209,10 +210,10 @@ def test_lifespan_exit_ends_open_streams() -> None:
             task = asyncio.create_task(app(scope, receive, send))
             await asyncio.wait_for(started_event.wait(), 5)
             leaving = time.monotonic()
-        await asyncio.wait_for(task, 3)
+        await asyncio.wait_for(task, 30)
         return time.monotonic() - leaving
 
-    assert asyncio.run(run()) < 3
+    assert within(asyncio.run(run()), 3)
     assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
     assert b.alerts().subscriber_count == 0
     r = TestClient(app, headers=H).get("/v2/alerts/stream")

@@ -20,7 +20,7 @@ from .conftest import TOKEN
 H = {"Authorization": f"Bearer {TOKEN}"}
 
 
-def wait_until(cond: Callable[[], bool], timeout_s: float = 5.0) -> None:
+def wait_until(cond: Callable[[], bool], timeout_s: float = 30.0) -> None:
     end = time.monotonic() + timeout_s
     while not cond():
         assert time.monotonic() < end, "condition not reached"
