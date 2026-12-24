@@ -241,15 +241,36 @@ must be configured with this in mind; nothing in the runtime detects a violation
 keys the events it ingests by its `event_key_fields` setting and refuses rules that break this condition
 (409 `partition_key_mismatch`).
 
+## Rules over several topics
+
+The worker keeps one engine per `(topic, partition)`, so **events of different topics never meet in one
+rule**. A rule that needs them together would miss its matches, and "order without payment" would
+alert although the payment arrived. The worker therefore rejects such a rule when it arrives, with the
+reason in the log, `rule_rejected` and `Worker.rejected_rules()`; a previous version of it stays
+active. Rejected are rules in which a sequence, a window, an `all_of` or a cooldown
+
+- covers streams that come from more than one topic (one stream fed by two topics counts), or
+- covers a stream that this worker is fed and another one that it is not.
+
+Branches of an `any_of` are independent, so each may use its own topic. A rule none of whose streams is
+fed is accepted and does nothing here, since other workers may share the rules topic.
+
+To correlate two kinds of events, publish both to **one topic**, mapped to one stream, with the same
+message key, and tell them apart by a field (`type == "order"`, `type == "payment"`). A topic has
+exactly one stream, so a sequence whose steps name different streams (the `order_payment_join` template,
+for example) only works in the embedded engine and must be rewritten that way for the workers.
+
 ## CLI
 
 ```
 python -m patternstudio.runtime worker --bootstrap kafka:9092 \
-    --events sensors=default --events alarms=alarms --state-dir /state \
+    --events sensors=default --state-dir /state \
     --event-time --max-out-of-orderness-ms 2000 --metrics-port 9100
 ```
 
-Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. Common options:
+Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. A second
+`--events` adds an independent topic, not a join (see
+[Rules over several topics](#rules-over-several-topics)). Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`,
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
@@ -289,8 +310,8 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
-  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_state_size`, per partition `partition_next_offset` and
-  `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
+  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_state_size`, per
+  partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,

@@ -3,7 +3,7 @@
 Example::
 
     python -m patternstudio.runtime worker --bootstrap kafka:9092 \\
-        --events sensors=default --events alarms=alarms --state-dir /state \\
+        --events sensors=default --state-dir /state \\
         --event-time --max-out-of-orderness-ms 2000 --metrics-port 9100
 
 It builds a :class:`~patternstudio.runtime.kafka.KafkaSource` (group ``--group``, every
@@ -15,6 +15,11 @@ It builds a :class:`~patternstudio.runtime.kafka.KafkaSource` (group ``--group``
 after which it checkpoints every owned partition (flush, save, commit) and leaves the group.
 Extra librdkafka properties (security, SASL, timeouts) go through ``--consumer-config``
 (events), ``--rules-config`` (rule feed) and ``--producer-config`` (alerts), ``KEY=VALUE``.
+
+**Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
+that needs events of two topics together (a sequence, a window, ``all_of``, a cooldown) is rejected
+when it arrives (``rule_rejected`` and the log). Publish such events to one topic and tell them
+apart by a field.
 
 **Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503
 starting`` until the worker exists, then ``200 ok``. The rule feed is then caught up
@@ -149,7 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         metavar="TOPIC=STREAM",
-        help="event topic and the engine stream its events belong to (repeatable)",
+        help="event topic and the engine stream its events belong to (repeatable; rules "
+        "cannot correlate events of different topics)",
     )
     w.add_argument("--state-dir", required=True, help="snapshot directory (shared by workers)")
     w.add_argument("--group", default="patternstudio-worker", help="consumer group id")

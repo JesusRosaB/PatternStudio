@@ -51,7 +51,8 @@ or a same-version upsert after a tombstone. A same-version upsert replaces the r
 runtimes keep the state when the rule is unchanged). Replaying a compacted feed from the
 beginning therefore converges to the same rule set. An update with an invalid version (not an
 int ``>= 0``) or a rule the engine cannot compile is rejected (``metrics["rule_rejected"]``)
-and changes nothing.
+and changes nothing. So is a rule that needs the events of several topics in one state, which no
+engine here ever has (:mod:`patternstudio.runtime.topics`).
 
 **Rule feed catch-up.** No event is read before the rule set is complete: until the feed is
 caught up, :meth:`Worker.step` only polls the feed (and returns 0). A feed with the optional
@@ -231,6 +232,7 @@ from patternstudio.runtime.deadletter import DeadLetterSink
 from patternstudio.runtime.decode import DecodeError, decode_record
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.snapshot import SnapshotStore
+from patternstudio.runtime.topics import split_reason
 from patternstudio.runtime.watermark import ProcessingTimeWatermark, WatermarkPolicy
 
 logger = logging.getLogger(__name__)
@@ -326,7 +328,8 @@ class WorkerConfig:
     and poison quarantine of the module doc. ``fail_on_corrupt_snapshot`` fails the assignment of a
     partition whose snapshot is corrupt instead of restarting it fresh (fail closed).
 
-    ``topics`` maps each consumed topic to the engine stream its events belong to.
+    ``topics`` maps each consumed topic to the engine stream its events belong to. Every topic
+    is matched on its own: rules that correlate several topics are rejected.
     ``metrics_interval_ms`` (positive int or ``None``, the default: never) makes
     :meth:`Worker.step` publish the metrics text at most that often (see the module doc).
     ``state_ttl_ms`` and ``max_run_events`` (positive int: the most events one sequence run may
@@ -972,6 +975,10 @@ class Worker:
                 Engine().add_rule(rule)  # compile check before touching any runtime
             except (ValueError, TypeError, NotImplementedError) as exc:
                 self._reject(rule_id, f"{type(exc).__name__}: {exc}")
+                return
+            split = split_reason(rule, self.config.topics)
+            if split is not None:
+                self._reject(rule_id, split)
                 return
             self._rules[rule_id] = rule
             self._check_semantics(rule)
