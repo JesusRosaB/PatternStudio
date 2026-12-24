@@ -207,8 +207,8 @@ lo que esa prueba no demuestra.
 ## Límites y seguridad
 
 - **Tiempo.** Salvo que se indique otra cosa, las reglas usan *tiempo de proceso*: las ventanas y las
-  secuencias siguen el reloj en el momento en que se procesa el evento, no su `timestamp`. Los eventos
-  antiguos que se envían ahora cuentan como actuales. Para probar con eventos pasados usa una simulación
+  secuencias siguen el momento en que llega el evento (en Kafka, la hora de su registro), no su
+  `timestamp`. Los eventos antiguos que se envían ahora cuentan como actuales. Para probar con eventos pasados usa una simulación
   (dry-run), o el tiempo de evento en workers de Kafka.
 - **Relojes adelantados.** Se rechaza un evento fechado más de una hora en el futuro.
 - **Secuencias largas.** Una coincidencia de una secuencia puede tener como máximo 200 eventos, o el mínimo

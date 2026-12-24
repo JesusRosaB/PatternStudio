@@ -9,7 +9,7 @@ Time model (Task 8):
   processing-time rules (the caller passes its clock).
 * **Event time and processing time of an event.** ``on_event(event, ts_ms, now_ms=...)``: rules
   with ``time_semantics="event"`` use ``ts_ms``. Processing-time rules that keep state (sequences,
-  windows, composites, a cooldown) use ``now_ms``, the caller's clock, so an event with a wrong
+  windows, composites, a cooldown) use ``now_ms``, when the event arrived, so an event with a wrong
   timestamp cannot disturb them; their matches and ``event_ts`` carry that time. Without
   ``now_ms`` they use ``ts_ms`` too: the caller states that events happen when they arrive.
   Single-event rules without a cooldown keep no state and report ``ts_ms``.
@@ -436,7 +436,7 @@ class Engine:
     ) -> list[Match]:
         """Offer one event of ``stream`` at ``ts_ms``; return the matches it completes.
 
-        ``now_ms`` is the caller's clock, the time of stateful processing-time rules (default
+        ``now_ms`` is when the event arrived, the time of stateful processing-time rules (default
         ``ts_ms``; see the module doc).
 
         ``event_id`` (optional, ``str`` or ``int``) identifies the event, e.g. a Kafka
@@ -504,6 +504,9 @@ class Engine:
                 slot = parts[key] = PartitionSlot(matcher.new_state(), ts_ms)
             else:
                 slot.last_seen_ts = max(slot.last_seen_ts, ts_ms)
+                last = slot.last_match_ts
+                if last is not None and last > ts_ms and entry.time_semantics != "event":
+                    slot.last_match_ts = ts_ms  # time stepped back: do not wait for it to return
             try:
                 raw = matcher.on_event(slot.state, event, ts_ms, stream, self._ctx)
             except Exception:  # isolate: a faulty rule must not break the others

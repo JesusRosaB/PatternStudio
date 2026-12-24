@@ -57,16 +57,16 @@ exact v2 output for D1, D3, D4, D5 and D7.
 - **Tests:** `test_deviation_non_finite_window_values`; the random generator draws no
   non-finite strings.
 
-### D4. Tumbling windows keep only the current and previous bucket
+### D4. Tumbling windows forget old buckets
 
 - **v1:** one buffer entry per bucket, kept forever, so an out-of-order event can join any old
   bucket.
-- **v2:** keeps the bucket of the newest event and the one before it. An event older than that
-  opens a fresh bucket. This is about rules in processing time, which is what `compile_v1`
+- **v2:** keeps the buckets from the older to the newer of the last two events. An event of any other
+  bucket opens a fresh one. This is about rules in processing time, which is what `compile_v1`
   produces; an event-time rule keeps every bucket that an event accepted by its
   `allowed_lateness_ms` can still fall in.
 - **Why:** v1 state grows without bound per key. Only out-of-order input is affected.
-- **Example:** tumbling 10 s, `sum >= 10`, stream `5@0, 1@25, 5@3`: v1 alerts at 3 s (bucket
+- **Example:** tumbling 10 s, `sum >= 10`, stream `5@0, 1@25, 1@26, 5@3`: v1 alerts at 3 s (bucket
   0 holds 5 + 5); v2 does not.
 - **Tests:** `test_deviation_tumbling_out_of_order_older_bucket`; random timestamps are
   non-decreasing.
@@ -118,15 +118,18 @@ exact v2 output for D1, D3, D4, D5 and D7.
 - **Tests:** `test_deviation_window_out_of_order_event[sliding|session]`; random timestamps are
   non-decreasing.
 
-### D8. The running services measure rules in processing time with the clock
+### D8. The running services measure rules in processing time by arrival
 
 - **v1:** windows and sequences use the event's `timestamp`, also for a backlog.
-- **v2:** the worker (without `--event-time`) and the embedded API give compiled v1 rules the time at
-  which the event is processed, as `time_semantics: "processing"` says. A device with a wrong clock
-  cannot disturb a window, but a backlog counts as happening now. The engine as a library, the
-  dry-run and a worker with `--event-time` use the event timestamps.
+- **v2:** the worker (without `--event-time`) gives compiled v1 rules the time at which the broker
+  received the event, and the embedded API the time at which it reads the event, as
+  `time_semantics: "processing"` says. A device with a wrong clock cannot disturb a window, but events
+  that a device sends late, or in one go, count as happening when they are sent. Aggregates over time
+  such as `rate` see the difference most. The engine as a library, the dry-run and a worker with
+  `--event-time` use the event timestamps. Definition: `docs/runtime.md`, "Watermarks and timers".
 - **Tests:** the parity suite drives the engine with event timestamps, so it does not cover this;
-  `test_processing_time_window_ignores_event_timestamps` and
+  `tests/unit/runtime/test_processing_time.py`, `test_processing_time_window_ignores_event_timestamps`
+  and
   `test_under_an_event_time_watermark_every_rule_uses_event_timestamps` in
   `tests/unit/runtime/test_review_regressions.py` do.
 

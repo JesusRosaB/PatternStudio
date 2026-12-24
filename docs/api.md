@@ -206,7 +206,9 @@ can contain rejections**; always check them.
 
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
-  ignore it and use the clock when the event arrives, so old events sent now count as happening now.
+  ignore it and use the clock when the event arrives (in Kafka mode, the timestamp of the Kafka
+  record), so old events sent now count as happening now, and the events of one batch as a burst: the
+  `rate` of a client that sends its readings in batches is far too high.
   Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202.

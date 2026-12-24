@@ -12,6 +12,7 @@ from patternstudio.api.backend import BackendDeployer, BackendError
 from patternstudio.api.deploy import DeployError
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.store import MemoryRuleStore
+from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import ManualClock
 
 from ..timing import within
@@ -331,3 +332,24 @@ def test_processing_time_window_uses_the_clock() -> None:
     b.ingest("default", [{"t": 10}])
     (only,) = b.alerts().query()
     assert only["ts_ms"] == 1_000
+
+
+def test_the_clock_is_read_for_every_event_of_a_batch() -> None:
+    class Ticking(ManualClock):
+        def now_ms(self) -> int:
+            self.advance(100)
+            return super().now_ms()
+
+    window = {"type": "sliding", "size_ms": 60_000}
+    pattern = {
+        "kind": "window",
+        "window": window,
+        "field": "v",
+        "agg": "rate",
+        "op": ">",
+        "value": 5,
+    }
+    b = EmbeddedBackend(clock=Ticking(1000))
+    b.apply_rule(Rule.model_validate({"id": "r", "name": "r", "pattern": pattern}))
+    b.ingest("default", [{"v": 1}] * 10)
+    assert b.info()["alerts"] == 9

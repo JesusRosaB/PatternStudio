@@ -54,8 +54,6 @@ Risks still **not** checked against a real broker (the run above did not exercis
 - **Repartitioning.** The worker never repartitions; see the co-partitioning limit.
 - **Event-time reorder buffer.** Event-time sequences match in arrival order; `allowed_lateness_ms` only
   decides which events are dropped as late, it does not reorder (see "Out-of-order events" below).
-- **Holding the processing-time watermark while the worker lags.** The processing-time watermark
-  follows the wall clock even when the consumer is behind.
 - **MQTT and WebSocket sources.** HTTP ingestion, webhooks and the SSE alert stream are part of the
   `/v2` API ([api.md](api.md)); the worker CLI itself only reads from and writes to Kafka.
 
@@ -176,16 +174,36 @@ step (event time: after each record) a result greater than the partition's last 
 deadlines (absence, `within`) fire and state TTL eviction runs. It never moves backwards.
 
 - **Processing time** (`ProcessingTimeWatermark`, the **default**): the watermark is the worker
-  clock, at most once per `tick_ms` (1000). Processing-time rules that keep state (sequences, windows,
-  composites, cooldowns) take the clock at the moment the event is processed as its time and ignore the
-  event timestamp, so a backlog read after an outage counts as happening now. After a crash or a
-  partition reset the events since the last snapshot are read again, and their windows and deadlines
-  start then: an absence alert can come up to one `within_ms` later. A single-event rule
-  reports the event's timestamp. **It is unsafe for event-time rules**
+  clock, at most once per `tick_ms` (1000). In detail:
+  - *The time of an event* for processing-time rules that keep state (sequences, windows, composites,
+    cooldowns) is **the Kafka record timestamp**, not the event's `timestamp` field. It is fixed: poll
+    size, a restart and a redelivery do not change it. A single-event rule without a cooldown reports
+    the event's `timestamp`.
+  - *With `message.timestamp.type=LogAppendTime`* the record timestamp is the broker's clock, which is
+    what these rules expect. With `CreateTime` (Kafka's default) it is the producer's clock, so producers
+    with different clocks can make time step back within a partition.
+  - *An unusable record timestamp* (not set, or further ahead than `--max-future-skew-ms`) is replaced by
+    the worker's clock when the record is processed; for such records the time can change on redelivery.
+  - *After a pause* (restart, rebalance, lag) the events that waited keep their time, and deadlines wait
+    for them: until the partition is read up to its end the watermark is the time of the newest record
+    processed. So an `A -> B` or a payment that arrived in time counts, however long the worker was
+    away. If a partition is behind but delivers nothing for 10 s, deadlines go on with the clock: the
+    end of a topic with transactions counts markers that are never delivered. On such topics an absence
+    can therefore alert up to 10 s later.
+  - *When time steps back* (clock correction, `CreateTime`), windows, `all_of` and cooldowns continue
+    with the new time: a window starts to fill again and a cooldown lasts at most its own length from
+    there. A sequence ignores an event that is older than the last one it bound, so an `A` from before a
+    correction is not completed or cancelled by a `B` after it, and the watermark never goes back, so
+    absence alerts wait until the clock passes the time it had before the correction.
+  - *`rate`* is the number of events divided by the time between the first and the last one, so events
+    that a client sends in one go look like a burst. If the rate at the source matters, use event time.
+
+  v1 used the event's `timestamp` everywhere ([v1-compat-notes.md](v1-compat-notes.md), D8).
+  **This policy is unsafe for event-time rules**
   (`time_semantics="event"`): such rules drop as late every event older than the clock minus
   `allowed_lateness_ms`, and their deadlines fire by wall clock; the worker warns and counts
-  `semantics_mismatch` once per such rule. Its **match sets are not replay-deterministic**: they depend
-  on the wall clock and batching, so a replay after a crash may produce a different set (ids of a
+  `semantics_mismatch` once per such rule. Its **match sets are not replay-deterministic**: an event that
+  reaches the worker after its deadline fired cancels nothing, while a replay sees it in time (ids of a
   given match stay stable).
 - **Event time** (`EventTimeWatermark`, CLI `--event-time`): watermark = greatest event timestamp seen
   in the partition minus `--max-out-of-orderness-ms` minus 1; it moves only when events arrive. All

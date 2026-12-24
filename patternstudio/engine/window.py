@@ -13,8 +13,13 @@ lateness filter still accepts can need (down to ``watermark - allowed_lateness_m
 first watermark, newest event - ``allowed_lateness_ms``). **Limitation:** a late event is
 evaluated once, at its own position. Sliding windows that end at events already seen are not
 evaluated again, so if the late event was the one that would have made such a window match,
-that match is not emitted; later events do see it. Processing-time rules expect the clock as
-time: they keep one window (tumbling: the current and the previous bucket).
+that match is not emitted; later events do see it.
+
+**Processing-time rules** expect arrival times, which normally grow. They can still step back: the
+clock is corrected, or one event of an event-time worker is far ahead. The state (``"at"``: time of
+the last event) therefore keeps what is within one window of the last **two** events and drops the
+rest, older or newer. One event far ahead costs nothing, and after a correction the window fills
+again from the first event, instead of waiting for time to catch up.
 
 History entries are ``[ts_ms, number | None]``: like v1, every event carrying the field is
 recorded in timestamp order (so ``rate`` spans first to last entry, non-numeric ones included),
@@ -44,6 +49,7 @@ from patternstudio.engine.predicates import Compiled, compare, compile_predicate
 from patternstudio.ir.models import Rule, WindowNode
 
 History = list[list[Any]]
+Span = tuple[int, int | None]
 
 _TS = itemgetter(0)
 _MARK = 1  # third item of a session entry that only records activity (event without the field)
@@ -89,11 +95,14 @@ class WindowMatcher:
         history.insert(i, entry)
         return i
 
-    def _horizon(self, newest: int, ctx: MatchContext) -> int:
-        """No event older than this is expected: state that only serves older ones is freed."""
-        if not self.event_time:
-            return newest
-        return (newest if ctx.watermark is None else ctx.watermark) - self.lateness
+    def _span(self, state: dict[str, Any], ts_ms: int, newest: int, ctx: MatchContext) -> Span:
+        """``(oldest, newest)`` time an event is still expected at (newest ``None``: no limit):
+        state that only serves other times is freed."""
+        if self.event_time:
+            return (newest if ctx.watermark is None else ctx.watermark) - self.lateness, None
+        last = state.get("at", ts_ms)
+        state["at"] = ts_ms
+        return min(last, ts_ms), max(last, ts_ms)
 
     def _entries(
         self, state: dict[str, Any], ts_ms: int, event: dict[str, Any], ctx: MatchContext
@@ -103,9 +112,9 @@ class WindowMatcher:
         entry = None if value is None else [ts_ms, _to_number(value)]
         spec = self.node.window
         if spec.type == "tumbling":
-            return self._tumbling(state["buckets"], spec.size_ms or 1, ts_ms, entry, ctx)
+            return self._tumbling(state, spec.size_ms or 1, ts_ms, entry, ctx)
         if spec.type == "session":
-            return self._session(state["history"], spec.gap_ms or 0, ts_ms, entry, ctx)
+            return self._session(state, spec.gap_ms or 0, ts_ms, entry, ctx)
         size = spec.size_ms or 0
         history: History = state["history"]
         if entry is not None:
@@ -115,17 +124,21 @@ class WindowMatcher:
         newest = max(history[-1][0], ts_ms)
         first = bisect_right(history, ts_ms - size, key=_TS)
         window = history[first : bisect_right(history, ts_ms, key=_TS)]
-        del history[: bisect_right(history, self._horizon(newest, ctx) - size, key=_TS)]
+        lo, hi = self._span(state, ts_ms, newest, ctx)
+        if hi is not None:
+            del history[bisect_right(history, hi + size, key=_TS) :]
+        del history[: bisect_right(history, lo - size, key=_TS)]
         return window
 
     def _tumbling(
         self,
-        buckets: list[list[Any]],
+        state: dict[str, Any],
         size: int,
         ts_ms: int,
         entry: list[Any] | None,
         ctx: MatchContext,
     ) -> History:
+        buckets: list[list[Any]] = state["buckets"]
         start = ts_ms - ts_ms % size
         bucket = next((b for b in buckets if b[0] == start), None)
         if bucket is None:
@@ -134,16 +147,20 @@ class WindowMatcher:
         if entry is not None:
             self._insert(bucket[1], entry)
         newest = max(b[0] for b in buckets)
-        if self.event_time:  # keep every bucket an accepted event can still fall in
-            horizon = self._horizon(max(newest, ts_ms), ctx)
-            buckets[:] = [b for b in buckets if b[0] + size > horizon]
-        else:
-            buckets[:] = [b for b in buckets if b[0] >= newest - size]  # current + previous
+        # keep every bucket an accepted event can still fall in
+        lo, hi = self._span(state, ts_ms, max(newest, ts_ms), ctx)
+        buckets[:] = [b for b in buckets if b[0] + size > lo and (hi is None or b[0] <= hi)]
         return list(bucket[1])
 
     def _session(
-        self, history: History, gap: int, ts_ms: int, entry: list[Any] | None, ctx: MatchContext
+        self,
+        state: dict[str, Any],
+        gap: int,
+        ts_ms: int,
+        entry: list[Any] | None,
+        ctx: MatchContext,
     ) -> History:
+        history: History = state["history"]
         # an event without the field is activity: it extends the session, with a mark
         i = self._insert(history, [ts_ms, None, _MARK] if entry is None else entry)
         lo, hi = i, i + 1
@@ -160,7 +177,8 @@ class WindowMatcher:
             ):
                 del history[j]
         # drop the leading sessions that no expected event can join
-        limit = self._horizon(history[-1][0], ctx) - gap
+        oldest, newest = self._span(state, ts_ms, history[-1][0], ctx)
+        limit = oldest - gap
         cut = 0
         for j, h in enumerate(history):
             if h[0] >= limit:
@@ -168,6 +186,12 @@ class WindowMatcher:
             if j + 1 == len(history) or history[j + 1][0] - h[0] > gap:
                 cut = j + 1
         del history[:cut]
+        if newest is not None:  # and the sessions that start after the last events
+            for j in range(len(history) - 1, 0, -1):
+                if history[j][0] <= newest + gap:
+                    break
+                if history[j][0] - history[j - 1][0] > gap:
+                    del history[j:]
         return window
 
     def on_event(

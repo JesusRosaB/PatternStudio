@@ -76,6 +76,7 @@ class CompositeMatcher:
     all_of: bool
     within_ms: int | None = None
     grace: int = 0  # allowed_lateness_ms for event-time rules, added to the all_of deadline
+    event_time: bool = False
 
     @property
     def streams(self) -> frozenset[str]:
@@ -104,6 +105,11 @@ class CompositeMatcher:
             if stream in child.streams:
                 for m in child.on_event(state["children"][i], event, ts_ms, stream, ctx):
                     found.append((i, m))
+        if self.all_of and not self.event_time:
+            for i, _ in found:  # arrival order counts: after a clock correction the new match has
+                rec = state["last"][i]  # an earlier time than the remembered one it replaces
+                if rec is not None and rec["ts"] > ts_ms:
+                    state["last"][i] = None
         return self._combine(state, found)
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
@@ -144,7 +150,7 @@ class CompositeMatcher:
                 for j, rec in enumerate(last):
                     if j != i and rec is not None and rec["ts"] < m.ts_ms - self.within_ms:
                         last[j] = None
-                if any(
+                if self.event_time and any(
                     j != i and rec is not None and rec["ts"] > m.ts_ms + self.within_ms
                     for j, rec in enumerate(last)
                 ):
@@ -225,7 +231,7 @@ def _build(rule: Rule, node: AllOf | AnyOf, all_of: bool) -> CompositeMatcher:
     children = tuple(build_matcher(rule, item) for item in node.items)
     within = node.within_ms if isinstance(node, AllOf) else None
     grace = rule.allowed_lateness_ms if rule.time_semantics == "event" else 0
-    return CompositeMatcher(children, all_of, within, grace)
+    return CompositeMatcher(children, all_of, within, grace, rule.time_semantics == "event")
 
 
 @register_matcher("any_of")

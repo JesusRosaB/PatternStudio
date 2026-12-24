@@ -13,9 +13,10 @@ thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
   a warning and counts in ``info()["semantics_mismatch"]``. Run those rules on a worker with an
   event-time watermark policy; a configurable event-time watermark here is a later item.
 * *Processing-time rules* that keep state (sequences, windows, composites, cooldowns) use the
-  clock at arrival and ignore ``timestamp``: old events sent now count as happening now. Their
-  alerts carry that time. A single-event rule reports the event's ``timestamp``. The worker's
-  default watermark behaves the same.
+  clock, read for each event when it reaches the engine, and ignore ``timestamp``: old events sent
+  now count as happening now, and the events of one batch as a burst (which the ``rate`` aggregate
+  shows). Their alerts carry that time. A single-event rule reports the event's ``timestamp``. A
+  worker uses the broker's timestamp of the record instead (``docs/runtime.md``).
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole
@@ -267,11 +268,10 @@ class EmbeddedBackend:
         rejected: list[Rejection],
     ) -> int:
         """Offer up to ``INGEST_CHUNK`` events from ``first`` on; the index of the next one."""
-        now_ms = self._clock.now_ms()
         failed_before = len(rejected)
         index = first
         while index < min(first + INGEST_CHUNK, len(events)) and self._monotonic() <= deadline:
-            reason = self._offer(stream, events[index], now_ms)
+            reason = self._offer(stream, events[index])
             if reason is not None:
                 rejected.append({"index": index, "reason": reason})
             index += 1
@@ -281,12 +281,13 @@ class EmbeddedBackend:
         self._copy_engine_stats()
         return index
 
-    def _offer(self, stream: str, event: dict[str, Any], now_ms: int) -> str | None:
+    def _offer(self, stream: str, event: dict[str, Any]) -> str | None:
         """Run one event through the engine; the rejection reason, or ``None``."""
         # checked again under the engine lock, which every rule change holds: a regex rule may
         # have been applied since the caller validated the event against ``info()["regex_fields"]``
         if regex_field_too_long(event, self._regex_fields, self._max_regex_field_len):
             return "regex field value too long"
+        now_ms = self._clock.now_ms()  # per event: the time of processing-time rules
         try:
             ts_ms = event_timestamp(event, now_ms)
             check_future_skew(ts_ms, now_ms, self._max_future_skew_ms)

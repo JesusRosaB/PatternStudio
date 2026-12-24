@@ -19,7 +19,9 @@ from event timestamps, so the worker runs every rule on them, processing-time ru
 engine has one watermark), and asks for the watermark after every record. An event is then late, and
 a deadline due, depending on the records before it in the partition and nothing else: not on how
 many records a poll returned, nor on where a crash made the worker start again. With any other
-policy, or none, processing-time rules use the clock and the watermark moves once per step.
+policy, or none, processing-time rules use the arrival time of the record and the watermark moves
+once per step. While events wait in the log, the ``now_ms`` of such a policy is the time of the
+newest record processed instead of the clock (module doc of the worker, Backlog).
 
 **Monotonic.** Both policies below never return a value lower than or equal to one they
 returned before for the same partition (``None`` instead); the worker checks again against
@@ -68,8 +70,8 @@ class ProcessingTimeWatermark:
     so with the clock as watermark such rules drop as late every event older than ``now -
     allowed_lateness_ms`` and their deadlines fire by wall clock (the worker logs a warning and
     counts ``metrics["semantics_mismatch"]`` once per such rule). (2) Not replay-deterministic:
-    which matches fire depends on the wall clock and on batching (a cancelling event may be
-    processed before the deadline tick in one run and after it in a replay), so after a crash
+    an event that arrives after the deadline tick cancels nothing, but a replay processes it
+    before that tick, so after a crash
     the replayed match **set** may differ; only the ``match_id`` of a given match is stable.
     Use :class:`EventTimeWatermark` for event-time rules and whenever replays must reproduce
     the same matches.

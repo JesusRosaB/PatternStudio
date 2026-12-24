@@ -45,9 +45,8 @@ backfills and whenever consumer lag can exceed the timeout.
 
 **Backfill hazard (``auto.offset.reset=earliest``).** A partition without committed offset and
 snapshot is read from the start of the retained log (see :mod:`patternstudio.runtime.kafka`):
-a new ``--group`` replays the whole event history and re-alerts it; under processing-time
-semantics the old events meet a wall-clock watermark, so the result differs from live
-processing. Pass ``--consumer-config auto.offset.reset=latest`` to start at the end.
+a new ``--group`` replays the whole event history and re-alerts it. Pass
+``--consumer-config auto.offset.reset=latest`` to start at the end.
 
 **Rules topic.** Rule versions are rules-topic offsets: after recreating the rules topic, stop
 every worker and clear ``--state-dir`` before restarting (see :mod:`patternstudio.runtime.kafka`).

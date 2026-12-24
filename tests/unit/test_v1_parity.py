@@ -281,11 +281,11 @@ def test_deviation_non_finite_window_values() -> None:
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="docs/v1-compat-notes.md D4: tumbling keeps 2 buckets",
+    reason="docs/v1-compat-notes.md D4: tumbling forgets old buckets",
 )
 def test_deviation_tumbling_out_of_order_older_bucket() -> None:
     rules = [window("tsum", "tumbling", "sum", ">=", 10, 10)]
-    events = [ev(0, value=5), ev(25, value=1), ev(3, value=5)]  # out of order
+    events = [ev(0, value=5), ev(25, value=1), ev(26, value=1), ev(3, value=5)]  # out of order
     assert v1_oracle.run(rules, events) != []
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
@@ -334,7 +334,7 @@ def test_deviation_pins_exact_outputs() -> None:
     assert run_v2(cnt, d3) == []
 
     tsum = [window("tsum", "tumbling", "sum", ">=", 10, 10)]
-    d4 = [ev(0, value=5), ev(25, value=1), ev(3, value=5)]
+    d4 = [ev(0, value=5), ev(25, value=1), ev(26, value=1), ev(3, value=5)]
     assert v1_oracle.run(tsum, d4) == [("tsum", ms(3))]
     assert run_v2(tsum, d4) == []
 
