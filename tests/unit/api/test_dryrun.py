@@ -186,10 +186,10 @@ def test_check_event_limits_unit() -> None:
     assert check_event_limits({"a": "b" * 10}, max_string_len=5) == "string value too long"
     assert check_event_limits({"a": ["x" * 10]}, max_string_len=5) == "string value too long"
     assert check_event_limits({"a": "b" * 100}, max_event_bytes=50) == "event too large"
-    deep: Any = {"s": "q" * 999}
+    deep: Any = {"s": "q"}
     for _ in range(5000):
         deep = {"n": deep}
-    assert check_event_limits(deep) is not None  # iterative: no RecursionError
+    assert check_event_limits(deep) == "event is not serialisable"  # iterative: no RecursionError
 
 
 def test_dry_run_does_not_touch_live_state() -> None:
@@ -373,3 +373,34 @@ def test_hint_only_for_deadline_rules() -> None:
 
     res = run_dry(Rule.model_validate(v2()), [{"t": 5}])
     assert "hint" not in res.stats
+
+
+def test_event_errors_capped_at_1000() -> None:
+    import patternstudio.api.dryrun as d
+
+    res = d.run_dry(Rule.model_validate(v2()), ["x"] * 1100)
+    assert len(res.event_errors) == 1000
+    assert res.stats["events_rejected"] == 1100
+    assert res.stats["event_errors_truncated"] is True
+
+
+def test_hint_not_for_within_only_rules() -> None:
+    from patternstudio.api.dryrun import run_dry
+
+    rule = seq_rule()
+    rule["pattern"]["within_ms"] = 1000
+    res = run_dry(Rule.model_validate(rule), [{"t": "a", "k": "x"}])
+    assert "hint" not in res.stats
+
+
+def test_settings_validation() -> None:
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="dryrun_timeout_s"):
+            Settings(dryrun_timeout_s=bad)
+    with pytest.raises(ValueError, match="dryrun_max_concurrent"):
+        Settings(dryrun_max_concurrent=0)
+    for bad_s in ("nan", "inf", "0", "-3"):
+        with pytest.raises(ValueError, match="PATTERNSTUDIO_API_DRYRUN_TIMEOUT_S"):
+            Settings.from_env({"PATTERNSTUDIO_API_DRYRUN_TIMEOUT_S": bad_s})
+    with pytest.raises(ValueError, match="PATTERNSTUDIO_API_DRYRUN_MAX_CONCURRENT"):
+        Settings.from_env({"PATTERNSTUDIO_API_DRYRUN_MAX_CONCURRENT": "0"})

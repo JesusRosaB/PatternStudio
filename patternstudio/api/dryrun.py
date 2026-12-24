@@ -17,6 +17,9 @@ Work bounds: processing stops (``stats.stopped_early``) once the match cap
 (:data:`MAX_MATCHES`) is exceeded (``matches_truncated``) or the cumulative JSON size of the
 returned matches would exceed :data:`MAX_RESPONSE_BYTES` (``response_truncated``).
 
+Rejected events are listed in ``event_errors`` (at most :data:`MAX_EVENT_ERRORS`; beyond that
+``stats.event_errors_truncated`` is set while ``events_rejected`` keeps counting).
+
 Stats: ``stats.matches`` is the number of matches RETURNED; ``stats.engine.matches`` is the
 engine's own counter of matches it COMPUTED (it can be larger when truncated).
 """
@@ -24,7 +27,7 @@ engine's own counter of matches it COMPUTED (it can be larger when truncated).
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -55,18 +58,14 @@ class DryResult:
 
 
 def _uses_deadlines(rule: Rule) -> bool:
-    """True when the rule has a ``not`` step or a ``within_ms`` anywhere."""
+    """True when the rule has a ``not`` step (absence) anywhere."""
     nodes: list[PatternNode] = [rule.pattern]
     while nodes:
         node = nodes.pop()
         if isinstance(node, SequenceNode):
-            if node.within_ms is not None or any(s.mode == "not" for s in node.steps):
+            if any(s.mode == "not" for s in node.steps):
                 return True
-        elif isinstance(node, AllOf):
-            if node.within_ms is not None:
-                return True
-            nodes.extend(node.items)
-        elif isinstance(node, AnyOf):
+        elif isinstance(node, (AllOf, AnyOf)):
             nodes.extend(node.items)
     return False
 
@@ -79,6 +78,7 @@ def run_dry(
     stream: str = "default",
     max_event_bytes: int = MAX_EVENT_BYTES,
     max_string_len: int = MAX_STRING_LEN,
+    rejected_by_index: Mapping[int, str] | None = None,
 ) -> DryResult:
     started = perf_counter()
     engine = Engine()
@@ -115,7 +115,11 @@ def run_dry(
             flags["event_errors_truncated"] = True
 
     stopped = False
+    pre = rejected_by_index or {}
     for index, item in enumerate(events):
+        if index in pre:  # already rejected by the caller (e.g. the sandbox parent)
+            reject(index, pre[index])
+            continue
         if not isinstance(item, dict):
             reject(index, "event must be a JSON object")
             continue

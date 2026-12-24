@@ -6,23 +6,26 @@ Imports only ``patternstudio.ir/engine/runtime`` and ``patternstudio.api.dryrun/
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from patternstudio.api.dryrun import run_dry
 from patternstudio.ir.models import Rule
 
 
-def child_main(conn: Any, payload: dict[str, Any]) -> None:
-    """Run the dry-run described by ``payload`` and send one plain dict through ``conn``."""
+def child_main(conn: Any, data: bytes) -> None:
+    """Run the dry-run described by the JSON ``data`` and send one plain dict through ``conn``."""
     try:
+        payload = json.loads(data)
         rule = Rule.model_validate(payload["rule"])
         res = run_dry(
             rule,
-            payload["events"],
+            json.loads(payload["events_json"]),
             final_watermark_ms=payload["final_watermark_ms"],
             stream=payload["stream"],
             max_event_bytes=payload["max_event_bytes"],
             max_string_len=payload["max_string_len"],
+            rejected_by_index={int(k): v for k, v in payload["rejected"].items()},
         )
         out: dict[str, Any] = {
             "matches": res.matches,

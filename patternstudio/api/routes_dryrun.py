@@ -49,14 +49,13 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
         else:
             rule = parse_rule_payload(body.rule, ctx.settings)
         ensure_safe_regex(rule)
-        payload = {
-            "rule": rule.model_dump(mode="json"),
-            "events": body.events,
-            "final_watermark_ms": body.final_watermark_ms,
-            "stream": body.stream,
-            "max_event_bytes": ctx.settings.max_event_bytes,
-            "max_string_len": ctx.settings.max_event_string_len,
-        }
-        return sandbox.run(payload)
+        return sandbox.run(
+            rule=rule.model_dump(mode="json"),
+            events=body.events,
+            final_watermark_ms=body.final_watermark_ms,
+            stream=body.stream,
+            max_event_bytes=ctx.settings.max_event_bytes,
+            max_string_len=ctx.settings.max_event_string_len,
+        )
 
     return router

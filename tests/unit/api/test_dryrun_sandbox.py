@@ -9,8 +9,10 @@ from dataclasses import replace
 from typing import Any
 
 import psutil
+import pytest
 from fastapi.testclient import TestClient
 
+from patternstudio.api.errors import ApiError
 from patternstudio.api.settings import Settings
 
 from . import dryrun_hooks
@@ -88,3 +90,48 @@ def test_child_entry_module_does_not_import_fastapi() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
+
+
+def _deep(n: int) -> dict[str, Any]:
+    d: Any = {"x": 1}
+    for _ in range(n):
+        d = {"n": d}
+    return d
+
+
+def test_deep_events_reported_by_index_and_no_children_leak() -> None:
+    cl = _client()
+    for _ in range(10):
+        evs = [{"t": "a", "k": "x"}, _deep(900), {"t": "b", "k": "x"}]
+        r = cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": evs})
+        assert r.status_code == 200
+        body = r.json()
+        assert [e["index"] for e in body["event_errors"]] == [1]
+        assert body["event_errors"][0]["reason"] == "value is nested too deeply"
+        assert len(body["matches"]) == 1
+        assert len(multiprocessing.active_children()) == 0
+
+
+def test_start_failure_releases_everything(monkeypatch: pytest.MonkeyPatch) -> None:
+    from patternstudio.api.sandbox import DryRunSandbox
+
+    sb = DryRunSandbox(5.0, 1)
+
+    class Boom(sb._ctx.Process):  # type: ignore[name-defined,misc]
+        def start(self) -> None:
+            raise OSError("cannot spawn")
+
+    monkeypatch.setattr(sb._ctx, "Process", Boom, raising=False)
+    with pytest.raises(ApiError) as ei:
+        sb.run(
+            rule={},
+            events=[],
+            final_watermark_ms=None,
+            stream="default",
+            max_event_bytes=10,
+            max_string_len=10,
+        )
+    assert ei.value.status == 502
+    assert multiprocessing.active_children() == []
+    assert sb._sem.acquire(blocking=False)
+    sb._sem.release()

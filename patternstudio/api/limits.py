@@ -82,6 +82,23 @@ def check_event_limits(
     return None
 
 
+def exceeds_depth(value: Any, max_depth: int) -> bool:
+    """True when dict/list nesting is deeper than ``max_depth`` (root container = 1); iterative."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children: Any = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        if depth > max_depth:
+            return True
+        stack.extend((c, depth + 1) for c in children if isinstance(c, (dict, list)))
+    return False
+
+
 def _pred_fields(pred: Predicate | None, out: set[str]) -> None:
     stack: list[Predicate | None] = [pred]
     while stack:
