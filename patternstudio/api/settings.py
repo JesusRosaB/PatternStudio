@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from patternstudio.nl.gemini import DEFAULT_MODEL as DEFAULT_AI_MODEL
+
 MIN_ALERT_BUFFER_BYTES = 1_048_576
 AI_PROVIDERS = frozenset({"", "gemini"})
+_AI_MODEL_RE = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 _AT_LEAST_1 = (
     "max_body_bytes",
     "max_ingest_batch",
@@ -62,6 +66,7 @@ class Settings:
     ai_burst: int = 5
     ai_max_attempts: int = 3
     ai_timeout_s: float = 20.0
+    ai_model: str = DEFAULT_AI_MODEL  # 1-100 chars of [A-Za-z0-9._/-]
     ai_max_text_chars: int = 2000
     ai_max_concurrent: int = 4  # in-flight generations; more get 429 busy
     # test hook: replaces the dry-run child entry point (must be a picklable module-level function)
@@ -91,6 +96,8 @@ class Settings:
             raise ValueError("ai_max_attempts must be between 1 and 5")
         if not math.isfinite(self.ai_timeout_s) or self.ai_timeout_s <= 0:
             raise ValueError("ai_timeout_s must be a finite number > 0")
+        if not _AI_MODEL_RE.fullmatch(self.ai_model):
+            raise ValueError("ai_model must be 1-100 characters of A-Z a-z 0-9 . _ / -")
         if self.ai_max_text_chars < 1:
             raise ValueError("ai_max_text_chars must be >= 1")
         if self.state_ttl_ms is not None and self.state_ttl_ms < 1:
@@ -164,6 +171,7 @@ class Settings:
             ai_burst=num("AI_BURST", d.ai_burst),
             ai_max_attempts=num("AI_MAX_ATTEMPTS", d.ai_max_attempts),
             ai_timeout_s=seconds("AI_TIMEOUT_S", d.ai_timeout_s),
+            ai_model=env.get(p + "AI_MODEL", d.ai_model).strip(),
             ai_max_text_chars=num("AI_MAX_TEXT_CHARS", d.ai_max_text_chars),
             ai_max_concurrent=num("AI_MAX_CONCURRENT", d.ai_max_concurrent),
         )

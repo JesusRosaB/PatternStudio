@@ -86,7 +86,9 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
         if s.ai_provider == "gemini":
             with lazy_lock:
                 if not lazy:
-                    lazy.append(GeminiProvider())  # the SDK and the key are read at first call
+                    lazy.append(
+                        GeminiProvider(model=s.ai_model)
+                    )  # the SDK and the key are read at first call
                 return lazy[0]
         raise ApiError(503, "ai_not_configured", "no AI provider is configured")
 

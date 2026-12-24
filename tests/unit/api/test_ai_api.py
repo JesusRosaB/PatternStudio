@@ -297,6 +297,10 @@ def test_settings_validation() -> None:
         {"ai_max_text_chars": 0},
         {"ai_max_concurrent": 0},
         {"ai_provider": "nope"},
+        {"ai_model": ""},
+        {"ai_model": "a b"},
+        {"ai_model": "m;rm"},
+        {"ai_model": "x" * 101},
     ):
         with pytest.raises(ValueError):
             Settings(**bad)
@@ -315,3 +319,28 @@ def test_settings_from_env() -> None:
         }
     )
     assert s.ai_provider == "gemini" and s.ai_rate_per_min == 3 and s.ai_timeout_s == 5.0
+
+
+def test_ai_model_setting_from_env_and_wired_into_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        Settings.from_env({"PATTERNSTUDIO_API_AI_MODEL": " models/m-1.5 "}).ai_model
+        == "models/m-1.5"
+    )
+    assert Settings.from_env({}).ai_model == Settings().ai_model
+    with pytest.raises(ValueError):
+        Settings.from_env({"PATTERNSTUDIO_API_AI_MODEL": "bad model"})
+    seen: list[str] = []
+
+    class Spy:
+        def __init__(self, model: str) -> None:
+            seen.append(model)
+
+        def complete(self, system: str, user: str, *, timeout_s: float) -> str:
+            raise ProviderError("x")
+
+    monkeypatch.setattr("patternstudio.api.routes_ai.GeminiProvider", Spy)
+    c, _ = mk(ai_provider="gemini", ai_model="my-model")
+    c.post("/v2/ai-generate", json={"text": "alert on x", "lang": "en"})
+    assert seen == ["my-model"]

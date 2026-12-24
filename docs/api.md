@@ -317,12 +317,19 @@ answer is 200 also when no valid rule came out.
 It is off (503 `ai_not_configured`) until `PATTERNSTUDIO_API_AI_PROVIDER=gemini`, `GEMINI_API_KEY` and
 the `ai` extra are there. Limits: 10 requests per minute and token with bursts of 5
 (`AI_RATE_PER_MIN`, `AI_BURST`), 4 at once (`AI_MAX_CONCURRENT`), 2 000 characters
-(`AI_MAX_TEXT_CHARS`), 3 model attempts of 20 s each (`AI_MAX_ATTEMPTS`, `AI_TIMEOUT_S`). A request
+(`AI_MAX_TEXT_CHARS`), at most 2 048 output tokens, 3 model attempts of 20 s each (`AI_MAX_ATTEMPTS`, `AI_TIMEOUT_S`). A request
 that ends in a provider error still counts; one that ends in `busy` does not.
 
-- **The provider may not work as shipped.** The adapter uses the `google-generativeai` package, which
-  is deprecated, and the model `gemini-2.0-flash`, which may have been retired. Neither was checked,
-  nor whether the package's own retries can exceed the time limit.
+- **The provider is a small PoC adapter, easy to replace** (`patternstudio/nl/gemini.py`, one class
+  implementing `NLProvider`). It uses the maintained `google-genai` package (extra `ai`). The model
+  is `PATTERNSTUDIO_API_AI_MODEL` (1-100 characters of `A-Za-z0-9._/-`), default `gemini-3.8-flash`.
+- **Verified only against the installed SDK source, never against the live service.** The default
+  model name was taken from the SDK's own examples and may not exist or may be retired. The SDK
+  timeout is in milliseconds and the SDK makes one attempt unless told otherwise, so the adapter asks
+  for one attempt (retries are `AI_MAX_ATTEMPTS`). The SDK's timeout applies per connection phase,
+  not to the whole call, so the adapter also stops waiting after `AI_TIMEOUT_S` plus 2 s and abandons
+  the worker thread. Run `GEMINI_API_KEY=... python scripts/gemini_smoke.py` to check the model and
+  the latency with a real call; it is not part of the test suite.
 - The text is sent to Google. Do not put secrets in it.
 - **Prompt injection is contained, not prevented.** The model's output passes the same checks as a
   rule from a user, so it cannot get an invalid rule or a refused regex accepted, and it triggers no
@@ -395,10 +402,10 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest -m "not integration and not benchmark"` | `1579 passed, 2 skipped, 12 xfailed, 1 warning in 110.16s` |
+| `pytest -m "not integration and not benchmark"` | `1583 passed, 2 skipped, 12 xfailed in 115.16s` |
 | `mypy patternstudio` | `Success: no issues found in 84 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
-| `ruff format --check patternstudio scripts tests/unit examples` | `169 files already formatted` |
+| `ruff format --check patternstudio scripts tests/unit examples` | `170 files already formatted` |
 
 The 2 skipped are the Kafka integration tests, which need a broker. The suite includes
 `tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real
