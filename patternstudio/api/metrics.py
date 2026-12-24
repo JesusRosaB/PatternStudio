@@ -5,7 +5,7 @@
 the status a class (``2xx``...). Nothing the client sends (paths, ids, stream names, tokens,
 query strings) ever becomes a label or a log field.
 
-**Logs.** One JSON line per request on the logger ``patternstudio.api``: ``request_id``,
+**Logs.** One JSON line per request on the logger ``patternstudio.api.access``: ``request_id``,
 ``method``, ``route``, ``status``, ``duration_ms``. No query strings, headers or bodies.
 
 Gauges and backend counters (ingest, alerts, SSE, webhooks, rules by deploy status) are read at
@@ -29,6 +29,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from patternstudio.api.errors import error_body
 
 log = logging.getLogger("patternstudio.api")
+access_log = logging.getLogger("patternstudio.api.access")  # JSON lines only
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 UNMATCHED = "unmatched"
@@ -293,7 +294,7 @@ class ObservabilityMiddleware:
         route = route_template(self.templates, scope)
         method = _method(scope)
         self.metrics.observe_request(route, method, status, elapsed)
-        log.info(
+        access_log.info(
             json.dumps(
                 {
                     "request_id": rid,

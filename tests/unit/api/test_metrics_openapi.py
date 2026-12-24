@@ -253,7 +253,9 @@ def test_access_log_is_one_json_line_with_template_route(caplog: pytest.LogCaptu
     assert line["route"] == "/v2/rules/{rule_id}"
     assert line["status"] == 404
     assert isinstance(line["duration_ms"], (int, float)) and line["duration_ms"] >= 0
-    assert all(r.name == "patternstudio.api" for r in caplog.records if r.getMessage()[0] == "{")
+    assert all(
+        r.name == "patternstudio.api.access" for r in caplog.records if r.getMessage()[0] == "{"
+    )
 
 
 def test_logs_contain_no_authorization_or_body(caplog: pytest.LogCaptureFixture) -> None:
@@ -415,27 +417,42 @@ def test_dry_run_documents_busy_and_failed() -> None:
         assert code in responses
 
 
-def test_served_access_log_line_is_bare_json() -> None:
+def test_served_access_log_line_is_bare_json_and_other_records_stay_prefixed() -> None:
     import io
 
     from patternstudio.api.__main__ import _configure_logging
 
     api_log = logging.getLogger("patternstudio.api")
-    saved = (api_log.handlers[:], api_log.propagate)
-    root_saved = logging.getLogger().handlers[:]
+    access_log = logging.getLogger("patternstudio.api.access")
+    saved = (access_log.handlers[:], access_log.propagate)
+    root = logging.getLogger()
+    root_saved = root.handlers[:]
     try:
         _configure_logging()
-        buf = io.StringIO()
-        (access,) = api_log.handlers
+        access_buf, root_buf = io.StringIO(), io.StringIO()
+        (access,) = access_log.handlers
         assert isinstance(access, logging.StreamHandler)
-        access.setStream(buf)
+        access.setStream(access_buf)
+        (main,) = root.handlers
+        assert isinstance(main, logging.StreamHandler)
+        main.setStream(root_buf)
         c = mk()
         c.get("/v2/rules/x?secret=1", headers={**H, "X-Request-ID": "rid-9"})
-        api_log.error("odd\nrecord Traceback (most recent call last) secret")
-        lines = buf.getvalue().splitlines()
+        try:
+            raise ValueError("secret exception text")
+        except ValueError:
+            api_log.error("something failed", exc_info=True)
+        api_log.error("odd record Traceback (most recent call last) secret")
+        access_lines = access_buf.getvalue().splitlines()
+        root_lines = root_buf.getvalue().splitlines()
     finally:
-        api_log.handlers[:], api_log.propagate = saved
-        logging.getLogger().handlers[:] = root_saved
-    line = json.loads(lines[0])
+        access_log.handlers[:], access_log.propagate = saved
+        root.handlers[:] = root_saved
+    assert len(access_lines) == 1
+    line = json.loads(access_lines[0])
     assert line["request_id"] == "rid-9" and line["route"] == "/v2/rules/{rule_id}"
-    assert len(lines) == 2 and "secret" not in lines[1] and "Traceback" not in lines[1]
+    assert not any(ln.startswith("{") for ln in root_lines)  # not logged twice
+    errors = [ln for ln in root_lines if "ERROR patternstudio.api:" in ln]
+    assert len(errors) == 2
+    assert errors[0].endswith("something failed [ValueError]")
+    assert all("secret" not in ln and "Traceback" not in ln for ln in errors)

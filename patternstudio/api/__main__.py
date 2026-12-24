@@ -21,7 +21,7 @@ connections are served at once, alert streams included; others get 503.
 **Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
 the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
 the error only. uvicorn's access log is off, because it would show query strings; the API's own
-access log (logger ``patternstudio.api``, one JSON object per line, no prefix) has none.
+access log (logger ``patternstudio.api.access``, one JSON object per line, no prefix) has none.
 
 Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
 the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
@@ -84,9 +84,9 @@ def _configure_logging() -> None:
     # the access log is JSON lines for log shippers: no timestamp/level prefix, same leak guard
     access = logging.StreamHandler()
     access.setFormatter(SafeFormatter("%(message)s"))
-    api_log = logging.getLogger("patternstudio.api")
-    api_log.handlers[:] = [access]
-    api_log.propagate = False
+    access_log = logging.getLogger("patternstudio.api.access")
+    access_log.handlers[:] = [access]
+    access_log.propagate = False  # no second, prefixed copy through the root handler
     # uncaught errors of threads would otherwise be printed with their traceback
     threading.excepthook = lambda args: log.error("a thread died: %s", args.exc_type.__name__)
 
