@@ -168,13 +168,30 @@ def test_until_terminates_loop() -> None:
     assert _feed(_engine(rule2), "A B U B C") == []  # until before min: run dies
 
 
-def test_until_can_complete_trailing_loop() -> None:
+def test_until_after_a_trailing_loop_does_not_repeat_its_match() -> None:
     q = {"min": 1, "max": None, "until": _is("U")}
     e = _engine(_rule([_step("A"), _step("B", alias="b", quantifier=q)], skip="no_skip"))
     out = _feed(e, "A B B U")
-    # trailing loop is accepting at every iteration (no lookahead), U then closes it
-    assert [m.ts_ms for m in out] == [1000, 2000, 3000]
-    assert out[-1].event_ts["b"] == [1000, 2000]
+    # the trailing loop is accepting at every iteration (no lookahead); U closes it but binds
+    # nothing, so there is no new match to report
+    assert [(m.ts_ms, m.event_ts["b"]) for m in out] == [(1000, [1000]), (2000, [1000, 2000])]
+    assert len({m.match_id for m in out}) == 2
+    assert e.state_size() == 0  # the closed run is gone
+
+
+def test_until_event_bound_by_an_optional_step_still_emits() -> None:
+    q = {"min": 1, "max": None, "until": _is("U")}
+    optional = {"min": 0, "max": 1}
+    steps = [
+        _step("A"),
+        _step("B", alias="b", quantifier=q),
+        _step("U", alias="u", quantifier=optional),
+    ]
+    out = _feed(_engine(_rule(steps, skip="no_skip")), "A B U")
+    assert [m.event_ts for m in out] == [
+        {"step_0": [0], "b": [1000]},
+        {"step_0": [0], "b": [1000], "u": [2000]},
+    ]
 
 
 def test_until_event_offered_to_next_step() -> None:

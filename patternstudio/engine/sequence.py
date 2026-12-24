@@ -27,8 +27,9 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
   ``count < min`` the run dies). The run moves to the next step and the until event is then
   offered to it as a fresh move (same option resolution, so optional steps may be skipped):
   if it binds there it is bound to that step (``B+ until C, C`` matches ``A B C``), otherwise
-  it is consumed as an unbound terminator. Closing via ``until`` never leaves a waiting fork,
-  even under ``any`` contiguity.
+  it is consumed as an unbound terminator. An unbound terminator completes a match only if
+  the run was not accepting before it (otherwise that match was already emitted). Closing via
+  ``until`` never leaves a waiting fork, even under ``any`` contiguity.
 * **Death.** A run that does not consume an event dies when every transition still open to it
   is ``strict``; otherwise it waits (and is no longer ``fresh``).
 * **within_ms.** Before handling an event, runs with ``ts - start_ts > within_ms`` are dropped
@@ -308,8 +309,10 @@ class SequenceMatcher:
             # the until event is offered to the next step(s) as a fresh move
             nxt = self._option(new["step"], 0, event, stream, new["events"], True)
             if nxt is not None:
-                new = self._bind(new, nxt, event, ts_ms, event_id)
-            return [(new, True)]
+                return [(self._bind(new, nxt, event, ts_ms, event_id), True)]
+            # nothing was bound: a run that was already accepting emitted this very match when
+            # it bound its last event, so closing the loop is not a new completion
+            return [(new, not self._accepting(run["step"], run["count"]))]
         opt = self._option(run["step"], run["count"], event, stream, run["events"], run["fresh"])
         if opt is None:
             if not self._can_wait(run["step"], run["count"]) or self._blocked(run, event, stream):
