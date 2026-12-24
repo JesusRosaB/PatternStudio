@@ -1,0 +1,125 @@
+"""Request parsing and response shapes for the rules and streams routes."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Annotated, Any, TypedDict
+
+from fastapi import Path
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from patternstudio.api.errors import ApiError
+from patternstudio.api.settings import Settings
+from patternstudio.api.store import StoredRule
+from patternstudio.api.streams import FieldType
+from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
+from patternstudio.ir.models import Rule
+from patternstudio.ir.validate import RuleValidationError
+
+RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
+_RULE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+RuleId = Annotated[str, Path(pattern=RULE_ID_PATTERN)]
+StreamName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]
+
+
+class StoredRuleOut(TypedDict):
+    rule: dict[str, Any]
+    version: int
+    deploy_status: str
+    deploy_error: str | None
+    created_at_ms: int
+    updated_at_ms: int
+
+
+class VersionOut(TypedDict):
+    version: int
+    created_at_ms: int
+    note: str
+    rule: dict[str, Any]
+
+
+def stored_out(s: StoredRule) -> StoredRuleOut:
+    return {
+        "rule": s.rule.model_dump(mode="json"),
+        "version": s.version,
+        "deploy_status": s.deploy_status,
+        "deploy_error": s.deploy_error,
+        "created_at_ms": s.created_at_ms,
+        "updated_at_ms": s.updated_at_ms,
+    }
+
+
+def _invalid(details: list[dict[str, str]]) -> ApiError:
+    return ApiError(422, "invalid_rule", "rule is invalid", details)
+
+
+def _details(exc: ValidationError) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for e in exc.errors(include_input=False, include_url=False):
+        path = ".".join(str(p) for p in e.get("loc", ())) or "$"
+        msg = str(e.get("msg", "invalid"))
+        msg = msg.removeprefix("Value error, ")
+        out.append({"path": path, "message": msg})
+    return out
+
+
+def parse_rule_payload(payload: object, settings: Settings) -> Rule:
+    """v2 rule JSON or a v1 rule (``window_type``) -> validated ``Rule``; raises ``ApiError``."""
+    if not isinstance(payload, dict):
+        raise ApiError(422, "invalid_rule", "rule must be a JSON object")
+    try:
+        size = len(json.dumps(payload))
+    except (RecursionError, ValueError):
+        raise _invalid([{"path": "$", "message": "rule is nested too deeply"}]) from None
+    if size > settings.max_rule_bytes:
+        raise ApiError(413, "rule_too_large", f"rule JSON exceeds {settings.max_rule_bytes} bytes")
+    try:
+        if payload.get("ir_version") == 2:
+            rule = Rule.model_validate(payload)
+        elif "ir_version" in payload:
+            raise ApiError(422, "unknown_rule_format", "unsupported ir_version (expected 2)")
+        elif "window_type" in payload:
+            rule = _compile_v1(payload, settings)
+        else:
+            raise ApiError(
+                422,
+                "unknown_rule_format",
+                "payload is neither an IR v2 rule (ir_version: 2) nor a v1 rule (window_type)",
+            )
+    except ValidationError as exc:
+        raise _invalid(_details(exc)) from None
+    except RuleValidationError as exc:
+        raise _invalid([{"path": "$", "message": str(exc)}]) from None
+    except RecursionError:
+        raise _invalid([{"path": "$", "message": "rule is nested too deeply"}]) from None
+    if _RULE_ID_RE.fullmatch(rule.id) is None:
+        raise _invalid([{"path": "id", "message": "id must match [A-Za-z0-9_.:-]{1,128}"}])
+    return rule
+
+
+def _compile_v1(payload: dict[str, Any], settings: Settings) -> Rule:
+    try:
+        return compile_v1(payload, key_field=settings.v1_key_field)
+    except (ValidationError, RuleValidationError, ApiError):
+        raise
+    except UnsupportedV1Rule as exc:
+        raise _invalid([{"path": "$", "message": f"v1 rule not supported: {exc}"}]) from None
+    except KeyError as exc:
+        raise _invalid(
+            [{"path": "$", "message": f"v1 rule is missing required key {exc}"}]
+        ) from None
+    except (ValueError, TypeError, AttributeError):
+        raise _invalid([{"path": "$", "message": "v1 rule could not be compiled"}]) from None
+
+
+class StreamBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fields: dict[Annotated[str, Field(min_length=1, max_length=128)], FieldType] = {}
+    description: Annotated[str, Field(max_length=1000)] = ""
+
+
+class StreamOut(TypedDict):
+    name: str
+    fields: dict[str, str]
+    description: str
