@@ -1,0 +1,115 @@
+"""The runtime behind the API: ``Backend`` protocol and its ``Deployer`` adapter.
+
+Implementations: :class:`patternstudio.api.embedded.EmbeddedBackend` (in-process engine) and
+the Kafka backend (separate workers).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, TypedDict
+
+from patternstudio.api.alerts import Subscription
+from patternstudio.api.deploy import DeployError
+from patternstudio.api.store import StoredRule
+from patternstudio.ir.models import Rule
+
+
+class BackendError(Exception):
+    """The backend could not do what was asked. Messages must hold no paths or secrets."""
+
+
+class Rejection(TypedDict):
+    index: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    accepted: int
+    rejected: list[Rejection] = field(default_factory=list)
+
+
+class AlertFeed(Protocol):
+    """Recent alerts and live subscriptions (see :class:`patternstudio.api.alerts.AlertBuffer`)."""
+
+    @property
+    def latest_seq(self) -> int: ...
+
+    def query(
+        self, *, rule_id: str | None = None, since_ms: int | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]: ...
+
+    def events_after(self, seq: int) -> list[dict[str, Any]]: ...
+
+    def subscribe(self) -> Subscription: ...
+
+
+class Backend(Protocol):
+    """Where rules run. Every method may be called from any thread.
+
+    **Bounded time:** ``apply_rule`` and ``remove_rule`` run under the app-wide rule write
+    lock, so they must return or raise :class:`BackendError` within a bounded time; a backend
+    that talks to a network needs a timeout. One that hangs blocks every rule change.
+
+    **Lifecycle:** the app re-publishes the stored rules *before* it calls ``start``, so
+    ``apply_rule`` must work on a backend that was not started yet.
+
+    Optional method (looked up with ``getattr``, not a protocol member):
+    ``note_rejected(count)`` is told how many events the API rejected before ``ingest``, so
+    that ``info()["rejected"]`` covers them.
+    """
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def apply_rule(self, rule: Rule) -> None:
+        """Insert or replace ``rule``; raises :class:`BackendError`."""
+        ...
+
+    def remove_rule(self, rule_id: str) -> None:
+        """Remove a rule (no-op when unknown); raises :class:`BackendError`."""
+        ...
+
+    def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
+        """Offer events already validated by :mod:`patternstudio.api.ingest`.
+
+        ``rejected`` indexes refer to ``events``."""
+        ...
+
+    def alerts(self) -> AlertFeed: ...
+
+    def info(self) -> dict[str, Any]:
+        """JSON-ready state: ``mode``, ``rules_loaded``, ``regex_fields`` (sorted union over
+        the applied rules) and the counters ``accepted``, ``rejected``, ``alerts`` and
+        ``ingest_errors``."""
+        ...
+
+
+class BackendDeployer:
+    """Implements ``Deployer`` over a :class:`Backend`."""
+
+    def __init__(self, backend: Backend) -> None:
+        self._backend = backend
+
+    def apply(self, stored: StoredRule) -> None:
+        if not stored.rule.enabled:
+            self.remove(stored.rule.id)
+            return
+        try:
+            self._backend.apply_rule(stored.rule)
+        except BackendError as exc:
+            # class name only: the text of a backend error is not trusted to be clean
+            raise DeployError(
+                f"the backend could not apply the rule ({type(exc).__name__})"
+            ) from None
+
+    def remove(self, rule_id: str) -> None:
+        try:
+            self._backend.remove_rule(rule_id)
+        except BackendError as exc:
+            raise DeployError(
+                f"the backend could not remove the rule ({type(exc).__name__})"
+            ) from None

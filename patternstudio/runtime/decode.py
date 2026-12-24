@@ -59,9 +59,20 @@ def _parse_float(text: str) -> float:
 def _timestamp(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DecodeError(f"{TIMESTAMP_FIELD!r} must be a number, got {type(value).__name__}")
-    if not (_MIN_TS <= value <= _MAX_TS):  # floats are finite here (parse rejects others)
+    if not (_MIN_TS <= value <= _MAX_TS):  # also false for NaN
         raise DecodeError(f"{TIMESTAMP_FIELD!r} {value!r} is outside the int64 range")
     return int(value)
+
+
+def event_timestamp(event: dict[str, Any], default_ms: int) -> int:
+    """Epoch milliseconds of ``event``: its ``timestamp`` field, else ``default_ms``.
+
+    The single definition of an event's time (see the module doc), shared by
+    :func:`decode_record` and the API; raises :class:`DecodeError` for an invalid field.
+    """
+    if TIMESTAMP_FIELD in event:
+        return _timestamp(event[TIMESTAMP_FIELD])
+    return default_ms
 
 
 def _check_depth(event: dict[str, Any]) -> None:
@@ -95,6 +106,4 @@ def decode_record(rec: Record) -> tuple[dict[str, Any], int]:
     if not isinstance(event, dict):
         raise DecodeError(f"value must be a JSON object, got {type(event).__name__}")
     _check_depth(event)
-    if TIMESTAMP_FIELD in event:
-        return event, _timestamp(event[TIMESTAMP_FIELD])
-    return event, rec.ts_ms
+    return event, event_timestamp(event, rec.ts_ms)

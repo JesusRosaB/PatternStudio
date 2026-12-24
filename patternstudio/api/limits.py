@@ -68,6 +68,13 @@ def check_event_limits(
         return "event is not serialisable"
     if size > max_event_bytes:
         return "event too large"
+    if regex_field_too_long(event, regex_fields, max_string_len):
+        return "regex field value too long"
+    return None
+
+
+def regex_field_too_long(event: dict[str, Any], regex_fields: frozenset[str], max_len: int) -> bool:
+    """True when ``len(str(value))`` of a value read through ``regex_fields`` is > ``max_len``."""
     for path in regex_fields:
         # the engine reads ``event.get(path)`` (flat key), or ``bound_event.get(name)`` for
         # ``alias.name`` when the alias is bound: cover both spellings.
@@ -77,9 +84,9 @@ def check_event_limits(
             names.append(name)
         for n in names:
             value = event.get(n)
-            if value is not None and len(str(value)) > max_string_len:
-                return "regex field value too long"
-    return None
+            if value is not None and len(str(value)) > max_len:
+                return True
+    return False
 
 
 def exceeds_depth(value: Any, max_depth: int) -> bool:
