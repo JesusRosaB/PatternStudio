@@ -101,6 +101,12 @@ class BackendStopped(BackendError):
     """The backend was stopped and takes no more events."""
 
 
+def _error_name(err: Any) -> str:
+    """The constant of a ``KafkaError`` (``_TRANSPORT``); its text would name brokers."""
+    name = getattr(err, "name", None)
+    return str(name()) if callable(name) else f"code {_code(err)}"
+
+
 def event_key(event: dict[str, Any], fields: Sequence[str]) -> bytes:
     """The Kafka message key of ``event``; never empty (librdkafka does not hash empty keys).
 
@@ -134,7 +140,7 @@ class _Batch:
         self._lock = threading.Lock()
         self._outcome: list[str | None] = [_NO_ANSWER] * size
         self._waiting: set[int] = set()
-        self._codes: set[int | None] = set()
+        self._errors: set[str] = set()  # names, for the log
         self.timed_out = False
         self.fatal = False
 
@@ -146,10 +152,10 @@ class _Batch:
         with self._lock:
             self._waiting.discard(index)
 
-    def fail(self, index: int, code: int | None) -> None:
+    def fail(self, index: int, code: int | None, name: str) -> None:
         with self._lock:
             self._waiting.discard(index)
-            self._codes.add(code)
+            self._errors.add(name)
             self.timed_out = self.timed_out or code in _TIMEOUT_CODES
             self._outcome[index] = _TOO_LARGE if code == ERR_MSG_SIZE_TOO_LARGE else _NOT_DELIVERED
 
@@ -161,7 +167,7 @@ class _Batch:
                 self._outcome[index] = None
         else:
             self.fatal = self.fatal or _is_fatal(err)
-            self.fail(index, _code(err))
+            self.fail(index, _code(err), _error_name(err))
 
     @property
     def waiting(self) -> bool:
@@ -169,9 +175,9 @@ class _Batch:
             return bool(self._waiting)
 
     def result(self) -> tuple[list[str | None], list[str]]:
-        """The outcomes so far, and the names of the error codes seen."""
+        """The outcomes so far, and the names of the errors seen."""
         with self._lock:
-            names = {str(c) for c in self._codes}
+            names = set(self._errors)
             if _NO_ANSWER in self._outcome:
                 self.timed_out = True
                 names.add("no answer")
@@ -214,7 +220,7 @@ class _Publisher:
         broken: list[Any] = []
 
         def on_error(err: Any) -> None:
-            log.warning("Kafka producer error %s", _code(err))
+            log.warning("Kafka producer error %s", _error_name(err))
             if _is_fatal(err) and broken:
                 self._retire(broken[0])
 
@@ -246,12 +252,12 @@ class _Publisher:
                 break
         while batch.waiting and time.monotonic() < deadline:
             producer.poll(_POLL_S)
-        outcome, codes = batch.result()
+        outcome, errors = batch.result()
         if batch.fatal:
             self._retire(producer)
-        if codes:
+        if errors:
             failed = sum(reason is not None for reason in outcome)
-            log.error("%d of %d Kafka messages failed: %s", failed, len(outcome), ", ".join(codes))
+            log.error("%d of %d Kafka messages failed: %s", failed, len(outcome), ", ".join(errors))
         if outcome and None not in outcome:
             if batch.timed_out:
                 with self._lock:
@@ -282,7 +288,7 @@ class _Publisher:
                     return False
                 producer.poll(_POLL_S)  # delivery reports free the queue
             except Exception as exc:  # noqa: BLE001 - KafkaException: this message only
-                batch.fail(index, _exc_code(exc))
+                batch.fail(index, _exc_code(exc), type(exc).__name__)
                 return True
 
     def drain(self) -> None:
@@ -567,7 +573,7 @@ class KafkaBackend:
                 self._receive(msg.value())
                 positions[msg.partition()] = msg.offset() + 1
             elif _code(err) != ERR_PARTITION_EOF:
-                self._poll_error(f"code {_code(err)}")
+                self._poll_error(_error_name(err))
                 if _is_fatal(err):
                     return
 

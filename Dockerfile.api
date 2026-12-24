@@ -1,0 +1,22 @@
+# PatternStudio /v2 API (FastAPI + uvicorn, Kafka or embedded backend).
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY patternstudio ./patternstudio
+RUN pip install --no-cache-dir ".[api,kafka]" \
+    && useradd --create-home --uid 10001 patternstudio \
+    && mkdir -p /data && chown patternstudio /data
+
+USER patternstudio
+VOLUME ["/data"]
+EXPOSE 8000
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s CMD \
+    ["python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/v2/health', timeout=4)"]
+
+ENTRYPOINT ["python", "-m", "patternstudio.api"]
+CMD ["serve", "--help"]

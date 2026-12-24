@@ -221,10 +221,15 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
 ## Co-partitioning limit
 
 Events are partitioned by the **producer's** key, and the worker does not repartition. A rule is only
-guaranteed correct if the producer keys events by (a superset of) the rule's `partition_by` fields;
-otherwise the events of one logical partition key may be spread over several Kafka partitions, each with
+guaranteed correct if the fields that make the producer's message key are all in the rule's
+`partition_by` (the key fields are a **subset** of `partition_by`, and not empty unless every event has
+the same key). For example, events keyed by `plant` suit a rule with `partition_by: ["plant", "line"]`,
+but events keyed by `plant` and `line` do not suit `partition_by: ["plant"]`. A rule without
+`partition_by` needs all its events in one Kafka partition (one constant key). Otherwise the events of one logical partition key may be spread over several Kafka partitions, each with
 its own engine state, and sequences, windows and absences over that key are silently wrong. Producers
-must be configured with this in mind; nothing in the runtime detects a violation.
+must be configured with this in mind; nothing in the runtime detects a violation. The API's Kafka backend
+keys the events it ingests by its `event_key_fields` setting and refuses rules that break this condition
+(409 `partition_key_mismatch`).
 
 ## CLI
 
