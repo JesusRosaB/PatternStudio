@@ -183,6 +183,9 @@ PHRASES: dict[str, dict[str, str]] = {
             "The condition is evaluated on every incoming event of the stream, and an alert is "
             "raised each time it holds (not only once when the window closes)."
         ),
+        "note_numeric": (
+            "Only events whose {fs} is a number are counted; text values are ignored."
+        ),
         "note_processing": "Time is processing time (when each event arrives).",
         "note_event": "Time is event time (the timestamp carried by each event).",
         "note_lateness": "Events up to {t} late are still accepted.",
@@ -320,6 +323,9 @@ PHRASES: dict[str, dict[str, str]] = {
         "note_window": (
             "La condición se evalúa con cada evento entrante del stream y se genera una alerta "
             "cada vez que se cumple (no una sola vez al cerrarse la ventana)."
+        ),
+        "note_numeric": (
+            "Solo se cuentan los eventos cuyo {fs} es un número; los valores de texto se ignoran."
         ),
         "note_processing": "El tiempo es el de procesamiento (cuando llega cada evento).",
         "note_event": "El tiempo es el del evento (la marca de tiempo que trae cada evento).",
@@ -655,12 +661,24 @@ def _has_kind(node: Any, kind: str, depth: int) -> bool:
     return any(_has_kind(c, kind, depth + 1) for c in node.items)
 
 
+def _counted_fields(node: Any, depth: int = 0) -> list[str]:
+    """Fields of the ``count``/``distinct_count`` windows, in order and without repeats."""
+    if node.kind == "window":
+        return [node.field] if node.agg in ("count", "distinct_count") else []
+    if depth > MAX_DEPTH or node.kind not in ("all_of", "any_of"):
+        return []
+    return list(dict.fromkeys(f for c in node.items for f in _counted_fields(c, depth + 1)))
+
+
 def _notes(ctx: _Ctx, rule: Rule) -> list[str]:
     notes: list[str] = []
     if rule.partition_by:
         notes.append(ctx.p("note_partition", fs=_list(ctx, rule.partition_by)))
     if _has_kind(rule.pattern, "window", 0):
         notes.append(ctx.p("note_window"))
+        counted = _counted_fields(rule.pattern)
+        if counted:
+            notes.append(ctx.p("note_numeric", fs=_list(ctx, counted)))
     if rule.time_semantics == "event":
         notes.append(ctx.p("note_event"))
         if rule.allowed_lateness_ms > 0:
@@ -669,7 +687,7 @@ def _notes(ctx: _Ctx, rule: Rule) -> list[str]:
             notes.append(ctx.p("note_no_lateness"))
     else:
         notes.append(ctx.p("note_processing"))
-    if rule.pattern.kind == "sequence":
+    if _has_kind(rule.pattern, "sequence", 0):
         notes.append(ctx.p("note_" + rule.skip))
     if rule.cooldown_ms > 0:
         part = ctx.p("note_cooldown_part") if rule.partition_by else ""

@@ -500,3 +500,29 @@ def test_ref_values_name_the_alias_and_field() -> None:
     )
     assert "`t` is less than the `temp` of `a`" in explain(r, "en").steps[1]
     assert "`t` es menor que `temp` de `a`" in explain(r, "es").steps[1]
+
+
+def test_notes_name_the_skip_strategy_of_a_nested_sequence() -> None:
+    seq = {"kind": "sequence", "steps": [{"event": {"kind": "event"}}]}
+    nested = {"kind": "any_of", "items": [{"kind": "event"}, seq]}
+    note = "After a match, overlapping matches are still reported (no matches are omitted)."
+    assert note in explain(rule(nested, skip="no_skip")).notes
+    assert note not in explain(rule({"kind": "event"}, skip="no_skip")).notes
+
+
+@pytest.mark.parametrize("agg", AGGREGATORS)
+def test_notes_say_that_counts_only_see_numeric_values(agg: str) -> None:
+    window = {
+        "kind": "window",
+        "window": {"type": "tumbling", "size_ms": 1000},
+        "field": "user",
+        "agg": agg,
+        "op": ">=",
+        "value": 2,
+    }
+    parsed = rule(window)
+    counts = agg in ("count", "distinct_count")
+    en = "Only events whose `user` is a number are counted; text values are ignored."
+    es = "Solo se cuentan los eventos cuyo `user` es un número; los valores de texto se ignoran."
+    assert (en in explain(parsed).notes) is counts
+    assert (es in explain(parsed, "es").notes) is counts
