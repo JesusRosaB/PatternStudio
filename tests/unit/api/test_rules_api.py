@@ -214,6 +214,37 @@ def test_put_creates_new_version_and_versions_listed_newest_first(c: TestClient)
     assert c.get("/v2/rules/nope/versions").status_code == 404
 
 
+def test_versions_are_pruned_and_paged() -> None:
+    app = create_app(Settings(tokens=(TOKEN,), max_rule_versions=5), deployer=FakeDeployer())
+    c = TestClient(app, headers=H)
+    c.post("/v2/rules", json=v2("a"))
+    for _ in range(7):
+        assert c.put("/v2/rules/a", json=v2("a")).status_code == 200
+
+    def page(**params: int) -> tuple[list[int], int | None]:
+        body = c.get("/v2/rules/a/versions", params=params).json()
+        return [v["version"] for v in body["versions"]], body["next_before"]
+
+    assert page() == ([8, 7, 6, 5, 4], None)
+    assert page(limit=2) == ([8, 7], 7)
+    assert page(limit=2, before=7) == ([6, 5], 5)
+    assert page(limit=2, before=5) == ([4], None)
+    assert page(limit=5) == ([8, 7, 6, 5, 4], None)  # no empty last page
+    assert page(before=4) == ([], None)
+    assert c.get("/v2/rules/a/versions/3").status_code == 404
+    assert c.post("/v2/rules/a/versions/3/restore").status_code == 404
+    for bad in ({"limit": 0}, {"limit": 101}, {"before": 0}, {"before": 2**31}):
+        assert c.get("/v2/rules/a/versions", params=bad).status_code == 422, bad
+
+
+def test_a_page_of_versions_is_bounded_by_default(c: TestClient) -> None:
+    c.post("/v2/rules", json=v2("a"))
+    for _ in range(24):
+        c.put("/v2/rules/a", json=v2("a"))
+    body = c.get("/v2/rules/a/versions").json()
+    assert len(body["versions"]) == 20 and body["next_before"] == 6
+
+
 def test_restore_version_creates_new_version(c: TestClient, caplog: Any) -> None:
     c.post("/v2/rules", json=v2("a", description="first"))
     c.put("/v2/rules/a", json=v2("a", description="second"))

@@ -127,6 +127,15 @@ class TestRuleStoreContract:
         assert dump(vs[0].rule) == dump(make_rule("r1"))
         assert dump(store.get_version("r1", 2).rule) == dump(r2)
 
+    def test_versions_can_be_read_in_pages(self, store: RuleStore) -> None:
+        store.create(make_rule("r1"))
+        for _ in range(6):
+            store.replace(make_rule("r1"))
+        assert [v.version for v in store.versions("r1", limit=3)] == [5, 6, 7]
+        assert [v.version for v in store.versions("r1", limit=3, before=5)] == [2, 3, 4]
+        assert [v.version for v in store.versions("r1", before=3)] == [1, 2]
+        assert store.versions("r1", before=1) == []
+
     def test_replace_resets_deploy_status_to_pending(self, store: RuleStore) -> None:
         store.create(make_rule("r1"))
         store.mark_deploy("r1", "failed", "boom")
@@ -475,3 +484,40 @@ class TestSqliteSpecific:
         before = int(time.time() * 1000)
         got = s.create(make_rule("r1"))
         assert before <= got.created_at_ms <= int(time.time() * 1000)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_only_the_newest_versions_are_kept(kind: str) -> None:
+    store: RuleStore = (
+        MemoryRuleStore(max_versions=3)
+        if kind == "memory"
+        else SqliteRuleStore(":memory:", max_versions=3)
+    )
+    for rid in ("r1", "r2"):
+        store.create(make_rule(rid, rid))
+    for n in range(2, 7):
+        assert store.replace(make_rule("r1", "r1"), note=str(n)).version == n
+    assert [(v.version, v.note) for v in store.versions("r1")] == [(4, "4"), (5, "5"), (6, "6")]
+    assert [v.version for v in store.versions("r2")] == [1]  # of another rule: not touched
+    with pytest.raises(VersionNotFound):
+        store.get_version("r1", 3)
+
+
+def test_a_lower_limit_prunes_an_existing_database_at_the_next_write(tmp_path: Path) -> None:
+    path = str(tmp_path / "rules.db")
+    old = SqliteRuleStore(path)
+    old.create(make_rule("r1"))
+    for _ in range(9):
+        old.replace(make_rule("r1"))
+    old.close()
+    store = SqliteRuleStore(path, max_versions=2)
+    assert len(store.versions("r1")) == 10
+    store.replace(make_rule("r1"))
+    assert [v.version for v in store.versions("r1")] == [10, 11]
+    store.close()
+
+
+@pytest.mark.parametrize("make", [MemoryRuleStore, lambda **kw: SqliteRuleStore(":memory:", **kw)])
+def test_at_least_the_current_version_is_kept(make: Any) -> None:
+    with pytest.raises(ValueError, match="max_versions"):
+        make(max_versions=0)

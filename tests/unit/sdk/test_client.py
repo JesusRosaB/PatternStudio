@@ -61,6 +61,25 @@ def api(sleeps: Sleeps) -> Iterator[Client]:
         yield c
 
 
+def test_versions_are_read_page_by_page(api: Client) -> None:
+    api.rules.create(v2("r1"))
+    for _ in range(44):
+        api.rules.replace(v2("r1"))
+    assert [v["version"] for v in api.rules.versions("r1")] == list(range(45, 0, -1))
+    assert [v["version"] for v in api.rules.versions("r1", limit=3)] == [45, 44, 43]
+    assert len(api.rules.versions("r1", limit=25)) == 25
+    with pytest.raises(ValueError, match="limit"):
+        api.rules.versions("r1", limit=0)
+
+
+def test_a_repeated_version_cursor_is_an_error(sleeps: Sleeps) -> None:
+    page = {"versions": [{"version": 3}], "next_before": 3}
+    client = mock_client(lambda _: json_response(200, page), sleeps)
+    with pytest.raises(ApiClientError) as info:
+        client.rules.versions("r1")
+    assert info.value.code == "pagination_loop"
+
+
 def mock_client(handler: Handler, sleeps: Sleeps, **kw: Any) -> Client:
     http = httpx.Client(transport=httpx.MockTransport(handler))
     return Client("http://api.test", TOKEN, http=http, sleep=sleeps, **kw)

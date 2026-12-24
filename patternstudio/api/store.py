@@ -2,7 +2,8 @@
 
 Two implementations of :class:`RuleStore`: :class:`MemoryRuleStore` (tests, embedding) and
 :class:`SqliteRuleStore` (stdlib ``sqlite3``). Rules are stored as
-``rule.model_dump(mode="json")`` text and re-validated on read.
+``rule.model_dump(mode="json")`` text and re-validated on read. Of each rule the newest
+``max_versions`` versions are kept, the current one included; a write drops the older ones.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ DeployStatus = Literal["pending", "deployed", "failed"]
 _DEPLOY_STATUSES: tuple[str, ...] = ("pending", "deployed", "failed")
 SCHEMA_VERSION = 2  # 2: pending_removals (created on open, so 1 upgrades in place)
 MAX_LIST_LIMIT = 1000
+DEFAULT_MAX_VERSIONS = 100
 
 
 class StoreError(Exception):
@@ -77,7 +79,13 @@ class RuleStore(Protocol):
         """Rule ids greater than ``after``, ascending; works for unreadable rules too."""
         ...
 
-    def versions(self, rule_id: str) -> builtins.list[RuleVersion]: ...
+    def versions(
+        self, rule_id: str, *, limit: int | None = None, before: int | None = None
+    ) -> builtins.list[RuleVersion]:
+        """The versions that are kept, ascending; with ``limit`` only the newest ones, and with
+        ``before`` only those with a lower number."""
+        ...
+
     def get_version(self, rule_id: str, version: int) -> RuleVersion: ...
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule: ...
     def delete(self, rule_id: str) -> None:
@@ -116,6 +124,12 @@ def _clamp(limit: int) -> int:
     return max(1, min(MAX_LIST_LIMIT, limit))
 
 
+def _check_max_versions(value: int) -> int:
+    if value < 1:
+        raise ValueError("max_versions must be >= 1")
+    return value
+
+
 def _check_status(status: str) -> DeployStatus:
     if status == "pending":
         return "pending"
@@ -131,7 +145,13 @@ def _copy(rule: Rule) -> Rule:
 
 
 class MemoryRuleStore:
-    def __init__(self, *, clock: Callable[[], int] = _now_ms) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], int] = _now_ms,
+        max_versions: int = DEFAULT_MAX_VERSIONS,
+    ) -> None:
+        self._max_versions = _check_max_versions(max_versions)
         self._clock = clock
         self._lock = threading.RLock()
         self._rules: dict[str, StoredRule] = {}
@@ -175,7 +195,9 @@ class MemoryRuleStore:
                 _copy(rule), version, cur.created_at_ms, now, "pending", None, cur.generation + 1
             )
             self._rules[rule.id] = stored
-            self._history[rule.id].append(RuleVersion(version, _copy(rule), now, note))
+            history = self._history[rule.id]
+            history.append(RuleVersion(version, _copy(rule), now, note))
+            del history[: -self._max_versions]
             return self._out(stored)
 
     def get(self, rule_id: str) -> StoredRule:
@@ -214,14 +236,16 @@ class MemoryRuleStore:
             found = sorted(r for r in self._rules if after is None or r > after)
         return found[: _clamp(limit)]
 
-    def versions(self, rule_id: str) -> builtins.list[RuleVersion]:
+    def versions(
+        self, rule_id: str, *, limit: int | None = None, before: int | None = None
+    ) -> builtins.list[RuleVersion]:
         with self._lock:
             if rule_id not in self._rules:
                 raise RuleNotFound(rule_id)
-            return [
-                RuleVersion(v.version, _copy(v.rule), v.created_at_ms, v.note)
-                for v in self._history[rule_id]
-            ]
+            found = [v for v in self._history[rule_id] if before is None or v.version < before]
+            if limit is not None:
+                found = found[-_clamp(limit) :]
+            return [RuleVersion(v.version, _copy(v.rule), v.created_at_ms, v.note) for v in found]
 
     def get_version(self, rule_id: str, version: int) -> RuleVersion:
         for v in self.versions(rule_id):
@@ -358,7 +382,14 @@ def _map_integrity(exc: sqlite3.IntegrityError, what: str) -> StoreError:
 
 
 class SqliteRuleStore:
-    def __init__(self, path: str, *, clock: Callable[[], int] = _now_ms) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        clock: Callable[[], int] = _now_ms,
+        max_versions: int = DEFAULT_MAX_VERSIONS,
+    ) -> None:
+        self._max_versions = _check_max_versions(max_versions)
         self._clock = clock
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
@@ -461,6 +492,11 @@ class SqliteRuleStore:
                         " note) SELECT id, version, ?, ?, ? FROM rules WHERE id = ?",
                         (text, now, note, rule.id),
                     )
+                    self._conn.execute(
+                        "DELETE FROM rule_versions WHERE rule_id = ? AND version <="
+                        " (SELECT version FROM rules WHERE id = ?) - ?",
+                        (rule.id, rule.id, self._max_versions),
+                    )
             except sqlite3.IntegrityError as exc:
                 raise _map_integrity(exc, "rule name already exists") from None
             return self._get_unlocked(rule.id)
@@ -504,17 +540,19 @@ class SqliteRuleStore:
             ).fetchall()
         return [str(r[0]) for r in rows]
 
-    def versions(self, rule_id: str) -> builtins.list[RuleVersion]:
+    def versions(
+        self, rule_id: str, *, limit: int | None = None, before: int | None = None
+    ) -> builtins.list[RuleVersion]:
         with self._lock:
             exists = self._conn.execute("SELECT 1 FROM rules WHERE id = ?", (rule_id,)).fetchone()
             if exists is None:
                 raise RuleNotFound(rule_id)
             rows = self._conn.execute(
                 "SELECT version, rule_json, created_at_ms, note FROM rule_versions"
-                " WHERE rule_id = ? ORDER BY version",
-                (rule_id,),
+                " WHERE rule_id = ? AND (? IS NULL OR version < ?) ORDER BY version DESC LIMIT ?",
+                (rule_id, before, before, -1 if limit is None else _clamp(limit)),
             ).fetchall()
-        return [RuleVersion(r[0], _parse_rule(r[1], rule_id), r[2], r[3]) for r in rows]
+        return [RuleVersion(r[0], _parse_rule(r[1], rule_id), r[2], r[3]) for r in reversed(rows)]
 
     def get_version(self, rule_id: str, version: int) -> RuleVersion:
         with self._lock:

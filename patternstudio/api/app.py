@@ -223,7 +223,9 @@ def create_app(
         streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
     ctx = ApiContext(
         settings=settings,
-        store=store if store is not None else SqliteRuleStore(settings.db_path),
+        store=store
+        if store is not None
+        else SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions),
         deployer=deployer if deployer is not None else BackendDeployer(backend),
         streams=streams,
         backend=backend,

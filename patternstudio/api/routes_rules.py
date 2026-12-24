@@ -37,6 +37,7 @@ class RuleListOut(TypedDict):
 
 class VersionListOut(TypedDict):
     versions: list[VersionOut]
+    next_before: int | None
 
 
 class ExplainOut(TypedDict):
@@ -56,7 +57,9 @@ def _explain_out(e: Explanation) -> ExplainOut:
 
 
 Payload = Annotated[Any, Body()]
-VersionNo = Annotated[int, PathParam(ge=1, le=2_147_483_647)]
+MAX_VERSION_NO = 2_147_483_647
+MAX_VERSION_PAGE = 100
+VersionNo = Annotated[int, PathParam(ge=1, le=MAX_VERSION_NO)]
 
 
 def _version_out(v: RuleVersion) -> VersionOut:
@@ -184,10 +187,21 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         return _set_enabled(rule_id, False)
 
     @router.get("/rules/{rule_id}/versions", response_model=VersionListOut)
-    def list_versions(rule_id: RuleId) -> VersionListOut:
+    def list_versions(
+        rule_id: RuleId,
+        limit: Annotated[int, Query(ge=1, le=MAX_VERSION_PAGE)] = 20,
+        before: Annotated[int | None, Query(ge=1, le=MAX_VERSION_NO)] = None,
+    ) -> VersionListOut:
+        """The stored versions, newest first. ``next_before`` is the ``before`` of the next page.
+
+        Only the newest versions of a rule are kept (``MAX_RULE_VERSIONS`` of the deployment)."""
         with store_errors():
-            versions = ctx.store.versions(rule_id)
-        return {"versions": [_version_out(v) for v in sorted(versions, key=lambda v: -v.version)]}
+            found = ctx.store.versions(rule_id, limit=limit + 1, before=before)
+        page = found[-limit:][::-1]
+        return {
+            "versions": [_version_out(v) for v in page],
+            "next_before": page[-1].version if len(found) > limit else None,
+        }
 
     @router.get("/rules/{rule_id}/versions/{version}", response_model=VersionOut)
     def get_version(rule_id: RuleId, version: VersionNo) -> VersionOut:

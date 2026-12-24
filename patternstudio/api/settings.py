@@ -23,6 +23,7 @@ _AT_LEAST_1 = (
     "max_event_bytes",
     "max_event_string_len",
     "max_rules",
+    "max_rule_versions",
     "alert_buffer",
     "max_connections",
     "keep_alive_s",
@@ -45,6 +46,7 @@ class Settings:
     max_event_bytes: int = 65_536
     max_event_string_len: int = 256
     max_rules: int = 1000
+    max_rule_versions: int = 100  # kept per rule, the current one included
     alert_buffer: int = 10_000
     alert_buffer_bytes: int = 64 * 1024 * 1024
     ingest_batch_budget_s: float = 5.0
@@ -172,6 +174,7 @@ class Settings:
             max_event_bytes=num("MAX_EVENT_BYTES", d.max_event_bytes),
             max_event_string_len=num("MAX_EVENT_STRING_LEN", d.max_event_string_len),
             max_rules=num("MAX_RULES", d.max_rules),
+            max_rule_versions=num("MAX_RULE_VERSIONS", d.max_rule_versions),
             alert_buffer=num("ALERT_BUFFER", d.alert_buffer),
             alert_buffer_bytes=buffer_bytes,
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),

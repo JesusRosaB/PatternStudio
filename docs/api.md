@@ -95,6 +95,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Nesting of an event | 64 levels | fixed | event rejected by index |
 | Rule JSON | 262 144 bytes | `MAX_RULE_BYTES` | 413 `rule_too_large` |
 | Stored rules | 1 000 | `MAX_RULES` | 409 `rule_limit` |
+| Versions kept per rule | 100, the current one included | `MAX_RULE_VERSIONS` | the oldest are deleted |
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
 | Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
@@ -158,8 +159,11 @@ v2. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an existing rule and
              "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
 ```
 
-Every replacement or restore adds a version. Restoring a version brings back its body but keeps the
-current enabled or disabled state.
+Every replacement or restore adds a version, also when nothing changed. Only the newest 100 are kept
+(`MAX_RULE_VERSIONS`), so a script that writes its rules every minute pushes older versions out in under
+two hours: write a rule only when it changed. `GET /v2/rules/{id}/versions` returns them newest first in
+pages of `limit` (20 by default, at most 100); pass `next_before` as `before` for the next page. Restoring
+a version brings back its body but keeps the current enabled or disabled state.
 
 `POST /v2/rules/validate` answers 200 also for an invalid rule: look at `valid` and `errors`. Its
 `warnings` cover fields that a registered stream does not declare and problems of this deployment.

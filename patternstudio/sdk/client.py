@@ -42,6 +42,7 @@ FALLBACK_MAX_BATCH = 100
 FALLBACK_MAX_BODY_BYTES = 256_000
 BODY_OVERHEAD_BYTES = 1_024  # the envelope around the events of a batch, plus a margin
 MAX_PAGES = 100_000
+VERSION_PAGE = 20
 
 
 def _clip(text: str, limit: int = MAX_MESSAGE_CHARS) -> str:
@@ -550,9 +551,23 @@ class Rules:
         out: JsonDict = self._c._request("POST", f"/v2/rules/{_id(rule_id)}/disable")
         return out
 
-    def versions(self, rule_id: str) -> JsonList:
-        out: JsonList = self._c._request("GET", f"/v2/rules/{_id(rule_id)}/versions")["versions"]
-        return out
+    def versions(self, rule_id: str, limit: int | None = None) -> JsonList:
+        """The versions the server keeps, newest first: all of them, or the newest ``limit``."""
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
+        path = f"/v2/rules/{_id(rule_id)}/versions"
+        out: JsonList = []
+        before: int | None = None
+        while True:
+            size = VERSION_PAGE if limit is None else min(VERSION_PAGE, limit - len(out))
+            page = self._c._request("GET", path, params={"limit": size, "before": before})
+            out += page["versions"]
+            following = page.get("next_before")
+            if following is None or (limit is not None and len(out) >= limit):
+                return out
+            if before is not None and following >= before:
+                raise ApiClientError(200, "pagination_loop", "the server repeated a page cursor")
+            before = following
 
     def version(self, rule_id: str, version: int) -> JsonDict:
         out: JsonDict = self._c._request("GET", f"/v2/rules/{_id(rule_id)}/versions/{int(version)}")
