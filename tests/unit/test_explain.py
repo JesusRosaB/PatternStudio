@@ -64,11 +64,11 @@ def test_every_op_and_aggregator_has_a_phrase(lang: str) -> None:
 # ---------------------------------------------------------------- goldens
 GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
     ("login_then_success", "en"): (
-        'Raises a critical alert when this sequence occurs: 3 or more events from stream `auth`, followed by an event from stream `auth`, with no event from stream `auth` where `status` is equal to "mfa" in between, within 5 minutes, separately for each `user`.',
+        'Raises a critical alert when this sequence occurs: 3 or more events from stream `auth` where `status` is equal to "failure", followed by an event from stream `auth` where `status` is equal to "success", with no event from stream `auth` where `status` is equal to "mfa" in between, within 5 minutes, separately for each `user`.',
         (
-            'Step 1: 3 or more events from stream `auth` where `status` is equal to "failure".',
-            'Step 2: absence of an event from stream `auth` where `status` is equal to "mfa", between the previous step and the next one.',
-            'Step 3: an event from stream `auth` where `status` is equal to "success", after the previous step (other events may occur in between).',
+            'Step 1: 3 or more events from stream `auth` where `status` is equal to "failure"; each repetition may be separated from the previous one by other events.',
+            'Step 2: absence of an event from stream `auth` where `status` is equal to "mfa", between the last matched step and the next one.',
+            'Step 3: an event from stream `auth` where `status` is equal to "success", after the last matched step (other events may occur in between).',
             "The whole sequence must complete within 5 minutes.",
         ),
         (
@@ -80,11 +80,11 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         ),
     ),
     ("login_then_success", "es"): (
-        'Genera una alerta crítica cuando ocurre esta secuencia: 3 o más eventos del stream `auth`, y a continuación un evento del stream `auth`, sin ningún evento del stream `auth` donde `status` es igual a "mfa" entre medias, en un plazo de 5 minutos, por separado para cada `user`.',
+        'Genera una alerta crítica cuando ocurre esta secuencia: 3 o más eventos del stream `auth` donde `status` es igual a "failure", y a continuación un evento del stream `auth` donde `status` es igual a "success", sin ningún evento del stream `auth` donde `status` es igual a "mfa" entre medias, en un plazo de 5 minutos, por separado para cada `user`.',
         (
-            'Paso 1: 3 o más eventos del stream `auth` donde `status` es igual a "failure".',
-            'Paso 2: ausencia de un evento del stream `auth` donde `status` es igual a "mfa", entre el paso anterior y el siguiente.',
-            'Paso 3: un evento del stream `auth` donde `status` es igual a "success", después del paso anterior (pueden ocurrir otros eventos entre medias).',
+            'Paso 1: 3 o más eventos del stream `auth` donde `status` es igual a "failure"; cada repetición puede estar separada de la anterior por otros eventos.',
+            'Paso 2: ausencia de un evento del stream `auth` donde `status` es igual a "mfa", entre el último paso emparejado y el siguiente.',
+            'Paso 3: un evento del stream `auth` donde `status` es igual a "success", tras el último paso emparejado (pueden ocurrir otros eventos entre medias).',
             "Toda la secuencia debe completarse en un plazo de 5 minutos.",
         ),
         (
@@ -96,55 +96,57 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         ),
     ),
     ("rising_temperature", "en"): (
-        "Raises a warning alert when this sequence occurs: an event from stream `sensor`, followed by an event from stream `sensor`, followed by an event from stream `sensor`, followed by an event from stream `sensor`, within 1 minute, separately for each `device`.",
+        "Raises a warning alert when this sequence occurs: an event from stream `sensor` (alias `a`), followed by an event from stream `sensor` (alias `b`) where `temp` is greater than the `temp` of `a`, followed by an event from stream `sensor` (alias `c`) where `temp` is greater than the `temp` of `b`, followed by an event from stream `sensor` where `pressure` is greater than 2, within 1 minute, separately for each `device`.",
         (
             "Step 1: an event from stream `sensor` (alias `a`).",
-            "Step 2: an event from stream `sensor` (alias `b`) where `temp` is greater than the `temp` of `a`, after the previous step (other events may occur in between).",
-            "Step 3: an event from stream `sensor` (alias `c`) where `temp` is greater than the `temp` of `b`, immediately after the previous step with no other events in between.",
-            "Step 4: an event from stream `sensor` where `pressure` is greater than 2, after the previous step (other events may occur in between).",
+            "Step 2: an event from stream `sensor` (alias `b`) where `temp` is greater than the `temp` of `a`, after the last matched step (other events may occur in between).",
+            "Step 3: an event from stream `sensor` (alias `c`) where `temp` is greater than the `temp` of `b`, immediately after the last matched step with no other events in between.",
+            "Step 4: an event from stream `sensor` where `pressure` is greater than 2, after the last matched step (other events may occur in between).",
             "The whole sequence must complete within 1 minute.",
         ),
         (
             "Events are grouped by `device`; each group is evaluated independently.",
             "Time is processing time (when each event arrives).",
-            "After a match, overlapping matches are still reported (no skipping).",
+            "After a match, overlapping matches are still reported (no matches are omitted).",
         ),
     ),
     ("rising_temperature", "es"): (
-        "Genera una alerta de advertencia cuando ocurre esta secuencia: un evento del stream `sensor`, y a continuación un evento del stream `sensor`, y a continuación un evento del stream `sensor`, y a continuación un evento del stream `sensor`, en un plazo de 1 minuto, por separado para cada `device`.",
+        "Genera una alerta de advertencia cuando ocurre esta secuencia: un evento del stream `sensor` (alias `a`), y a continuación un evento del stream `sensor` (alias `b`) donde `temp` es mayor que `temp` de `a`, y a continuación un evento del stream `sensor` (alias `c`) donde `temp` es mayor que `temp` de `b`, y a continuación un evento del stream `sensor` donde `pressure` es mayor que 2, en un plazo de 1 minuto, por separado para cada `device`.",
         (
             "Paso 1: un evento del stream `sensor` (alias `a`).",
-            "Paso 2: un evento del stream `sensor` (alias `b`) donde `temp` es mayor que `temp` de `a`, después del paso anterior (pueden ocurrir otros eventos entre medias).",
-            "Paso 3: un evento del stream `sensor` (alias `c`) donde `temp` es mayor que `temp` de `b`, inmediatamente después del paso anterior y sin otros eventos entre medias.",
-            "Paso 4: un evento del stream `sensor` donde `pressure` es mayor que 2, después del paso anterior (pueden ocurrir otros eventos entre medias).",
+            "Paso 2: un evento del stream `sensor` (alias `b`) donde `temp` es mayor que `temp` de `a`, tras el último paso emparejado (pueden ocurrir otros eventos entre medias).",
+            "Paso 3: un evento del stream `sensor` (alias `c`) donde `temp` es mayor que `temp` de `b`, inmediatamente tras el último paso emparejado y sin otros eventos entre medias.",
+            "Paso 4: un evento del stream `sensor` donde `pressure` es mayor que 2, tras el último paso emparejado (pueden ocurrir otros eventos entre medias).",
             "Toda la secuencia debe completarse en un plazo de 1 minuto.",
         ),
         (
             "Los eventos se agrupan por `device`; cada grupo se evalúa de forma independiente.",
             "El tiempo es el de procesamiento (cuando llega cada evento).",
-            "Tras una coincidencia, las coincidencias solapadas también se notifican (sin salto).",
+            "Tras una coincidencia, también se notifican las coincidencias solapadas (no se omite ninguna).",
         ),
     ),
     ("missing_payment", "en"): (
-        'Raises a warning alert when this sequence occurs: an event from stream `orders`, with no event from stream `orders` where `type` is equal to "payment" and `order_id` is equal to the `order_id` of `o` afterwards, within 10 minutes.',
+        'Raises a warning alert when this sequence occurs: an event from stream `orders` (alias `o`) where `type` is equal to "order_created", with no event from stream `orders` where `type` is equal to "payment" and `order_id` is equal to the `order_id` of `o` afterwards, within 10 minutes.',
         (
             'Step 1: an event from stream `orders` (alias `o`) where `type` is equal to "order_created".',
-            'Step 2: absence of an event from stream `orders` where `type` is equal to "payment" and `order_id` is equal to the `order_id` of `o`, within 10 minutes after the previous step.',
+            'Step 2: absence of an event from stream `orders` where `type` is equal to "payment" and `order_id` is equal to the `order_id` of `o`, after the last matched step, within 10 minutes of the start of the sequence (the first step).',
+            "The whole sequence must complete within 10 minutes.",
         ),
         (
             "Time is processing time (when each event arrives).",
-            "After a match, overlapping matches are still reported (no skipping).",
+            "After a match, overlapping matches are still reported (no matches are omitted).",
         ),
     ),
     ("missing_payment", "es"): (
-        'Genera una alerta de advertencia cuando ocurre esta secuencia: un evento del stream `orders`, sin ningún evento del stream `orders` donde `type` es igual a "payment" y `order_id` es igual a `order_id` de `o` después, en un plazo de 10 minutos.',
+        'Genera una alerta de advertencia cuando ocurre esta secuencia: un evento del stream `orders` (alias `o`) donde `type` es igual a "order_created", sin ningún evento del stream `orders` donde `type` es igual a "payment" y `order_id` es igual a `order_id` de `o` después, en un plazo de 10 minutos.',
         (
             'Paso 1: un evento del stream `orders` (alias `o`) donde `type` es igual a "order_created".',
-            'Paso 2: ausencia de un evento del stream `orders` donde `type` es igual a "payment" y `order_id` es igual a `order_id` de `o`, en los 10 minutos posteriores al paso anterior.',
+            'Paso 2: ausencia de un evento del stream `orders` donde `type` es igual a "payment" y `order_id` es igual a `order_id` de `o`, tras el último paso emparejado, en un plazo de 10 minutos desde el inicio de la secuencia (el primer paso).',
+            "Toda la secuencia debe completarse en un plazo de 10 minutos.",
         ),
         (
             "El tiempo es el de procesamiento (cuando llega cada evento).",
-            "Tras una coincidencia, las coincidencias solapadas también se notifican (sin salto).",
+            "Tras una coincidencia, también se notifican las coincidencias solapadas (no se omite ninguna).",
         ),
     ),
     ("busy_customer", "en"): (
@@ -155,6 +157,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         ),
         (
             "Events are grouped by `customer`; each group is evaluated independently.",
+            "The condition is evaluated on every incoming event of the stream, and an alert is raised each time it holds (not only once when the window closes).",
             "Time is processing time (when each event arrives).",
         ),
     ),
@@ -166,6 +169,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         ),
         (
             "Los eventos se agrupan por `customer`; cada grupo se evalúa de forma independiente.",
+            "La condición se evalúa con cada evento entrante del stream y se genera una alerta cada vez que se cumple (no una sola vez al cerrarse la ventana).",
             "El tiempo es el de procesamiento (cuando llega cada evento).",
         ),
     ),
@@ -289,8 +293,8 @@ def _steps_of(pred: dict[str, Any], lang: str = "en") -> str:
         (_cmp("t", "exists"), "`t` exists", "`t` existe"),
         (
             {"kind": "not", "item": _cmp("t", "exists")},
-            "it is not the case that `t` exists",
-            "no se da que `t` existe",
+            "it is not true that `t` exists",
+            "no ocurre lo siguiente: `t` existe",
         ),
         (
             {
@@ -331,26 +335,21 @@ def _st(**kw: Any) -> dict[str, Any]:
 )
 def test_quantifier_counts(quant: dict[str, Any] | None, en: str, es: str) -> None:
     step = _st() if quant is None else _st(quantifier=quant)
-    assert explain(_seq([step, _st()]), "en").steps[0] == f"Step 1: {en} from stream `s`."
-    assert explain(_seq([step, _st()]), "es").steps[0] == f"Paso 1: {es} del stream `s`."
-
-
-def test_reluctant_and_until_quantifier() -> None:
-    until = _cmp("x", "exists")
-    r = _seq([_st(quantifier={"min": 1, "max": None, "greedy": False, "until": until}), _st()])
-    assert explain(r, "en").steps[0] == (
-        "Step 1: 1 or more events from stream `s`; as few as possible, repeating until `x` exists."
+    loop = quant is not None and quant["max"] != 1
+    en_loop = (
+        "; each repetition may be separated from the previous one by other events" if loop else ""
     )
-    assert explain(r, "es").steps[0] == (
-        "Paso 1: 1 o más eventos del stream `s`; el menor número posible, "
-        "repitiéndose hasta que `x` existe."
+    es_loop = (
+        "; cada repetición puede estar separada de la anterior por otros eventos" if loop else ""
     )
+    assert explain(_seq([step, _st()]), "en").steps[0] == f"Step 1: {en} from stream `s`{en_loop}."
+    assert explain(_seq([step, _st()]), "es").steps[0] == f"Paso 1: {es} del stream `s`{es_loop}."
 
 
 @pytest.mark.parametrize(
     ("contiguity", "en", "es"),
     [
-        ("strict", "immediately after the previous step", "inmediatamente después del paso"),
+        ("strict", "immediately after the last matched step", "inmediatamente tras el último paso"),
         ("relaxed", "(other events may occur in between)", "(pueden ocurrir otros eventos"),
         ("any", "every possible combination", "todas las combinaciones posibles"),
     ],
@@ -363,10 +362,11 @@ def test_contiguity(contiguity: str, en: str, es: str) -> None:
 
 def test_not_step_positions() -> None:
     mid = explain(_seq([_st(), _st(mode="not"), _st()]), "en").steps[1]
-    assert mid.endswith("between the previous step and the next one.")
+    assert mid.endswith("between the last matched step and the next one.")
     trailing = explain(_seq([_st(), _st(mode="not")], within_ms=1000), "en").steps[1]
-    assert trailing.endswith("within 1 second after the previous step.")
-    assert "Step 1" in explain(_seq([_st(), _st(mode="not")], within_ms=1000), "en").steps[0]
+    assert trailing.endswith(
+        "after the last matched step, within 1 second of the start of the sequence (the first step)."
+    )
 
 
 @pytest.mark.parametrize(

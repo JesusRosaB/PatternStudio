@@ -80,7 +80,7 @@ PHRASES: dict[str, dict[str, str]] = {
         "or_empty": "never true",
         "and_join": " and ",
         "or_join": " or ",
-        "not": "it is not the case that {x}",
+        "not": "it is not true that {x}",
         "too_deep": "...",
         # events
         "event": "{count} from stream `{stream}`{alias}{where}",
@@ -91,20 +91,23 @@ PHRASES: dict[str, dict[str, str]] = {
         "count_min": "{n} or more events",
         "count_range": "between {lo} and {hi} events",
         "q_reluctant": "as few as possible",
-        "q_until": "repeating until {pred}",
+        "q_until": "repeating until an event arrives satisfying: {pred} (that event is not counted in the repetitions)",
         "event_line": "Event: {event}.",
         "event_summary": "{event} is received",
         # sequence
-        "step_match": "Step {i}: {event}{extras}{contig}.",
+        "step_match": "Step {i}: {event}{contig}{extras}.",
         "step_not": "Step {i}: absence of {event}, {timing}.",
         "extras": "; {items}",
-        "contig_strict": ", immediately after the previous step with no other events in between",
-        "contig_relaxed": ", after the previous step (other events may occur in between)",
-        "contig_any": ", after the previous step, considering every possible combination of events",
-        "timing_between": "between the previous step and the next one",
+        "loop_strict": "each repetition must immediately follow the previous one",
+        "loop_relaxed": "each repetition may be separated from the previous one by other events",
+        "loop_any": "each repetition may be separated from the previous one by other events, considering every possible combination",
+        "contig_strict": ", immediately after the last matched step with no other events in between",
+        "contig_relaxed": ", after the last matched step (other events may occur in between)",
+        "contig_any": ", after the last matched step, considering every possible combination of events",
+        "timing_between": "between the last matched step and the next one",
         "timing_before": "before the next step",
-        "timing_within": "within {t} after the previous step",
-        "timing_after": "after the previous step",
+        "timing_within": "after the last matched step, within {t} of the start of the sequence (the first step)",
+        "timing_after": "after the last matched step",
         "timing_alone": "at any time",
         "seq_within": "The whole sequence must complete within {t}.",
         "seq_empty": "Empty sequence.",
@@ -138,14 +141,14 @@ PHRASES: dict[str, dict[str, str]] = {
         "agg:max": "the maximum",
         "agg:min": "the minimum",
         "agg:count": "the count",
-        "agg:stddev": "the standard deviation",
-        "agg:variance": "the variance",
+        "agg:stddev": "the sample standard deviation",
+        "agg:variance": "the sample variance",
         "agg:p50": "the median (p50)",
         "agg:p90": "the 90th percentile",
         "agg:p95": "the 95th percentile",
         "agg:p99": "the 99th percentile",
-        "agg:rate": "the rate",
-        "agg:delta": "the change (delta)",
+        "agg:rate": "the rate (events per second)",
+        "agg:delta": "the change (last value minus first value)",
         "agg:first": "the first value",
         "agg:last": "the last value",
         "agg:distinct_count": "the number of distinct values",
@@ -163,11 +166,12 @@ PHRASES: dict[str, dict[str, str]] = {
         "per_many": ", separately for each combination of {fs}",
         "list_and": " and ",
         "note_partition": "Events are grouped by {fs}; each group is evaluated independently.",
+        "note_window": "The condition is evaluated on every incoming event of the stream, and an alert is raised each time it holds (not only once when the window closes).",
         "note_processing": "Time is processing time (when each event arrives).",
         "note_event": "Time is event time (the timestamp carried by each event).",
         "note_lateness": "Events up to {t} late are still accepted.",
         "note_no_lateness": "Late events are not accepted.",
-        "note_no_skip": "After a match, overlapping matches are still reported (no skipping).",
+        "note_no_skip": "After a match, overlapping matches are still reported (no matches are omitted).",
         "note_skip_past_last": "After a match, overlapping matches are skipped.",
         "note_skip_to_next": "Only one match is reported per starting event.",
         "note_cooldown": "After raising an alert, the rule stays silent for {t}{part}.",
@@ -198,7 +202,7 @@ PHRASES: dict[str, dict[str, str]] = {
         "or_empty": "nunca se cumple",
         "and_join": " y ",
         "or_join": " o ",
-        "not": "no se da que {x}",
+        "not": "no ocurre lo siguiente: {x}",
         "too_deep": "...",
         "event": "{count} del stream `{stream}`{alias}{where}",
         "alias": " (alias `{alias}`)",
@@ -208,19 +212,22 @@ PHRASES: dict[str, dict[str, str]] = {
         "count_min": "{n} o más eventos",
         "count_range": "entre {lo} y {hi} eventos",
         "q_reluctant": "el menor número posible",
-        "q_until": "repitiéndose hasta que {pred}",
+        "q_until": "repitiéndose hasta que llegue un evento que cumpla: {pred} (ese evento no se cuenta entre las repeticiones)",
         "event_line": "Evento: {event}.",
         "event_summary": "se recibe {event}",
-        "step_match": "Paso {i}: {event}{extras}{contig}.",
+        "step_match": "Paso {i}: {event}{contig}{extras}.",
         "step_not": "Paso {i}: ausencia de {event}, {timing}.",
         "extras": "; {items}",
-        "contig_strict": ", inmediatamente después del paso anterior y sin otros eventos entre medias",
-        "contig_relaxed": ", después del paso anterior (pueden ocurrir otros eventos entre medias)",
-        "contig_any": ", después del paso anterior, considerando todas las combinaciones posibles de eventos",
-        "timing_between": "entre el paso anterior y el siguiente",
+        "loop_strict": "cada repetición debe seguir inmediatamente a la anterior",
+        "loop_relaxed": "cada repetición puede estar separada de la anterior por otros eventos",
+        "loop_any": "cada repetición puede estar separada de la anterior por otros eventos, considerando todas las combinaciones posibles",
+        "contig_strict": ", inmediatamente tras el último paso emparejado y sin otros eventos entre medias",
+        "contig_relaxed": ", tras el último paso emparejado (pueden ocurrir otros eventos entre medias)",
+        "contig_any": ", tras el último paso emparejado, considerando todas las combinaciones posibles de eventos",
+        "timing_between": "entre el último paso emparejado y el siguiente",
         "timing_before": "antes del paso siguiente",
-        "timing_within": "en los {t} posteriores al paso anterior",
-        "timing_after": "después del paso anterior",
+        "timing_within": "tras el último paso emparejado, en un plazo de {t} desde el inicio de la secuencia (el primer paso)",
+        "timing_after": "tras el último paso emparejado",
         "timing_alone": "en cualquier momento",
         "seq_within": "Toda la secuencia debe completarse en un plazo de {t}.",
         "seq_empty": "Secuencia vacía.",
@@ -251,14 +258,14 @@ PHRASES: dict[str, dict[str, str]] = {
         "agg:max": "el máximo",
         "agg:min": "el mínimo",
         "agg:count": "el recuento",
-        "agg:stddev": "la desviación típica",
-        "agg:variance": "la varianza",
+        "agg:stddev": "la desviación típica muestral",
+        "agg:variance": "la varianza muestral",
         "agg:p50": "la mediana (p50)",
         "agg:p90": "el percentil 90",
         "agg:p95": "el percentil 95",
         "agg:p99": "el percentil 99",
-        "agg:rate": "la tasa",
-        "agg:delta": "la variación (delta)",
+        "agg:rate": "la tasa (eventos por segundo)",
+        "agg:delta": "la variación (último valor menos primer valor)",
         "agg:first": "el primer valor",
         "agg:last": "el último valor",
         "agg:distinct_count": "el número de valores distintos",
@@ -274,11 +281,12 @@ PHRASES: dict[str, dict[str, str]] = {
         "per_many": ", por separado para cada combinación de {fs}",
         "list_and": " y ",
         "note_partition": "Los eventos se agrupan por {fs}; cada grupo se evalúa de forma independiente.",
+        "note_window": "La condición se evalúa con cada evento entrante del stream y se genera una alerta cada vez que se cumple (no una sola vez al cerrarse la ventana).",
         "note_processing": "El tiempo es el de procesamiento (cuando llega cada evento).",
         "note_event": "El tiempo es el del evento (la marca de tiempo que trae cada evento).",
         "note_lateness": "Se aceptan eventos con hasta {t} de retraso.",
         "note_no_lateness": "No se aceptan eventos tardíos.",
-        "note_no_skip": "Tras una coincidencia, las coincidencias solapadas también se notifican (sin salto).",
+        "note_no_skip": "Tras una coincidencia, también se notifican las coincidencias solapadas (no se omite ninguna).",
         "note_skip_past_last": "Tras una coincidencia, se omiten las coincidencias solapadas.",
         "note_skip_to_next": "Solo se notifica una coincidencia por cada evento inicial.",
         "note_cooldown": "Tras generar una alerta, la regla permanece en silencio durante {t}{part}.",
@@ -309,6 +317,11 @@ def _clean(text: str) -> str:
 
 def _clip(text: str, limit: int = MAX_TEXT) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _clip_marked(text: str, limit: int) -> str:
+    """Whole lines/summary: a clipped text always ends with the `` ...`` marker."""
+    return text if len(text) <= limit else text[: limit - 4] + " ..."
 
 
 def _t(value: object) -> str:
@@ -416,7 +429,8 @@ def _pred_group(lang: Lang, ctx: _Ctx, node: And | Or) -> str:
 
 
 def _pred_not(lang: Lang, ctx: _Ctx, node: Not) -> str:
-    return ctx.p("not", x=_pred(ctx, node.item))
+    text = _pred(ctx, node.item)
+    return ctx.p("not", x=text if node.item.kind == "cmp" else f"({text})")
 
 
 PredicateTemplate = Callable[[_Ctx, Any], str]
@@ -462,68 +476,62 @@ def _node_event(lang: Lang, ctx: _Ctx, node: EventNode) -> _Out:
     return _Out(ctx.p("event_summary", event=text), (ctx.p("event_line", event=text),))
 
 
-def _step_line(ctx: _Ctx, i: int, step: Step, first: bool, last: bool, within: int | None) -> str:
+def _step_line(ctx: _Ctx, i: int, step: Step, bounds: _Bounds, within: int | None) -> str:
+    idx = i - 1
     if step.mode == "not":
         event = _event_text(ctx, step.event, ctx.p("count_one"))
-        if last and not first:
+        if idx > bounds.last_match:  # every ``not`` after the last match step is trailing
             timing = (
                 ctx.p("timing_within", t=_duration(ctx, within))
                 if within is not None
                 else ctx.p("timing_after")
             )
-        elif last:
-            timing = ctx.p("timing_alone")
-        elif first:
+        elif idx < bounds.first_match:
             timing = ctx.p("timing_before")
         else:
             timing = ctx.p("timing_between")
         return ctx.p("step_not", i=i, event=event, timing=timing)
     q = step.quantifier
     items: list[str] = []
-    if q is not None and not q.greedy:
-        items.append(ctx.p("q_reluctant"))
-    if q is not None and q.until is not None:
-        items.append(ctx.p("q_until", pred=_pred(ctx, q.until)))
-    extras = ctx.p("extras", items=", ".join(items)) if items else ""
+    if q is not None and q.max != 1:
+        items.append(ctx.p("loop_" + step.contiguity))
+        if not q.greedy:
+            items.append(ctx.p("q_reluctant"))
+        if q.until is not None:
+            items.append(ctx.p("q_until", pred=_pred(ctx, q.until)))
+    extras = ctx.p("extras", items="; ".join(items)) if items else ""
     event = _event_text(ctx, step.event, _count_text(ctx, q))
-    contig = "" if first else ctx.p("contig_" + step.contiguity)
+    contig = "" if idx == bounds.first_match else ctx.p("contig_" + step.contiguity)
     return ctx.p("step_match", i=i, event=event, extras=extras, contig=contig)
+
+
+@dataclass(frozen=True)
+class _Bounds:
+    first_match: int
+    last_match: int
 
 
 def _short_step(ctx: _Ctx, step: Step) -> str:
     if step.mode == "not":
         where = ctx.p("where", pred=_pred(ctx, step.event.where)) if step.event.where else ""
         return ctx.p("not_event_sum", stream=_t(step.event.stream)) + where
-    return ctx.p(
-        "event",
-        count=_count_text(ctx, step.quantifier),
-        stream=_t(step.event.stream),
-        alias="",
-        where="",
-    )
+    return _event_text(ctx, step.event, _count_text(ctx, step.quantifier))
 
 
 def _node_sequence(lang: Lang, ctx: _Ctx, node: SequenceNode) -> _Out:
     steps = node.steps
-    if not steps:
+    match_idx = [k for k, s in enumerate(steps) if s.mode == "match"]
+    if not steps or not match_idx:
         return _Out(ctx.p("seq_empty_sum"), (ctx.p("seq_empty"),))
-    n = len(steps)
-    lines = [
-        _step_line(ctx, i, s, first=i == 1, last=i == n, within=node.within_ms)
-        for i, s in enumerate(steps, 1)
-    ]
-    trailing_absence = steps[-1].mode == "not" and n > 1
-    if node.within_ms is not None and not trailing_absence:
+    bounds = _Bounds(match_idx[0], match_idx[-1])
+    lines = [_step_line(ctx, i, s, bounds, node.within_ms) for i, s in enumerate(steps, 1)]
+    if node.within_ms is not None:
         lines.append(ctx.p("seq_within", t=_duration(ctx, node.within_ms)))
-    matches = [s for s in steps if s.mode == "match"]
-    chain = ctx.p("seq_followed").join(_short_step(ctx, s) for s in matches)
-    for i, s in enumerate(steps):
-        if s.mode != "not":
-            continue
-        key = "seq_after" if i == n - 1 and i > 0 else "seq_between"
-        chain += ctx.p(key, event=_short_step(ctx, s))
-    if not matches:
-        chain = ctx.p("seq_empty_sum")
+    chain = ctx.p("seq_followed").join(_short_step(ctx, steps[k]) for k in match_idx)
+    for k, s in enumerate(steps):
+        if s.mode == "not":
+            key = "seq_after" if k > bounds.last_match else "seq_between"
+            chain += ctx.p(key, event=_short_step(ctx, s))
     if node.within_ms is not None:
         chain += ctx.p("seq_within_sum", t=_duration(ctx, node.within_ms))
     return _Out(ctx.p("seq_prefix", chain=chain), tuple(lines))
@@ -588,17 +596,27 @@ NODE_TEMPLATES: dict[str, dict[str, NodeTemplate]] = {
 
 # --------------------------------------------------------------------------- entry point
 def _cap_lines(ctx: _Ctx, lines: list[str]) -> tuple[str, ...]:
-    out = [_clip(_clean(ln), MAX_LINE) for ln in lines]
+    out = [_clip_marked(_clean(ln), MAX_LINE) for ln in lines]
     if len(out) > MAX_STEPS:
         keep = MAX_STEPS - 1
         out = [*out[:keep], ctx.p("truncated", n=len(lines) - keep)]
     return tuple(out)
 
 
+def _has_kind(node: Any, kind: str, depth: int) -> bool:
+    if node.kind == kind:
+        return True
+    if depth > MAX_DEPTH or node.kind not in ("all_of", "any_of"):
+        return False
+    return any(_has_kind(c, kind, depth + 1) for c in node.items)
+
+
 def _notes(ctx: _Ctx, rule: Rule) -> list[str]:
     notes: list[str] = []
     if rule.partition_by:
         notes.append(ctx.p("note_partition", fs=_list(ctx, rule.partition_by)))
+    if _has_kind(rule.pattern, "window", 0):
+        notes.append(ctx.p("note_window"))
     if rule.time_semantics == "event":
         notes.append(ctx.p("note_event"))
         if rule.allowed_lateness_ms > 0:
@@ -634,7 +652,7 @@ def explain(rule: Rule, lang: Lang = "en") -> Explanation:
         per=per,
     )
     return Explanation(
-        summary=_clip(_clean(summary), MAX_SUMMARY),
+        summary=_clip_marked(_clean(summary), MAX_SUMMARY),
         steps=_cap_lines(ctx, list(out.lines)),
         notes=_cap_lines(ctx, _notes(ctx, rule)),
     )
