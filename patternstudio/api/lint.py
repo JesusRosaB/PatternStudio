@@ -19,6 +19,9 @@ from patternstudio.ir.models import (
     WindowNode,
 )
 
+MAX_WARNINGS = 50
+MAX_WARNING_LEN = 160
+
 
 def _aliases(node: PatternNode, out: dict[str, str]) -> None:
     if isinstance(node, EventNode):
@@ -38,6 +41,7 @@ class _Linter:
         self.aliases = aliases
         self.cache: dict[str, StreamSchema | None] = {}
         self.warnings: list[str] = []
+        self._seen: set[str] = set()
 
     def check(self, stream: str, name: str) -> None:
         if stream not in self.cache:
@@ -45,7 +49,10 @@ class _Linter:
         schema = self.cache[stream]
         if schema is not None and name not in schema.fields:
             msg = f"field {name!r} is not declared in registered stream {stream!r}"
-            if msg not in self.warnings:
+            if len(msg) > MAX_WARNING_LEN:
+                msg = msg[: MAX_WARNING_LEN - 3] + "..."
+            if msg not in self._seen and len(self.warnings) < MAX_WARNINGS:
+                self._seen.add(msg)
                 self.warnings.append(msg)
 
     def pred(self, p: Predicate | None, stream: str) -> None:

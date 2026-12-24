@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
 from patternstudio.api.safety import check_regex_safety
+from patternstudio.api.schemas import cap_details
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import (
     RuleExists,
@@ -70,7 +71,7 @@ def problem_details(problems: list[str]) -> list[dict[str, str]]:
     for p in problems:
         path, _, message = p.partition(": ")
         out.append({"path": path, "message": message})
-    return out
+    return cap_details(out)
 
 
 def deploy(ctx: ApiContext, stored: StoredRule) -> StoredRule:

@@ -286,3 +286,42 @@ def test_refs_and_aliases_still_valid_where_bindings_exist() -> None:
     _rule_dict(_seq({"event": _ev("step")}, {"event": _ev("step_a")}, {"event": _ev("my_step_1")}))
     _rule_dict(_seq({"event": _ev("a"), "quantifier": {"min": 0, "max": 1}}, {"event": _ev("b")}))
     _rule_dict(_ev("a"), partition_by=["k", "j"], cooldown_ms=0, allowed_lateness_ms=0)
+
+
+def test_nested_and_or_depth_30_validates_fast() -> None:
+    import time
+
+    from patternstudio.ir.models import Rule
+
+    node: dict[str, object] = {"kind": "cmp", "field": "t", "op": ">", "value": 1}
+    for i in range(30):
+        node = {"kind": "and" if i % 2 else "or", "items": [node]}
+    payload = {
+        "ir_version": 2,
+        "id": "r",
+        "name": "r",
+        "pattern": {"kind": "event", "where": node},
+    }
+    t0 = time.perf_counter()
+    rule = Rule.model_validate(payload)
+    assert time.perf_counter() - t0 < 0.5
+    assert rule.pattern.kind == "event"  # type: ignore[union-attr]
+
+
+def test_missing_or_unknown_kind_fails_fast() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from patternstudio.ir.models import Rule
+
+    for where in ({"items": []}, {"kind": "nope"}, {"field": "t", "op": ">", "value": 1}):
+        with pytest.raises(ValidationError):
+            Rule.model_validate(
+                {
+                    "id": "r",
+                    "name": "r",
+                    "pattern": {"kind": "event", "where": where},
+                }
+            )
+    with pytest.raises(ValidationError):
+        Rule.model_validate({"id": "r", "name": "r", "pattern": {"items": []}})

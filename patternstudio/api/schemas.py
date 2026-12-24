@@ -59,11 +59,15 @@ def _trunc(text: str) -> str:
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 3] + "..."
 
 
-def _invalid(details: list[dict[str, str]]) -> ApiError:
-    capped = [
+def cap_details(details: list[dict[str, str]]) -> list[dict[str, str]]:
+    """At most ``MAX_DETAILS`` entries, each field at most ``MAX_TEXT`` characters."""
+    return [
         {"path": _trunc(d["path"]), "message": _trunc(d["message"])} for d in details[:MAX_DETAILS]
     ]
-    return ApiError(422, "invalid_rule", "rule is invalid", capped)
+
+
+def _invalid(details: list[dict[str, str]]) -> ApiError:
+    return ApiError(422, "invalid_rule", "rule is invalid", cap_details(details))
 
 
 def _details(exc: ValidationError) -> list[dict[str, str]]:

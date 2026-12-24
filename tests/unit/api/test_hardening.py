@@ -68,70 +68,117 @@ def _fast_small(r: Any) -> None:
     assert len(r.content) < 20_000
 
 
-SHAPES = []
-for d in (14, 18, 25, 40):
-    for leaf in (LEAF, BAD_LEAF):
-        SHAPES.append(rule({"kind": "event", "where": pred_chain(d, leaf)}))
-        SHAPES.append(rule(pattern_chain(d, leaf)))
-        SHAPES.append(
-            rule({"kind": "event", "where": {"kind": "not", "item": pred_chain(d, leaf)}})
-        )
-SHAPES.append(v1_chain(18))
-SHAPES.append(v1_chain(100))
-SHAPES.append(v1_chain(30))
-
-
-def _v1_not(depth: int) -> dict[str, Any]:
+def v1_not(depth: int) -> dict[str, Any]:
     logic: dict[str, Any] = {"field": "t", "operator": ">", "value": 1}
     for _ in range(depth):
         logic = {"type": "NOT", "conditions": [logic]}
     return {"id": "v", "name": "v", "window_type": "simple", "logic": logic}
 
 
-SHAPES.append(_v1_not(100))
+def _timed(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    t0 = time.perf_counter()
+    r = fn(*args, **kwargs)
+    assert time.perf_counter() - t0 < 0.5
+    assert len(r.content) < 20_000
+    return r
 
 
-@pytest.mark.parametrize("payload", SHAPES)
-def test_deep_nesting_rejected_fast_and_small(payload: dict[str, Any]) -> None:
+def _shapes(depth: int, leaf: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        rule({"kind": "event", "where": pred_chain(depth, leaf)}),
+        rule(pattern_chain(depth, leaf)),
+        rule({"kind": "event", "where": {"kind": "not", "item": pred_chain(depth, leaf)}}),
+    ]
+
+
+@pytest.mark.parametrize("depth", [14, 20, 30])
+def test_deep_tagged_rules_valid_and_invalid_are_fast_and_small(depth: int) -> None:
     store = SpyStore()
     c = client(store)
-    t0 = time.perf_counter()
-    r = c.post("/v2/rules", content=json.dumps(payload))
-    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_rule"
-    _fast_small(r)
-    assert len(r.json()["error"]["details"]) <= 20
-    v = c.post("/v2/rules/validate", content=json.dumps(payload))
-    assert v.status_code == 200 and v.json()["valid"] is False
-    _fast_small(v)
-    # replace
-    seed = rule({"kind": "event"}, payload.get("id", "r1"))
-    c.post("/v2/rules", content=json.dumps(seed))
-    before = store.writes
-    r = c.put(f"/v2/rules/{seed['id']}", content=json.dumps({**payload, "id": seed["id"]}))
-    assert r.status_code == 422
-    _fast_small(r)
-    assert store.writes == before  # the store never saw the hostile rule
-    assert time.perf_counter() - t0 < 1.0
+    for k, ok in enumerate(_shapes(depth, LEAF)):
+        ok["id"] = f"ok{k}"
+        ok["name"] = f"ok{k}"
+        r = _timed(c.post, "/v2/rules", content=json.dumps(ok))
+        assert r.status_code == 201, r.text[:200]
+        v = _timed(c.post, "/v2/rules/validate", content=json.dumps(ok))
+        assert v.json()["valid"] is True
+        r = _timed(c.put, f"/v2/rules/ok{k}", content=json.dumps(ok))
+        assert r.status_code == 200
+    for bad in _shapes(depth, BAD_LEAF):
+        r = _timed(c.post, "/v2/rules", content=json.dumps(bad))
+        assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_rule"
+        assert len(r.json()["error"]["details"]) <= 20
+        v = _timed(c.post, "/v2/rules/validate", content=json.dumps(bad))
+        assert v.status_code == 200 and v.json()["valid"] is False
+        r = _timed(c.put, "/v2/rules/ok0", content=json.dumps(bad | {"id": "ok0"}))
+        assert r.status_code == 422
+    assert store.writes == 6  # 3 creates + 3 replaces of the valid rules only
 
 
-def test_depth_at_the_limit_is_accepted_and_fast() -> None:
+def test_v1_deep_rules() -> None:
     c = client()
+    r = _timed(c.post, "/v2/rules", content=json.dumps(v1_chain(18)))
+    assert r.status_code == 201
+    for payload in (v1_not(100), v1_chain(100)):
+        r = _timed(c.post, "/v2/rules", content=json.dumps(payload))
+        assert r.status_code == 422
+        v = _timed(c.post, "/v2/rules/validate", content=json.dumps(payload))
+        assert v.status_code == 200 and v.json()["valid"] is False
+
+
+def test_beyond_nesting_cap_is_rejected_cheaply() -> None:
+    c = client()
+    for payload in _shapes(40, LEAF) + _shapes(70, BAD_LEAF):
+        r = _timed(c.post, "/v2/rules", content=json.dumps(payload))
+        assert r.status_code == 422
+
+
+def _nokind(n: int, op: str, every: int = 10) -> dict[str, Any]:
+    x: dict[str, Any] = {"kind": "cmp", "field": "t", "op": op, "value": 1}
+    for i in range(n):
+        x = {"items": [x]}
+        if i % every == every - 1:
+            x["kind"] = "and"
+    return x
+
+
+def _mislabel(groups: int, per: int, op: str) -> dict[str, Any]:
+    x: dict[str, Any] = {"kind": "cmp", "field": "t", "op": op, "value": 1}
+    for _ in range(groups):
+        for _ in range(per):
+            x = {"kind": "and", "items": [x]}
+        x = {"kind": "event", "items": [x]}
+    return {"kind": "event", "where": x}
+
+
+@pytest.mark.parametrize("op", [">", "NOPE"])
+def test_review_bypass_payloads_rejected_fast_and_small(op: str) -> None:
+    c = client()
+    for where in (_nokind(20, op), _nokind(18, op, 9)):
+        p = rule({"kind": "event", "where": where})
+        r = _timed(c.post, "/v2/rules", content=json.dumps(p))
+        assert r.status_code == 422
+        v = _timed(c.post, "/v2/rules/validate", content=json.dumps(p))
+        assert v.status_code == 200 and v.json()["valid"] is False
+    p = rule(_mislabel(3, 4, op))
+    r = _timed(c.post, "/v2/rules", content=json.dumps(p))
+    assert r.status_code == 422
+
+
+def test_wide_flat_rule_of_3000_comparisons_validates() -> None:
+    c = client()
+    leaves = [{"kind": "cmp", "field": f"f{i}", "op": ">", "value": i} for i in range(3000)]
+    p = rule({"kind": "event", "where": {"kind": "and", "items": leaves}})
     t0 = time.perf_counter()
-    ok = rule({"kind": "event", "where": pred_chain(10, LEAF)})
-    assert c.post("/v2/rules", content=json.dumps(ok)).status_code == 201
-    ok2 = rule(pattern_chain(9, LEAF), "r2")
-    assert c.post("/v2/rules", content=json.dumps(ok2)).status_code == 201
-    assert time.perf_counter() - t0 < 1.0
-    over = rule({"kind": "event", "where": pred_chain(11, LEAF)}, "r3")
-    assert c.post("/v2/rules", content=json.dumps(over)).status_code == 422
-    over2 = rule(pattern_chain(10, LEAF), "r4")  # 10 containers + the event = 11 levels
-    assert c.post("/v2/rules", content=json.dumps(over2)).status_code == 422
+    r = c.post("/v2/rules/validate", content=json.dumps(p))
+    assert r.status_code == 200 and r.json()["valid"] is True
+    assert time.perf_counter() - t0 < 2.0
 
 
 def test_unknown_shape_raw_depth_and_node_caps() -> None:
     c = client()
     deep: Any = 1
-    for _ in range(40):
+    for _ in range(80):
         deep = {"x": [deep]}
     r = c.post("/v2/rules", content=json.dumps(rule({"kind": "event"}) | {"output": deep}))
     assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_rule"
@@ -200,37 +247,3 @@ def test_details_capped_truncated_and_without_input_or_ctx() -> None:
         assert set(d) == {"path", "message"}
         assert len(d["message"]) <= 160 and len(d["path"]) <= 160
     assert '"input"' not in r.text and '"ctx"' not in r.text and "BADBAD" not in r.text
-
-
-def _wide(depth: int, width: int, leaf: dict[str, Any]) -> dict[str, Any]:
-    node = leaf
-    for i in range(depth):
-        node = {"kind": "and" if i % 2 else "or", "items": [node] + [leaf] * width}
-    return node
-
-
-def _full(depth: int, leaf: dict[str, Any], i: int = 0) -> dict[str, Any]:
-    if depth == 0:
-        return leaf
-    return {
-        "kind": "and" if i % 2 else "or",
-        "items": [_full(depth - 1, leaf, i + 1), _full(depth - 1, leaf, i + 1)],
-    }
-
-
-@pytest.mark.parametrize("leaf", [LEAF, BAD_LEAF])
-@pytest.mark.parametrize(
-    "make", [lambda x: _wide(10, 5, x), lambda x: _full(6, x), lambda x: _full(9, x)]
-)
-def test_wide_trees_within_depth_limit_cannot_burn_cpu(leaf: dict[str, Any], make: Any) -> None:
-    c = client()
-    p = rule({"kind": "event", "where": make(leaf)})
-    for call in (
-        lambda: c.post("/v2/rules", content=json.dumps(p)),
-        lambda: c.post("/v2/rules/validate", content=json.dumps(p)),
-    ):
-        t0 = time.perf_counter()
-        r = call()
-        assert time.perf_counter() - t0 < 1.0
-        assert r.status_code in (200, 201, 422)
-        _fast_small(r)

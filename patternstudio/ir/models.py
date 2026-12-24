@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Op = Literal[
     ">", "<", ">=", "<=", "==", "!=", "between", "in", "contains",
@@ -47,7 +47,9 @@ class Not(_Base):
     item: Predicate
 
 
-Predicate = Cmp | And | Or | Not
+# Discriminated on ``kind`` (required in the input): validation is linear in the size of the rule.
+# Undiscriminated unions made pydantic try every member at every level (exponential in depth).
+Predicate = Annotated[Cmp | And | Or | Not, Field(discriminator="kind")]
 
 
 class EventNode(_Base):
@@ -105,7 +107,9 @@ class AnyOf(_Base):
     items: list[PatternNode]
 
 
-PatternNode = EventNode | SequenceNode | WindowNode | AllOf | AnyOf
+PatternNode = Annotated[
+    EventNode | SequenceNode | WindowNode | AllOf | AnyOf, Field(discriminator="kind")
+]
 
 
 class Rule(_Base):

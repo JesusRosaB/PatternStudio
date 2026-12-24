@@ -156,6 +156,34 @@ def test_unsafe_regex_422_on_create_replace_and_validate(c: TestClient) -> None:
     assert any("regex" in e["message"] for e in r.json()["errors"])
 
 
+def test_unsafe_regex_details_are_capped(c: TestClient) -> None:
+    items = [{"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"} for _ in range(60)]
+    bad = v2("many")
+    bad["pattern"]["where"] = {"kind": "and", "items": items}
+    r = c.post("/v2/rules", json=bad)
+    assert r.status_code == 422 and _code(r) == "unsafe_regex"
+    details = r.json()["error"]["details"]
+    assert len(details) == 20
+    assert all(len(d["message"]) <= 160 and len(d["path"]) <= 160 for d in details)
+    v = c.post("/v2/rules/validate", json=bad).json()
+    assert len(v["errors"]) == 20
+
+
+def test_stream_warnings_are_capped_and_deduped(c: TestClient) -> None:
+    c.put("/v2/streams/default", json={"fields": {"temp": "number"}})
+    rule = v2("w")
+    items = [
+        {"kind": "cmp", "field": f"f{i}" + "x" * 300, "op": ">", "value": 1} for i in range(80)
+    ]
+    items += items[:10]  # duplicates
+    rule["pattern"]["where"] = {"kind": "and", "items": items}
+    j = c.post("/v2/rules/validate", json=rule).json()
+    assert j["valid"] is True
+    assert len(j["warnings"]) == 50
+    assert all(len(w) <= 160 for w in j["warnings"])
+    assert len(set(j["warnings"])) == 50
+
+
 def test_duplicate_id_409_duplicate_name_409(c: TestClient) -> None:
     assert c.post("/v2/rules", json=v2("a", "same")).status_code == 201
     r = c.post("/v2/rules", json=v2("a", "other"))

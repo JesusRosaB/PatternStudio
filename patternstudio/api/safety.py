@@ -8,15 +8,18 @@ Before a rule is stored or evaluated every ``regex`` predicate must pass this ch
 * the pattern is analysed on the PARSED form (``re._parser``), so verbose mode, comments, inline
   flags and escapes cannot desynchronise the analysis from what the engine runs;
 * a repeated sub-pattern (any max > 1, including ``{n}``) must be fixed width: it may contain no
-  variable repeat, no alternation and no back-reference (rejects ``(a+)+``, ``(a|aa){30}``,
-  ``(aa?)+``, ``(a+){20}``, ``(\\w+\\s?)*``);
-* at most ``MAX_VARIABLE_REPEATS`` variable-width repeats (min != max, so ``*``, ``+``, ``?``,
-  ``{m,n}``) in one pattern, which bounds polynomial blow-up such as ``a*a*a*...b``.
+  variable repeat, alternation or back-reference (rejects ``(a+)+``, ``(a|aa){30}``, ``(aa?)+``,
+  ``(a+){20}``, ``(\\w+\\s?)*``);
+* a repeat whose body is empty or zero width (``(?:){9999}``, ``(?=a){5}``, ``(?:a{0}){3}``) is
+  rejected, and the product of nested repeat maxima is capped at ``MAX_REPEAT_PRODUCT``;
+* at most ``MAX_VARIABLE_ELEMENTS`` variable-width elements (variable repeats, i.e. min != max,
+  plus every alternation and conditional group, repeated or not) in one pattern.
 
-Residual risk: this is a heuristic over a private stdlib API. If it is unavailable or the parse
-fails, the rule is rejected (fail closed). It is conservative: some safe patterns such as
-``(foo|bar)+`` are refused. Lookbehind-free overlapping alternations of single characters are
-merged by the parser into sets and are allowed.
+Residual risk: this is a heuristic over a private stdlib API; when it is unavailable or the parse
+fails the rule is rejected (fail closed). It is conservative: ``(foo|bar)+`` is refused. It does
+NOT bound polynomial patterns within the budget, e.g. ``a*a*a*b`` is O(n^3) on a long run of
+``a``; that residual risk is bounded only by input size (Task 6 mitigation: event and string
+length caps on ingest and dry-run).
 """
 
 from __future__ import annotations
@@ -41,7 +44,9 @@ from patternstudio.ir.models import (
 )
 
 MAX_PATTERN_LEN = 200
-MAX_VARIABLE_REPEATS = 3
+MAX_VARIABLE_ELEMENTS = 3
+MAX_REPEAT_PRODUCT = 1000
+_WIDTH_CAP = 1_000_000
 
 try:  # private stdlib modules: fail closed when they are missing or changed
     _parser: Any = importlib.import_module("re._parser")
@@ -49,7 +54,7 @@ try:  # private stdlib modules: fail closed when they are missing or changed
     _REPEATS = frozenset({_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT})
     _SUBPATTERN, _BRANCH, _ATOMIC = _c.SUBPATTERN, _c.BRANCH, _c.ATOMIC_GROUP
     _ASSERTS = frozenset({_c.ASSERT, _c.ASSERT_NOT})
-    _GROUPREF, _GROUPREF_EXISTS = _c.GROUPREF, _c.GROUPREF_EXISTS
+    _GROUPREF, _GROUPREF_EXISTS, _AT = _c.GROUPREF, _c.GROUPREF_EXISTS, _c.AT
     _AVAILABLE = True
 except (ImportError, AttributeError):  # pragma: no cover
     _AVAILABLE = False
@@ -75,12 +80,34 @@ def _fixed_width(sub: Any) -> bool:
     return True
 
 
+def _max_width(sub: Any) -> int:
+    """Upper bound of the characters ``sub`` can consume (capped); anchors/lookarounds are 0."""
+    total = 0
+    for op, av in sub.data:
+        if op in _REPEATS:
+            total += min(av[1], _WIDTH_CAP) * _max_width(av[2])
+        elif op == _SUBPATTERN:
+            total += _max_width(av[-1])
+        elif op == _BRANCH:
+            total += max((_max_width(b) for b in av[1]), default=0)
+        elif op == _GROUPREF_EXISTS:
+            total += max(_max_width(av[1]), 0 if av[2] is None else _max_width(av[2]))
+        elif op == _ATOMIC:
+            total += _max_width(av)
+        elif op in _ASSERTS or op == _AT:
+            pass
+        else:  # literal, set, any, category, back-reference
+            total += 1
+        total = min(total, _WIDTH_CAP)
+    return total
+
+
 class _Scan:
     def __init__(self) -> None:
         self.variable = 0
         self.reason: str | None = None
 
-    def walk(self, sub: Any) -> None:
+    def walk(self, sub: Any, mult: int = 1) -> None:
         for op, av in sub.data:
             if self.reason is not None:
                 return
@@ -91,20 +118,29 @@ class _Scan:
                 if hi > 1 and not _fixed_width(inner):
                     self.reason = "repeated group contains a repeat, alternation or back-reference"
                     return
-                self.walk(inner)
+                if hi > 1 and _max_width(inner) == 0:
+                    self.reason = "repeat of an empty or zero-width body"
+                    return
+                factor = 1 if hi >= _c.MAXREPEAT else hi
+                if mult * factor > MAX_REPEAT_PRODUCT:
+                    self.reason = f"nested repeat counts exceed {MAX_REPEAT_PRODUCT}"
+                    return
+                self.walk(inner, mult * max(factor, 1))
             elif op == _SUBPATTERN:
-                self.walk(av[-1])
+                self.walk(av[-1], mult)
             elif op == _BRANCH:
+                self.variable += 1
                 for branch in av[1]:
-                    self.walk(branch)
+                    self.walk(branch, mult)
             elif op in _ASSERTS:
-                self.walk(av[1])
+                self.walk(av[1], mult)
             elif op == _ATOMIC:
-                self.walk(av)
+                self.walk(av, mult)
             elif op == _GROUPREF_EXISTS:
-                self.walk(av[1])
+                self.variable += 1
+                self.walk(av[1], mult)
                 if av[2] is not None:
-                    self.walk(av[2])
+                    self.walk(av[2], mult)
 
 
 def _pattern_problem(pattern: str) -> str | None:
@@ -124,10 +160,10 @@ def _pattern_problem(pattern: str) -> str | None:
         return "regex could not be analysed"
     if scan.reason is not None:
         return f"unsafe regex (possible catastrophic backtracking): {scan.reason}"
-    if scan.variable > MAX_VARIABLE_REPEATS:
+    if scan.variable > MAX_VARIABLE_ELEMENTS:
         return (
             "unsafe regex (possible catastrophic backtracking): more than "
-            f"{MAX_VARIABLE_REPEATS} variable-width repeats"
+            f"{MAX_VARIABLE_ELEMENTS} variable-width elements"
         )
     return None
 

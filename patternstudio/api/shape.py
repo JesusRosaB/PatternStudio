@@ -1,9 +1,9 @@
-"""Iterative (non-recursive) shape pre-check of untrusted rule JSON, run BEFORE pydantic.
+"""Cheap iterative (non-recursive) guards for untrusted rule JSON, run BEFORE pydantic.
 
-The IR unions (``And``/``Or``, ``AllOf``/``AnyOf``) are undiscriminated, so pydantic's cost and
-error size grow exponentially with nesting. This walk bounds pattern depth, predicate depth,
-raw nesting of unrecognised structure and total node count, and rejects lone surrogates and
-non-finite numbers, so the model validator only ever sees small, bounded input.
+The IR unions are discriminated on ``kind``, so pydantic validation is linear in the size of the
+rule. These guards only bound the resources a hostile payload can ask for: raw JSON nesting
+depth, total node count, pattern / predicate nesting, and reject lone surrogates and NaN or
+Infinity. The walk never recurses, so it is safe on arbitrarily deep input.
 """
 
 from __future__ import annotations
@@ -12,14 +12,9 @@ import math
 
 from patternstudio.api.errors import ApiError
 
-MAX_PATTERN_DEPTH = 10
-MAX_PRED_DEPTH = 10
-MAX_FREE_DEPTH = 20  # raw dict/list nesting where the structure is not recognised
-MAX_NODES = 20_000
-# Validation cost proxy: the unions make pydantic work ~2**depth per node, and every failing node
-# multiplies error construction, so each dict costs 2**(pattern depth + predicate depth - 2).
-# Measured (invalid input, worst case): budget 2500 ~ 0.4 s, 5000 ~ 2 s.
-MAX_COST = 2500
+MAX_JSON_DEPTH = 64  # dict/list nesting, root = 1
+MAX_NODES = 20_000  # every dict, list and scalar
+MAX_STRUCT_DEPTH = 32  # nested pattern nodes / nested and-or-not predicates
 
 _PATTERN_KINDS = frozenset({"event", "sequence", "window", "all_of", "any_of"})
 _PRED_KINDS = frozenset({"and", "or", "not"})
@@ -39,12 +34,11 @@ def _check_text(s: str) -> None:
 
 def check_payload_shape(payload: object) -> None:
     """Raise ``ApiError`` 422 ``invalid_rule`` when the JSON is too deep, too big or malformed."""
-    # (node, pattern depth, predicate depth, free depth)
-    stack: list[tuple[object, int, int, int]] = [(payload, 0, 0, 0)]
+    # (node, raw depth, pattern depth, predicate depth)
+    stack: list[tuple[object, int, int, int]] = [(payload, 1, 0, 0)]
     nodes = 0
-    cost = 0
     while stack:
-        node, p, q, free = stack.pop()
+        node, depth, p, q = stack.pop()
         nodes += 1
         if nodes > MAX_NODES:
             raise _reject("rule is too large or too complex")
@@ -53,27 +47,23 @@ def check_payload_shape(payload: object) -> None:
         elif isinstance(node, float):
             if not math.isfinite(node):
                 raise _reject("non-finite number (NaN or Infinity) in rule")
-        elif isinstance(node, dict):
+        elif isinstance(node, (dict, list)):
+            if depth > MAX_JSON_DEPTH:
+                raise _reject("rule nesting too deep")
+            if isinstance(node, list):
+                stack.extend((v, depth + 1, p, q) for v in node)
+                continue
             kind = node.get("kind")
             typ = node.get("type")
             if isinstance(kind, str) and kind in _PATTERN_KINDS:
-                p, q, free = p + 1, 0, 0
+                p += 1
             elif (isinstance(kind, str) and kind in _PRED_KINDS) or (
                 isinstance(typ, str) and typ in _V1_PRED_TYPES
             ):
-                q, free = q + 1, 0
-            else:
-                free += 1
-            cost += 1 << max(0, p + q - 2)
-            if cost > MAX_COST:
-                raise _reject("rule is too complex")
-            if p > MAX_PATTERN_DEPTH or q > MAX_PRED_DEPTH or free > MAX_FREE_DEPTH:
+                q += 1
+            if p > MAX_STRUCT_DEPTH or q > MAX_STRUCT_DEPTH:
                 raise _reject("rule nesting too deep")
             for key, value in node.items():
                 if isinstance(key, str):
                     _check_text(key)
-                stack.append((value, p, q, free))
-        elif isinstance(node, list):
-            if free + 1 > MAX_FREE_DEPTH:
-                raise _reject("rule nesting too deep")
-            stack.extend((v, p, q, free + 1) for v in node)
+                stack.append((value, depth + 1, p, q))
