@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, cast, get_args
 
+from pydantic import ValidationError
+
 from patternstudio.ir.models import (
     AGGREGATORS,
     And,
@@ -20,6 +22,7 @@ from patternstudio.ir.models import (
     WindowNode,
     WindowSpec,
 )
+from patternstudio.ir.validate import refusal
 
 # v1 runtime operators / aggregators. v1 evaluates an unknown operator as False and an unknown
 # aggregator as 0 (so e.g. `first < 50` alerts on every event in v1). The v1 API never accepts
@@ -100,15 +103,21 @@ def _pattern(wtype: str, logic: dict[str, Any]) -> PatternNode:
 def compile_v1(rule: dict[str, Any], key_field: str = "sensor_id") -> Rule:
     """Compile a v1 rule dict into an IR v2 ``Rule``."""
     pattern = _pattern(str(rule.get("window_type")), rule.get("logic") or {})
-    return Rule(
-        id=rule["id"],
-        name=rule["name"],
-        description=rule.get("description", ""),
-        severity=rule.get("severity", "info"),
-        enabled=rule.get("enabled", True),
-        tags=list(rule.get("tags") or []),
-        pattern=pattern,
-        partition_by=[key_field],
-        time_semantics="processing",
-        skip="skip_past_last",
-    )
+    try:
+        return Rule(
+            id=rule["id"],
+            name=rule["name"],
+            description=rule.get("description", ""),
+            severity=rule.get("severity", "info"),
+            enabled=rule.get("enabled", True),
+            tags=list(rule.get("tags") or []),
+            pattern=pattern,
+            partition_by=[key_field],
+            time_semantics="processing",
+            skip="skip_past_last",
+        )
+    except ValidationError as exc:
+        reason = refusal(exc)
+        if reason is None:
+            raise
+        raise UnsupportedV1Rule(reason) from exc

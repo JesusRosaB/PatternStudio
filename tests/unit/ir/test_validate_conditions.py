@@ -82,8 +82,7 @@ def _sequence(second: dict[str, Any]) -> dict[str, Any]:
 
 def test_a_ref_must_name_a_field() -> None:
     _parse(_sequence({"event": _event(_cmp(">", {"ref": "a.x"}))}))
-    with pytest.raises(ValueError, match="two numbers"):
-        _parse(_sequence({"event": _event(_cmp("between", {"ref": "a.x"}))}))
+    _parse(_sequence({"event": _event(_cmp("between", {"ref": "a.x"}))}))  # a list at run time
     for ref in ("a", "a."):
         with pytest.raises(ValueError, match="alias.field"):
             _parse(_sequence({"event": _event(_cmp(">", {"ref": ref}))}))
@@ -95,6 +94,8 @@ def test_a_window_cannot_be_compared_with_a_ref() -> None:
 
 
 def test_an_absent_step_takes_no_quantifier() -> None:
+    for same_as_none in ({}, {"min": 1, "max": 1}):
+        _parse(_sequence({"event": {"kind": "event"}, "mode": "not", "quantifier": same_as_none}))
     step = {"event": {"kind": "event"}, "mode": "not", "quantifier": {"min": 3, "max": None}}
     with pytest.raises(ValueError, match="'not' step may not have a quantifier"):
         _parse(_sequence(step))

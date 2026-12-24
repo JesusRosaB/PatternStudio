@@ -316,6 +316,31 @@ def test_deviation_window_out_of_order_event(kind: str) -> None:
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=UnsupportedV1Rule,
+    reason="docs/v1-compat-notes.md D9: between without two ordered numbers is refused",
+)
+@pytest.mark.parametrize("bounds", [[5, 1], "1,5", [1, None], ["a", "b"]])
+def test_deviation_unusable_between(bounds: Any) -> None:
+    leaf = {"field": "value", "operator": "between", "value": bounds}
+    events = [ev(0, value=3)]
+    assert v1_oracle.run([combined("in", "AND", [leaf])], events) == []
+    rules = [combined("out", "NOT", [leaf])]
+    assert v1_oracle.run(rules, events) != []
+    assert run_v2(rules, events) == v1_oracle.run(rules, events)
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="docs/v1-compat-notes.md D9: text bounds are numbers"
+)
+def test_deviation_between_text_bounds() -> None:
+    rules = [combined("in", "AND", [cond("value", "between", ["1", "5"])])]
+    events = [ev(0, value=3)]
+    assert v1_oracle.run(rules, events) == []
+    assert run_v2(rules, events) == v1_oracle.run(rules, events)
+
+
 def ms(t: float) -> int:
     return int((T0 + t) * 1000)
 

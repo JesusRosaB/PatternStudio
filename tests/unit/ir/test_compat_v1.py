@@ -153,3 +153,10 @@ def test_all_rules_in_persistence_db_compile():
         if rule["window_type"] == "join":
             continue
         assert compile_v1(rule).id == rule["id"]
+
+
+@pytest.mark.parametrize("value", [[5, 1], "1,5", [1, None], ["2024-01-01", "2024-12-31"]])
+def test_between_that_never_holds_is_unsupported(value):
+    leaf = {"field": "x", "operator": "between", "value": value}
+    with pytest.raises(UnsupportedV1Rule, match="between"):
+        compile_v1(_rule("simple", leaf))

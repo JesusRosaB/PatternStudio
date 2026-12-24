@@ -7,6 +7,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from pydantic import ValidationError
+
 from patternstudio.ir.models import (
     AGGREGATORS,
     AllOf,
@@ -18,6 +20,7 @@ from patternstudio.ir.models import (
     Or,
     PatternNode,
     Predicate,
+    Quantifier,
     Ref,
     Rule,
     SequenceNode,
@@ -72,7 +75,7 @@ def _check_pred(pred: Predicate | None, scope: set[str] | None, where: str) -> N
 
 def _check_conditions(pred: Predicate | None, where: str) -> None:
     if isinstance(pred, Cmp):
-        if not isinstance(pred.value, Ref) or pred.op == "between":
+        if not isinstance(pred.value, Ref):  # a ref may name a list
             _check_value(pred.op, pred.value, where)
     elif isinstance(pred, (And, Or)):
         if not pred.items:
@@ -81,6 +84,16 @@ def _check_conditions(pred: Predicate | None, where: str) -> None:
             _check_conditions(item, where)
     elif isinstance(pred, Not):
         _check_conditions(pred.item, where)
+
+
+def refusal(exc: ValidationError) -> str | None:
+    """Why :func:`validate_rule` refused a rule that is otherwise well formed; ``None`` if ``exc``
+    reports anything else."""
+    errors = exc.errors(include_url=False, include_input=False)
+    causes = [e.get("ctx", {}).get("error") for e in errors]
+    if causes and all(isinstance(c, RuleValidationError) for c in causes):
+        return "; ".join(map(str, causes))
+    return None
 
 
 _DEFAULT_ALIAS = re.compile(r"^step_\d+$")
@@ -163,7 +176,7 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
         ev = step.event
         if step.mode == "not" and ev.alias is not None:
             raise RuleValidationError("a 'not' step may not define an alias")
-        if step.mode == "not" and step.quantifier is not None:
+        if step.mode == "not" and step.quantifier not in (None, Quantifier()):
             raise RuleValidationError("a 'not' step may not have a quantifier")
         q = step.quantifier
         if q is not None:

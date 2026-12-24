@@ -133,6 +133,15 @@ exact v2 output for D1, D3, D4, D5 and D7.
   `test_under_an_event_time_watermark_every_rule_uses_event_timestamps` in
   `tests/unit/runtime/test_review_regressions.py` do.
 
+### D9. `between` needs two ordered numbers
+
+- **v1:** accepts any value. With bounds in the wrong order (`[5, 1]`), text such as `"1,5"`, a `null` or
+  text bounds, the condition is always false, and always true under `NOT`.
+- **v2:** `compile_v1` raises `UnsupportedV1Rule` unless the value is a list of two numbers, the lower
+  first. Text that is a number counts as one, so `["1", "5"]` matches 3.
+- **Why:** such a condition is a mistake that would never, or always, alert.
+- **Tests:** `test_deviation_unusable_between`, `test_deviation_between_text_bounds`.
+
 ## Not deviations (checked)
 
 - Session reset is `ts - last_ts > gap` (strict), in both (except after timestamp 0, D5).
