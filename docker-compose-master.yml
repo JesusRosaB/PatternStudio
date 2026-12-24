@@ -1,3 +1,9 @@
+# LEGACY: PatternStudio v1 (Flink cluster, master node). Version 2 does not use it: see docker-compose.runtime.yml.
+#
+# Nothing here has authentication: not the Flink dashboard (8081), which runs any job that is
+# uploaded to it, nor Kafka (9092) or the v1 API (8000). They listen on 127.0.0.1 only. The internal
+# ports of Flink must be reachable from the other nodes and have no authentication either: run this
+# only in a private network that you trust.
 version: '3.8'
 services:
   # --- BROKER DE MENSAJERÍA ---
@@ -10,7 +16,7 @@ services:
   kafka:
     image: confluentinc/cp-kafka:7.3.0
     depends_on: [zookeeper]
-    ports: ['9092:9092']
+    ports: ['127.0.0.1:9092:9092']
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -39,7 +45,7 @@ services:
   # --- FLINK CLUSTER ---
   jobmanager:
     build: ./flink_job
-    ports: ["8081:8081"]
+    ports: ["127.0.0.1:8081:8081"]
     network_mode: "host"
     command: jobmanager
     environment:
@@ -47,7 +53,7 @@ services:
         FLINK_PROPERTIES=
         jobmanager.rpc.address: ${MASTER_IP}
         jobmanager.bind-host: 0.0.0.0
-        rest.bind-address: 0.0.0.0
+        rest.bind-address: 127.0.0.1
         taskmanager.host: localhost 
     depends_on: [kafka]
     
@@ -75,12 +81,12 @@ services:
       - JOB_PARALLELISM=${JOB_PARALLELISM:-1} 
     command: |
       bash -c "
-      echo '⏳ Esperando al JobManager en ${MASTER_IP}:8081...'
-      while ! curl -s http://${MASTER_IP}:8081/overview > /dev/null; do sleep 2; done
+      echo '⏳ Esperando al JobManager en 127.0.0.1:8081...'
+      while ! curl -s http://127.0.0.1:8081/overview > /dev/null; do sleep 2; done
       
       echo '🚀 JobManager listo. Lanzando Job con paralelismo: ${JOB_PARALLELISM}...'
       
-      ./bin/flink run -m ${MASTER_IP}:8081 -p ${JOB_PARALLELISM} -d -py /opt/flink/job.py
+      ./bin/flink run -m 127.0.0.1:8081 -p ${JOB_PARALLELISM} -d -py /opt/flink/job.py
       
       echo '✅ Job enviado.'
       "
@@ -88,7 +94,7 @@ services:
   # --- API DE CONTROL ---
   api:
     build: ./api
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     depends_on:
       init-kafka:
         condition: service_completed_successfully
@@ -109,6 +115,6 @@ services:
 
   frontend:
     image: nginx:alpine
-    ports: ["80:80"]
+    ports: ["127.0.0.1:80:80"]
     volumes:
       - ./frontend:/usr/share/nginx/html

@@ -1,3 +1,7 @@
+# LEGACY: PatternStudio v1 (Flink cluster, worker node). Version 2 does not use it: see docker-compose.runtime.yml.
+#
+# Nothing here has authentication, the ports of Flink included: run this only in a private network
+# that you trust.
 version: '3.8'
 services:
   taskmanager:
