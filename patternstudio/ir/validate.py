@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from typing import Any
 
 from patternstudio.ir.models import (
     AGGREGATORS,
@@ -38,6 +40,44 @@ def _refs(pred: Predicate | None) -> list[str]:
     return []
 
 
+def _number(x: Any) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
+def _check_value(op: str, value: Any, where: str) -> None:
+    """Refuse bounds that ``between`` can never match (and that always hold under ``not``).
+
+    The other operators accept any literal: rules with a missing or non-numeric value exist in v1.
+    """
+    if op == "between":
+        bounds = [_number(x) for x in value] if isinstance(value, list) else []
+        if len(bounds) != 2 or any(math.isnan(b) for b in bounds):
+            raise RuleValidationError(f"'between' in {where} needs a list of two numbers")
+        if bounds[0] > bounds[1]:
+            raise RuleValidationError(f"'between' in {where} needs the low bound first")
+
+
+def _check_pred(pred: Predicate | None, scope: set[str] | None, where: str) -> None:
+    _check_refs(pred, scope, where)
+    _check_conditions(pred, where)
+
+
+def _check_conditions(pred: Predicate | None, where: str) -> None:
+    if isinstance(pred, Cmp):
+        if not isinstance(pred.value, Ref) or pred.op == "between":
+            _check_value(pred.op, pred.value, where)
+    elif isinstance(pred, (And, Or)):
+        if not pred.items:
+            raise RuleValidationError(f"{pred.kind!r} in {where} needs at least one condition")
+        for item in pred.items:
+            _check_conditions(item, where)
+    elif isinstance(pred, Not):
+        _check_conditions(pred.item, where)
+
+
 _DEFAULT_ALIAS = re.compile(r"^step_\d+$")
 
 
@@ -57,7 +97,9 @@ def _check_refs(pred: Predicate | None, scope: set[str] | None, where: str) -> N
             "to an alias bound by an earlier step"
         )
     for ref in refs:
-        alias = ref.split(".", 1)[0]
+        alias, _, name = ref.partition(".")
+        if not name:
+            raise RuleValidationError(f"reference {ref!r} must have the form 'alias.field'")
         if alias not in scope:
             raise RuleValidationError(f"reference to unknown or later alias: {ref!r}")
 
@@ -78,7 +120,7 @@ def _check_node(node: PatternNode, aliases: set[str]) -> None:
     """``aliases``: every alias defined so far in the rule (aliases are unique per rule,
     because composite matches merge the bindings of their children)."""
     if isinstance(node, EventNode):
-        _check_refs(node.where, None, "an event pattern outside a sequence")
+        _check_pred(node.where, None, "an event pattern outside a sequence")
         _define(node.alias, aliases)
     elif isinstance(node, SequenceNode):
         _check_sequence(node, aliases)
@@ -105,6 +147,8 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
         ev = step.event
         if step.mode == "not" and ev.alias is not None:
             raise RuleValidationError("a 'not' step may not define an alias")
+        if step.mode == "not" and step.quantifier is not None:
+            raise RuleValidationError("a 'not' step may not have a quantifier")
         q = step.quantifier
         if q is not None:
             if q.min < 0:
@@ -113,8 +157,8 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
                 raise RuleValidationError("quantifier min must be <= max")
             if q.max is not None and q.max < 1:
                 raise RuleValidationError("quantifier max must be >= 1 (or None)")
-            _check_refs(q.until, scope, "a quantifier 'until'")
-        _check_refs(ev.where, scope, "a sequence step")
+            _check_pred(q.until, scope, "a quantifier 'until'")
+        _check_pred(ev.where, scope, "a sequence step")
         _define(ev.alias, aliases)
         if ev.alias is not None:
             scope.add(ev.alias)
@@ -124,7 +168,10 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
 
 
 def _check_window(node: WindowNode) -> None:
-    _check_refs(node.where, None, "a window 'where'")
+    _check_pred(node.where, None, "a window 'where'")
+    if isinstance(node.value, Ref) or (isinstance(node.value, dict) and "ref" in node.value):
+        raise RuleValidationError("a window 'value' must be a literal, not a reference")
+    _check_value(node.op, node.value, "a window")
     w = node.window
     if w.type == "session":
         if w.gap_ms is None or w.gap_ms <= 0:

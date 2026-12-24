@@ -275,7 +275,7 @@ like relaxed, but also tries every later event that matches.
 {{"min":1,"max":null}}, "3 or more" {{"min":3,"max":null}}; a repeated last step alerts as soon as \
 min is reached. until: a predicate; the first event that matches it ends the repetition. greedy \
 (default true): an event that fits both the repetition and the next step stays in the \
-repetition; false: it moves to the next step. "not" steps ignore contiguity and quantifier.
+repetition; false: it moves to the next step. A "not" step takes no quantifier.
 - "window": window {{type "tumbling"|"sliding"|"session", size_ms | gap_ms}}, field, agg, op, \
 value, where. \
 Aggregators (even count and distinct_count) only see events where "field" is present and \

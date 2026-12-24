@@ -25,6 +25,11 @@ def _regex(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
+def _bound(x: Any) -> Any:
+    """A bound of ``between``: numeric text is read as a number, as the other operators do."""
+    return float(x) if isinstance(x, str) else x
+
+
 def compare(value: Any, op: str, target: Any) -> bool:
     """Compare ``value`` with ``target`` using ``op``. Never raises."""
     try:
@@ -53,7 +58,7 @@ def _compare(value: Any, op: str, target: Any) -> bool:
             return abs(a - b) >= _EPS
         if op == "between":
             if isinstance(target, list) and len(target) == 2:
-                return bool(target[0] <= float(value) <= target[1])
+                return bool(_bound(target[0]) <= float(value) <= _bound(target[1]))
             return False
         value_s = str(value)
         target_s = str(target)
@@ -397,7 +402,10 @@ def _compile_test(op: str, target: Any) -> Test:
 def _compile_between(target: Any) -> Test:
     if not (isinstance(target, list) and len(target) == 2):
         return _generic("between", target)  # always False, kept exact via ``compare``
-    lo, hi = target[0], target[1]
+    try:
+        lo, hi = _bound(target[0]), _bound(target[1])
+    except _CAUGHT:
+        return _generic("between", target)  # always False
 
     def between(value: Any) -> bool:
         try:
