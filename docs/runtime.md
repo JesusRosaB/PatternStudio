@@ -1,5 +1,7 @@
 # PatternStudio v2 runtime guide
 
+Status: pre-release, 2.0.0.dev0.
+
 The runtime (`patternstudio/runtime/`) runs the v2 engine over a partitioned event log: a
 `worker` consumes events, applies rules deployed through a compacted topic, snapshots its state,
 commits offsets after the snapshot and emits matches to a sink. Design background:
@@ -348,8 +350,11 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
 ## Docker compose
 
 `docker-compose.runtime.yml`: single-broker Kafka (KRaft), topic creation (`patternstudio.events`
-with 3 partitions, `patternstudio.rules` compacted with 1, `patternstudio.alerts` with 3) and two
-workers sharing one state volume.
+with 3 partitions, `patternstudio.rules` compacted with 1, `patternstudio.alerts` with 3), two
+workers sharing one state volume, and the [`/v2` API](api.md) on port 8000. All ports are published on
+`127.0.0.1` only, because the broker and the metrics have no authentication. The header of the file
+says what to add before opening them. Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
+refuses everything but its health check.
 
 ```
 docker compose -f docker-compose.runtime.yml up -d --build

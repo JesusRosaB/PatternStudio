@@ -1,9 +1,9 @@
 # PatternStudio v2 API guide
 
-The `/v2` API manages rules, takes events and serves alerts over HTTP. It is in development on the
-`v2` branch and not released. This guide covers what the contract cannot say; the contract itself
-(every route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish
-it at a URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
+The `/v2` API manages rules, takes events and serves alerts over HTTP. Status:
+pre-release, 2.0.0.dev0. This guide covers what the contract cannot say; the contract itself (every
+route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish it at a
+URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
 
 Read [What is NOT verified](#what-is-not-verified) before relying on any of this in production.
 
@@ -12,7 +12,7 @@ Read [What is NOT verified](#what-is-not-verified) before relying on any of this
 From a clone (Python 3.12 or later):
 
 ```
-pip install -e .[api,sdk]
+pip install -e ".[api,sdk]"
 export PATTERNSTUDIO_API_TOKENS=dev-token
 python -m patternstudio.api serve --embedded --db rules.db
 ```
@@ -36,14 +36,15 @@ memory and lost on exit.
 Exit codes: 0 clean stop, 1 failure, 2 invalid arguments or environment, 3 missing extra.
 
 The compose file `docker-compose.runtime.yml` has an `api` service in Kafka mode. Set
-`PATTERNSTUDIO_API_TOKENS` before starting it: there is no default token.
+`PATTERNSTUDIO_API_TOKENS` before starting it: there is no default token. The image contains the `ai`
+extra, and the service passes on the variables of [AI generation](#ai-generation).
 
 ### Serving it yourself
 
 `patternstudio.api.server.ApiServer` with the app **object** is the supported server; `serve` uses
-it. It also closes silent connections, which plain uvicorn keeps for ever, but only with uvicorn's `h11`
-protocol (`http="h11"`; `serve` sets it). Plain uvicorn waits for open requests before it ends the alert streams, so one stream client can
-keep it from stopping. A program that calls `create_app` and serves dry-runs also needs an
+it. It also closes silent connections, which plain uvicorn keeps for ever, but only with uvicorn's
+`h11` protocol (`http="h11"`; `serve` sets it). Plain uvicorn waits for open requests before it ends
+the alert streams, so one stream client can keep it from stopping. A program that calls `create_app` and serves dry-runs also needs an
 `if __name__ == "__main__":` guard, because each dry-run starts a child process that imports the
 main module again. Without the guard dry-runs answer 502 `dryrun_failed`.
 
@@ -113,9 +114,12 @@ The limit on text length applies to **every** text value of an event, not only t
 reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price described under
 [Regex safety](#regex-safety).
 
+One more limit is in the engine: a sequence keeps at most 200 events per open run, or the smallest
+number of events the rule needs if that is larger. A run that needs one more is dropped, so its match is lost. A worker can change
+it with `--max-run-events`; the embedded mode cannot.
+
 Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
-(3 600 000), `EVENT_KEY_FIELDS`,
-`SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
+(3 600 000), `EVENT_KEY_FIELDS`, `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
 `WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
 `serve` with exit code 2.
 
@@ -319,7 +323,9 @@ The bound holds only for patterns with a simple structure, so these are refused 
 - more than 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
 - a lookahead or lookbehind inside a repeated group: `(?:(?=ab)a)*c`, but not `^(?!test)\w+$`;
 - nested repeat counts whose product is above 1 000: `(a{10}){200}`;
-- more than 20 regex conditions in one rule.
+- more than 20 regex conditions in one rule;
+- character ranges in `[...]` that together cover more than 500 000 characters in one rule, counting only
+  those below U+10000: they are slow to compile. Eight times `[\u0100-\uffff]` is too much.
 
 **When a pattern is refused as too slow**, several wildcards usually overlap. In `.*a.*b.*c` each `.*`
 can take what the next one wants. Drop the leading `.*`, which changes nothing in a search, start
@@ -351,13 +357,14 @@ the engine with rules filled up to the limit.
 
 | Run with `--seconds 900 --seed 3 --rules 60` | |
 |---|---|
-| Patterns tried, accepted and timed | 29 460, 10 571 |
-| Accepted searches above their estimate | none; the closest took 0.79 of it |
+| Patterns tried, accepted and timed | 29 741, 10 132 |
+| Accepted searches above their estimate | none; the closest took 0.85 of it |
 | Slowest single search | 0.49 s |
-| **Slowest full rule, one event** | **0.74 s** |
+| **Slowest full rule, one event** | **0.63 s** |
+| Rules with large character classes tried, accepted | 3 276, 794 |
+| Slowest check of such a rule, compilation included | 0.027 s |
 
-Patterns built by hand to come close to the limit reached 0.70 s. In a sequence with 1 000 open runs,
-one event took 0.38 s with 20 such conditions on its own text and 0.32 s with 2 on an earlier step.
+Other programs ran on the machine during part of the search, which can only make the times longer.
 
 Before this check, `a*a*a*(?:aa){30}$b` was accepted and took 22.8 s for one search. A short version of
 the search runs in the test suite. It is a search, not a proof: a shape that nobody has tried could
@@ -369,8 +376,16 @@ exceed its estimate, although none came close.
 deploys anything: a person should read the explanation, then create the rule. Check `valid`, since the
 answer is 200 also when no valid rule came out.
 
-It is off (503 `ai_not_configured`) until `PATTERNSTUDIO_API_AI_PROVIDER=gemini`, `GEMINI_API_KEY` and
-the `ai` extra are there. Limits: 10 requests per minute and token with bursts of 5
+It is off (503 `ai_not_configured`) until the extra is installed and both variables are set:
+
+```
+pip install -e ".[api,ai]"
+export PATTERNSTUDIO_API_AI_PROVIDER=gemini
+export GEMINI_API_KEY=...
+```
+
+With the compose file, set the two variables in the environment that runs `docker compose`; never write
+the key into the file. Limits: 10 requests per minute and token with bursts of 5
 (`AI_RATE_PER_MIN`, `AI_BURST`), 4 at once (`AI_MAX_CONCURRENT`), 2 000 characters
 (`AI_MAX_TEXT_CHARS`), at most 2 048 output tokens, 3 model attempts of 20 s each (`AI_MAX_ATTEMPTS`, `AI_TIMEOUT_S`). A request
 that ends in a provider error still counts; one that ends in `busy` does not.
@@ -481,7 +496,6 @@ older errors (92 with `ruff check .`).
 - `ai-generate` against a real model.
 - Webhooks over TLS with a real certificate, or to a public host.
 - The upgrade of a real older rule database (only a simulated one).
-- A fresh installation from the extras with the commands above.
 
 ## What is not done
 

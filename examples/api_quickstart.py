@@ -1,6 +1,6 @@
 """Tour of the ``/v2`` API with the Python SDK: validate, dry-run, deploy, ingest, read alerts.
 
-From a clone, ``pip install -e .[api,sdk]``. Start a server in one terminal::
+From a clone, ``pip install -e ".[api,sdk]"``. Start a server in one terminal::
 
     export PATTERNSTUDIO_API_TOKENS=dev-token
     python -m patternstudio.api serve --embedded
