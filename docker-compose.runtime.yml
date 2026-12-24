@@ -1,4 +1,5 @@
 # PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers, API.
+# Status: pre-release, 2.0.0.dev0.
 #
 # Verified once (2026-12-24, Docker Desktop, apache/kafka:3.8.0): topics are created, the image
 # builds, both workers join the group and process events, SIGTERM stops a worker cleanly. This
@@ -23,6 +24,9 @@
 # environment. There is no default: when it is unset the API answers 401 to everything but
 # /v2/health. PATTERNSTUDIO_API_EVENT_KEY_FIELDS (default sensor_id) are the event fields that make
 # the Kafka message key: every rule needs them in its partition_by.
+#
+# AI generation is off unless PATTERNSTUDIO_API_AI_PROVIDER=gemini and GEMINI_API_KEY are set in the
+# calling environment (or in a .env file next to this one, which git ignores). Never write the key here.
 #
 # Integration test against this broker (from the host):
 #   docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
@@ -137,6 +141,8 @@ services:
     environment:
       PATTERNSTUDIO_API_TOKENS:  # passed through from the environment, no default on purpose
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}
+      PATTERNSTUDIO_API_AI_PROVIDER:  # passed through as well; unset means no AI generation
+      GEMINI_API_KEY:
     command:
       - serve
       - --host=0.0.0.0
