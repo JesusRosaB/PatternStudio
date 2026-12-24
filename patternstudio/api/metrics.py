@@ -152,11 +152,12 @@ class Metrics:
                 f"{ai_failures[reason]}"
             )
         family("patternstudio_rules", "gauge", "Stored rules by deploy status.")
-        for status in DEPLOY_STATUSES:
-            out.append(
-                f"patternstudio_rules{_labels(deploy_status=status)} "
-                f"{(rules_by_status or {}).get(status, 0)}"
-            )
+        if rules_by_status is not None:  # unknown (the store failed) is no sample, not 0
+            for status in DEPLOY_STATUSES:
+                out.append(
+                    f"patternstudio_rules{_labels(deploy_status=status)} "
+                    f"{rules_by_status.get(status, 0)}"
+                )
         family(
             "patternstudio_webhook_events",
             "gauge",

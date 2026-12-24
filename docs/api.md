@@ -103,8 +103,8 @@ reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price descri
 
 Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
-`WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a
-limit below 1, stops `serve` with exit code 2.
+`WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
+`serve` with exit code 2.
 
 ## Errors
 
@@ -331,8 +331,8 @@ Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 `rules{deploy_status}`, `webhook_events{outcome}`, `webhook_queue_depth`, `sse_subscribers`,
 `sse_stalled_dropped_total`.
 
-- Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read the counts are shown
-  as 0, with an error in the log.
+- Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read there are no `rules`
+  samples, and an error is in the log, so alert on `absent(patternstudio_rules)` too.
 - `webhook_events` is a gauge: deleting a webhook lowers it.
 - An alert stream is counted when it ends, and its duration is that of the connection.
 

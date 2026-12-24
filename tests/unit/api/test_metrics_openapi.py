@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
+from patternstudio.api.store import MemoryRuleStore
 
 from .conftest import TOKEN
 from .test_ai_api import GOOD, Fake
@@ -156,6 +157,19 @@ def test_rules_by_deploy_status_and_webhooks_are_exposed() -> None:
     assert metric(text, "patternstudio_rules", deploy_status="deployed") == 1
     assert metric(text, "patternstudio_rules", deploy_status="failed") == 0
     assert "patternstudio_webhook_events" in text
+
+
+def test_rules_are_absent_not_zero_when_the_store_cannot_be_read() -> None:
+    class Broken(MemoryRuleStore):
+        def deploy_status_counts(self) -> dict[str, int]:
+            raise RuntimeError("disk")
+
+    r = mk(store=Broken()).get("/v2/metrics", headers=H)
+    lines = r.text.splitlines()
+    assert r.status_code == 200
+    assert not [x for x in lines if x.startswith("patternstudio_rules")]
+    assert "# TYPE patternstudio_rules gauge" in lines
+    assert any(x.startswith("patternstudio_sse_subscribers") for x in lines)
 
 
 @pytest.mark.parametrize("sent", ["abc-DEF_123", "a" * 64])
