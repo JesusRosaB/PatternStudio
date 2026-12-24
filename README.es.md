@@ -208,11 +208,11 @@ lo que esa prueba no demuestra.
 
 - **Tiempo.** Salvo que se indique otra cosa, las reglas usan *tiempo de proceso*: las ventanas y las
   secuencias siguen el momento en que llega el evento (en Kafka, la hora de su registro), no su
-  `timestamp`. Los eventos antiguos que se envían ahora cuentan como actuales. Para probar con eventos pasados usa una simulación
-  (dry-run), o el tiempo de evento en workers de Kafka.
+  `timestamp`. Los eventos antiguos que se envían ahora cuentan como actuales. Para probar con eventos
+  pasados usa una simulación (dry-run), o el tiempo de evento en workers de Kafka.
 - **Relojes adelantados.** Se rechaza un evento fechado más de una hora en el futuro.
-- **Secuencias largas.** Una coincidencia de una secuencia puede tener como máximo 200 eventos, o el mínimo
-  que pida la regla si es mayor. Si necesita más, se pierde.
+- **Secuencias largas.** Una secuencia con un paso que se repite sin máximo guarda como máximo 200 eventos
+  (es configurable). Si necesita más, se pierde y queda anotado en el registro (log).
 - **Kafka.** Todos los eventos que una regla agrupa necesitan la misma clave de mensaje y el mismo topic.
   La API rechaza las reglas que no pueden funcionar, como una secuencia sobre dos flujos.
 - **Las expresiones regulares** se comprueban antes de guardar una regla. Se rechazan las que podrían

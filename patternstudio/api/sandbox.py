@@ -28,6 +28,7 @@ from typing import Any
 from patternstudio.api.dryrun_child import child_main
 from patternstudio.api.errors import ApiError
 from patternstudio.api.limits import exceeds_depth
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
 from patternstudio.runtime.decode import MAX_DEPTH
 
 
@@ -39,6 +40,7 @@ def encode_payload(
     stream: str,
     max_event_bytes: int,
     max_string_len: int,
+    max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
 ) -> bytes:
     """JSON ``bytes`` for the child; events unsuitable for it are rejected by index."""
     parts: list[str] = []
@@ -65,6 +67,7 @@ def encode_payload(
         "stream": stream,
         "max_event_bytes": max_event_bytes,
         "max_string_len": max_string_len,
+        "max_run_events": max_run_events,
     }
     return json.dumps(doc, ensure_ascii=True, allow_nan=False).encode("ascii")
 
@@ -109,6 +112,7 @@ class DryRunSandbox:
         stream: str,
         max_event_bytes: int,
         max_string_len: int,
+        max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
     ) -> dict[str, Any]:
         if not self._sem.acquire(blocking=False):
             raise ApiError(
@@ -127,6 +131,7 @@ class DryRunSandbox:
                     stream=stream,
                     max_event_bytes=max_event_bytes,
                     max_string_len=max_string_len,
+                    max_run_events=max_run_events,
                 )
             except (ValueError, TypeError, RecursionError):
                 raise ApiError(502, "dryrun_failed", "the dry-run could not be executed") from None

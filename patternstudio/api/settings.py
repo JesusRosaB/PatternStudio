@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
 from patternstudio.nl.gemini import DEFAULT_MODEL as DEFAULT_AI_MODEL
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
 
@@ -27,6 +28,7 @@ _AT_LEAST_1 = (
     "alert_buffer",
     "max_connections",
     "keep_alive_s",
+    "max_run_events",
 )
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -53,6 +55,8 @@ class Settings:
     state_ttl_ms: int | None = None  # embedded engine: drop partitions idle for this long
     # embedded engine: reject events whose time is further ahead of the clock than this
     max_future_skew_ms: int = DEFAULT_MAX_FUTURE_SKEW_MS
+    # embedded engine and dry-run: most events one open sequence of a rule without a ``max`` holds
+    max_run_events: int = DEFAULT_MAX_RUN_EVENTS
     v1_key_field: str = "sensor_id"
     # Kafka backend: the event fields that make the message key. A rule runs only if its
     # partition_by contains all of them; () gives every event one constant key (one partition,
@@ -180,6 +184,7 @@ class Settings:
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
             state_ttl_ms=ttl,
             max_future_skew_ms=skew,
+            max_run_events=num("MAX_RUN_EVENTS", d.max_run_events),
             v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),

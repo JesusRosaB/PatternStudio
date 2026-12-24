@@ -92,8 +92,10 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
   sharing an emitted match's first event.
 * **Cap.** At most ``MAX_RUNS`` runs per partition; the oldest are evicted and counted in
   ``stats["runs_evicted"]``. At most ``MAX_RUN_EVENTS`` events per run (the engine option
-  ``max_run_events``; never less than the events the rule itself requires): a run that would
-  bind one more is dropped and counted in ``stats["runs_capped"]``. Without it an unbounded
+  ``max_run_events``; never less than what the rule itself names: the ``max`` of each step, or its
+  ``min`` where there is no ``max``, at most 1000 in total): a run that would bind one more is
+  dropped, logged and counted in ``stats["runs_capped"]``. So only rules with an unbounded
+  quantifier lose runs. Without it an unbounded
   quantifier without ``within_ms`` grows for ever, and under ``no_skip`` each event costs
   (and emits) the product of runs and events per run.
 
@@ -119,6 +121,7 @@ from patternstudio.engine.match import EventId, RawMatch
 from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS, MatchContext, register_matcher
 from patternstudio.engine.predicates import Compiled, compile_predicate
 from patternstudio.ir.models import Rule, SequenceNode, Step
+from patternstudio.ir.validate import named_events
 
 MAX_RUNS = 1000
 
@@ -157,6 +160,7 @@ class SequenceMatcher:
     max_runs: int = MAX_RUNS
     grace: int = 0  # allowed_lateness_ms for event-time rules, added to every deadline
     event_time: bool = False
+    rule_id: str = ""
     # derived in __post_init__: match steps, their index in node.steps, and the guards
     # (``not`` steps) before each match step; ``guards[len(steps)]`` are the trailing ones.
     # Predicates are compiled here once: ``wheres[i]``/``untils[i]`` belong to ``steps[i]``.
@@ -165,7 +169,7 @@ class SequenceMatcher:
     guards: list[list[Guard]] = field(init=False, repr=False, compare=False)
     wheres: list[Compiled] = field(init=False, repr=False, compare=False)
     untils: list[Compiled | None] = field(init=False, repr=False, compare=False)
-    min_events: int = field(init=False, repr=False, compare=False)  # of a complete match
+    named_events: int = field(init=False, repr=False, compare=False)  # floor of the cap
 
     def __post_init__(self) -> None:
         steps: list[Step] = []
@@ -189,7 +193,7 @@ class SequenceMatcher:
         object.__setattr__(self, "guards", guards)
         object.__setattr__(self, "wheres", wheres)
         object.__setattr__(self, "untils", untils)
-        object.__setattr__(self, "min_events", sum(_bounds(s)[0] for s in steps))
+        object.__setattr__(self, "named_events", named_events(steps))
 
     @property
     def streams(self) -> frozenset[str]:
@@ -362,9 +366,10 @@ class SequenceMatcher:
 
     def _full(self, run: Run, ctx: MatchContext) -> bool:
         """True (and counted) if ``run`` cannot bind one more event: it must be dropped."""
-        if sum(map(len, run["ts"].values())) < max(ctx.max_run_events, self.min_events):
+        cap = max(ctx.max_run_events, self.named_events)
+        if sum(map(len, run["ts"].values())) < cap:
             return False
-        ctx.incr("runs_capped")
+        ctx.run_capped(self.rule_id, cap)
         return True
 
     def _start(
@@ -517,4 +522,4 @@ def _build_sequence(rule: Rule, node: SequenceNode) -> SequenceMatcher:
         raise ValueError("a sequence must start with a 'match' step")
     event_time = rule.time_semantics == "event"
     grace = rule.allowed_lateness_ms if event_time else 0
-    return SequenceMatcher(node, rule.skip, MAX_RUNS, grace, event_time)
+    return SequenceMatcher(node, rule.skip, MAX_RUNS, grace, event_time, rule.id)

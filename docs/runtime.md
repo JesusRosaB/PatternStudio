@@ -261,11 +261,15 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   are not tied to a record, so they are never poisonable: the partition is reset and blocked with
   backoff until the rule is fixed or removed.
 - **Sequence bounds.** One partition key of a rule holds at most 1000 open runs (the oldest are dropped,
-  `engine_runs_evicted`), and one run binds at most `--max-run-events` events (default 200, or as many
-  as the rule itself requires if that is more). A run that would bind one more is **dropped without a
-  match** and counted in `engine_runs_capped`. This only concerns unbounded quantifiers: with
-  `A, one or more B, C`, a C that comes after 250 B's is missed at the default. Raise the option for such
-  rules, or give them a `within_ms`, an `until` or a `max`. The cost of raising it: with
+  `engine_runs_evicted`), and one run of a sequence with an **unbounded** step (`"max": null`)
+  binds at most `--max-run-events` events (default 200, or as many as its quantifiers name if that is
+  more). A run that would bind one more is **dropped without a match**, counted in `engine_runs_capped`
+  and `engine_rule_runs_capped{rule="..."}`, and logged with the rule's name (at most every ten minutes
+  per rule). With `A, one or more B, C`, a C that comes after 250 B's is missed at the default. If that
+  many events are normal, raise the option, or give the step a `max` that covers them: a sequence in
+  which every step has a `max` is never cut (its maxima may add up to 1000; a rule with more is
+  refused). A `within_ms` or an `until` helps only if it ends the sequence before it has that many events.
+  The cost of long runs: with
   `skip: "no_skip"` a rule such as "one or more B" emits up to `max-run-events` alerts per event, each
   with up to that many events. In one measurement that took 5.5 ms per event and 0.65 MB of snapshot per
   partition key at 200, and 108 ms and 16 MB at 1000.
@@ -356,7 +360,7 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
-  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_state_size`, per
+  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),

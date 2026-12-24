@@ -200,7 +200,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-run-events",
         type=_positive,
         default=MAX_RUN_EVENTS,
-        help="most events one sequence run may bind; a run that needs more is dropped "
+        help="most events held by one open sequence that has a step without a max; if it "
+        "needs more it is dropped "
         "(metric engine_runs_capped; default %(default)s)",
     )
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)

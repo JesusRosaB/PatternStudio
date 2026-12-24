@@ -210,8 +210,8 @@ it does not prove.
   moment an event arrives (on Kafka, the time of its record), not its `timestamp`. Old events sent now count as now.
   Test on past events with a dry-run, or use event time on Kafka workers.
 - **Clocks that are ahead.** An event dated more than one hour in the future is refused.
-- **Long sequences.** A match of a sequence can have at most 200 events, or the minimum that the rule asks
-  for if that is larger. A longer one is lost.
+- **Long sequences.** A sequence with a step that may repeat without a maximum holds at most 200 events (a
+  setting). A longer one is lost, and the log says so.
 - **Kafka.** All events that a rule groups together need the same message key and the same topic. The API
   refuses rules that cannot work, such as a sequence over two streams.
 - **Regular expressions** are checked before a rule is stored. Those that could take too long are

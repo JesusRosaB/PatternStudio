@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from patternstudio.ir.models import (
@@ -20,8 +21,12 @@ from patternstudio.ir.models import (
     Ref,
     Rule,
     SequenceNode,
+    Step,
     WindowNode,
 )
+
+MAX_SEQUENCE_EVENTS = 1000
+"""Most events the steps of one sequence may name (:func:`named_events`)."""
 
 
 class RuleValidationError(ValueError):
@@ -135,6 +140,17 @@ def _check_node(node: PatternNode, aliases: set[str]) -> None:
             _check_node(item, aliases)
 
 
+def named_events(steps: Iterable[Step]) -> int:
+    """Events a match can bind as far as the quantifiers say: the ``max`` of each ``match`` step, or
+    its ``min`` if it has no ``max``. The engine holds this many for one run at least."""
+    total = 0
+    for step in steps:
+        q = step.quantifier
+        if step.mode == "match":
+            total += 1 if q is None else q.min if q.max is None else q.max
+    return total
+
+
 def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
     if not node.steps:
         raise RuleValidationError("sequence must have at least one step")
@@ -162,6 +178,11 @@ def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
         _define(ev.alias, aliases)
         if ev.alias is not None:
             scope.add(ev.alias)
+    if named_events(node.steps) > MAX_SEQUENCE_EVENTS:
+        raise RuleValidationError(
+            f"the quantifiers of a sequence may add up to at most {MAX_SEQUENCE_EVENTS} events "
+            "(count larger numbers with a window)"
+        )
     last = node.steps[-1]
     if last.mode == "not" and node.within_ms is None:
         raise RuleValidationError("a trailing 'not' step requires within_ms")

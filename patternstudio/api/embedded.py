@@ -57,6 +57,7 @@ from patternstudio.api.fairlock import FairLock
 from patternstudio.api.limits import MAX_STRING_LEN, regex_field_too_long, regex_fields_of
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.decode import (
@@ -99,6 +100,7 @@ class EmbeddedBackend:
         ingest_budget_s: float = 5.0,
         state_ttl_ms: int | None = None,
         max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
+        max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
         boot: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -124,7 +126,7 @@ class EmbeddedBackend:
         # order. The two locks below are only ever held for a few operations, and may be taken
         # while holding this one, never the reverse.
         self._lock = FairLock()
-        self._engine = Engine(state_ttl_ms=state_ttl_ms)
+        self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events=max_run_events)
         self._event_seq = 0
         self._rules_lock = threading.Lock()
         self._rule_regex_fields: dict[str, frozenset[str]] = {}  # one entry per loaded rule
@@ -142,6 +144,7 @@ class EmbeddedBackend:
             0,
         )
         self._engine_stats = dict(self._engine.stats)  # copy taken after each engine step
+        self._runs_capped: dict[str, int] = {}  # likewise, by rule id
         self._lifecycle = threading.Lock()
         self._ticker: tuple[threading.Thread, threading.Event] | None = None
 
@@ -199,6 +202,7 @@ class EmbeddedBackend:
         """Make the engine's counters readable without its lock (which the caller holds)."""
         with self._counters_lock:
             self._engine_stats = dict(self._engine.stats)
+            self._runs_capped = self._engine.runs_capped_by_rule
 
     # ------------------------------------------------------------------ rules
     def check_rule(self, rule: Rule) -> None:
@@ -316,12 +320,14 @@ class EmbeddedBackend:
             rules_loaded, regex_fields = len(self._rule_regex_fields), self._regex_fields
         with self._counters_lock:
             counters, engine_stats = dict(self._counters), dict(self._engine_stats)
+            runs_capped = dict(self._runs_capped)
         return {
             "mode": "embedded",
             "rules_loaded": rules_loaded,
             "regex_fields": sorted(regex_fields),
             **counters,
             "late_dropped": engine_stats["late_dropped"],
+            "runs_capped_by_rule": runs_capped,
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
             "engine": engine_stats,

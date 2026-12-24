@@ -22,7 +22,8 @@ job of the deployment layer (Plan 3 Task 7).
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_runs_evicted`` and
   ``engine_runs_capped`` (sequence runs dropped by the caps on runs per partition and on
-  events per run), ``engine_state_size``;
+  events per run), ``engine_state_size``; and ``engine_rule_runs_capped`` with the label ``rule``
+  for each rule that lost runs to the second cap since its partition was assigned;
 * ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` gauges from the optional
   ``metrics()`` method of the worker's source / sink / rule feed (e.g.
   ``source_consumer_errors``, ``source_consumer_errors_transport``,
@@ -51,6 +52,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -94,6 +96,7 @@ _HELP: dict[str, str] = {
     "partition_next_offset": "Next offset to process.",
     "engine_runs_evicted": "Sequence runs dropped: too many runs in one partition.",
     "engine_runs_capped": "Sequence runs dropped: too many events bound to one run.",
+    "engine_rule_runs_capped": "Sequence runs of one rule dropped: too many events in one run.",
     "engine_state_size": "Live partition states over the owned partitions.",
 }
 
@@ -200,13 +203,17 @@ class Metrics:
         runtimes = worker.partition_runtimes
         totals = dict.fromkeys(_ENGINE_STATS, 0)
         state_size = 0
+        capped: Counter[str] = Counter()
         for rt in runtimes.values():
             stats = rt.engine.stats
             for stat in _ENGINE_STATS:
                 totals[stat] += stats.get(stat, 0)
             state_size += rt.engine.state_size()
+            capped.update(rt.engine.runs_capped_by_rule)
         for stat, total in totals.items():
             m.set_gauge(f"engine_{stat}", total)
+        for rule_id, n in sorted(capped.items()):
+            m.set_gauge("engine_rule_runs_capped", n, {"rule": rule_id})
         m.set_gauge("engine_state_size", state_size)
         m.set_gauge("partitions_owned", len(runtimes))
         m.set_gauge("partitions_pending", len(worker.pending_partitions()))

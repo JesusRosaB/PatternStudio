@@ -15,6 +15,8 @@ matcher modules so their registrations run).
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, TypeVar
@@ -27,6 +29,12 @@ from patternstudio.ir.models import EventNode, PatternNode, Rule
 S = TypeVar("S")
 
 DEFAULT_MAX_RUN_EVENTS = 200
+
+logger = logging.getLogger(__name__)
+
+_CAP_LOG_EVERY_S = 600.0
+_MAX_CAP_LOGGED = 1024
+_cap_logged: dict[str, float] = {}  # rule id -> when its dropped runs were last logged
 
 
 @dataclass
@@ -42,13 +50,35 @@ class MatchContext:
     events in its state must keep their ids too (and snapshot/restore them).
 
     ``watermark`` is the engine's current watermark (``None`` before the first one).
-    ``max_run_events`` is the engine option of that name (cap on the events of a sequence run).
+    ``max_run_events`` is the engine option of that name (cap on the events of a sequence run);
+    ``capped`` counts the runs it dropped, by rule id.
     """
 
     stats: dict[str, int]
     event_id: EventId = None
     watermark: int | None = None
     max_run_events: int = DEFAULT_MAX_RUN_EVENTS
+    capped: dict[str, int] = field(default_factory=dict)
+
+    def run_capped(self, rule_id: str, cap: int) -> None:
+        """Count a sequence run dropped at ``cap`` events; log it at most once per rule every ten
+        minutes (in the whole process: a worker has one engine per partition)."""
+        self.incr("runs_capped")
+        self.capped[rule_id] = self.capped.get(rule_id, 0) + 1
+        now = time.monotonic()
+        last = _cap_logged.get(rule_id)
+        if last is not None and now - last < _CAP_LOG_EVERY_S:
+            return
+        _cap_logged.pop(rule_id, None)
+        _cap_logged[rule_id] = now
+        if len(_cap_logged) > _MAX_CAP_LOGGED:
+            _cap_logged.pop(next(iter(_cap_logged)), None)
+        logger.warning(
+            "rule %r: a sequence reached %d events and was dropped without a match (option "
+            "max_run_events); further drops are only counted (runs_capped)",
+            rule_id,
+            cap,
+        )
 
     def incr(self, name: str, n: int = 1) -> None:
         self.stats[name] = self.stats.get(name, 0) + n

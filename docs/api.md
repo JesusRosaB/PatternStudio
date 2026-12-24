@@ -114,9 +114,14 @@ The limit on text length applies to **every** text value of an event, not only t
 reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price described under
 [Regex safety](#regex-safety).
 
-One more limit is in the engine: a sequence keeps at most 200 events per open run, or the smallest
-number of events the rule needs if that is larger. A run that needs one more is dropped, so its match is lost. A worker can change
-it with `--max-run-events`; the embedded mode cannot.
+Two more limits are in the engine. The quantifiers of a sequence may add up to at most 1000 events
+(`max`, or `min` for a step without `max`); a rule that asks for more is refused. And a sequence with an
+**unbounded** step (`"max": null`) keeps at most `MAX_RUN_EVENTS` (200) events while it is open. If it
+needs one more it is dropped and its match is lost; the log names the rule and
+`patternstudio_sequence_runs_capped_total` counts it. The setting applies to the embedded mode and to
+dry-runs; a worker has `--max-run-events`. Raising it is expensive for rules with `skip: "no_skip"`: see
+"Sequence bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max`
+never lose a match this way.
 
 Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
 (3 600 000), `EVENT_KEY_FIELDS`, `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,

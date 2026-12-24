@@ -390,6 +390,7 @@ class Engine:
         self._rules.pop(rule_id, None)
         self._matchers.pop(rule_id, None)
         self._entries.pop(rule_id, None)
+        self._ctx.capped.pop(rule_id, None)
         self._drop_rule_state(rule_id)
         self._table = None  # rebuilt on first use
 
@@ -415,6 +416,11 @@ class Engine:
     def state_size(self) -> int:
         """Total number of live partition states across all rules."""
         return sum(len(parts) for parts in self._partitions.values())
+
+    @property
+    def runs_capped_by_rule(self) -> dict[str, int]:
+        """``stats["runs_capped"]`` by rule id, since this engine was built (not in snapshots)."""
+        return dict(self._ctx.capped)
 
     def has_pending_deadlines(self) -> bool:
         """True when some partition slot has a live scheduled deadline (``slot.armed``).

@@ -143,6 +143,13 @@ class Metrics:
             )
         family("patternstudio_alerts_emitted_total", "counter", "Alerts emitted by the backend.")
         out.append(f"patternstudio_alerts_emitted_total {_number(backend.get('alerts'))}")
+        family(
+            "patternstudio_sequence_runs_capped_total",
+            "counter",
+            "Sequences dropped at the event limit (embedded engine; the log names the rule).",
+        )
+        capped = _number((backend.get("engine") or {}).get("runs_capped"))
+        out.append(f"patternstudio_sequence_runs_capped_total {capped}")
         family("patternstudio_ai_generate_attempts_total", "counter", "Model attempts.")
         out.append(f"patternstudio_ai_generate_attempts_total {ai_attempts}")
         family("patternstudio_ai_generate_failures_total", "counter", "Failed generations.")
