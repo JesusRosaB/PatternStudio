@@ -265,8 +265,9 @@ class Timer:
         self._start()
 
     def _start(self) -> None:
-        self.conn, other = multiprocessing.Pipe()
-        self.process = multiprocessing.Process(target=_child, args=(other,), daemon=True)
+        context = multiprocessing.get_context("spawn")  # the same on every platform
+        self.conn, other = context.Pipe()
+        self.process = context.Process(target=_child, args=(other,), daemon=True)
         self.process.start()
 
     def run(self, kind: str, job: Any) -> tuple[float, str]:
