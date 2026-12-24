@@ -212,12 +212,14 @@ def test_rebinding_after_registration_is_blocked_at_send() -> None:
 class _Endpoint:
     def __init__(self, delay_s: float = 0) -> None:
         self.bodies: list[dict[str, Any]] = []
+        self.entered = threading.Event()
         self.release = threading.Event()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                outer.entered.set()
                 outer.release.wait(delay_s)
                 outer.bodies.append(json.loads(body))
                 try:
@@ -260,15 +262,17 @@ def test_hung_endpoint_does_not_slow_ingest_and_overflow_is_counted() -> None:
         with mk(registry) as c:
             wid = add(c, url=endpoint.url)["id"]
             put_rule(c, threshold())
-            started = time.monotonic()
-            for _ in range(5):
-                send(c, *[50] * 100)
-            assert within(time.monotonic() - started, 4)
 
             def stats() -> dict[str, int]:
                 return dict(c.get(f"/v2/webhooks/{wid}").json()["stats"])
 
-            wait_until(lambda: stats()["dropped_overflow"] == 449)
+            send(c, 50)
+            wait_until(lambda: endpoint.entered.is_set())  # it holds this one, the rest must queue
+            started = time.monotonic()
+            for _ in range(5):
+                send(c, *[50] * 100)
+            assert within(time.monotonic() - started, 4)
+            wait_until(lambda: stats()["dropped_overflow"] == 450)
             assert stats()["queue_depth"] == 50
             leaving = time.monotonic()
         assert within(time.monotonic() - leaving, 4)  # shutdown is bounded as well

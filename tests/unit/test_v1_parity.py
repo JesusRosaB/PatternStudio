@@ -549,10 +549,10 @@ def _check_sequences(events: list[dict[str, Any]]) -> None:
 
 
 @settings(
-    # PARITY_EXAMPLES=5000 python -m pytest ... -k random  for a longer campaign
+    # HYPOTHESIS_PROFILE=random PARITY_EXAMPLES=5000 python -m pytest ... -k random  for a longer
+    # campaign with other inputs each time; the default is the same inputs in every run
     max_examples=int(os.environ.get("PARITY_EXAMPLES", "300")),
     deadline=None,
-    derandomize=False,
     print_blob=True,
     suppress_health_check=[HealthCheck.too_slow],
 )

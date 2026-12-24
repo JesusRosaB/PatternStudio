@@ -14,6 +14,7 @@ from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore, StoredRule, StoreError
 from patternstudio.ir.models import Rule
 
+from ..timing import join_all
 from .conftest import TOKEN
 
 H = {"Authorization": f"Bearer {TOKEN}"}
@@ -363,8 +364,7 @@ def test_rule_limit_holds_under_concurrency() -> None:
     threads = [threading.Thread(target=go, args=(i,)) for i in range(20)]
     for t in threads:
         t.start()
-    for t in threads:
-        t.join()
+    join_all(threads)
     assert results.count(201) == 5 and results.count(409) == 15
     assert store.count() == 5
 

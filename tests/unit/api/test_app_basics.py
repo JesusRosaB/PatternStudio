@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -221,7 +222,9 @@ def test_import_patternstudio_without_api_extra() -> None:
         "import patternstudio, patternstudio.runtime\n"
         "print('ok')\n"
     )
-    out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    out = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=60
+    )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
 
@@ -274,6 +277,21 @@ def test_default_deny_route_without_depends_and_unknown_path() -> None:
     ok = c.post("/v2/_open_by_mistake", json={"a": 1}, headers={"Authorization": f"Bearer {TOKEN}"})
     assert ok.status_code == 200
     assert c.get("/v2/health").status_code == 200
+
+
+def test_every_route_but_health_refuses_requests_without_a_valid_token() -> None:
+    """Whatever a route declares: one that is added later is covered too."""
+    app = create_app(Settings(tokens=(TOKEN,)))
+    c = TestClient(app, raise_server_exceptions=False)
+    routes = {(m, p) for p, item in app.openapi()["paths"].items() for m in item}
+    assert len(routes) > 25 and ("get", "/v2/health") in routes
+    for method, path in sorted(routes - {("get", "/v2/health")}):
+        url = re.sub(r"\{[^}]*\}", "1", path)
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}):
+            r = c.request(method, url, headers=headers)
+            assert r.status_code == 401, (method, path)
+            _assert_error(r.json(), "unauthorized")
+            assert r.headers["www-authenticate"] == "Bearer"
 
 
 def test_default_deny_websocket_rejected_without_token() -> None:

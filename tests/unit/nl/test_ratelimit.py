@@ -6,6 +6,8 @@ import pytest
 
 from patternstudio.api.ratelimit import TokenBucket
 
+from ..timing import join_all
+
 
 class Clock:
     def __init__(self) -> None:
@@ -62,5 +64,5 @@ def test_thread_safety_never_exceeds_burst() -> None:
 
     ts = [threading.Thread(target=hit) for _ in range(8)]
     [t.start() for t in ts]
-    [t.join() for t in ts]
+    join_all(ts)
     assert sum(granted) == 5

@@ -821,6 +821,8 @@ assert not any(m.split(".")[0] in {"fastapi", "starlette", "uvicorn"} for m in s
 Client("http://x", "t").close()
 print("ok")
 """
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    r = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=60
+    )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "ok"

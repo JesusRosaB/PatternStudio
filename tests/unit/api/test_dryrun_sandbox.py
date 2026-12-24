@@ -15,9 +15,10 @@ from fastapi.testclient import TestClient
 from patternstudio.api.errors import ApiError
 from patternstudio.api.settings import Settings
 
-from ..timing import within
+from ..timing import join_all, within
 from . import dryrun_hooks
 from .conftest import TOKEN
+from .serving import wait_until
 from .test_dryrun import seq_rule
 from .test_rules_api import mk, v2
 
@@ -69,11 +70,12 @@ def test_second_concurrent_request_gets_429() -> None:
         target=lambda: first.append(cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": []}))
     )
     t.start()
-    time.sleep(1.0)
+    # the slot is taken before the child starts, and kept until it ends (it sleeps 2 s)
+    wait_until(lambda: len(multiprocessing.active_children()) > 0)
     r = cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": []})
     assert r.status_code == 429 and r.json()["error"]["code"] == "busy"
     assert r.headers["retry-after"] == "1"
-    t.join()
+    join_all([t])
     assert first[0].status_code == 200
     # the slot is released afterwards
     assert cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": []}).status_code == 200
@@ -90,7 +92,9 @@ def test_child_entry_module_does_not_import_fastapi() -> None:
         "import patternstudio.api.dryrun_child\n"
         "assert not any(m.split('.')[0] in ('fastapi', 'starlette') for m in sys.modules)\n"
     )
-    out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    out = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=60
+    )
     assert out.returncode == 0, out.stderr
 
 

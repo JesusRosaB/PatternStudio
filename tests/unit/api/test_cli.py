@@ -228,7 +228,12 @@ def test_cli_missing_kafka_extra_exit_3(missing: str, args: list[str], hint: str
         f"sys.exit(main(['serve', *{args!r}]))\n"
     )
     out = subprocess.run(
-        [sys.executable, "-c", code], check=False, capture_output=True, text=True, env=env()
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env(),
+        timeout=60,
     )
     assert out.returncode == EXIT_NO_EXTRA == 3 and hint in out.stderr
     assert "Traceback" not in out.stderr
@@ -244,6 +249,7 @@ def test_unusable_database_exits_1_without_its_path(
         capture_output=True,
         text=True,
         env=env(),
+        timeout=60,
     )
     assert out.returncode == EXIT_FAILURE
     assert "database" in out.stderr and "secretdir" not in out.stderr
@@ -324,7 +330,12 @@ def test_a_failing_backend_logs_neither_traceback_nor_error_text(step: str) -> N
         "sys.exit(m.serve(args, Settings(tokens=('t',))))\n"
     )
     out = subprocess.run(
-        [sys.executable, "-c", code], check=False, capture_output=True, text=True, env=env()
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env(),
+        timeout=60,
     )
     text = out.stdout + out.stderr
     if step == "start":

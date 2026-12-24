@@ -14,6 +14,7 @@ from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.serialize import match_to_dict
 
+from ..timing import join_all
 from .conftest import TOKEN
 from .test_rules_api import FakeDeployer, mk, v2
 
@@ -249,8 +250,7 @@ def test_concurrent_dry_runs_independent() -> None:
     threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
     for t in threads:
         t.start()
-    for t in threads:
-        t.join()
+    join_all(threads)
     for i in range(8):
         assert len(results[i]["matches"]) == 19 - i
         assert {m["rule_id"] for m in results[i]["matches"]} == {f"r{i}"}

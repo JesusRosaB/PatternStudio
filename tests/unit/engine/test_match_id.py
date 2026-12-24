@@ -191,6 +191,7 @@ def test_ids_stable_across_processes() -> None:
             capture_output=True,
             text=True,
             check=True,
+            timeout=60,
             cwd=ROOT,
             env={**os.environ, "PYTHONHASHSEED": seed},
         )

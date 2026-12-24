@@ -442,7 +442,9 @@ def test_module_imports_without_confluent_kafka_and_the_constructor_says_what_to
         "try: KafkaBackend('b', events_topic='e', rules_topic='r', alerts_topic='a')\n"
         "except KafkaUnavailableError as exc: print(exc)\n"
     )
-    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    out = subprocess.run(
+        [sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=60
+    )
     assert "patternstudio[kafka]" in out.stdout
 
 

@@ -16,7 +16,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStream
 
-from ..timing import within
+from ..timing import join_all, within
 from .conftest import TOKEN
 from .live_rules import rule, threshold
 from .serving import H, serving, wait_until
@@ -303,7 +303,7 @@ def test_keepalive_while_only_other_rules_fire() -> None:
         assert text(s) == ": keepalive\n\n"
     finally:
         stop.set()
-        t.join()
+        join_all([t])
 
 
 def test_settings() -> None:

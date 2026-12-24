@@ -18,6 +18,8 @@ from patternstudio.api.store import (
 )
 from patternstudio.ir.models import Rule
 
+from ..timing import join_all
+
 
 def make_rule(rule_id: str, name: str | None = None, **kw: Any) -> Rule:
     data: dict[str, Any] = {
@@ -284,8 +286,7 @@ class TestRuleStoreContract:
         threads = [threading.Thread(target=work) for _ in range(8)]
         for th in threads:
             th.start()
-        for th in threads:
-            th.join()
+        join_all(threads)
         assert errors == []
         assert [v.version for v in store.versions("r1")] == list(range(1, 42))
         assert store.get("r1").version == 41
@@ -304,8 +305,7 @@ class TestRuleStoreContract:
         threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
         for th in threads:
             th.start()
-        for th in threads:
-            th.join()
+        join_all(threads)
         assert errors == []
         assert store.count() == 400
         seen: list[str] = []
