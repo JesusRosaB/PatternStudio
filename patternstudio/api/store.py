@@ -73,6 +73,10 @@ class RuleStore(Protocol):
         limit: int = 100,
         after: str | None = None,
     ) -> builtins.list[StoredRule]: ...
+    def ids(self, *, after: str | None = None, limit: int = 100) -> builtins.list[str]:
+        """Rule ids greater than ``after``, ascending; works for unreadable rules too."""
+        ...
+
     def versions(self, rule_id: str) -> builtins.list[RuleVersion]: ...
     def get_version(self, rule_id: str, version: int) -> RuleVersion: ...
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule: ...
@@ -186,6 +190,11 @@ class MemoryRuleStore:
                 if len(out) >= limit:
                     break
             return out
+
+    def ids(self, *, after: str | None = None, limit: int = 100) -> builtins.list[str]:
+        with self._lock:
+            found = sorted(r for r in self._rules if after is None or r > after)
+        return found[: _clamp(limit)]
 
     def versions(self, rule_id: str) -> builtins.list[RuleVersion]:
         with self._lock:
@@ -450,6 +459,14 @@ class SqliteRuleStore:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._stored(r) for r in rows]
+
+    def ids(self, *, after: str | None = None, limit: int = 100) -> builtins.list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM rules WHERE ? IS NULL OR id > ? ORDER BY id LIMIT ?",
+                (after, after, _clamp(limit)),
+            ).fetchall()
+        return [str(r[0]) for r in rows]
 
     def versions(self, rule_id: str) -> builtins.list[RuleVersion]:
         with self._lock:

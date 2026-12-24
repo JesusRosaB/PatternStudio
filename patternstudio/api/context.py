@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
+from patternstudio.api.backend import Backend
 from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
 from patternstudio.api.safety import check_regex_safety
@@ -34,6 +35,7 @@ class ApiContext:
     store: RuleStore
     deployer: Deployer
     streams: StreamRegistry
+    backend: Backend
     # one lock across store write + deployer call + mark_deploy for every rule mutation, so the
     # runtime always ends in the state of the last store write (and the rule limit holds).
     write_lock: threading.RLock = field(default_factory=threading.RLock)

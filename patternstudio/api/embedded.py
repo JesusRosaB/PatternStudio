@@ -11,6 +11,9 @@ clock minus their ``allowed_lateness_ms``.
 **Event ids** are ``api:<seq>``, and ``seq`` starts again at 1 in every process, so a
 ``match_id`` is only unique within one run of the process.
 
+**Memory.** The engine has no state TTL: a stateful rule keeps one state per partition key until
+it matches, expires or is replaced, so high-cardinality ``partition_by`` fields grow memory.
+
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
 cap on every field a regex reads (:mod:`patternstudio.api.limits`) are mitigations, not a

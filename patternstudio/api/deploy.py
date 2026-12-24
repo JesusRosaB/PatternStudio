@@ -17,7 +17,7 @@ class Deployer(Protocol):
 
 
 class NullDeployer:
-    """Default: stores rules without pushing them anywhere."""
+    """Stores rules without pushing them anywhere (``create_app(deployer=NullDeployer())``)."""
 
     def apply(self, stored: StoredRule) -> None:
         del stored

@@ -1,8 +1,15 @@
-"""FastAPI app factory for the ``/v2`` API."""
+"""FastAPI app factory for the ``/v2`` API.
+
+Run **one** API worker process per rule database file: the rule write lock, the embedded engine
+and the alert buffer live in the process, so several workers over one file would each hold a
+different runtime state (``uvicorn --workers 1``, the default).
+"""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -10,20 +17,25 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import patternstudio
 from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorized
+from patternstudio.api.backend import Backend, BackendDeployer
 from patternstudio.api.context import ApiContext
-from patternstudio.api.deploy import Deployer, NullDeployer
+from patternstudio.api.deploy import Deployer
+from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
 from patternstudio.api.routes_dryrun import build_dryrun_router
+from patternstudio.api.routes_events import build_events_router
 from patternstudio.api.routes_rules import build_rules_router
 from patternstudio.api.routes_streams import build_streams_router
 from patternstudio.api.routes_validate import build_validate_router
 from patternstudio.api.settings import Settings
+from patternstudio.api.startup import republish_rules
 from patternstudio.api.store import RuleStore, SqliteRuleStore
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
 
@@ -145,14 +157,44 @@ def create_app(
     settings: Settings,
     *,
     store: RuleStore | None = None,
-    backend: object | None = None,
+    backend: Backend | None = None,
     nl: object | None = None,
     deployer: Deployer | None = None,
     streams: StreamRegistry | None = None,
 ) -> FastAPI:
-    """Build the app. ``backend``/``nl`` are accepted for later tasks and ignored."""
-    del backend, nl
+    """Build the app. ``nl`` is accepted for a later task and ignored.
+
+    ``backend`` (default: an :class:`EmbeddedBackend`) receives events and serves alerts, and
+    rules are deployed to it unless ``deployer`` is given. The app lifespan re-publishes the
+    stored rules, then starts the backend, and stops it at shutdown.
+    """
+    del nl
+    if backend is None:
+        backend = EmbeddedBackend(
+            alert_buffer=settings.alert_buffer, max_regex_field_len=settings.max_event_string_len
+        )
+    if streams is None:
+        in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
+        streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
+    ctx = ApiContext(
+        settings=settings,
+        store=store if store is not None else SqliteRuleStore(settings.db_path),
+        deployer=deployer if deployer is not None else BackendDeployer(backend),
+        streams=streams,
+        backend=backend,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await run_in_threadpool(republish_rules, ctx)
+        try:
+            await run_in_threadpool(ctx.backend.start)
+            yield
+        finally:
+            await run_in_threadpool(ctx.backend.stop)
+
     app = FastAPI(
+        lifespan=lifespan,
         title="PatternStudio API",
         version=patternstudio.__version__,
         docs_url=None,
@@ -161,15 +203,6 @@ def create_app(
     )
     app.state.settings = settings
     app.state.token_digests = digests(settings.tokens)
-    if streams is None:
-        in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
-        streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
-    ctx = ApiContext(
-        settings=settings,
-        store=store if store is not None else SqliteRuleStore(settings.db_path),
-        deployer=deployer if deployer is not None else NullDeployer(),
-        streams=streams,
-    )
 
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
@@ -210,6 +243,7 @@ def create_app(
     app.include_router(build_validate_router(ctx))
     app.include_router(build_streams_router(ctx))
     app.include_router(build_dryrun_router(ctx))
+    app.include_router(build_events_router(ctx))
 
     def _openapi() -> dict[str, Any]:
         if app.openapi_schema is None:

@@ -20,8 +20,9 @@ from patternstudio.ir.validate import RuleValidationError
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
 _RULE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+STREAM_NAME_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
 RuleId = Annotated[str, Path(pattern=RULE_ID_PATTERN)]
-StreamName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]
+StreamName = Annotated[str, Path(pattern=STREAM_NAME_PATTERN)]
 
 
 class StoredRuleOut(TypedDict):
