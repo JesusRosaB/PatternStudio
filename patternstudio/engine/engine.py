@@ -582,7 +582,7 @@ class Engine:
         """
         if self._watermark is not None and ts_ms < self._watermark:
             return []  # monotonic: never moves backwards
-        self._watermark = ts_ms
+        self._watermark = self._ctx.watermark = ts_ms
         self._ctx.event_id = None  # no event is being offered
         out: list[Match] = []
         for entry in self._enabled:  # immutable tuple: safe to iterate while firing
@@ -806,7 +806,7 @@ class Engine:
         self._partitions = partitions
         self._deadlines = deadlines
         self._tick = tick
-        self._watermark = watermark
+        self._watermark = self._ctx.watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update(stats)
 

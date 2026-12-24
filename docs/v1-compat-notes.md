@@ -9,7 +9,7 @@ random multi-sensor streams.
 Everything not listed here is expected to match v1 exactly. Each accepted deviation below is
 pinned by a strict xfail test (`test_deviation_*`), so if v2 ever starts to match v1 on it the
 suite fails and this page must be updated; `test_deviation_pins_exact_outputs` also pins the
-exact v2 output for D1, D3, D4 and D5.
+exact v2 output for D1, D3, D4, D5 and D7.
 
 ## Accepted deviations
 
@@ -62,22 +62,24 @@ exact v2 output for D1, D3, D4 and D5.
 - **v1:** one buffer entry per bucket, kept forever, so an out-of-order event can join any old
   bucket.
 - **v2:** keeps the bucket of the newest event and the one before it. An event older than that
-  opens a fresh bucket.
+  opens a fresh bucket. This is about rules in processing time, which is what `compile_v1`
+  produces; an event-time rule keeps every bucket that an event accepted by its
+  `allowed_lateness_ms` can still fall in.
 - **Why:** v1 state grows without bound per key. Only out-of-order input is affected.
 - **Example:** tumbling 10 s, `sum >= 10`, stream `5@0, 1@25, 5@3`: v1 alerts at 3 s (bucket
   0 holds 5 + 5); v2 does not.
 - **Tests:** `test_deviation_tumbling_out_of_order_older_bucket`; random timestamps are
   non-decreasing.
 
-### D5. v1 never expires a sequence started at timestamp 0
+### D5. v1 never expires a sequence or session started at timestamp 0
 
 - **v1:** the timeout check is `if seq['start_ts'] and ...`, so a cursor started at
-  `ts_ms == 0` (epoch 0) never times out.
-- **v2:** `within` applies to every run.
+  `ts_ms == 0` (epoch 0) never times out. Sessions have the same check on their last event.
+- **v2:** `within` applies to every run, and the gap to every session.
 - **Why:** v1 bug (falsy zero). Real event timestamps are not 0.
 - **Example:** `A@0 s, B@100 s`, within 10 s: v1 alerts at 100 s; v2 does not.
-- **Tests:** `test_deviation_sequence_started_at_epoch_zero`; random streams start at
-  `1_700_000_000 s`.
+- **Tests:** `test_deviation_sequence_started_at_epoch_zero` and, for sessions,
+  `test_deviation_pins_exact_outputs`; random streams start at `1_700_000_000 s`.
 
 ### D6. Unknown v1 operators and aggregators are refused
 
@@ -103,9 +105,21 @@ exact v2 output for D1, D3, D4 and D5.
   missing a required key (v1 raises on every event, so it never alerts); an unknown
   `window_type` (v1 never alerts). Plus the empty conditions of D2.
 
+### D7. Sliding and session windows place out-of-order events by timestamp
+
+- **v1:** the window is what is left in the history in arrival order. An older event is
+  evaluated together with newer ones, however far apart they are.
+- **v2:** an event is evaluated against its own window: the entries of the last `size` before
+  its timestamp, or the session its timestamp belongs to.
+- **Why:** v1 raises alerts for windows that never existed. Ordered input is not affected.
+- **Example:** sliding 10 s `count >= 2`, stream `5@100, 5@0`: v1 alerts at 0 s with two
+  events 100 s apart; v2 does not.
+- **Tests:** `test_deviation_window_out_of_order_event[sliding|session]`; random timestamps are
+  non-decreasing.
+
 ## Not deviations (checked)
 
-- Session reset is `ts - last_ts > gap` (strict) and is skipped while `last_ts == 0`, in both.
+- Session reset is `ts - last_ts > gap` (strict), in both (except after timestamp 0, D5).
 - `rate` spans the first to last history entry including non-numeric entries, in both.
 - An event without the window field still evaluates the window (sliding/session/tumbling) and
   can alert, in both.

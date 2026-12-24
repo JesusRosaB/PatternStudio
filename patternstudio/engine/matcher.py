@@ -38,10 +38,13 @@ class MatchContext:
     when the caller gave none, and outside ``on_event``). A matcher that binds the event
     records it in ``RawMatch.event_ids`` (parallel to ``event_ts``); one that keeps bound
     events in its state must keep their ids too (and snapshot/restore them).
+
+    ``watermark`` is the engine's current watermark (``None`` before the first one).
     """
 
     stats: dict[str, int]
     event_id: EventId = None
+    watermark: int | None = None
 
     def incr(self, name: str, n: int = 1) -> None:
         self.stats[name] = self.stats.get(name, 0) + n

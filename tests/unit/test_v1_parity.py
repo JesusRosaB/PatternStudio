@@ -303,12 +303,25 @@ def test_deviation_sequence_started_at_epoch_zero() -> None:
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="docs/v1-compat-notes.md D7: windows place events by timestamp",
+)
+@pytest.mark.parametrize("kind", ["sliding", "session"])
+def test_deviation_window_out_of_order_event(kind: str) -> None:
+    rules = [window("cnt", kind, "count", ">=", 2, 10)]
+    events = [ev(100, value=5), ev(0, value=5)]  # the second is 100 s older
+    assert v1_oracle.run(rules, events) != []
+    assert run_v2(rules, events) == v1_oracle.run(rules, events)
+
+
 def ms(t: float) -> int:
     return int((T0 + t) * 1000)
 
 
 def test_deviation_pins_exact_outputs() -> None:
-    """Positive pins for D1, D3, D4, D5: the exact v1 and v2 outputs, so that a crash or a
+    """Positive pins for D1, D3, D4, D5, D7: the exact v1 and v2 outputs, so that a crash or a
     different wrong v2 output cannot hide behind the strict xfails above."""
     ab = [seq("ab", [cond("action", "==", "A"), cond("action", "==", "B")], 10)]
     d1 = [ev(0, action="A"), ev(8, action="A"), ev(11, action="B")]
@@ -331,6 +344,18 @@ def test_deviation_pins_exact_outputs() -> None:
     ]
     assert v1_oracle.run(ab, d5) == [("ab", 100_000)]
     assert run_v2(ab, d5) == []
+
+    # same falsy zero in v1 sessions: an event at 0 never closes one
+    session = [window("cnt", "session", "count", ">=", 2, 10)]
+    zero = [{"sensor_id": "s1", "timestamp": t, "value": 1} for t in (0, 100)]
+    assert v1_oracle.run(session, zero) == [("cnt", 100_000)]
+    assert run_v2(session, zero) == []
+
+    d7 = [ev(100, value=5), ev(0, value=5)]
+    for kind in ("sliding", "session"):
+        rules = [window("cnt", kind, "count", ">=", 2, 10)]
+        assert v1_oracle.run(rules, d7) == [("cnt", ms(0))]
+        assert run_v2(rules, d7) == []
 
 
 @pytest.mark.xfail(
