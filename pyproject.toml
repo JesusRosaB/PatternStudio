@@ -40,6 +40,7 @@ module = [
     "patternstudio.runtime", "patternstudio.runtime.*",
     "patternstudio.api", "patternstudio.api.*",
     "patternstudio.sdk", "patternstudio.sdk.*",
+    "patternstudio.explain", "patternstudio.nl", "patternstudio.nl.*",
 ]
 strict = true
 
