@@ -45,5 +45,5 @@ module = [
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["confluent_kafka", "confluent_kafka.*"]
+module = ["confluent_kafka", "confluent_kafka.*", "google", "google.*"]
 ignore_missing_imports = true
