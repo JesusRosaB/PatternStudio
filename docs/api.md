@@ -414,14 +414,14 @@ older errors (92 with `ruff check .`).
 
 **Not verified:**
 
-- **The Kafka mode in its current state.** Docker was not running, so
-  `tests/integration/test_api_kafka.py` was **not** run again. It passed once, on 2026-12-24, against
-  one `apache/kafka:3.8.0` broker, and the full compose stack was tried by hand once. Both were
-  before the last changes to `kafka_backend.py`, among them commit `f7e8350`, which changed how
-  messages are sent. Since then only tests with fake clients have run.
+- **The compose stack with the `api` image in its current state.** `tests/integration/test_api_kafka.py`
+  passed again on 2026-12-24 (`2 passed in 40.95s`, one `apache/kafka:3.8.0` broker, after the last
+  changes to `kafka_backend.py`, commit `f7e8350` included). The full compose stack with the built
+  `Dockerfile.api` image was tried by hand once, before those changes, and not repeated.
 - Kafka beyond that run: several brokers, a real fatal client error, startup with 1 000 rules, and
   the open risks of the workers in [runtime.md](runtime.md).
-- Load: no throughput, latency or long-running test of the API in either mode.
+- Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
+  over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
 - Several API instances behind a load balancer, or any reverse proxy.
 - `ai-generate` against a real model.
 - Webhooks over TLS with a real certificate, or to a public host.
