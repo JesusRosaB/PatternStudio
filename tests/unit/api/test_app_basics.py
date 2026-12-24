@@ -3,12 +3,14 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
 import pytest
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 from starlette.websockets import WebSocketDisconnect
 
 import patternstudio
@@ -279,12 +281,28 @@ def test_default_deny_route_without_depends_and_unknown_path() -> None:
     assert c.get("/v2/health").status_code == 200
 
 
+def _routes(routes: Iterable[Any]) -> Iterator[tuple[str, str]]:
+    """Every (method, path) that the app serves, in the OpenAPI document or not."""
+    for route in routes:
+        if isinstance(route, Route):
+            for method in route.methods or ():
+                yield method.lower(), route.path
+        else:  # recent versions of FastAPI keep the included routers as they are
+            yield from _routes(route.original_router.routes)
+
+
 def test_every_route_but_health_refuses_requests_without_a_valid_token() -> None:
     """Whatever a route declares: one that is added later is covered too."""
     app = create_app(Settings(tokens=(TOKEN,)))
+
+    @app.get("/v2/_hidden", include_in_schema=False)
+    def hidden() -> None: ...
+
     c = TestClient(app, raise_server_exceptions=False)
-    routes = {(m, p) for p, item in app.openapi()["paths"].items() for m in item}
-    assert len(routes) > 25 and ("get", "/v2/health") in routes
+    routes = set(_routes(app.routes))
+    documented = {(m, p) for p, item in app.openapi()["paths"].items() for m in item}
+    assert len(documented) > 25 and ("get", "/v2/health") in documented
+    assert routes >= documented | {("get", "/v2/_hidden")}
     for method, path in sorted(routes - {("get", "/v2/health")}):
         url = re.sub(r"\{[^}]*\}", "1", path)
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}):
