@@ -6,6 +6,7 @@ allows this origin only, so the page cannot load from or send to any other host.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path, PurePath
 
 from starlette.exceptions import HTTPException
@@ -35,6 +36,16 @@ CONTENT_TYPES = {
 
 
 class ConsoleFiles(StaticFiles):
+    def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
+        r"""Refuse absolute paths before the file system sees them.
+
+        Some versions of Starlette (0.48) resolve them first and compare later. On Windows resolving
+        ``\\host\share`` connects to that host, which anyone could then choose without a token.
+        """
+        if path.startswith(("/", "\\")) or ":" in path or "\x00" in path:
+            return "", None
+        return super().lookup_path(path)
+
     async def get_response(self, path: str, scope: Scope) -> Response:
         try:
             response = await super().get_response(path, scope)

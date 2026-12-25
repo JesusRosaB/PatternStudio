@@ -67,7 +67,8 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
   only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it.
 - The files of the web console (`GET` and `HEAD` under `/ui/`, and `/`, which leads there) are public.
   They hold no data: every call the console makes to `/v2` needs a token.
-  `PATTERNSTUDIO_API_CONSOLE=false` turns the console off.
+  `PATTERNSTUDIO_API_CONSOLE=false` turns the console off. The console is not supported under a root path
+  (the `root_path` of an ASGI server, or a proxy that adds a prefix): with a root path its files answer 401.
 - Unknown paths also answer 401 without a token. Tokens in the query string are ignored.
 - All tokens have the same rights. There are no roles, no per-rule permissions and no tenants.
 - Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of

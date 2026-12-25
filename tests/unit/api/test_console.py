@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -104,8 +105,6 @@ def test_console_no_traversal(client: TestClient, path: str) -> None:
         "/ui/..\\app.py",
         "/ui/assets/../../app.py",
         "/ui//" + str(Path(patternstudio.api.__file__).with_name("app.py")),
-        "/ui/\\\\127.0.0.1\\c$\\x",
-        "/ui/a\x00b",
         "/ui/NUL",
         "/ui/../v2/rules",
     ],
@@ -113,6 +112,67 @@ def test_console_no_traversal(client: TestClient, path: str) -> None:
 def test_console_no_traversal_with_a_raw_path(client: TestClient, path: str) -> None:
     status, body = raw_get(client.app, path)
     assert status == 404 and b"create_app" not in body
+
+
+MARK = "marked-path"
+
+
+@pytest.fixture
+def touched(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The paths with ``MARK`` that reach the file system. They stop here: on Windows resolving
+    ``\\\\host\\share`` opens a connection to that host, and a test must not do that either."""
+    seen: list[str] = []
+
+    def guard(name: str) -> None:
+        real = getattr(os.path if name == "realpath" else os, name)
+
+        def stub(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if MARK in str(path):
+                seen.append(f"{name} {path}")
+                raise FileNotFoundError(path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os.path if name == "realpath" else os, name, stub)
+
+    guard("realpath")
+    guard("stat")
+    return seen
+
+
+def test_the_guard_sees_a_path_that_is_looked_up(client: TestClient, touched: list[str]) -> None:
+    assert raw_get(client.app, f"/ui/{MARK}")[0] in (404, 500)
+    assert touched
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"\\\\{MARK}\\share\\x",
+        f"a/\\\\{MARK}\\share\\x",
+        f"\\\\?\\UNC\\{MARK}\\share\\x",
+        f"\\{MARK}",
+        f"C:\\{MARK}",
+        f"C:{MARK}",
+        f"{MARK}:stream",
+        f"{MARK}\x00b",
+    ],
+)
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_console_never_looks_up_a_path_outside_its_folder(
+    client: TestClient, touched: list[str], path: str, method: str
+) -> None:
+    if os.name != "nt" and path.startswith("a/"):
+        path = path[2:]
+    assert raw_get(client.app, f"/ui/{path}", method)[0] == 404
+    assert touched == []
+
+
+@pytest.mark.parametrize("path", [f"/{MARK}", f"//{MARK}/share", f"\\{MARK}", f"C:/{MARK}"])
+def test_console_lookup_refuses_absolute_paths(
+    tmp_path: Path, touched: list[str], path: str
+) -> None:
+    assert ConsoleFiles(directory=tmp_path).lookup_path(path) == ("", None)
+    assert touched == []
 
 
 def test_console_exemption_does_not_open_the_api_under_a_root_path(client: TestClient) -> None:
