@@ -409,6 +409,7 @@ def test_alert_consumer_fills_buffer_and_survives_poll_error(
     assert cluster.consumers[0].closed and not any(s in caplog.text for s in SECRETS)
     conf = cluster.consumers[0].conf
     assert conf["auto.offset.reset"] == "latest" and conf["enable.auto.commit"] is False
+    assert conf["session.timeout.ms"] <= 10_000  # an old session delays the alerts by as much
 
 
 def test_an_alert_nested_too_deeply_does_not_break_the_alerts_route(cluster: Cluster) -> None:

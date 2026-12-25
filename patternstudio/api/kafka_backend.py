@@ -537,6 +537,8 @@ class KafkaBackend:
             "group.id": f"patternstudio-api-{uuid.uuid4().hex}",  # every instance sees all alerts
             "auto.offset.reset": "latest",
             "enable.auto.commit": False,
+            # after a broker outage the group waits for the session of the consumer's old member id
+            "session.timeout.ms": 10_000,
         }
         positions: dict[int, int] = {}  # next offset by partition; survives a reconnection
         while not stopping.is_set():
