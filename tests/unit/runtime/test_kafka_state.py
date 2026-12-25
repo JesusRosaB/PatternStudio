@@ -84,6 +84,7 @@ class _State:
     log: list[str] = field(default_factory=list)
     reads: list[int] = field(default_factory=list)
     hang: dict[str, threading.Event] = field(default_factory=dict)
+    refuse: FakeError | None = None  # why no record is stored
 
     def hit(self, name: str) -> None:
         self.log.append(name)
@@ -122,7 +123,7 @@ class _Producer:
         key: bytes,
         value: bytes | None,
         partition: int,
-        headers: Any,
+        headers: Any = None,
         on_delivery: Any,
     ) -> None:
         self.state.hit("produce")
@@ -130,6 +131,10 @@ class _Producer:
 
     def flush(self, timeout: float) -> int:
         self.state.hit("flush")
+        ends = {p: len(log) for p, log in self.state.logs.items()}
+        for partition, row, on_delivery in self.open:
+            ends[partition] = ends.get(partition, 0) + 1
+            on_delivery(self.state.refuse, _Msg(row, ends[partition] - 1))
         return 0
 
     def send_offsets_to_transaction(self, offsets: list[Any], member: Any, timeout: float) -> None:
@@ -202,7 +207,7 @@ class _Reader:
     def get_watermark_offsets(self, tp: Any, timeout: float, cached: bool) -> tuple[int, int]:
         assert cached is False
         end = len(self.state.logs.get(tp.partition, []))
-        return 0, end - (self.state.hidden if self.committed else 0)
+        return 0, max(0, end - (self.state.hidden if self.committed else 0))
 
     def assign(self, tps: list[Any]) -> None:
         assert self.committed
@@ -373,7 +378,7 @@ def test_a_timeout_replaces_the_producer_and_does_not_cost_one_wait_per_partitio
         store.save("t", 0, _doc(2))
     assert state.log[-1] == "purge" and "abort" not in state.log
     calls = len(state.log)
-    with pytest.raises(SnapshotNotSavedError, match="a moment ago"):
+    with pytest.raises(SnapshotNotSavedError, match="a moment ago: ."):
         store.save("t", 1, _doc(2))
     assert len(state.log) == calls
     clock.now += COOLDOWN_S
@@ -640,6 +645,77 @@ def test_transactions_that_do_not_work_are_noticed_before_the_first_event() -> N
     assert store.ready() is True
     store.save("t", 0, _doc(1))
     assert _store(state).load("t", 0) == _doc(1)
+
+
+def _until_it_gives_up(store: KafkaSnapshotStore, clock: _Clock) -> str:
+    with pytest.raises(SourceError) as info:
+        while not store.ready():
+            clock.now += 5
+            assert clock.now < 200
+    return str(info.value)
+
+
+def test_a_missing_permission_is_named_before_the_first_event() -> None:
+    state, clock = _State(), _Clock()
+    state.refuse = FakeError(29, "TOPIC_AUTHORIZATION_FAILED")
+    assert "needs Write on topic 'state'" in _until_it_gives_up(_store(state, clock=clock), clock)
+
+    # the client may only say that it threw the record away, and why when asked to commit
+    state, clock = _State(), _Clock()
+    state.refuse = FakeError(-152, "_PURGE_QUEUE")
+    why = FakeKafkaException(_TxnError(29, "TOPIC_AUTHORIZATION_FAILED", abort=True))
+    state.fail["commit"] = [why] * 100
+    assert "needs Write on topic 'state'" in _until_it_gives_up(_store(state, clock=clock), clock)
+
+    class _Blind(_Reader):
+        def poll(self, timeout: float) -> Any:
+            message = super().poll(timeout)
+            if message is not None:
+                message.error = lambda: FakeError(29, "TOPIC_AUTHORIZATION_FAILED")  # type: ignore[method-assign]
+            return message
+
+    state, clock = _State(), _Clock()
+    store = KafkaSnapshotStore(
+        *("b:1", "state", "g"),
+        consumer_factory=lambda conf: _Blind(conf, state),
+        producer_factory=lambda conf: _Producer(conf, state),
+        monotonic=clock,
+        sleep=clock.sleep,
+    )
+    assert "needs Read on topic 'state'" in _until_it_gives_up(store, clock)
+
+
+def test_a_reader_without_rights_on_its_group_reads_anyway() -> None:
+    """It never joins the group, so the refusal of the coordinator does not matter."""
+
+    class _NoGroup(_Reader):
+        refused = 0
+
+        def poll(self, timeout: float) -> Any:
+            if not self.refused:
+                self.refused = 1
+                message = _Msg((b"", b"", []), 0)
+                message.error = lambda: FakeError(30, "GROUP_AUTHORIZATION_FAILED")  # type: ignore[method-assign]
+                return message
+            return super().poll(timeout)
+
+    state = _State()
+    store = KafkaSnapshotStore(
+        *("b:1", "state", "g"),
+        consumer_factory=lambda conf: _NoGroup(conf, state),
+        producer_factory=lambda conf: _Producer(conf, state),
+    )
+    store.attach(_Owner())
+    assert store.ready()
+    store.save("t", 0, _doc(1))
+    assert store.load("t", 0) == _doc(1)
+
+
+def test_a_broker_that_never_ends_a_transaction_is_noticed_before_the_first_event() -> None:
+    state, clock = _State(), _Clock()
+    store = _store(state, clock=clock)
+    state.hidden = 2
+    assert "the broker did not end it" in _until_it_gives_up(store, clock)
 
 
 def test_an_open_transaction_is_waited_for_once_and_only_where_it_is() -> None:

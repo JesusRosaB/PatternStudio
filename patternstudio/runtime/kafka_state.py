@@ -39,8 +39,9 @@ first load waits a moment (``settle_s``) for a save that is about to end; the ot
 so that the partitions that are not affected go on.
 
 **At the start** :meth:`KafkaSnapshotStore.ready` checks what would otherwise go wrong in silence:
-that the topic exists, that its ``cleanup.policy`` does not delete snapshots, and that the broker
-can do transactions.
+that the topic exists, that its ``cleanup.policy`` does not delete snapshots, and that a
+transaction can be written, committed and read back. For that it writes a tombstone with the key
+``["check", group]``, which compaction removes.
 
 **Failures.** ``load`` returns ``None`` when there is no snapshot. Damaged data (a missing part,
 bad zlib or JSON, another envelope) gives ``None`` too and counts in :attr:`corrupt_count`, like
@@ -75,6 +76,7 @@ from typing import Any, Protocol, TypeVar
 from patternstudio.runtime.contracts import SourceError, TopicPartition
 from patternstudio.runtime.kafka import (
     ERR_PARTITION_EOF,
+    KAFKA_ERROR_CODES,
     ClientFactory,
     ConfigReader,
     TopicPartitionFactory,
@@ -98,6 +100,8 @@ CHUNK_BYTES = 500_000
 FIRST_WINDOW = 64
 """Offsets read first, counted from the end of the log; each further window is 8 times larger."""
 COOLDOWN_S = 5.0
+ERR_TOPIC_AUTHORIZATION = KAFKA_ERROR_CODES["TOPIC_AUTHORIZATION_FAILED"]
+_THROWN_AWAY = (-152, -151)  # _PURGE_QUEUE, _PURGE_INFLIGHT
 
 _Part = tuple[bytes, int, bytes]  # snapshot id, number of parts, data
 
@@ -188,6 +192,7 @@ class KafkaSnapshotStore:
         self._unsettled: set[int] = set()  # state partitions with an unfinished save
         self._parts: dict[TopicPartition, int] = {}  # parts that may exist, for the tombstones
         self._down_until = float("-inf")
+        self._down_why = ""
         self._failing_since: float | None = None
         self._next_try = float("-inf")
         self._error_logs = LogLimit()
@@ -266,8 +271,9 @@ class KafkaSnapshotStore:
         self._next_try = now + self.retry_s
         try:
             self._topic_partitions()
-            check_topic_keeps_everything("state", self.topic, self._read_config)
+            check_topic_keeps_everything("state", self.topic, self._read_config, self._sleep)
             self._check_transactions()
+            self._check_round_trip()
         except SnapshotUnavailableError as exc:
             since = self._failing_since = (
                 now if self._failing_since is None else self._failing_since
@@ -291,6 +297,68 @@ class KafkaSnapshotStore:
                 "transaction.state.log.min.isr=1; with ACLs, write and describe on the "
                 f"transactional ids that start with {self.group + '-state-'!r}"
             ) from exc
+
+    def _check_round_trip(self) -> None:
+        """Write a record in a transaction and read it: what a save and a load need."""
+        producer = self._connected()
+        deadline = self._monotonic() + self.timeout_s
+        stored: list[Any] = []
+
+        def delivered(err: Any, msg: Any) -> None:
+            stored.append(err if err is not None else msg.offset())
+
+        self._beat()
+        try:
+            producer.begin_transaction()
+            producer.produce(
+                self.topic,
+                key=json.dumps(["check", self.group]).encode(),
+                value=None,
+                partition=0,
+                on_delivery=delivered,
+            )
+            waiting = producer.flush(self._left(deadline))
+            if waiting or not stored:
+                raise TimeoutError(f"not stored in {self.timeout_s:.0f} s")
+            if not isinstance(stored[0], int):
+                raise self._not_stored(producer, stored[0])
+            self._retry(producer.commit_transaction, deadline)
+        except Exception as exc:
+            self._abandon(producer, exc)
+            self._down_until = float("-inf")  # the next try has its own pause
+            raise SnapshotUnavailableError(
+                f"state topic {self.topic!r}: a test record could not be written: {exc}"
+            ) from exc
+        offset = stored[0]
+        while True:
+            _, end = self._watermarks(self._reader, 0)
+            if end > offset:
+                break
+            if self._monotonic() >= deadline:
+                raise SnapshotUnavailableError(
+                    f"state topic {self.topic!r}: a transaction was committed, but the broker did "
+                    "not end it: can it reach its own advertised address, and the leaders of "
+                    "__transaction_state?"
+                )
+            self._sleep(0.05)
+        for _ in self._scan(0, offset, offset + 1):
+            pass
+
+    def _not_stored(self, producer: Any, err: Any) -> SnapshotNotSavedError:
+        """The reason why a record was not stored. If the transaction failed as a whole, the client
+        reports only that it threw the record away, and tells the reason when asked to commit."""
+        if _code(err) in _THROWN_AWAY:
+            try:
+                self._bounded(producer.commit_transaction, 1.0)
+            except Exception as exc:  # noqa: BLE001 - its text is the answer
+                err = _kafka_error(exc) or err
+        return SnapshotNotSavedError(f"not stored: {self._explained(err, 'Write')}")
+
+    def _explained(self, err: Any, operation: str) -> str:
+        text = _error_text(err)
+        if _code(err) == ERR_TOPIC_AUTHORIZATION or "Topic authorization failed" in text:
+            return f"no permission: the user needs {operation} on topic {self.topic!r} ({text})"
+        return text
 
     def _topic_partitions(self) -> int:
         if self._partitions is None:
@@ -431,7 +499,7 @@ class KafkaSnapshotStore:
     ) -> None:
         """One transaction: ``parts`` in order, and the group's ``offset``."""
         if self._monotonic() < self._down_until:
-            raise SnapshotNotSavedError("the broker did not answer a moment ago")
+            raise SnapshotNotSavedError(f"it failed a moment ago: {self._down_why}")
         where = self._partition_of(*tp)
         deadline = self._monotonic() + self.timeout_s
         failed: list[Any] = []
@@ -457,7 +525,7 @@ class KafkaSnapshotStore:
                 )
             waiting = producer.flush(self._left(deadline))
             if failed:
-                raise SnapshotNotSavedError(f"not stored: {_error_text(failed[0])}")
+                raise self._not_stored(producer, failed[0])
             if waiting:
                 raise TimeoutError(f"{waiting} parts not stored in {self.timeout_s} s")
             if offset is not None:
@@ -519,6 +587,7 @@ class KafkaSnapshotStore:
     def _abandon(self, producer: Any, exc: Exception) -> None:
         """End the failed transaction, or replace the producer if that is not possible."""
         self._beat()
+        self._down_why = str(exc)[:300]
         err = _kafka_error(exc)
         if producer is not None and (
             isinstance(exc, SnapshotNotSavedError) or _yes(err, "txn_requires_abort")
@@ -642,8 +711,14 @@ class KafkaSnapshotStore:
                 if err is not None:
                     if _code(err) == ERR_PARTITION_EOF:
                         return
-                    if _is_fatal(err) or self._monotonic() >= deadline:
-                        raise SnapshotUnavailableError(_error_text(err))
+                    if (
+                        _is_fatal(err)
+                        or _code(err) == ERR_TOPIC_AUTHORIZATION
+                        or self._monotonic() >= deadline
+                    ):
+                        raise SnapshotUnavailableError(
+                            f"{self.topic}[{where}]: {self._explained(err, 'Read')}"
+                        )
                     continue
                 if msg.offset() >= end:
                     return
