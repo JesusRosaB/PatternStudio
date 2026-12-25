@@ -1,0 +1,4 @@
+# Text files have LF line endings everywhere: a script or Dockerfile with CRLF fails on Linux.
+* text=auto eol=lf
+*.png binary
+*.ico binary

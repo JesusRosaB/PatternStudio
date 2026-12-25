@@ -52,13 +52,17 @@ x-worker: &worker
   stop_grace_period: 30s
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  read_only: true  # only the state volume and /tmp can be written
+  tmpfs: [/tmp]
+  mem_limit: 512m  # raise it if many partitions hold many open runs
   volumes:
     - worker-state:/state
 
 services:
   kafka:
-    image: apache/kafka:3.8.0
+    image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
     hostname: kafka
+    mem_limit: 2g  # its Java heap takes up to 1 GB
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -82,7 +86,7 @@ services:
       retries: 20
 
   kafka-init:
-    image: apache/kafka:3.8.0
+    image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
     depends_on:
       kafka:
         condition: service_healthy
@@ -143,6 +147,9 @@ services:
     stop_grace_period: 45s
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    read_only: true  # only the data volume and /tmp can be written
+    tmpfs: [/tmp]
+    mem_limit: 1g  # dry-runs, in processes of their own, count too
     environment:
       PATTERNSTUDIO_API_TOKENS:  # passed through from the environment, no default on purpose
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}

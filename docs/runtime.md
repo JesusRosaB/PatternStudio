@@ -31,6 +31,11 @@ first, where nothing listens: connections then time out, not every time.
 - The broker of that stack killed for 33 s, twice, by hand: nothing had to be restarted, accepted events
   were not lost, and absences cancelled after the outage did not alert. The workers lost their
   partitions and skipped the save and the commit, as `on_lost` intends.
+- That stack with a read-only file system and memory limits, and a record that is not JSON: it reached the
+  dead-letter topic with its reason.
+- A listener with SASL (`SASL_PLAINTEXT`, mechanism `PLAIN`): the API and a worker connected with the
+  `PATTERNSTUDIO_KAFKA_*` variables and an alert came through; with a wrong password the worker logged the
+  refusal without the password. TLS and SCRAM were not tried.
 - `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
 
 Not covered: several brokers, a change of leader, a long run of this version, a full disk. Everything
@@ -457,11 +462,14 @@ most, and closes any further one.
 ## Docker compose
 
 `docker-compose.runtime.yml`: single-broker Kafka (KRaft), topic creation (`patternstudio.events`
-with 3 partitions, `patternstudio.rules` compacted with 1, `patternstudio.alerts` with 3), two
+with 3 partitions, `patternstudio.rules` compacted with 1, `patternstudio.alerts` with 3,
+`patternstudio.dead-letter` with 1), two
 workers sharing one state volume, and the [`/v2` API](api.md) on port 8000. All ports are published on
 `127.0.0.1` only, because the broker and the metrics have no authentication. The header of the file
 says what to add before opening them. Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
-refuses everything but its health check.
+refuses everything but its health check. Each service has a memory limit (`mem_limit`), and the workers and
+the API can write only to their volume and `/tmp`. The images are pinned by digest: update the digests to get
+security fixes of the base images.
 
 ```
 docker compose -f docker-compose.runtime.yml up -d --build

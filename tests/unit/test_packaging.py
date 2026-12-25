@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -14,6 +16,27 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_the_version_is_the_same_in_both_places() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["version"] == patternstudio.__version__
+
+
+def test_every_dependency_has_a_lower_bound_that_ci_installs() -> None:
+    out = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "lower_bounds.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    names = [line.partition("==")[0] for line in out]
+    assert names == sorted(
+        ["confluent-kafka", "fastapi", "google-genai", "httpx", "pydantic", "uvicorn"]
+    )
+
+
+def test_the_images_are_pinned_by_digest() -> None:
+    files = [*ROOT.glob("Dockerfile.*"), ROOT / "docker-compose.runtime.yml"]
+    lines = [line for p in files for line in p.read_text(encoding="utf-8").splitlines()]
+    used = [s for s in map(str.strip, lines) if s.startswith(("FROM ", "image: apache"))]
+    assert len(used) == 4
+    assert all(re.search(r"@sha256:[0-9a-f]{64}$", s) for s in used)
 
 
 def test_the_links_of_the_readmes_work_outside_the_repository() -> None:

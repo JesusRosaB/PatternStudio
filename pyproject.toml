@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: System :: Monitoring",
     "Typing :: Typed",
 ]
-dependencies = ["pydantic>=2.6"]
+dependencies = ["pydantic>=2.8"]
 
 [project.optional-dependencies]
 # google-genai: for the test that checks our calls against the types of the real SDK.
@@ -34,15 +34,15 @@ dev = [
     "ruff>=0.17,<0.18",
     "mypy>=2.4,<3",
     "psutil",
-    "fastapi",
-    "httpx",
-    "uvicorn",
-    "google-genai",
+    "fastapi>=0.120",
+    "httpx>=0.28.1",
+    "uvicorn>=0.30",
+    "google-genai>=1.30",
 ]
 kafka = ["confluent-kafka>=2.4"]
-api = ["fastapi", "uvicorn"]
-sdk = ["httpx"]
-ai = ["google-genai"]
+api = ["fastapi>=0.120", "uvicorn>=0.30"]
+sdk = ["httpx>=0.28.1"]
+ai = ["google-genai>=1.30"]
 
 [project.urls]
 Homepage = "https://github.com/JesusRosaB/PatternStudio"
