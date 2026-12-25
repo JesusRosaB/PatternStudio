@@ -36,6 +36,8 @@ ck: Any = pytest.importorskip("confluent_kafka")
 
 from test_kafka_worker import STATE_TOPIC, _create_topics, _delete_topics, _worker
 
+from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
+
 DEADLINE_S = 60.0
 T0 = 1_700_000_000_000
 # a log cleaner that has work to do as soon as a segment is closed
@@ -393,6 +395,45 @@ def test_rules_survive_the_compaction_of_their_topic(run: _Run) -> None:
     run.event("Y", 5)
     run.flush()
     _wait(lambda: run.orders("a") == [1, 3, 5], "the alert of the new version")
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_a_recreated_rules_topic_stops_the_worker(run: _Run, running: bool) -> None:
+    """The versions of rules are offsets, which start again at 0: the worker would go on with the
+    rule that is gone, and ignore changes of the other one."""
+    rules = run.topics["rules"]
+    for rule in ("gone", "stay", "stay"):
+        run.rule(_rule(rule, _event("A")))
+    worker = run.start()
+    run.event("A", 1)
+    run.flush()
+    _wait(lambda: run.orders("gone") == run.orders("stay") == [1], "the first alerts")
+    run.wait_saved()
+    if not running:
+        run.kill(worker)
+    _delete_topics([rules])
+    time.sleep(2)
+    _create_topics({rules: (1, COMPACT_NOW)})
+    run.rule(_rule("stay", _event("A")))
+    if not running:
+        worker = run.start()
+    assert worker.wait(timeout=90) == 1
+    log = run.logs.read_text(encoding="utf-8", errors="replace")
+    assert "deleted and created again" in log and "clear the state" in log
+    assert run.orders("gone") == [1]
+
+
+def test_the_probe_reads_ends_and_topic_ids(run: _Run) -> None:
+    rules = run.topics["rules"]
+    look = KafkaProbe(BOOTSTRAP, ask_broker({}, rules, 5.0)).look
+    run.rule(_rule("a", _event("A")))
+    first = look([(rules, 0)])
+    run.rule(_rule("a", _event("B")))
+    second = look([(rules, 0)])
+    assert first.conclusive and second.conclusive and not second.problems
+    assert (first.ends[rules, 0], second.ends[rules, 0]) == (1, 2)
+    assert first.topic_id is not None and first.topic_id == second.topic_id
+    assert look([(run.topics["events"], 0)]).ends == {(run.topics["events"], 0): 0}
 
 
 def test_an_event_from_the_far_future_is_set_aside(run: _Run) -> None:

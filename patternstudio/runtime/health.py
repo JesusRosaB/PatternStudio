@@ -1,0 +1,171 @@
+"""Whether a worker does its work: the answer of ``/healthz``, and the errors in the log.
+
+A worker survives nearly every fault of Kafka by trying again, so a process that lives says little.
+A worker that for a minute cannot read, write or save, or does not know whether it has every rule
+change, is *not healthy*. It goes on trying, and is healthy again when it succeeds.
+
+:class:`Monitor` runs in a thread of its own, because the worker may hang. Every ``every_s`` it asks
+the brokers (:mod:`patternstudio.runtime.kafka_probe`), gives the answer to the rule feed, compares
+it with what the event consumer sees, and writes an error when the worker stops being healthy.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable, Collection, Mapping
+from typing import Protocol
+
+from patternstudio.runtime.contracts import TopicPartition
+from patternstudio.runtime.kafka_probe import View
+
+logger = logging.getLogger(__name__)
+
+UNHEALTHY_S = 60.0
+MAX_NAMED = 3
+
+
+class Reading(Protocol):
+    """What the monitor asks the worker, from another thread."""
+
+    def positions(self) -> Mapping[TopicPartition, tuple[int, int | None]]:
+        """Of each partition that is being read: the next offset to process, and the end of the log
+        that the consumer knows from its last fetch."""
+        ...
+
+    def troubles(self) -> Mapping[TopicPartition, tuple[int, str]]:
+        """Partitions that make no progress: for how many ms, and why."""
+        ...
+
+
+class Feed(Protocol):
+    def wanted(self) -> Collection[TopicPartition]: ...
+
+    def offer(self, view: View) -> None: ...
+
+    def trouble(self) -> str | None: ...
+
+
+class Monitor:
+    """``stuck()`` says why the main thread hangs, if it does. ``look=None``: no questions to the
+    brokers (tests)."""
+
+    def __init__(
+        self,
+        feed: Feed | None,
+        look: Callable[[Collection[TopicPartition]], View] | None,
+        stuck: Callable[[], str | None],
+        *,
+        every_s: float = 5.0,
+        unhealthy_s: float = UNHEALTHY_S,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._feed = feed
+        self._look = look
+        self._stuck = stuck
+        self._every_s = every_s
+        self._unhealthy_s = unhealthy_s
+        self._monotonic = monotonic
+        self.worker: Reading | None = None
+        """Set it once the worker exists."""
+        # partition -> since when it is not read, its position then, and why
+        self._unread: dict[TopicPartition, tuple[float, tuple[int, int | None], str]] = {}
+        self._last_round = monotonic()
+        self._was: str | None = None
+        self._stopping = threading.Event()
+        self._hurry = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="patternstudio-health", daemon=True)
+
+    def start(self) -> None:
+        self._last_round = self._monotonic()
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self._hurry.set()
+        if self._thread.is_alive():
+            self._thread.join(1)  # it may be waiting for a broker; it ends with the process
+
+    def hurry(self) -> None:
+        """Ask the brokers now. Any thread may call it."""
+        self._hurry.set()
+
+    def _run(self) -> None:
+        while not self._stopping.is_set():
+            self._hurry.clear()
+            try:
+                self.round()
+            except Exception:
+                logger.exception("the health check failed")
+            self._hurry.wait(self._every_s)
+
+    def round(self) -> None:
+        """Look once, and log if the health changed."""
+        if self._look is not None:
+            positions = self._positions()
+            wanted = set(positions) | set(self._feed.wanted() if self._feed else ())
+            if wanted:
+                view = self._look(wanted)
+                if self._stopping.is_set():
+                    return
+                if self._feed is not None:
+                    self._feed.offer(view)
+                self._compare(positions, view)
+        self._last_round = self._monotonic()
+        why = self.why()
+        if why is not None and why.split(":")[0] != (self._was or "").split(":")[0]:
+            logger.error("not healthy: %s", why)
+        elif why is None and self._was is not None:
+            logger.warning("healthy again (it was: %s)", self._was)
+        self._was = why
+
+    def _positions(self) -> Mapping[TopicPartition, tuple[int, int | None]]:
+        return {} if self.worker is None else self.worker.positions()
+
+    def _compare(self, before: Mapping[TopicPartition, tuple[int, int | None]], view: View) -> None:
+        """Which partitions have more than the consumer knows of. ``before`` was read before the
+        look, so the consumer has had the time of one look to get there."""
+        now = self._monotonic()
+        after = self._positions()
+        unread = {}
+        for tp, position in after.items():
+            if tp not in before:
+                continue
+            end = view.ends.get(tp)
+            fetched = position[1]
+            if end is None:
+                why = "its leader does not answer"
+            elif fetched is not None and end > fetched:
+                why = f"the topic reaches {end}, but the consumer has seen only {fetched}"
+            else:
+                continue
+            old = self._unread.get(tp)
+            unread[tp] = old if old and old[1] == position else (now, position, why)
+        self._unread = unread
+
+    def why(self) -> str | None:
+        """Why the worker is not healthy; ``None`` if it is. For any thread."""
+        stuck = self._stuck()
+        if stuck is not None:
+            return stuck
+        now = self._monotonic()
+        if self._look is not None and now - self._last_round > self._unhealthy_s:
+            return f"check of the brokers: none ended for {now - self._last_round:.0f} s"
+        rules = None if self._feed is None else self._feed.trouble()
+        if rules is not None:
+            return f"rules: {rules}"
+        bad = {
+            tp: f"{why} (for {now - since:.0f} s)"
+            for tp, (since, _, why) in self._unread.items()
+            if now - since >= self._unhealthy_s
+        }
+        if self.worker is not None:
+            for tp, (ms, why) in self.worker.troubles().items():
+                if ms >= self._unhealthy_s * 1000:
+                    bad[tp] = f"{why} (for {ms / 1000:.0f} s)"
+        if not bad:
+            return None
+        named = [f"{t}[{p}] {bad[t, p]}" for t, p in sorted(bad)[:MAX_NAMED]]
+        more = f"; and {len(bad) - MAX_NAMED} more" if len(bad) > MAX_NAMED else ""
+        return f"events: no progress: {'; '.join(named)}{more}"

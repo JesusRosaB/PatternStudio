@@ -289,7 +289,9 @@ from patternstudio.runtime.contracts import (
     RuleUpdate,
     Sink,
     Source,
+    SourceError,
     TopicPartition,
+    TransientSinkError,
 )
 from patternstudio.runtime.deadletter import DeadLetterSink
 from patternstudio.runtime.decode import (
@@ -380,6 +382,14 @@ QUIET_SAVE_MS = 60_000
 
 FIRST_FETCH_MS = 10_000
 """How long a restored partition with records waiting in the log waits for the first of them."""
+
+
+class _RulesBehind(Exception):
+    """The former owner of a partition had read more rule changes than this worker has."""
+
+
+class RulesTopicRecreatedError(SourceError):
+    """The saved state belongs to another rules topic."""
 
 
 class _CorruptSnapshot(Exception):
@@ -531,8 +541,11 @@ class Worker:
         self._rules: dict[str, Rule] = {}
         self._versions: dict[str, int] = {}
         self._rules_ready = False
-        # partitions with rules that the feed has not reached yet, and how far it was then
-        self._ahead: dict[TopicPartition, int] = {}
+        # partitions whose former owner knew newer rule changes, and the last of them
+        self._rules_wait: dict[TopicPartition, int] = {}
+        self._fatal: SourceError | None = None  # raised by the next step
+        # partitions with failures: when they began, the last one, and why (:meth:`troubles`)
+        self._episodes: dict[TopicPartition, tuple[int, int, str]] = {}
         self._beat: Callable[[], None] = beat or (lambda: None)
         self._runtimes: dict[TopicPartition, PartitionRuntime] = {}
         self._rule_errors_seen: dict[TopicPartition, int] = {}
@@ -701,7 +714,20 @@ class Worker:
             rt = self._load_runtime(tp)
             self._resume(tp)  # before the seek: a paused partition must fetch from there
             self.source.seek(rt.topic, rt.partition, rt.next_offset)
+        except _RulesBehind as exc:
+            logger.info("partition %s waits: %s", tp, exc)
+            self._trouble(tp, str(exc))
+            self._pending.add(tp)
+            self._retry_at.pop(tp, None)
+            self._pause(tp)
+            return None
+        except RulesTopicRecreatedError as exc:  # this may run in a callback of the client
+            self._fatal = exc
+            self._pending.add(tp)
+            self._pause(tp)
+            return None
         except Exception as exc:
+            self._trouble(tp, f"it cannot be taken over: {exc}")
             n = self._note_failure(tp, "load").count
             delay = getattr(exc, "retry_ms", None) or self._backoff_ms(n)
             logger.exception(
@@ -794,8 +820,36 @@ class Worker:
                 why[:_MAX_REASON],
             )
         if self._rules_ready:
+            self._check_rules_read(rt)
             self._reconcile(rt)
         return rt
+
+    def _check_rules_read(self, rt: PartitionRuntime) -> None:
+        """Raise unless the rule feed has read what the writer of the snapshot had read."""
+        tp, versions = (rt.topic, rt.partition), rt.rules_version
+        require = getattr(self.rule_feed, "require", None)
+        if not versions or not callable(require):
+            return
+        newest = max(versions.values())
+        if not require(newest):
+            self._rules_wait[tp] = newest
+            raise _RulesBehind(
+                f"its former owner knew rule change {newest}, which was not read here yet"
+            )
+        self._rules_wait.pop(tp, None)
+        last_version = getattr(self.rule_feed, "last_version", None)
+        if not callable(last_version):
+            return
+        for rule_id, version in versions.items():
+            last = last_version(rule_id)
+            if last is not None and last < version:
+                raise RulesTopicRecreatedError(
+                    f"partition {tp}: its saved state has version {version} of rule {rule_id!r}, "
+                    f"but the newest one in the rules topic is {last}, so the topic was deleted "
+                    "and created again. Changes of this rule would be ignored. Stop every worker, "
+                    "clear the state of each partition and start them again (docs/runtime.md, "
+                    "Rule hot deploy)"
+                )
 
     def _fresh_runtime(self, tp: TopicPartition) -> PartitionRuntime:
         topic, partition = tp
@@ -834,6 +888,7 @@ class Worker:
 
     def _forget(self, tp: TopicPartition) -> None:
         """Drop the failure history of a partition no longer owned."""
+        self._rules_wait.pop(tp, None)
         self._failures.pop(tp, None)
         self._retry_at.pop(tp, None)
         self._poison.pop(tp, None)
@@ -957,6 +1012,9 @@ class Worker:
         """Processing ``rec`` (``None``: a watermark advance) of ``tp`` raised ``exc``: count
         the failure, quarantine a poison record (only ``poisonable``, i.e. engine, errors),
         reset the partition with backoff."""
+        # the text of an engine error may hold event data, which is not for /healthz
+        why = f": {exc}" if isinstance(exc, TransientSinkError) else ""
+        self._trouble(tp, f"it cannot be processed: {type(exc).__name__}{why}")
         if rec is None:
             failures = self._note_failure(tp, "watermark")
         else:
@@ -1001,6 +1059,11 @@ class Worker:
                 self._pending.discard(tp)
                 self._forget(tp)
                 continue
+            newest = self._rules_wait.get(tp)
+            if newest is not None:
+                if not self.rule_feed.require(newest):  # type: ignore[attr-defined]
+                    continue
+                del self._rules_wait[tp]
             at = self._retry_at.get(tp)
             if at is not None and at > now:
                 if at - now <= cap:
@@ -1055,8 +1118,9 @@ class Worker:
         self._beat()
         try:
             self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
-        except Exception:
+        except Exception as exc:
             self.metrics["checkpoint_failures"] += 1
+            self._trouble(tp, f"its state cannot be saved: {exc}")
             logger.exception("checkpoint of partition %s failed; offset not committed", tp)
             return False
         self._dirty.discard(tp)
@@ -1072,13 +1136,50 @@ class Worker:
         self._beat()
         if getattr(self.store, "commits_offsets", False):  # in the transaction of the snapshot
             self.source.note_commit({tp: rt.next_offset})  # type: ignore[attr-defined]
+            self._episodes.pop(tp, None)
             return True
         try:
             self.source.commit({tp: rt.next_offset})
-        except Exception:  # CommitFailedError after a revoke/fencing included
+        except Exception as exc:  # CommitFailedError after a revoke/fencing included
             self.metrics["commit_failures"] += 1
+            self._trouble(tp, f"its offset cannot be committed: {exc}")
             logger.warning("commit of partition %s failed", tp, exc_info=True)
+        else:
+            self._episodes.pop(tp, None)
         return True
+
+    # -- health -----------------------------------------------------------------------------
+
+    def _trouble(self, tp: TopicPartition, why: str) -> None:
+        """A failure of ``tp``. Only a save ends the episode at once: a partition that is taken
+        over and fails again and again makes no progress."""
+        now = self.clock.now_ms()
+        since, last, _ = self._episodes.get(tp, (now, now, ""))
+        if now - last >= self._quiet_after_ms():
+            since = now
+        self._episodes[tp] = (since, now, why[:_MAX_REASON])
+
+    def _quiet_after_ms(self) -> int:
+        return self.config.backoff_max_ms * 3 // 2
+
+    def troubles(self) -> dict[TopicPartition, tuple[int, str]]:
+        """Partitions that make no progress: for how many ms, and why. For any thread."""
+        now, quiet = self.clock.now_ms(), self._quiet_after_ms()
+        return {
+            tp: (now - since, why)
+            for tp, (since, last, why) in list(self._episodes.items())
+            if tp in self._pending or now - last < quiet
+        }
+
+    def positions(self) -> dict[TopicPartition, tuple[int, int | None]]:
+        """The next offset of each partition that is being read, and the end of its log that the
+        source knows of. For any thread."""
+        end_offset = getattr(self.source, "cached_end_offset", None)
+        out: dict[TopicPartition, tuple[int, int | None]] = {}
+        for tp, rt in list(self._runtimes.items()):
+            if tp not in self._lost:
+                out[tp] = (rt.next_offset, end_offset(*tp) if callable(end_offset) else None)
+        return out
 
     def _flush_dead_letter(self) -> None:
         """Before the offsets move past the refused records; a failure is only counted."""
@@ -1106,6 +1207,7 @@ class Worker:
             except Exception:
                 logger.exception("sink on_flush_failed() raised")
         for tp in sorted(self._dirty):
+            self._trouble(tp, "its alerts cannot be written")
             self._reset(tp, self._backoff_ms(self._note_failure(tp, "flush").count))
 
     def _checkpoint_due(self) -> None:
@@ -1207,10 +1309,6 @@ class Worker:
         if self._rules_ready:
             for update in feed.poll():
                 self._apply_rule_update(update)
-            for tp in [tp for tp, read in self._ahead.items() if read != self._read_up_to()]:
-                del self._ahead[tp]
-                if tp in self._runtimes:
-                    self._reconcile(self._runtimes[tp])
             return True
         caught_up = getattr(feed, "caught_up", None)
         if callable(caught_up):
@@ -1229,13 +1327,14 @@ class Worker:
                 return False
         self._rules_ready = True
         for tp in sorted(self._runtimes):
-            self._reconcile(self._runtimes[tp])
+            rt = self._runtimes[tp]
+            try:
+                self._check_rules_read(rt)
+            except _RulesBehind:
+                self._reset(tp)  # which waits
+                continue
+            self._reconcile(rt)
         return True
-
-    def _read_up_to(self) -> int | None:
-        read_up_to = getattr(self.rule_feed, "read_up_to", None)
-        read = read_up_to() if callable(read_up_to) else None
-        return read if type(read) is int else None
 
     def _reconcile(self, rt: PartitionRuntime) -> None:
         authoritative = getattr(self.rule_feed, "authoritative", None)
@@ -1247,17 +1346,7 @@ class Worker:
             )
             rt.reconcile(self._rules, self._versions, authoritative=False)
             return
-        read = self._read_up_to()
-        removed = rt.reconcile(self._rules, self._versions, authoritative=True, read_up_to=read)
-        ahead = sorted(set(rt.rules_version) - set(self._versions))
-        if ahead and read is not None:
-            self._ahead[rt.topic, rt.partition] = read
-            logger.info(
-                "partition %s: rules of its former owner that the rule feed has not reached yet "
-                "are kept: %s",
-                (rt.topic, rt.partition),
-                ahead,
-            )
+        removed = rt.reconcile(self._rules, self._versions, authoritative=True)
         if removed:
             self.metrics["rules_reconciled"] += len(removed)
             logger.warning(
@@ -1328,6 +1417,8 @@ class Worker:
             return 0
         self._beat()
         self._recover_pending()
+        if self._fatal is not None:
+            raise self._fatal
         for component in (self.sink, self.dead_letter, self.store):
             serve = getattr(component, "serve", None)
             if callable(serve):

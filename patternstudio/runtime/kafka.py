@@ -86,14 +86,11 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
 :class:`KafkaRuleFeed` (``RuleFeed``), compacted rules topic
     It uses ``Consumer.assign`` (no group membership, a unique ``group.id`` that never
     commits), so it never rebalances and ``max.poll.interval.ms`` does not apply to it. At its
-    first successful assignment it reads the topic's partitions and their high watermarks,
-    then reads every partition from the beginning. The topic must keep its rules: with a
-    ``cleanup.policy`` that deletes, the feed raises :class:`SourceError`; if the settings cannot
-    be read it warns (:func:`check_topic_keeps_everything`). **Do not add partitions**: rules
-    would move to a new one, where versions start at 0 again. The feed raises
-    :class:`SourceError` when it sees more partitions than at its start (asked once a minute),
-    or one rule id in two partitions. Message key = ``rule_id`` (UTF-8), empty or
-    ``None`` value = delete tombstone, otherwise the rule JSON: a document with
+    first successful assignment it reads the high watermark, then the topic from the beginning. The
+    topic must keep its rules: with a ``cleanup.policy`` that deletes, the feed raises
+    :class:`SourceError`; if the settings cannot be read it warns
+    (:func:`check_topic_keeps_everything`). Message key = ``rule_id``
+    (UTF-8), empty or ``None`` value = delete tombstone, otherwise the rule JSON: a document with
     ``ir_version`` 2 (or without ``ir_version`` but with a ``pattern``) is an IR v2 rule,
     ``ir_version`` 1 or anything else a v1 rule compiled by
     :func:`patternstudio.ir.compile_v1` (partition field ``v1_key_field``). JSON is strict
@@ -102,15 +99,25 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     logged and skipped (``invalid``): the previous version of that rule stays active.
 
     **Version = message offset.** Monotonic per partition, hence per ``rule_id`` as long as
-    producers key messages by ``rule_id`` (one partition recommended; the compose stack
-    creates it so). Partition snapshots remember the version of every rule, and a restored
+    producers key messages by ``rule_id``, so the topic must have **one partition**: if
+    it has more, or gets more later (asked once a minute), the feed raises :class:`SourceError`.
+    Partition snapshots remember the version of every rule, and a restored
     partition ignores an update with a lower version. **Recreating or moving the rules topic
     restarts its offsets at 0**, so restored partitions would ignore the re-published rules:
-    when recreating the rules topic, stop every worker, clear the state directory (snapshots)
-    and restart; the partitions then restart from their committed offsets without open runs.
+    when recreating the rules topic, stop every worker, clear the state (snapshots)
+    and restart; the partitions then restart from their committed offsets without open runs. The
+    feed and the worker raise :class:`SourceError` when they notice that this was not done.
 
-    ``caught_up()`` becomes true once every partition's position reached the high watermark
-    read at assignment (``enable.partition.eof`` events count, so transaction markers and
+    **Is that all?** The broker that the feed reads from may be cut off from the others and not know
+    of newer changes (:mod:`patternstudio.runtime.kafka_probe`). With ``check_with`` somebody else
+    asks all brokers every few seconds (:mod:`patternstudio.runtime.health`). If one of them has
+    more, and the feed does not get it within ``REPLACE_AFTER_S``, the consumer is replaced by one
+    that starts at that broker. :meth:`KafkaRuleFeed.trouble` says so when this does not
+    help. The same check finds a topic that was deleted and created again: :class:`SourceError`.
+
+    ``caught_up()`` becomes true once the position reached the high watermark
+    read at assignment, and the other brokers have no more (``enable.partition.eof`` events
+    count, so transaction markers and
     compaction at the tail cannot hold it back) and then **stays true** (latched): the worker
     only uses it to know that its startup rule set is complete. Metadata failures:
 
@@ -124,11 +131,11 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       :meth:`KafkaRuleFeed.poll` raises :class:`SourceError`: a misspelt ``--rules-topic``
       makes the CLI exit 1 instead of running with an empty rule set.
 
-    ``metrics()["position"]`` is the next offset to read (of all partitions together): two workers
+    ``metrics()["position"]`` is the next offset to read: two workers
     that show the same number have read the same rule changes.
 
-    ``read_up_to()`` (optional ``RuleFeed`` method): the worker keeps a restored rule with a
-    version at or above it, because this feed has not read that far yet.
+    ``require()`` and ``last_version()`` (optional ``RuleFeed`` methods): a worker takes over a
+    partition only when it has read as many rule changes as the former owner had.
 
     ``authoritative()`` (optional ``RuleFeed`` method) is false while the topic is missing:
     a worker never removes restored rules on the word of a feed that could not read the
@@ -186,6 +193,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -207,6 +215,7 @@ from patternstudio.runtime.contracts import (
 )
 from patternstudio.runtime.kafka_config import connection_options
 from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
+from patternstudio.runtime.kafka_probe import View
 from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
 
 logger = logging.getLogger(__name__)
@@ -249,6 +258,8 @@ KAFKA_ERROR_CODES: dict[str, int] = {
     "MSG_SIZE_TOO_LARGE": 10,
     "NETWORK_EXCEPTION": 13,
     "TOPIC_AUTHORIZATION_FAILED": 29,
+    "GROUP_AUTHORIZATION_FAILED": 30,
+    "TRANSACTIONAL_ID_AUTHORIZATION_FAILED": 53,
     "CLUSTER_AUTHORIZATION_FAILED": 31,
 }
 """librdkafka error codes used here (name -> ``KafkaError`` code)."""
@@ -286,6 +297,11 @@ SINK_PERMANENT: frozenset[int] = frozenset(
     )
 )
 """Delivery error codes that need an operator (counted in ``permanent_errors``)."""
+
+AUTHORIZATION_CODES: frozenset[int] = frozenset(
+    code for name, code in _E.items() if name.endswith("_AUTHORIZATION_FAILED")
+)
+"""A permission (ACL) is missing: trying again does not help until an operator grants it."""
 
 _TIMESTAMP_NOT_AVAILABLE = 0
 
@@ -377,22 +393,42 @@ def _config_reader(bootstrap: str, config: Mapping[str, Any], timeout_s: float) 
     return read
 
 
-def check_topic_keeps_everything(what: str, topic: str, read: ConfigReader | None) -> None:
+CONFIG_TRIES = 3
+
+
+def check_topic_keeps_everything(
+    what: str,
+    topic: str,
+    read: ConfigReader | None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
     """Raise :class:`SourceError` if Kafka may delete the last message of a key of ``topic``.
 
-    Settings that cannot be read (the ACL is missing) are only warned about. ``read=None``: no
-    check (injected clients)."""
+    Settings that cannot be read (the ACL is missing, or ``CONFIG_TRIES`` failures) are only warned
+    about. ``read=None``: no check (injected clients)."""
     if read is None:
         return
-    try:
-        config = read(topic)
-    except Exception as exc:  # noqa: BLE001 - any client error
+    failure: Exception | None = None
+    for attempt in range(CONFIG_TRIES):
+        if attempt:
+            sleep(1.0)
+        try:
+            config = read(topic)
+            break
+        except Exception as exc:  # noqa: BLE001 - any client error
+            failure = exc
+            if _exc_code(exc) in AUTHORIZATION_CODES:
+                config = None
+                break
+    else:
+        config = None
+    if config is None:
         logger.warning(
             "%s topic %r: its settings could not be read (%s); make sure that it has "
             "cleanup.policy=compact, or Kafka deletes what it holds after the retention time",
             what,
             topic,
-            exc,
+            failure,
         )
         return
     policies = {p.strip() for p in config.get("cleanup.policy", "").split(",")}
@@ -800,6 +836,13 @@ class KafkaSource:
 # ------------------------------------------------------------------------------- rule feed
 
 
+def _close_quietly(client: Any) -> None:
+    try:
+        client.close()
+    except Exception:
+        logger.debug("a client could not be closed", exc_info=True)
+
+
 def _reject_constant(name: str) -> NoReturn:
     raise ValueError(f"non-finite number {name}")
 
@@ -820,6 +863,12 @@ def parse_rule_document(doc: Mapping[str, Any], v1_key_field: str = "sensor_id")
 
 
 COUNT_CHECK_S = 60.0
+REPLACE_AFTER_S = 2.0
+REPLACE_EVERY_S = 10.0
+UNCONFIRMED_S = 30.0
+"""So long nobody may confirm that there is no newer rule change (:meth:`KafkaRuleFeed.trouble`)."""
+START_UNCONFIRMED_S = 30.0
+REWOUND_TWICE = 2
 
 
 class KafkaRuleFeed:
@@ -850,6 +899,8 @@ class KafkaRuleFeed:
                 "enable.auto.offset.store": False,
                 "auto.offset.reset": "earliest",
                 "enable.partition.eof": True,
+                "socket.timeout.ms": 10_000,
+                "reconnect.backoff.max.ms": 2_000,
             },
             config,
         )
@@ -866,21 +917,36 @@ class KafkaRuleFeed:
         self.errors = 0
         self.topic_missing = False
         self._monotonic = monotonic
-        self._targets: dict[int, int] | None = None  # partition -> high watermark at start
-        self._pos: dict[int, int] = {}
+        self._target: int | None = None  # high watermark at start
+        self._pos = 0
+        self._last: dict[str, int] = {}  # rule id -> offset of its newest message, valid or not
+        # the check against the other brokers (module doc)
+        self._check: Callable[[], None] | None = None
+        self._view: View | None = None  # written by the thread of the monitor
+        self._topic_id: str | None = None
+        # the end to reach, a broker that has it, how far the feed was, and since when
+        self._behind: tuple[int, str, int, float] | None = None
+        self._asked_at = 0  # position when the brokers were asked
+        self._confirmed_at = 0.0
+        self._started_at = 0.0
+        self._required = 0
+        self._required_at = 0.0
+        self._rewound = 0
+        self._next_replace = 0.0
+        self.replaced = 0
         self._caught_up = False
         self._next_try = 0.0
         self._failing_since: float | None = None
         self._error_logs = LogLimit()
-        self._partition_of: dict[str, int] = {}  # rule id -> partition of the topic
         self._next_count_check = 0.0
         if read_config is None and consumer_factory is None:
             read_config = _config_reader(bootstrap, conf, request_timeout_s)
         self._read_config = read_config
+        self._new_consumer = factory
         self._consumer = factory(conf)
 
     def _assign(self) -> bool:
-        """Assign every partition from the beginning; returns whether it is assigned.
+        """Assign the partition from the beginning; returns whether it is assigned.
 
         Raises :class:`SourceError` once metadata failures lasted ``fail_after_s``."""
         now = self._monotonic()
@@ -906,17 +972,18 @@ class KafkaRuleFeed:
         if tmeta is None or err is not None or not tmeta.partitions:
             why = "not in metadata" if tmeta is None else _error_text(err) or "no partitions"
             return self._assign_failed(now, why)
-        try:
-            parts = sorted(tmeta.partitions)
-            targets: dict[int, int] = {}
-            for p in parts:
-                _low, high = self._consumer.get_watermark_offsets(
-                    self._tp_factory(self.topic, p), timeout=self.request_timeout_s, cached=False
-                )
-                targets[p] = max(0, int(high))
-            self._consumer.assign(
-                [self._tp_factory(self.topic, p, OFFSET_BEGINNING) for p in parts]
+        if len(tmeta.partitions) != 1:
+            raise SourceError(
+                f"rules topic {self.topic!r} has {len(tmeta.partitions)} partitions, but it must "
+                "have one: the version of a rule is its offset, and offsets of two partitions "
+                "cannot be compared. Make a new topic with one partition, publish the rules again "
+                "and clear the state (docs/runtime.md, Rule hot deploy)"
             )
+        try:
+            _low, high = self._consumer.get_watermark_offsets(
+                self._tp_factory(self.topic, 0), timeout=self.request_timeout_s, cached=False
+            )
+            self._consumer.assign([self._tp_factory(self.topic, 0, OFFSET_BEGINNING)])
         except Exception as exc:  # noqa: BLE001  (counted, retried, raised after fail_after_s)
             return self._assign_failed(now, f"assignment failed: {exc}")
         check_topic_keeps_everything("rules", self.topic, self._read_config)
@@ -925,8 +992,11 @@ class KafkaRuleFeed:
         if self.topic_missing:
             logger.warning("rules topic %r now exists: reading it", self.topic)
         self.topic_missing = False
-        self._targets = targets
-        self._pos = dict.fromkeys(parts, 0)
+        self._target = max(0, int(high))
+        self._pos = 0
+        self._started_at = self._confirmed_at = self._monotonic()
+        if self._check is not None:
+            self._check()
         self._check_caught_up()
         return True
 
@@ -949,11 +1019,12 @@ class KafkaRuleFeed:
         """Updates read since the last poll. Bad messages and consumer errors never raise; a
         topic that is unavailable for ``fail_after_s``, or that loses or mixes up rules (see the
         module doc), raises :class:`SourceError`."""
-        if self._targets is None and not self._assign():
+        if self._target is None and not self._assign():
             return []
         self._check_partition_count()
         updates: list[RuleUpdate] = []
         timeout = self.poll_timeout_s
+        self._judge()
         for _ in range(self.max_messages):
             try:
                 msg = self._consumer.poll(timeout)
@@ -967,8 +1038,7 @@ class KafkaRuleFeed:
             err = msg.error()
             if err is not None:
                 if _code(err) == ERR_PARTITION_EOF:
-                    p = msg.partition()
-                    self._pos[p] = max(self._pos.get(p, 0), msg.offset())
+                    self._pos = max(self._pos, msg.offset())
                 else:
                     self.errors += 1
                     more = self._error_logs.check(_code(err))
@@ -977,21 +1047,131 @@ class KafkaRuleFeed:
                             "rules consumer error: %s%s", _error_text(err), left_out(more)
                         )
                 continue
-            p = msg.partition()
-            self._pos[p] = max(self._pos.get(p, 0), msg.offset() + 1)
+            self._pos = max(self._pos, msg.offset() + 1)
             update = self._parse(msg)
             if update is not None:
-                first = self._partition_of.setdefault(update.rule_id, p)
-                if first != p:
-                    raise SourceError(
-                        f"rules topic {self.topic!r}: rule {update.rule_id!r} is in partitions "
-                        f"{min(first, p)} and {max(first, p)}, so nobody can tell which version is "
-                        "newer. Were partitions added? Make a new topic with one partition and "
-                        "publish the rules again (docs/runtime.md, Rule hot deploy)"
-                    )
                 updates.append(update)
+        self._catch_up()
         self._check_caught_up()
         return updates
+
+    # -- the check against the other brokers ------------------------------------------------
+
+    def check_with(self, ask_now: Callable[[], None]) -> None:
+        """Somebody calls :meth:`offer` from time to time, and soon after ``ask_now()``. Without
+        this the feed believes what its broker says."""
+        self._check = ask_now
+
+    def wanted(self) -> list[TopicPartition]:
+        """What a :class:`~patternstudio.runtime.kafka_probe.View` has to hold."""
+        self._asked_at = self._pos
+        return [] if self._target is None else [(self.topic, 0)]
+
+    def offer(self, view: View) -> None:
+        """What the brokers say; the next :meth:`poll` uses it. For any thread."""
+        self._view = view
+
+    def _judge(self) -> None:
+        view, self._view = self._view, None
+        if view is None:
+            return
+        if view.conclusive and view.topic_id is not None:
+            if self._topic_id is None:
+                self._topic_id = view.topic_id
+            elif view.topic_id != self._topic_id:
+                raise SourceError(self._recreated("it has another id than before"))
+        end = view.ends.get((self.topic, 0))
+        if end is None:
+            return
+        if end > self._pos:
+            _, _, pos, since = self._behind or (0, "", self._pos, self._monotonic())
+            self._behind = (end, view.where[self.topic, 0], pos, since)
+        elif view.conclusive:
+            self._confirmed_at = max(self._confirmed_at, view.started)
+        if not view.conclusive:
+            return
+        needed = self._asked_at
+        if self._required > needed and view.started > self._required_at:
+            needed = self._required
+        if end >= needed:
+            self._rewound = 0
+            return
+        # a new leader may be some moments behind the old one: ask again before giving up
+        self._rewound += 1
+        if self._rewound >= REWOUND_TWICE:
+            raise SourceError(self._recreated(f"it ends at {end}, but {needed} was read before"))
+        if self._check is not None:
+            self._check()
+
+    def _recreated(self, why: str) -> str:
+        return (
+            f"rules topic {self.topic!r} was deleted and created again ({why}). The workers would "
+            "go on with rules that it does not hold, and ignore changes. Stop every worker, clear "
+            "the state of each partition and start them again (docs/runtime.md, Rule hot deploy)"
+        )
+
+    def _catch_up(self) -> None:
+        """Replace a consumer that does not get what another broker has."""
+        if self._behind is None:
+            return
+        end, address, before, since = self._behind
+        now = self._monotonic()
+        if self._pos >= end:
+            self._behind = None
+            if self._check is not None:
+                self._check()  # is that all?
+            return
+        if self._pos > before:  # it is reading
+            self._behind = (end, address, self._pos, now)
+            return
+        if now - since < REPLACE_AFTER_S or now < self._next_replace:
+            return
+        self._next_replace = now + REPLACE_EVERY_S
+        self.replaced += 1
+        logger.error(
+            "rule changes are late: read up to %d, but broker %s has %d. The broker that the feed "
+            "reads from may be cut off from the others; connecting again",
+            self._pos,
+            address,
+            end,
+        )
+        try:
+            # not to every broker: the client could choose the one that is cut off again
+            consumer = self._new_consumer({**self.config, "bootstrap.servers": address})
+            consumer.assign([self._tp_factory(self.topic, 0, self._pos or OFFSET_BEGINNING)])
+        except Exception:
+            self.errors += 1
+            logger.warning("rules consumer not replaced", exc_info=True)
+            return
+        old, self._consumer = self._consumer, consumer
+        threading.Thread(target=_close_quietly, args=(old,), daemon=True).start()
+
+    def require(self, version: int) -> bool:
+        """Whether every message up to ``version`` was read. If not, find out soon whether the
+        topic has it at all: :meth:`poll` raises if not."""
+        if version < self._pos:
+            return True
+        if version >= self._required:
+            self._required, self._required_at = version + 1, self._monotonic()
+            if self._check is not None:
+                self._check()
+        return False
+
+    def last_version(self, rule_id: str) -> int | None:
+        """The offset of the newest message about a rule, also of one that was not valid."""
+        return self._last.get(rule_id)
+
+    def trouble(self) -> str | None:
+        """Why the rules may be old; ``None`` if they are not. For any thread."""
+        if self._check is None or self._target is None:
+            return None
+        late_s = self._monotonic() - self._confirmed_at
+        if late_s < UNCONFIRMED_S:
+            return None
+        behind = self._behind
+        if behind is None:
+            return f"not known for {late_s:.0f} s whether there is a newer change"
+        return f"changes are missing for {late_s:.0f} s (read up to {self._pos} of {behind[0]})"
 
     def _check_partition_count(self) -> None:
         """Partitions added later are not read, and rules move to them with versions from 0."""
@@ -1004,20 +1184,26 @@ class KafkaRuleFeed:
         except Exception:
             logger.debug("partition count of the rules topic unknown", exc_info=True)
             return
-        before = len(self._targets or ())
         if meta is None or getattr(meta, "error", None) is not None:
             return
-        if len(meta.partitions) > before:
+        if len(meta.partitions) > 1:
             raise SourceError(
-                f"rules topic {self.topic!r} went from {before} to {len(meta.partitions)} "
+                f"rules topic {self.topic!r} went from 1 to {len(meta.partitions)} "
                 "partitions: rules that move to a new one are missed or taken for old ones"
             )
 
     def _check_caught_up(self) -> None:
-        if self._caught_up or self._targets is None:
+        if self._caught_up or self._target is None or self._pos < self._target:
             return
-        if all(self._pos.get(p, 0) >= high for p, high in self._targets.items()):
-            self._caught_up = True
+        confirmed = self._behind is None and self._confirmed_at > self._started_at
+        if self._check is not None and not confirmed:
+            if self._monotonic() - self._started_at < START_UNCONFIRMED_S:
+                return
+            logger.error(
+                "starting with rules that may be old: less than half of the brokers confirm that "
+                "there is no newer change"
+            )
+        self._caught_up = True
 
     def caught_up(self) -> bool:
         """True once the rules present at assignment were all read (latched)."""
@@ -1027,20 +1213,18 @@ class KafkaRuleFeed:
         """False while the rules topic is missing (see the module doc)."""
         return not self.topic_missing
 
-    def read_up_to(self) -> int | None:
-        """Every version below this has been read; ``None`` before the first read. With several
-        partitions, the least of those that hold something."""
-        if self._targets is None:
-            return None
-        return min((pos for pos in self._pos.values() if pos), default=0)
-
     def metrics(self) -> dict[str, int]:
         return {
             "invalid": self.invalid,
             "errors": self.errors,
             "topic_missing": int(self.topic_missing),
             "caught_up": int(self._caught_up),
-            "position": sum(self._pos.values()),
+            "position": self._pos,
+            "end": max(self._pos, 0 if self._behind is None else self._behind[0]),
+            "unconfirmed_seconds": 0
+            if self._check is None or self._target is None
+            else int(self._monotonic() - self._confirmed_at),
+            "reconnects": self.replaced,
         }
 
     def _invalid(self, msg: Any, why: str) -> None:
@@ -1064,6 +1248,7 @@ class KafkaRuleFeed:
             self._invalid(msg, "key is not UTF-8")
             return None
         version = msg.offset()
+        self._last[rule_id] = max(version, self._last.get(rule_id, version))
         value = msg.value()
         if not value:
             return RuleUpdate(rule_id, None, version)

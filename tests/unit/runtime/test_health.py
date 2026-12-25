@@ -1,0 +1,337 @@
+"""A worker that cannot read, write or save, or whose rules are old, notices it and says so."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Collection
+from typing import Any
+
+import pytest
+
+from patternstudio.runtime import SourceError
+from patternstudio.runtime.health import Monitor
+from patternstudio.runtime.kafka import KafkaRuleFeed, check_topic_keeps_everything
+from patternstudio.runtime.kafka_probe import Answer, KafkaProbe, View
+from tests.unit.runtime.fakes import (
+    FakeCluster,
+    FakeConsumer,
+    FakeError,
+    FakeKafkaException,
+    _rule_json,
+)
+
+RULES = ("rules", 0)
+ALL = frozenset({"k1:9092", "k2:9092", "k3:9092"})
+
+
+class _Time:
+    now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+# --------------------------------------------------------------------------- asking the brokers
+def _probe(answers: dict[str, Answer | None], bootstrap: str = "k1:9092") -> KafkaProbe:
+    def ask(address: str, parts: Collection[tuple[str, int]]) -> Answer:
+        answer = answers.get(address)
+        if answer is None:
+            raise FakeKafkaException(FakeError(-195, "_TRANSPORT"))
+        return answer
+
+    return KafkaProbe(bootstrap, ask, sample=lambda names, n: sorted(names)[:n])
+
+
+def test_the_broker_that_is_cut_off_does_not_decide_what_the_end_is() -> None:
+    view = _probe(
+        {
+            "k1:9092": Answer(ALL, {RULES: 9}, "id"),
+            "k2:9092": Answer(ALL, {RULES: 2}, "id"),  # cut off: it does not know any better
+            "k3:9092": Answer(ALL, {RULES: 9}, "id"),
+        },
+        "k2:9092",
+    ).look([RULES])
+    assert view.conclusive and view.ends == {RULES: 9} and view.where[RULES] != "k2:9092"
+    assert view.topic_id == "id"
+
+
+def test_a_minority_of_the_brokers_proves_nothing() -> None:
+    probe = _probe({"k2:9092": Answer(ALL, {RULES: 2})}, "k2:9092")
+    for _ in range(2):  # the first look finds the other brokers by itself
+        view = probe.look([RULES])
+        assert not view.conclusive and view.ends == {RULES: 2}
+        assert set(view.problems) == {"k1:9092", "k3:9092"}
+
+
+def test_a_broker_that_is_gone_for_good_is_forgotten() -> None:
+    left = frozenset({"k1:9092"})
+    probe = _probe({"k1:9092": Answer(left, {RULES: 2})}, "k1:9092,k2:9092")
+    assert not probe.look([RULES]).conclusive
+    assert probe.look([RULES]).conclusive
+
+
+def test_without_any_answer_the_next_look_starts_again_at_the_first_brokers() -> None:
+    answers: dict[str, Answer | None] = {"k1:9092": Answer(ALL, {RULES: 1})}
+    probe = _probe(answers)
+    probe.look([RULES])
+    answers.clear()
+    assert probe.look([RULES]).ends == {}
+    answers["k1:9092"] = Answer(frozenset({"k1:9092"}), {RULES: 4})
+    assert probe.look([RULES]).ends == {RULES: 4}
+
+
+# --------------------------------------------------------------------------- the rule feed
+class _Feed:
+    """A feed connected to a broker that is cut off (``old``), while ``new`` has the truth."""
+
+    def __init__(self) -> None:
+        self.time = _Time()
+        self.old, self.new = FakeCluster(), FakeCluster()
+        for cluster in (self.old, self.new):
+            cluster.produce("rules", 0, b"a", _rule_json("a"))
+        self.made: list[FakeConsumer] = []
+        self.asked = 0
+
+        def factory(conf: dict[str, Any]) -> FakeConsumer:
+            cluster = self.new if conf["bootstrap.servers"] == "k1:9092" else self.old
+            self.made.append(FakeConsumer(conf, cluster))
+            return self.made[-1]
+
+        self.feed = KafkaRuleFeed(
+            "k1:9092,k2:9092,k3:9092", "rules", consumer_factory=factory, monotonic=self.time
+        )
+        self.feed.check_with(self.ask)
+
+    def ask(self) -> None:
+        self.asked += 1
+
+    def look(self, end: int | None = None, conclusive: bool = True, topic_id: str = "id") -> None:
+        [tp] = self.feed.wanted()
+        self.time.now += 0.1
+        end = len(self.new.logs[tp]) if end is None else end
+        self.feed.offer(View(self.time.now, conclusive, {tp: end}, {tp: "k1:9092"}, topic_id))
+
+    def start(self) -> None:
+        assert [u.rule_id for u in self.feed.poll()] == ["a"]
+        assert not self.feed.caught_up() and self.asked == 1  # nobody confirmed it yet
+        self.look()
+        assert self.feed.poll() == [] and self.feed.caught_up()
+
+
+def test_a_feed_on_a_broker_that_is_cut_off_moves_to_one_that_has_the_changes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    f = _Feed()
+    f.start()
+    f.new.produce("rules", 0, b"a", None)  # deleted, and the API said so
+    f.look()
+    assert f.feed.poll() == [] and len(f.made) == 1  # it may be on its way
+    assert f.feed.metrics()["end"] == 2 and f.feed.metrics()["position"] == 1
+    f.time.now += 2.1
+    f.feed.poll()
+    [deleted] = f.feed.poll()
+    assert (deleted.rule_id, deleted.rule, deleted.version) == ("a", None, 1)
+    assert f.made[1].conf["bootstrap.servers"] == "k1:9092" and f.feed.replaced == 1
+    assert "rule changes are late" in caplog.text
+
+
+def test_a_feed_that_is_reading_is_not_replaced() -> None:
+    f = _Feed()
+    f.start()
+    for i in range(20):
+        f.old.produce("rules", 0, b"a", _rule_json("a", str(i)))
+        f.new.produce("rules", 0, b"a", _rule_json("a", str(i)))
+    f.look()
+    f.feed.max_messages = 1
+    for _ in range(19):
+        f.time.now += 1.5
+        assert len(f.feed.poll()) == 1
+    assert len(f.made) == 1
+
+
+def test_a_worker_does_not_start_with_the_rules_of_a_broker_that_is_cut_off() -> None:
+    f = _Feed()
+    f.new.produce("rules", 0, b"b", _rule_json("b"))
+    f.feed.poll()
+    f.look()
+    f.feed.poll()
+    assert not f.feed.caught_up()
+    f.time.now += 2.1
+    assert [u.rule_id for _ in range(2) for u in f.feed.poll()] == ["b"]
+    f.look()
+    f.feed.poll()
+    assert f.feed.caught_up()
+
+
+def test_a_feed_that_nobody_confirms_starts_after_a_while_but_says_so(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    f = _Feed()
+    f.feed.poll()
+    f.look(conclusive=False)
+    f.feed.poll()
+    assert not f.feed.caught_up()
+    f.time.now += 31
+    f.feed.poll()
+    assert f.feed.caught_up() and "may be old" in caplog.text
+    assert "not known for 31 s" in (f.feed.trouble() or "")
+
+
+def test_the_trouble_of_the_feed_says_what_is_missing_and_ends_with_the_next_confirmation() -> None:
+    f = _Feed()
+    f.start()
+    assert f.feed.trouble() is None
+    f.new.produce("rules", 0, b"b", _rule_json("b"))
+    f.new.logs[RULES].append(None)
+    f.feed._next_replace = float("inf")  # the new connection does not help either
+    f.look()
+    f.feed.poll()
+    f.time.now += 31
+    f.feed.poll()
+    assert "read up to 1 of 3" in (f.feed.trouble() or "")
+    f.feed._next_replace = 0.0
+    for _ in range(3):
+        f.feed.poll()
+    f.look()
+    f.feed.poll()
+    assert f.feed.trouble() is None
+
+
+def test_what_was_read_since_the_question_is_no_sign_of_a_shorter_topic() -> None:
+    f = _Feed()
+    f.start()
+    for _ in range(5):
+        f.look()  # the end as it is now...
+        f.old.produce("rules", 0, b"a", _rule_json("a"))
+        f.new.produce("rules", 0, b"a", _rule_json("a"))
+        view, f.feed._view = f.feed._view, None
+        f.feed.poll()  # ...and the feed reads on before it sees the answer
+        assert view is not None
+        f.feed.offer(view)
+        f.feed.poll()
+
+
+def test_a_topic_that_was_created_again_stops_the_worker() -> None:
+    shorter, renamed = _Feed(), _Feed()
+    for f in (shorter, renamed):
+        for _ in range(3):
+            f.old.produce("rules", 0, b"a", _rule_json("a"))
+            f.new.produce("rules", 0, b"a", _rule_json("a"))
+        assert len(f.feed.poll()) == 4
+        f.look()
+        f.feed.poll()
+    shorter.look(end=1)
+    shorter.feed.poll()  # a new leader may need a moment
+    shorter.look(end=1)
+    with pytest.raises(SourceError, match="ends at 1, but 4 was read.*clear the state"):
+        shorter.feed.poll()
+    renamed.look(end=50, topic_id="another")
+    with pytest.raises(SourceError, match="another id"):
+        renamed.feed.poll()
+
+
+def test_a_version_that_the_topic_never_had_stops_the_worker() -> None:
+    f = _Feed()
+    f.start()
+    assert f.feed.require(0) is True
+    before = f.asked
+    assert f.feed.require(7) is False and f.asked == before + 1
+    f.look()
+    f.feed.poll()
+    f.look()
+    with pytest.raises(SourceError, match="ends at 1, but 8 was read before"):
+        f.feed.poll()
+
+
+# --------------------------------------------------------------------------- the monitor
+class _Reading:
+    def __init__(self) -> None:
+        self.at: dict[tuple[str, int], tuple[int, int | None]] = {
+            ("t", 0): (5, 5),
+            ("t", 1): (3, 9),
+        }
+        self.bad: dict[tuple[str, int], tuple[int, str]] = {}
+
+    def positions(self) -> dict[tuple[str, int], tuple[int, int | None]]:
+        return dict(self.at)
+
+    def troubles(self) -> dict[tuple[str, int], tuple[int, str]]:
+        return dict(self.bad)
+
+
+def _monitor(ends: dict[tuple[str, int], int]) -> tuple[Monitor, _Reading, _Time]:
+    time, reading = _Time(), _Reading()
+    monitor = Monitor(
+        None, lambda parts: View(time.now, True, dict(ends)), lambda: None, monotonic=time
+    )
+    monitor.worker = reading
+    return monitor, reading, time
+
+
+def _rounds(monitor: Monitor, time: _Time, seconds: int) -> None:
+    for _ in range(seconds // 5):
+        monitor.round()
+        time.now += 5
+
+
+def test_a_partition_with_a_long_queue_is_healthy() -> None:
+    monitor, _, time = _monitor({("t", 0): 5, ("t", 1): 9})
+    _rounds(monitor, time, 600)  # nothing new, or not processed yet: known to the consumer
+    assert monitor.why() is None
+
+
+def test_a_partition_whose_leader_does_not_answer_makes_the_worker_unhealthy(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ends = {("t", 0): 5}
+    monitor, _, time = _monitor(ends)
+    _rounds(monitor, time, 55)
+    assert monitor.why() is None
+    _rounds(monitor, time, 10)
+    assert "t[1] its leader does not answer" in (monitor.why() or "")
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]  # once
+    ends["t", 1] = 9
+    monitor.round()
+    assert monitor.why() is None and "healthy again" in caplog.text
+
+
+def test_a_consumer_that_does_not_see_the_new_events_makes_the_worker_unhealthy() -> None:
+    ends = {("t", 0): 40, ("t", 1): 9}
+    monitor, reading, time = _monitor(ends)
+    _rounds(monitor, time, 70)
+    assert "reaches 40, but the consumer has seen only 5" in (monitor.why() or "")
+    reading.at["t", 0] = (6, 20)  # it moves: slow is not stuck
+    _rounds(monitor, time, 30)
+    assert monitor.why() is None
+
+
+def test_troubles_of_the_worker_count_after_a_minute() -> None:
+    monitor, reading, _ = _monitor({})
+    monitor._unread.clear()
+    reading.bad["t", 3] = (59_000, "its state cannot be saved")
+    assert monitor.why() is None
+    reading.bad["t", 3] = (60_000, "its state cannot be saved")
+    assert monitor.why() == "events: no progress: t[3] its state cannot be saved (for 60 s)"
+
+
+def test_a_check_that_hangs_is_not_healthy() -> None:
+    monitor, _, time = _monitor({})
+    time.now += 61
+    assert "check of the brokers" in (monitor.why() or "")
+
+
+# --------------------------------------------------------------------------- settings of a topic
+def test_a_question_that_fails_once_is_asked_again() -> None:
+    settings: list[Any] = [
+        FakeKafkaException(FakeError(-185, "_TIMED_OUT")),
+        {"cleanup.policy": "delete", "retention.ms": "604800000"},
+    ]
+
+    def read(topic: str) -> dict[str, str]:
+        answer = settings.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return dict(answer)
+
+    with pytest.raises(SourceError, match=r"cleanup\.policy=compact"):
+        check_topic_keeps_everything("rules", "rules", read, lambda s: None)

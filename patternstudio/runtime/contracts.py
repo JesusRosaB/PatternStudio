@@ -137,10 +137,15 @@ class RuleFeed(Protocol):
     source (e.g. a missing Kafka rules topic) returns false; the worker then keeps restored
     rules and counts ``metrics["rules_reconcile_skipped"]``.
 
-    Optional method ``read_up_to() -> int | None``: the feed has read every update with a version
-    below this. A restored rule with this version or a newer one is one that the feed has not
-    reached yet, so the worker keeps it. ``None`` or no method: whatever the feed does not know
-    is taken for deleted.
+    Optional method ``require(version: int) -> bool``: whether the feed has read every update up to
+    this version. A partition is restored only when that is true of every version in its
+    snapshot: else its former owner knew changes that this worker does not know yet. A feed that
+    finds that its log never held this version raises from ``poll``. No method: whatever the feed
+    does not know is taken for deleted.
+
+    Optional method ``last_version(rule_id: str) -> int | None``: the version of the newest message
+    about a rule, also of one that was refused. If a snapshot holds a newer one, although the feed
+    has read past it, the log is not the one that the snapshot was made with.
     """
 
     def poll(self) -> list[RuleUpdate]: ...

@@ -273,7 +273,6 @@ class PartitionRuntime:
         versions: Mapping[str, int] | None = None,
         *,
         authoritative: bool = False,
-        read_up_to: int | None = None,
     ) -> list[str]:
         """Bring the runtime in line with the caller's rule set; returns the removed ids.
 
@@ -284,16 +283,11 @@ class PartitionRuntime:
         engine (its state discarded) and forgotten (its remembered version dropped). That is
         the "zombie rule" case: a rule restored from an old snapshot whose delete tombstone
         was later dropped by log compaction, so no update will ever remove it.
-
-        Kept are those with a version of ``read_up_to`` or more: the caller has not read that far,
-        so the worker that wrote the snapshot knew them first.
         """
         self._apply_rule_set(rules, versions)
         if not authoritative:
             return []
         known = set(rules) | set(versions or ())
-        if read_up_to is not None:
-            known |= {r for r, version in self._versions.items() if version >= read_up_to}
         removed = sorted(rule_id for rule_id in self._applied if rule_id not in known)
         for rule_id in removed:
             self.engine.remove_rule(rule_id)

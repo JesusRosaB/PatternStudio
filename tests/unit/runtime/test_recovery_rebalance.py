@@ -12,7 +12,7 @@ import random
 import zlib
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -30,6 +30,8 @@ from patternstudio.runtime import (
     MemorySource,
     Record,
     RuleUpdate,
+    SourceError,
+    TransientSinkError,
     Worker,
     WorkerConfig,
 )
@@ -849,12 +851,16 @@ class _BehindFeed(MemoryRuleFeed):
     """Caught up at its start, but it has read less than the worker that wrote the snapshot."""
 
     position = 5
+    last: ClassVar[dict[str, int]] = {}
 
-    def read_up_to(self) -> int:
-        return self.position
+    def require(self, version: int) -> bool:
+        return version < self.position
+
+    def last_version(self, rule_id: str) -> int | None:
+        return self.last.get(rule_id)
 
 
-def test_a_rule_newer_than_what_the_feed_has_read_moves_with_its_open_sequences() -> None:
+def test_a_partition_waits_until_the_feed_knows_the_rules_of_its_former_owner() -> None:
     broker = MemoryBroker({"t": 1})
     broker.publish_rule(RuleUpdate("seq", _seq_rule(), 7))
     broker.produce("t", None, _val(t="A", k="x", timestamp=1))
@@ -863,17 +869,18 @@ def test_a_rule_newer_than_what_the_feed_has_read_moves_with_its_open_sequences(
     rules = MemoryBroker()
     feed, sink = _BehindFeed(rules), MemorySink()
     w = _worker(broker, "w2", store=store, sink=sink, feed=feed)
-    _drain(w)
-    rt = w.partition_runtimes[("t", 0)]
-    assert rt.rules_version == {"seq": 7} and w.metrics["rules_reconciled"] == 0
-    rules.publish_rule(RuleUpdate("seq", _seq_rule(), 7))  # now the feed gets there
-    feed.position = 8
     broker.produce("t", None, _val(t="B", k="x", timestamp=2))
     _drain(w)
-    assert [m.rule_id for m in sink.matches] == ["seq"]
+    assert w.pending_partitions() == {("t", 0)} and sink.matches == []
+    assert "former owner knew rule change 7" in w.troubles()["t", 0][1]
+    rules.publish_rule(RuleUpdate("seq", _seq_rule(), 7))  # now the feed gets there
+    feed.position = 8
+    _drain(w)
+    assert [m.rule_id for m in sink.matches] == ["seq"]  # with its open sequence
+    assert w.metrics["rules_reconciled"] == 0
 
 
-def test_a_newer_rule_that_the_feed_passes_without_seeing_is_removed_after_all() -> None:
+def test_a_rule_that_the_feed_passed_without_seeing_is_removed() -> None:
     broker = MemoryBroker({"t": 1})
     broker.publish_rule(RuleUpdate("gone", _event_rule("gone", "A"), 7))
     store = MemorySnapshotStore()
@@ -881,11 +888,78 @@ def test_a_newer_rule_that_the_feed_passes_without_seeing_is_removed_after_all()
     feed = _BehindFeed(MemoryBroker())
     w = _worker(broker, "w2", store=store, sink=MemorySink(), feed=feed)
     _drain(w)
-    assert w.partition_runtimes[("t", 0)].rules_version == {"gone": 7}
+    assert w.pending_partitions() == {("t", 0)}
     feed.position = 9  # both the rule and its deletion were compacted away meanwhile
     _drain(w)
     assert w.partition_runtimes[("t", 0)].rules_version == {}
     assert w.metrics["rules_reconciled"] == 1
+
+
+def test_a_state_from_another_rules_topic_stops_the_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The topic was created again and is already longer than the old one: a change of the rule
+    has a lower version than the saved one and would be ignored."""
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 7))
+    store = MemorySnapshotStore()
+    _first_life(broker, store)
+    feed = _BehindFeed(MemoryBroker())
+    feed.position = 9
+    monkeypatch.setattr(_BehindFeed, "last", {"r": 2})
+    w = _worker(broker, "w2", store=store, sink=MemorySink(), feed=feed)
+    with pytest.raises(SourceError, match="version 7 of rule 'r'.*created again"):
+        _drain(w)
+
+
+class _RefusingStore(MemorySnapshotStore):
+    refuses = True
+
+    def save(self, topic: str, partition: int, data: Any) -> None:
+        if self.refuses:
+            raise OSError("no permission")
+        super().save(topic, partition, data)
+
+
+def test_failed_saves_are_a_trouble_until_one_succeeds() -> None:
+    broker, clock, store = MemoryBroker({"t": 1}), ManualClock(), _RefusingStore()
+    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 1))
+    w = _worker(broker, "w1", store=store, sink=MemorySink(), clock=clock)
+    _drain(w)
+    assert w.troubles() == {}
+    broker.produce("t", None, _val(t="A", timestamp=1))
+    for _ in range(14):
+        clock.advance(5000)
+        w.step()
+    ms, why = w.troubles()["t", 0]
+    assert ms >= 60_000 and "cannot be saved: no permission" in why
+    store.refuses = False
+    clock.advance(5000)
+    w.step()
+    assert w.troubles() == {}
+
+
+def test_the_trouble_says_why_alerts_cannot_be_written() -> None:
+    class _Refused(MemorySink):
+        def emit(self, match: Any) -> None:
+            raise TransientSinkError("no permission")
+
+    broker, clock = MemoryBroker({"t": 1}), ManualClock()
+    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 1))
+    w = _worker(broker, "w1", store=MemorySnapshotStore(), sink=_Refused(), clock=clock)
+    broker.produce("t", None, _val(t="A", timestamp=1))
+    _drain(w)
+    assert w.troubles()["t", 0][1].endswith("TransientSinkError: no permission")
+
+
+def test_a_failure_now_and_then_is_no_trouble() -> None:
+    broker, clock = MemoryBroker({"t": 1}), ManualClock()
+    w = _worker(broker, "w1", store=MemorySnapshotStore(), sink=MemorySink(), clock=clock)
+    for _ in range(20):
+        w._trouble(("t", 0), "once")
+        assert w.troubles()["t", 0][0] == 0
+        clock.advance(46_000)
+        assert w.troubles() == {}
 
 
 class _NonAuthoritativeFeed(MemoryRuleFeed):

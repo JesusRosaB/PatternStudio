@@ -856,37 +856,6 @@ def test_rule_feed_errors_never_raise() -> None:
     assert feed.errors == 2
 
 
-def test_rule_feed_with_several_partitions_versions_are_per_partition_offsets() -> None:
-    cluster = FakeCluster()
-    cluster.produce("rules", 0, b"a", _rule_json("a"))
-    cluster.produce("rules", 1, b"b", _rule_json("b"))
-    cluster.produce("rules", 1, b"b", None)
-    feed, _ = _feed(cluster)
-    updates = feed.poll()
-    assert sorted((u.rule_id, u.version, u.rule is None) for u in updates) == [
-        ("a", 0, False),
-        ("b", 0, False),
-        ("b", 1, True),
-    ]
-    assert feed.caught_up()
-
-
-def test_rule_feed_says_how_far_it_has_read() -> None:
-    cluster = FakeCluster()
-    feed, _ = _feed(cluster)
-    assert feed.read_up_to() is None  # it has read nothing yet
-    cluster.produce("rules", 0, b"a", _rule_json("a"))
-    cluster.produce("rules", 0, b"a", None)
-    feed, _ = _feed(cluster)
-    feed.poll()
-    assert feed.read_up_to() == 2
-    cluster.produce("rules", 1, b"b", _rule_json("b"))
-    cluster.logs[("rules", 2)] = []
-    feed, _ = _feed(cluster)
-    feed.poll()
-    assert feed.read_up_to() == 1  # the least of the partitions that hold something
-
-
 def test_rule_feed_refuses_a_topic_that_forgets_rules() -> None:
     cluster = FakeCluster()
     cluster.produce("rules", 0, b"a", _rule_json("a"))
@@ -917,13 +886,13 @@ def test_rule_feed_stops_when_partitions_are_added_to_its_topic() -> None:
         feed.poll()
 
 
-def test_rule_feed_refuses_a_rule_in_two_partitions() -> None:
+def test_rule_feed_refuses_a_topic_with_several_partitions() -> None:
+    """The version of a rule is an offset, and offsets of two partitions cannot be compared."""
     cluster = FakeCluster()
-    for _ in range(3):
-        cluster.produce("rules", 0, b"a", _rule_json("a"))
-    cluster.produce("rules", 1, b"a", _rule_json("a", "B"))  # version 0: older than 2?
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    cluster.produce("rules", 1, b"b", _rule_json("b"))
     feed, _ = _feed(cluster)
-    with pytest.raises(SourceError, match="'a' is in partitions 0 and 1"):
+    with pytest.raises(SourceError, match="has 2 partitions, but it must have one"):
         feed.poll()
 
 

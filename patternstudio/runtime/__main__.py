@@ -99,11 +99,13 @@ from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
+from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka_config import (
     connection_config,
     connection_options,
     refused_config,
 )
+from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
 from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
@@ -392,6 +394,9 @@ def _check_state_topic(args: argparse.Namespace, config: WorkerConfig) -> None:
         raise ValueError("--state-topic must be a topic of its own")
 
 
+PROBE_TIMEOUT_S = 3.0
+
+
 class _PrefetchedFeed:
     """Returns the updates read while catching up first, then delegates to ``feed``."""
 
@@ -409,9 +414,12 @@ class _PrefetchedFeed:
     def authoritative(self) -> bool:
         return bool(self._feed.authoritative())
 
-    def read_up_to(self) -> int | None:
-        read: int | None = self._feed.read_up_to()
-        return read
+    def require(self, version: int) -> bool:
+        return bool(self._feed.require(version))
+
+    def last_version(self, rule_id: str) -> int | None:
+        version: int | None = self._feed.last_version(rule_id)
+        return version
 
     def metrics(self) -> dict[str, int]:
         metrics = getattr(self._feed, "metrics", None)
@@ -460,11 +468,11 @@ def run(
 
     sleep = time.sleep if idle_sleep is None else idle_sleep
     watchdog = Watchdog(limit_s, end=end_process, tick_s=min(1.0, (limit_s or 1.0) / 10))
-    unhealthy_s = (limit_s or DEFAULT_LIMIT_S) / 2
+    stuck_limit_s = (limit_s or DEFAULT_LIMIT_S) / 2
 
-    def health() -> str:
+    def stuck() -> str | None:
         stuck_s = watchdog.stuck_s
-        return "ok" if stuck_s < unhealthy_s else f"no progress for {stuck_s:.0f} s"
+        return None if stuck_s < stuck_limit_s else f"no progress for {stuck_s:.0f} s"
 
     try:
         feed = KafkaRuleFeed(
@@ -520,6 +528,14 @@ def run(
         print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE
     store: SnapshotStore = FileSnapshotStore(args.state_dir) if state is None else state
+    look = None
+    if consumer_factory is None:
+        # as the rules consumer: what it needs to connect, the brokers need too
+        ask = ask_broker(rules_config, args.rules_topic, PROBE_TIMEOUT_S)
+        look = KafkaProbe(args.bootstrap, ask).look
+    monitor = Monitor(feed, look, stuck)
+    if look is not None:
+        feed.check_with(monitor.hurry)
     source: Any = None
     server: MetricsServer | None = None
     # what the endpoint serves: swapped (atomic reference) once the worker exists
@@ -529,6 +545,7 @@ def run(
     }
     code = EXIT_OK
     watchdog.start()
+    monitor.start()
     try:
         if args.metrics_port is not None:
             server = MetricsServer(
@@ -592,10 +609,11 @@ def run(
             dead_letter,
             beat=watchdog.beat,
         )
+        monitor.worker = worker
         if server is not None:
             worker.publish_metrics()
             endpoint["text"] = lambda: worker.metrics_text
-            endpoint["health"] = health
+            endpoint["health"] = lambda: monitor.why() or "ok"
         worker.run(stop, idle_sleep=idle_sleep)  # checkpoints every partition at the end
     except FatalSinkError:
         logger.exception(
@@ -607,6 +625,8 @@ def run(
         logger.exception("worker failed")
         code = EXIT_FAILURE
     finally:
+        monitor.stop()
+        monitor.worker = None
         if code != EXIT_OK and source is not None:
             # no checkpoint of possibly inconsistent state in the revoke of close()
             source.on_rebalance(lambda tps: None, lambda tps: None)
