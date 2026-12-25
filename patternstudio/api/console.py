@@ -37,12 +37,13 @@ CONTENT_TYPES = {
 
 class ConsoleFiles(StaticFiles):
     def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
-        r"""Refuse absolute paths before the file system sees them.
+        r"""Refuse absolute and parent paths before the file system sees them.
 
         Some versions of Starlette (0.48) resolve them first and compare later. On Windows resolving
         ``\\host\share`` connects to that host, which anyone could then choose without a token.
         """
-        if path.startswith(("/", "\\")) or ":" in path or "\x00" in path:
+        outside = path == ".." or path.startswith(("/", "\\", "../", "..\\"))
+        if outside or ":" in path or "\x00" in path:
             return "", None
         return super().lookup_path(path)
 

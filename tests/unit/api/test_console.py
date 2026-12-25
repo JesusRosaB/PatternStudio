@@ -155,6 +155,10 @@ def test_the_guard_sees_a_path_that_is_looked_up(client: TestClient, touched: li
         f"C:{MARK}",
         f"{MARK}:stream",
         f"{MARK}\x00b",
+        f"..\\..\\{MARK}",
+        f"../../{MARK}",
+        f"..\\{MARK}",
+        f"../{MARK}",
     ],
 )
 @pytest.mark.parametrize("method", ["GET", "HEAD"])
