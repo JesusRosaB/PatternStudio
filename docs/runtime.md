@@ -10,27 +10,30 @@ commits offsets after the snapshot and emits matches to a sink. Design backgroun
 
 ## What is NOT verified
 
-**Verified once against a real broker (2026-12-24), not soaked.** One run on a Windows host with
-Docker Desktop 29.10.2, `apache/kafka:3.8.0` single node (KRaft), `confluent-kafka` 2.16.2:
+**Verified against one real broker (2026-12-25), not soaked.** On a Windows host with Docker Desktop
+29.10.2, `apache/kafka:3.8.0` single node (KRaft) and `confluent-kafka` 2.16.2:
 
-- `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` creates the three topics.
-- `tests/integration/test_kafka_worker.py` passed (1 run, about 26 s): two worker processes, rule
-  hot deploy mid-stream, one worker killed during phase 2, union of alerts equals the expected set.
-- `Dockerfile.runtime` builds and `up -d --build` starts both workers. 60 events over 3 partitions
-  with one rule produced 60 distinct alerts (25 + 35 across the two workers, counters match).
-- `docker compose stop worker-1` (SIGTERM) exits with code 0; its partition moved to the other worker,
-  which resumed at the committed offset.
+- `tests/integration` (8 tests, about 2 minutes) passed in several runs in a row, always with worker processes:
+  - rules deployed while events flow, one of two workers killed: exactly the expected alerts;
+  - a worker killed with open absences and pairs, the cancelling events waiting in the topic for longer
+    than `within_ms`: no false absence and no lost pair;
+  - a producer whose clock is 9 s behind: no false absence;
+  - event-time rules: the same alerts, with the same times, with and without a kill;
+  - a rule over two topics is rejected, an event two hours ahead goes to the dead-letter path;
+  - a rules topic that was really compacted, including the tombstone of a deleted rule;
+  - the API with two workers, and a restart of the API.
+- The compose stack with both images: workers and API start, a stopped worker or API (SIGTERM) exits
+  with code 0, and both containers run without root.
+- The broker of that stack killed for 33 s, twice, by hand: nothing had to be restarted, accepted events
+  were not lost, and absences cancelled after the outage did not alert. The workers lost their
+  partitions and skipped the save and the commit, as `on_lost` intends.
+- `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
 
-That run came before processing time took its present form ("Watermarks and timers"): one worker clock,
-and downtime left out of `within_ms`. Those rules are verified with `MemoryBroker` and a manual clock only.
+Not covered: several brokers, a change of leader, a long run of this version, a full disk. Everything
+else described below is verified against the in-memory broker (`MemoryBroker`) and fake clients, which
+model the parts of Kafka the worker relies on, not Kafka itself.
 
-This was a single-broker smoke run: no repeats, no fault injection beyond the integration test's
-kill, no sustained load, no broker restart, no multi-broker cluster. No compose or adapter bug
-surfaced. Everything else described below is verified against the in-memory broker
-(`MemoryBroker`) and fake clients, which model the parts of Kafka the worker relies on, not Kafka
-itself.
-
-Risks still **not** checked against a real broker (the run above did not exercise them on purpose):
+Risks **not** checked on purpose against a real broker:
 
 - **`seek` in `on_assign`.** confluent-kafka rejects `Consumer.seek` inside the assignment
   callback. The adapter records the seek and installs it with `Consumer.assign`; a seek outside the
@@ -40,8 +43,8 @@ Risks still **not** checked against a real broker (the run above did not exercis
   detection (`seek_gaps` metric) is the safety net. Whether a real consumer ever delivers a record before the seek applies is
   unverified.
 - **`on_lost`.** A lost partition (session timeout, fencing) is removed from the owned set before
-  the worker's revoke callback so it is never saved or committed (`checkpoint_skipped`). The exact
-  callback order of a real broker, and that `commit` is refused after loss, are unverified.
+  the worker's revoke callback so it is never saved or committed (`checkpoint_skipped`). This was seen
+  after a broker outage. That a real broker refuses a `commit` after a loss is unverified.
 - **`max.poll.interval.ms`.** A worker that spends longer than this between polls (a slow sink flush,
   a long snapshot, a big batch of expensive rules) is evicted from the group. The CLI catches the
   rule feed up before creating the event consumer to avoid the startup case; the steady-state case
@@ -405,7 +408,7 @@ docker compose -f docker-compose.runtime.yml up -d --build
 # metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
 ```
 
-**This stack and the image build ran once end to end** (see "What is NOT verified" for the scope). The
+**This stack ran end to end** (see "What is NOT verified" for the scope). The
 integration test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
 `PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration`.
 

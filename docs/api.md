@@ -489,13 +489,13 @@ Known limitations:
 
 | Command | Result |
 |---|---|
-| `pytest tests/unit` | `1918 passed, 19 xfailed in 157.98s` |
+| `pytest tests/unit` | `1947 passed, 19 xfailed in 169.77s` |
 | the same with Python 3.14.6, on 2026-12-24 at commit `9b7d311` | `1832 passed, 14 xfailed in 154.19s` |
 | `mypy patternstudio` | `Success: no issues found in 86 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
 | `ruff format --check patternstudio scripts tests/unit examples` | `185 files already formatted` |
 
-The Kafka integration tests are not in this run, because they need a broker. The suite includes
+The Kafka integration tests are not in this table, because they need a broker. The suite includes
 `tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real
 embedded server process. The quickstart of the README (curl, PowerShell and the Python client) also ran
 in a new environment with Python 3.14.6, installed with the command given there. The ruff commands
@@ -503,14 +503,11 @@ leave out other directories: v1 code and some tests have older errors (92 with `
 
 **Not verified:**
 
-- **The current code against a real broker, and the compose stack with the `api` image.**
-  `tests/integration/test_api_kafka.py` passed on 2026-12-24 at commit `f7e8350` (`2 passed in 40.95s`, one
-  `apache/kafka:3.8.0` broker). It was not repeated after later changes, among them the refusal of
-  rules that join streams, the connection timeouts and the pruning of versions. The full compose stack
-  with the built `Dockerfile.api` image was tried by hand once, earlier, and that image now also
-  contains the `ai` extra.
-- Kafka beyond that run: several brokers, a real fatal client error, startup with 1 000 rules, and
-  the open risks of the workers in [runtime.md](runtime.md).
+- Kafka beyond one broker on one machine. `tests/integration` passed on 2026-12-25 against one
+  `apache/kafka:3.8.0`, and the compose stack with both images was tried by hand: rules, events, alerts by
+  request, by stream and on the topic, tokens, metrics, a restart, and the broker killed for half a
+  minute. Not tried: several brokers, a real fatal client error, startup with 1 000 rules, and the open
+  risks of the workers in [runtime.md](runtime.md).
 - Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
   over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
 - Several API instances behind a load balancer, or any reverse proxy.
