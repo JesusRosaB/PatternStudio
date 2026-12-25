@@ -11,7 +11,6 @@ import pytest
 from patternstudio.api import regexcost, safety
 from scripts import regex_worst_case as adversary
 
-
 OTHER_BUILD = 1.25
 """``slowness`` times one pattern. Another build of Python differs from pattern to pattern: with that of
 the Linux image, ``()`` repeated before ``a*(aa)*$b`` takes 2 % more than its estimate."""
