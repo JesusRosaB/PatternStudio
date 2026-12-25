@@ -23,10 +23,10 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       new assignment.
     * ``auto.offset.reset=earliest``: a partition without committed offset and without
       snapshot is read from the start of the log. **Backfill hazard:** a new group (or a
-      wiped state directory plus reset offsets) replays the whole retained event topic; under
-      processing-time semantics those old events meet a wall-clock watermark, so windows and
-      absences do not behave like they did live, and the alerts of the whole history are
-      emitted again (with new ``match_id``\\ s only where the offsets differ). Use a fresh
+      wiped state directory plus reset offsets) replays the whole retained event topic. Rules in
+      processing time see that history as a burst that happens now, so windows and absences do
+      not give the alerts they gave live; rules in event time give the same alerts again (with
+      new ``match_id``\\ s only where the offsets differ). Use a fresh
       group deliberately, or set ``auto.offset.reset=latest`` via ``config``.
     * Ownership (:meth:`KafkaSource.assign`) is tracked here, from the callbacks: a revoked
       partition is still owned **during** its ``on_revoke`` callback (so the worker's revoke
