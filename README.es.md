@@ -2,63 +2,226 @@
 
 Español | [English](https://github.com/JesusRosaB/PatternStudio/blob/master/README.md)
 
-PatternStudio detecta patrones en flujos de eventos: un umbral, un cálculo sobre una ventana de tiempo,
-«A y después B en 10 minutos», «un pedido sin su pago». El patrón se describe con una regla en JSON y se
-despliega mientras llegan los eventos. Está escrito solo en Python y no necesita Java, Flink ni Spark.
+PatternStudio vigila flujos de eventos y avisa cuando aparece un patrón: un valor demasiado alto, una media
+de cinco minutos, «tres inicios de sesión fallidos y después uno correcto», «un pedido que nadie ha pagado».
+El patrón se escribe como una regla, en una consola web o en JSON, y se puede cambiar mientras llegan los
+eventos. Está escrito en Python y no necesita Java, Flink ni Spark.
 
-Puede funcionar de tres formas, con las mismas reglas y el mismo motor:
+![El editor de reglas: una regla creada a partir de una frase, su diagrama y lo que hace explicado con palabras](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/editor.png)
 
-- **como biblioteca**, dentro de tu propio programa;
-- **como un único servidor**, con una API HTTP que analiza los eventos en su propio proceso;
-- **sobre Kafka**, con varios workers y la API por delante.
+Se puede usar de tres formas, con las mismas reglas y el mismo motor:
 
-> **Estado: versión preliminar, 2.0.0.dev0.** Se ha probado en una sola máquina y con un único broker de
-> Kafka. Lee [lo que no está verificado](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#what-is-not-verified) (en inglés) antes de usarlo en
-> producción. La versión 1, basada en Flink, está en [Versión 1 (Flink)](#versión-1-flink).
+| | Qué se ejecuta | Para qué sirve |
+|---|---|---|
+| [**Biblioteca**](#1-biblioteca-dentro-de-tu-programa) | el motor, dentro de tu programa | añadir reglas a una aplicación en Python |
+| [**Un servidor**](#2-un-servidor) | la consola web, la API HTTP y el motor en un solo proceso | probarlo, una sola máquina |
+| [**Kafka**](#3-kafka) | la consola y la API por delante de Kafka, y varios workers | más carga, eventos que ya están en Kafka |
 
-## Instalación
+> **Estado: versión preliminar, 2.0.0.dev0.** Solo se ha ejecutado en máquinas sueltas, con un broker de Kafka
+> y con tres. Lee [lo que no está verificado](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#what-is-not-verified) (en inglés) antes de usarlo en
+> producción.
 
-Python 3.12 o posterior. El paquete todavía no está en PyPI, así que se instala desde un clon:
+**Contenido:** [Primeros pasos](#primeros-pasos) · [La consola web](#la-consola-web) ·
+[Qué puede expresar una regla](#qué-puede-expresar-una-regla) · [Modos de uso](#modos-de-uso) ·
+[Reglas a partir de lenguaje natural](#reglas-a-partir-de-lenguaje-natural) · [Configuración](#configuración) ·
+[Límites y seguridad](#límites-y-seguridad) · [Documentación](#documentación)
+
+## Primeros pasos
+
+Necesitas Python 3.12 o posterior y Git. El paquete todavía no está en PyPI, así que se instala desde un clon.
+
+**1. Instala.** En Linux o macOS:
 
 ```bash
 git clone https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
-python -m venv .venv
-source .venv/bin/activate        # PowerShell: .venv\Scripts\Activate.ps1
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e ".[api,sdk]"
 ```
 
-Cuando se publique bastará con `pip install "patternstudio[api,sdk]"`. No quites las comillas: en algunas
-shells, como zsh, los corchetes tienen un significado propio.
+En Windows, con PowerShell:
 
-| Extra | Añade |
-|---|---|
-| (ninguno) | el motor y el modelo de reglas, para usarlo como biblioteca |
-| `api` | el servidor HTTP |
-| `sdk` | el cliente de Python |
-| `kafka` | los workers, y la API por delante de Kafka |
-| `ai` | reglas a partir de lenguaje natural |
-| `dev` | pruebas, linter y comprobador de tipos |
+```powershell
+git clone https://github.com/JesusRosaB/PatternStudio.git
+cd PatternStudio
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[api,sdk]"
+```
 
-## Primeros pasos
-
-Arranca un servidor que analiza los eventos en su propio proceso. El token es una contraseña que eliges tú.
+**2. Arranca el servidor.** El token es una contraseña que eliges tú. Las reglas se guardan en el fichero `rules.db`.
 
 ```bash
 export PATTERNSTUDIO_API_TOKENS=dev-token
-python -m patternstudio.api serve --embedded
+python -m patternstudio.api serve --embedded --db rules.db
 ```
 
 ```powershell
 $env:PATTERNSTUDIO_API_TOKENS = "dev-token"
-python -m patternstudio.api serve --embedded
+python -m patternstudio.api serve --embedded --db rules.db
 ```
 
-Sin `--db rules.db`, las reglas se pierden cuando el servidor se detiene.
+**3. Crea una regla y mira una alerta.** Abre <http://127.0.0.1:8000/ui/> y escribe el token, `dev-token`. La
+consola sale en el idioma del navegador, si es español o inglés; se cambia abajo a la izquierda. Después:
 
-### Con curl
+1. Elige **Crear la primera regla** (más adelante será **Nueva regla**) y la plantilla **Temperatura alta**: la
+   media del último minuto supera 75.
+2. Elige **Guardar y activar**.
+3. Elige **Probar**, después **Cargar un ejemplo** y **Hacer la prueba**. La consola escribe eventos que encajan con
+   la regla y muestra las alertas que provocarían. En el servidor no cambia nada.
+4. Elige **Enviar en vivo…** para mandar esos eventos al servidor, confirma y abre **Ver las alertas**.
 
-En otra terminal, crea una regla, envía dos eventos y lee la alerta:
+`Ctrl+C` detiene el servidor.
+
+**¿Solo quieres echar un vistazo?** Esto arranca una demostración con dos reglas de ejemplo, en memoria, en
+<http://127.0.0.1:8010/ui/>. El token es `demo-token`. Su asistente es un sustituto que solo conoce una regla;
+no se llama a ningún modelo de IA.
+
+```
+python scripts/console_demo.py
+```
+
+## La consola web
+
+El servidor la ofrece en `/ui/`, en español e inglés, con tema claro y oscuro. No necesita Node.js y no carga
+nada de otros sitios. El navegador guarda el token hasta que cierras la pestaña. Las imágenes son de la
+versión en inglés.
+
+**Reglas.** Búscalas, actívalas o desactívalas, bórralas o vuelve a una versión anterior.
+
+![La lista de reglas, cada una con su gravedad, sus etiquetas y un interruptor](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/rules.png)
+
+**Editor.** Empieza con una frase, una plantilla o una regla vacía. Modifícala con bloques o en JSON; el diagrama y
+la explicación con palabras siguen cada cambio. El cuadro para la frase necesita un
+[servicio de IA](#reglas-a-partir-de-lenguaje-natural); todo lo demás funciona sin él.
+
+![La misma regla en bloques: dos pasos, cada uno con sus condiciones](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/editor-blocks.png)
+
+**Probar.** Prueba una regla con eventos que pegas tú, o con un ejemplo que escribe la consola.
+
+![La página de prueba: cuatro eventos a la izquierda y la alerta que provocan a la derecha](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/test.png)
+
+**Alertas.** Aparecen en el momento, con los eventos que las causaron. Se filtran por regla o por gravedad.
+
+![La página de alertas, conectada en directo, con una alerta abierta](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/alerts.png)
+
+En **Ajustes** están los límites del servidor, la descripción de tus streams (flujos de eventos) y los webhooks, que
+envían cada alerta a otro programa.
+
+## Qué puede expresar una regla
+
+| Para detectar | Usa |
+|---|---|
+| una lectura por encima de 80 | un evento con una condición |
+| una media por encima de 240 en los últimos 5 minutos | una ventana con un agregado |
+| tres inicios de sesión fallidos y después uno correcto | una secuencia con un paso repetido |
+| un pedido sin pago en 10 minutos | una secuencia con un paso que **no** debe ocurrir |
+| una tarjeta usada en dos países | una secuencia que compara un evento con otro anterior |
+| una fuga y una caída de presión, en cualquier orden | `all_of` |
+
+Este es el pedido sin pago, en JSON:
+
+```json
+{
+  "ir_version": 2,
+  "id": "unpaid-order",
+  "name": "Order without payment",
+  "severity": "warning",
+  "partition_by": ["order_id"],
+  "pattern": {
+    "kind": "sequence",
+    "within_ms": 600000,
+    "steps": [
+      {"event": {"kind": "event", "where": {"kind": "cmp", "field": "type", "op": "==", "value": "order"}}},
+      {"event": {"kind": "event", "where": {"kind": "cmp", "field": "type", "op": "==", "value": "payment"}}, "mode": "not"}
+    ]
+  }
+}
+```
+
+`partition_by` separa cada pedido de los demás. Para sensores o usuarios, pon el campo que los identifica.
+
+| | |
+|---|---|
+| Condiciones | `>`, `<`, `>=`, `<=`, `==`, `!=`, `between`, `in`, `contains`, `starts_with`, `ends_with`, `regex`, `exists`, combinadas con `and`, `or`, `not` |
+| Ventanas | `tumbling` (bloques fijos de tiempo), `sliding` (el último tramo de tiempo), `session` (hasta que dejan de llegar eventos durante un rato) |
+| Agregados | `avg`, `sum`, `min`, `max`, `count`, `stddev`, `variance`, `p50`, `p90`, `p95`, `p99`, `rate`, `delta`, `first`, `last`, `distinct_count` |
+| Combinaciones | `sequence`, `all_of`, `any_of` |
+| Alertas | una gravedad (`info`, `warning`, `critical`), los eventos que coincidieron y `cooldown_ms`, un silencio después de cada alerta |
+
+## Modos de uso
+
+```mermaid
+flowchart LR
+    C["Web console, Python client, any HTTP client"] --> API["API: rules, events, alerts"]
+    API -->|one server| E1["engine in the API process"]
+    API -->|Kafka| K[("Kafka: events, rules, alerts")]
+    P["your producers"] --> K
+    K <--> W["workers, one engine per partition"]
+    W --> S[("state snapshots")]
+```
+
+Instala lo que necesite tu modo. No quites las comillas: en algunas shells los corchetes tienen un significado
+propio.
+
+| Modo | Orden, dentro del clon |
+|---|---|
+| Biblioteca | `pip install -e .` |
+| Un servidor y el cliente de Python | `pip install -e ".[api,sdk]"` |
+| Kafka | `pip install -e ".[api,sdk,kafka]"`, o solo Docker |
+| Reglas a partir de lenguaje natural | añade `ai`: `pip install -e ".[api,sdk,ai]"` |
+
+### 1. Biblioteca, dentro de tu programa
+
+Tú pasas los eventos y la hora; el motor devuelve las coincidencias. Sin servidor, sin ficheros y sin red.
+
+```python
+from patternstudio import Engine, Rule
+
+rule = Rule.model_validate({
+    "ir_version": 2,
+    "id": "two-hot",
+    "name": "Two hot readings within a minute",
+    "partition_by": ["sensor_id"],
+    "pattern": {
+        "kind": "sequence",
+        "within_ms": 60_000,
+        "steps": [{
+            "event": {"kind": "event", "alias": "hot",
+                      "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}},
+            "quantifier": {"min": 2, "max": 2},
+        }],
+    },
+})
+
+engine = Engine()
+engine.add_rule(rule)
+
+events = [
+    (1_000, {"sensor_id": "s1", "temp": 85}),
+    (2_000, {"sensor_id": "s2", "temp": 95}),
+    (3_000, {"sensor_id": "s1", "temp": 91}),
+]
+for n, (ts_ms, event) in enumerate(events):
+    for match in engine.on_event(event, ts_ms=ts_ms, event_id=str(n)):
+        print(match.rule_name, match.partition_key)
+```
+
+Escribe `Two hot readings within a minute ('s1',)`. Las reglas que esperan algo que no ocurre necesitan además
+`engine.on_watermark(ts_ms)`, que indica hasta dónde ha avanzado el tiempo. Lo muestra
+[examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/embedded_library.py):
+
+```
+python examples/embedded_library.py
+```
+
+### 2. Un servidor
+
+Arráncalo como en los [primeros pasos](#primeros-pasos). Además de la consola, tiene una API HTTP y un cliente de
+Python. Ejecuta esto en otra terminal mientras el servidor está en marcha.
+
+**Con curl:** crea una regla, envía dos eventos y lee la alerta.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v2/rules \
@@ -75,7 +238,7 @@ curl -X POST http://127.0.0.1:8000/v2/events \
 curl http://127.0.0.1:8000/v2/alerts -H "Authorization: Bearer dev-token"
 ```
 
-### Con PowerShell
+**Con PowerShell:**
 
 ```powershell
 $api = "http://127.0.0.1:8000/v2"
@@ -95,154 +258,216 @@ Invoke-RestMethod "$api/events" -Method Post -Headers $auth -ContentType "applic
 (Invoke-RestMethod "$api/alerts" -Headers $auth).alerts
 ```
 
-### Con el cliente de Python
+**Con el cliente de Python** (activa el entorno también en esta terminal):
 
 ```python
 from patternstudio.sdk import Client
 
 rule = {
     "ir_version": 2,
-    "id": "two-hot",
-    "name": "Two hot readings within a minute",
+    "id": "warm-room",
+    "name": "Warm room",
     "partition_by": ["sensor_id"],
+    "cooldown_ms": 60_000,
     "pattern": {
-        "kind": "sequence",
-        "within_ms": 60_000,
-        "steps": [
-            {
-                "event": {
-                    "kind": "event",
-                    "alias": "hot",
-                    "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80},
-                },
-                "quantifier": {"min": 2, "max": 2},
-            }
-        ],
+        "kind": "window",
+        "window": {"type": "sliding", "size_ms": 300_000},
+        "field": "temp",
+        "agg": "avg",
+        "op": ">",
+        "value": 26,
     },
 }
+events = [{"sensor_id": "lab", "temp": 25}, {"sensor_id": "lab", "temp": 29}]
 
 with Client("http://127.0.0.1:8000", "dev-token") as client:
     print(client.explain(rule)["summary"])
+    print(len(client.dry_run(rule, events)["matches"]), "alert in the test")
     client.rules.create(rule)
-    client.ingest([{"sensor_id": "s1", "temp": 85}, {"sensor_id": "s1", "temp": 91}])
-    for alert in client.alerts(rule_id="two-hot")["alerts"]:
-        print(alert["rule_id"], alert["partition_key"], alert["events"])
+    client.ingest(events)
+    for alert in client.alerts(rule_id="warm-room")["alerts"]:
+        print(alert["rule_name"], alert["partition_key"], alert["details"])
 ```
 
-[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/api_quickstart.py) es un recorrido más largo, con validación y
-simulación. [examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/embedded_library.py) analiza eventos sin servidor.
+[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/master/examples/api_quickstart.py) es un recorrido más largo.
 
-## Qué puede expresar una regla
-
-| | |
-|---|---|
-| Condiciones | `>`, `<`, `>=`, `<=`, `==`, `!=`, `between`, `in`, `contains`, `starts_with`, `ends_with`, `regex`, `exists`, combinadas con `and`, `or`, `not` |
-| Ventanas | fijas (`tumbling`), deslizantes (`sliding`) y de sesión (`session`), por tiempo |
-| Agregados | `avg`, `sum`, `min`, `max`, `count`, `stddev`, `variance`, `p50`, `p90`, `p95`, `p99`, `rate`, `delta`, `first`, `last`, `distinct_count` |
-| Secuencias | pasos en orden dentro de un tiempo, pasos repetidos, pasos que **no** deben ocurrir y comparaciones con un paso anterior |
-| Combinaciones | `all_of` y `any_of` |
-| Salida | una gravedad, los eventos que coincidieron y un tiempo mínimo entre alertas |
-
-`partition_by` mantiene un estado separado para cada sensor, usuario o pedido. Además, la API guarda las
-versiones de cada regla, la explica con palabras (en inglés o en español) y la prueba con eventos pasados.
-Las reglas con el formato de la v1 se aceptan y se convierten;
-[docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/v1-compat-notes.md) enumera las diferencias.
-
-## Reglas a partir de lenguaje natural
-
-Es opcional. El servidor envía el texto a Google Gemini y devuelve una regla con su explicación. Nunca
-despliega la regla: lee la explicación y después créala. Instala el extra y define tu propia clave de API
-antes de arrancar el servidor:
+**Para recibir alertas** en tus programas, pídelas (`GET /v2/alerts`), registra un webhook (en **Ajustes** o con
+`POST /v2/webhooks`) o deja abierta la conexión en directo:
 
 ```bash
-pip install -e ".[api,sdk,ai]"
-export PATTERNSTUDIO_API_AI_PROVIDER=gemini
-export GEMINI_API_KEY=...            # PowerShell: $env:GEMINI_API_KEY = "..."
-python -m patternstudio.api serve --embedded
+curl -N http://127.0.0.1:8000/v2/alerts/stream -H "Authorization: Bearer dev-token"
 ```
 
-```python
-from patternstudio.sdk import Client
+### 3. Kafka
 
-with Client("http://127.0.0.1:8000", "dev-token") as client:
-    answer = client.ai_generate("alert when a sensor is above 80 degrees twice in one minute")
-    print(answer["valid"], answer["rule"])
-```
+La API escribe las reglas y los eventos en Kafka. Los workers los leen, se reparten las particiones y escriben las
+alertas en un topic. Si un worker se detiene, otro continúa con su estado guardado. Tras un fallo, una alerta
+puede llegar dos veces, con el mismo `match_id`.
 
-El modelo por defecto, `gemini-3.5-flash-lite`, se ha probado contra el servicio real con siete frases en
-inglés y español. Es una comprobación, no una medida de cuántas veces acierta. Consulta
-[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#ai-generation).
-
-## Arquitectura
-
-```mermaid
-flowchart LR
-    C["SDK or any HTTP client"] --> API["API: rules, events, alerts"]
-    API -->|embedded mode| E1["engine in the API process"]
-    API -->|Kafka mode| K[("Kafka: events, rules, alerts")]
-    P["other producers"] --> K
-    K <--> W["workers, one engine per partition"]
-    W --> S[("state snapshots")]
-```
-
-| Parte | Qué hace |
-|---|---|
-| `patternstudio.ir` | el modelo de reglas y su validación |
-| `patternstudio.engine` | analiza los eventos; no tiene entrada, salida ni reloj propios |
-| `patternstudio.runtime` | los workers: particiones, copias del estado y recuperación. Cada alerta se entrega al menos una vez, con un `match_id` estable para descartar las repetidas |
-| `patternstudio.api` | el servidor HTTP, el almacén de reglas, las alertas en directo, los webhooks y las métricas |
-| `patternstudio.sdk` | el cliente de Python |
-| `patternstudio.nl` | reglas a partir de texto, y reglas explicadas con palabras |
-
-Para probar el modo Kafka con Docker (un broker, dos workers y la API, solo en `127.0.0.1`):
+**Todo con Docker:** un broker, dos workers y la API, accesibles solo desde tu ordenador. Detén antes el servidor
+de los primeros pasos, porque los dos usan el puerto 8000. El primer arranque construye las imágenes.
 
 ```bash
 export PATTERNSTUDIO_API_TOKENS=dev-token
 docker compose -f docker-compose.runtime.yml up -d --build
 ```
 
-En una máquina con Windows, que también ejecutaba el generador de carga, cada modo aceptó unos 20 000
-eventos por segundo con cinco reglas sencillas. En [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md) están el método y
-lo que esa prueba no demuestra.
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+docker compose -f docker-compose.runtime.yml up -d --build
+```
+
+La consola está en <http://127.0.0.1:8000/ui/>, y las órdenes de la [sección anterior](#2-un-servidor) también
+funcionan aquí. Las alertas llegan un momento más tarde que con un solo servidor: si la lista está vacía, vuelve a
+pedirla. Este montaje reparte los eventos por `sensor_id`, así que cada regla necesita `sensor_id` en su
+`partition_by`; `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` cambia ese campo. Las alertas están también en un topic:
+
+```
+docker compose -f docker-compose.runtime.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic patternstudio.alerts --from-beginning --max-messages 1
+```
+
+Para detenerlo, usa la primera orden; la segunda borra además sus datos:
+
+```
+docker compose -f docker-compose.runtime.yml down
+docker compose -f docker-compose.runtime.yml down -v
+```
+
+**Con tu propio Kafka:** crea los topics `patternstudio.events`, `patternstudio.alerts` y `patternstudio.rules` (una
+partición, `cleanup.policy=compact`) e instala el extra `kafka`. Después arranca uno o más workers, todos con
+el mismo directorio de estado, y una sola API. Cambia `127.0.0.1:29092` por la dirección de tu broker.
+
+```bash
+python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-dir state
+```
+
+En otra terminal:
+
+```bash
+export PATTERNSTUDIO_API_TOKENS=dev-token
+export PATTERNSTUDIO_API_EVENT_KEY_FIELDS=sensor_id
+python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.db
+```
+
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+$env:PATTERNSTUDIO_API_EVENT_KEY_FIELDS = "sensor_id"
+python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.db
+```
+
+Tus productores pueden escribir directamente en el topic de eventos: un objeto JSON por mensaje, con la misma clave
+para todos los eventos que una regla agrupa. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md) (en inglés) explica las
+claves, el tiempo de evento, TLS y SASL, las métricas y qué pasa cuando algo falla.
+
+## Reglas a partir de lenguaje natural
+
+Es opcional y está desactivado por defecto. Con ello puedes escribir en la consola:
+
+> Tres inicios de sesión fallidos del mismo usuario y después uno correcto, todo en 5 minutos. El campo status
+> es failure o success
+
+La regla de las imágenes salió de esta misma frase, en inglés. Después pide cambios: «hazla crítica», «como mucho
+una alerta cada 10 minutos». Nombra los campos de tus eventos, porque el modelo no los conoce. **Lee la explicación
+antes de guardar**: el modelo puede entenderte mal. Nunca guarda ni activa una regla por sí solo.
+
+Usa Google Gemini y necesita tu propia clave de API. Tu frase, y la regla que quieres cambiar, se envían a Google.
+
+```bash
+pip install -e ".[api,sdk,ai]"
+export PATTERNSTUDIO_API_TOKENS=dev-token
+export PATTERNSTUDIO_API_AI_PROVIDER=gemini
+export GEMINI_API_KEY=your-key
+python -m patternstudio.api serve --embedded --db rules.db
+```
+
+```powershell
+pip install -e ".[api,sdk,ai]"
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+$env:PATTERNSTUDIO_API_AI_PROVIDER = "gemini"
+$env:GEMINI_API_KEY = "your-key"
+python -m patternstudio.api serve --embedded --db rules.db
+```
+
+Lo mismo desde Python:
+
+```python
+from patternstudio.sdk import Client
+
+with Client("http://127.0.0.1:8000", "dev-token") as client:
+    answer = client.ai_generate("alert when the temp of a sensor_id is above 80 twice in one minute")
+    print(answer["valid"], answer["rule"])
+```
+
+El modelo por defecto, `gemini-3.5-flash-lite`, se ha probado a mano con unas pocas frases en inglés y español. No se ha
+medido cuántas veces acierta. Se pueden añadir otros proveedores con código; consulta
+[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#ai-generation).
+
+## Configuración
+
+El servidor se configura con variables de entorno. Las más usadas:
+
+| Variable | Por defecto | Qué hace |
+|---|---|---|
+| `PATTERNSTUDIO_API_TOKENS` | ninguno | los tokens aceptados, separados por comas. Sin ninguno se rechaza toda petición de datos |
+| `PATTERNSTUDIO_API_DB` | en memoria | el fichero de las reglas, como `--db` |
+| `PATTERNSTUDIO_API_CONSOLE` | `true` | `false` desactiva la consola web |
+| `PATTERNSTUDIO_API_AI_PROVIDER`, `GEMINI_API_KEY` | ninguno | `gemini` y tu clave, para las reglas a partir de lenguaje natural |
+| `PATTERNSTUDIO_API_AI_MODEL` | `gemini-3.5-flash-lite` | el modelo de Gemini |
+| `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` | ninguno | con Kafka: los campos que forman la clave del mensaje. El fichero de compose usa `sensor_id` |
+| `PATTERNSTUDIO_API_STATE_TTL_MS` | nunca | con un servidor: olvida las claves sin eventos durante este tiempo. Defínelo si no dejan de llegar claves nuevas |
+| `PATTERNSTUDIO_API_CORS` | ninguno | orígenes web que pueden llamar a la API |
+| `PATTERNSTUDIO_KAFKA_*` | ninguno | cómo conectar con Kafka: TLS, usuario, contraseña |
+
+`serve` admite además `--host` (`127.0.0.1`) y `--port` (`8000`). Todas las opciones están en `--help`:
+
+```
+python -m patternstudio.api serve --help
+python -m patternstudio.runtime worker --help
+```
+
+Todas las variables y los límites están en [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#limits). Para un uso real, usa un token largo y
+aleatorio:
+
+```
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
 
 ## Límites y seguridad
 
-- **Tiempo.** Salvo que se indique otra cosa, las reglas usan *tiempo de proceso*: las ventanas y las
-  secuencias siguen el momento en que se procesa el evento, no su
-  `timestamp`. Los eventos antiguos que se envían ahora cuentan como actuales. Para probar con eventos
-  pasados usa una simulación (dry-run), o el tiempo de evento en workers de Kafka.
-- **Relojes adelantados.** Se rechaza un evento fechado más de una hora en el futuro.
-- **Secuencias largas.** Una secuencia con un paso que se repite sin máximo guarda como máximo 200 eventos
-  (es configurable). Si necesita más, se pierde y queda anotado en el registro (log).
-- **Kafka.** Todos los eventos que una regla agrupa necesitan la misma clave de mensaje y el mismo topic.
-  La API rechaza las reglas que no pueden funcionar, como una secuencia sobre dos flujos.
-- **Las expresiones regulares** se comprueban antes de guardar una regla. Se rechazan las que podrían
-  tardar demasiado y, a veces, también alguna inofensiva.
-- **Acceso.** Todas las peticiones salvo la comprobación de estado necesitan un token, y cualquier token
-  permite hacerlo todo. El servidor no usa TLS y escucha en `127.0.0.1`. Pon un proxy inverso por delante
-  antes de exponerlo. Las conexiones con Kafka pueden usar TLS y SASL.
-- **Solo en memoria.** Las alertas y los webhooks se pierden cuando la API se detiene. En modo embebido,
-  también el estado de las ventanas y secuencias abiertas.
-
-En [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md) están todos los límites y cómo cambiarlos.
+- **Acceso.** Cualquier token permite hacerlo todo; no hay roles. El servidor no usa TLS y escucha en `127.0.0.1`.
+  Pon un proxy inverso con TLS por delante antes de que otros puedan llegar a él. El broker de Kafka del fichero de
+  compose no tiene contraseña.
+- **Solo en memoria.** Las alertas recientes y los webhooks se pierden cuando la API se detiene. Con un solo servidor,
+  también las ventanas y secuencias abiertas. Con Kafka, las alertas quedan en su topic y los workers guardan su estado.
+- **Tiempo.** Salvo que la regla diga otra cosa, cuenta el momento en que se procesa el evento, no su
+  `timestamp`. Los eventos antiguos enviados ahora cuentan como actuales. Para probar una regla con eventos pasados, usa
+  la página de prueba o una simulación (dry-run).
+- **Kafka.** Una regla no puede combinar dos topics, y su `partition_by` tiene que incluir los campos de la clave del
+  mensaje. La API rechaza las reglas que no pueden funcionar.
+- **Secuencias.** Una secuencia con un paso que se repite sin máximo guarda hasta 200 eventos (es configurable). Si es más
+  larga se pierde, y queda anotado en el registro (log).
+- **Las expresiones regulares** que podrían tardar demasiado se rechazan y, a veces, también alguna inofensiva.
+- **Velocidad.** En una máquina con Windows, que además generaba la carga, cada modo de servidor aceptó unos 20 000
+  eventos por segundo con cinco reglas sencillas. En [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md) están el método y lo
+  que esa prueba no demuestra.
 
 ## Documentación
 
 En inglés:
 
-- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md): la API, sus límites, la seguridad y el cliente
+- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md): la API, sus límites, la seguridad y el cliente de Python
 - [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api/openapi.json): todas las rutas y sus datos
 - [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md): los workers de Kafka
-- [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/load-test.md): rendimiento y latencia medidos
 - [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CHANGELOG.md): los cambios desde la v1
-- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CONTRIBUTING.md) y [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/master/SECURITY.md)
+- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/master/CONTRIBUTING.md): instalación para desarrollar, pruebas y el código de la consola
+- [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/master/SECURITY.md): cómo avisar de un problema y qué no está protegido
 
 ## Versión 1 (Flink)
 
-La versión 1 funcionaba sobre Apache Flink y tenía una interfaz web. Ya no se desarrolla. Usa la etiqueta
-[`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0), cuyo README la explica. Su código sigue
-en este repositorio (`api/`, `flink_job/`, `frontend/` y los demás ficheros `docker-compose*.yml`); la
-interfaz web solo funciona con ella, no con la API v2.
+La versión 1 funcionaba sobre Apache Flink y ya no se desarrolla. Usa la etiqueta
+[`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0). Su código sigue aquí (`api/`, `flink_job/`, `frontend/` y los
+demás ficheros de compose) y no funciona con el servidor v2. La API v2 acepta la mayoría de las reglas de la v1 y las
+convierte: [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/v1-compat-notes.md).
 
 ## Contacto
 
