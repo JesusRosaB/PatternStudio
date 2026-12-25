@@ -66,6 +66,12 @@ class DedupSink:
                 raise
         self._unflushed.clear()
 
+    def serve(self) -> None:
+        """Forwarded to ``inner`` if it has the method (optional ``Sink`` method)."""
+        serve = getattr(self.inner, "serve", None)
+        if callable(serve):
+            serve()
+
     def on_flush_failed(self) -> None:
         """Forget the ids forwarded since the last successful :meth:`flush`, so their
         replayed matches are forwarded again; forwarded to ``inner`` if it has the hook."""

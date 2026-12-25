@@ -64,6 +64,30 @@ def running(cluster: Cluster) -> Iterator[KafkaBackend]:
     b.stop()
 
 
+def test_connection_options_reach_every_client_but_cannot_break_the_guarantees(
+    cluster: Cluster,
+) -> None:
+    b = mk(cluster, client_config={"sasl.password": "hunter2", "acks": "0", "group.id": "x"})
+    b.start()
+    try:
+        wait_until(lambda: bool(cluster.consumers))
+    finally:
+        b.stop()
+    confs = [c.conf for c in (*cluster.producers, *cluster.consumers)]
+    assert len(confs) == 3 and all(c["sasl.password"] == "hunter2" for c in confs)
+    assert all(p.conf["acks"] == "all" for p in cluster.producers)
+    assert cluster.consumers[0].conf["group.id"].startswith("patternstudio-api-")
+    assert "hunter2" not in repr(b.info())
+
+
+def test_idle_producers_are_polled(running: KafkaBackend, cluster: Cluster) -> None:
+    polled: set[int] = set()
+    for producer in cluster.producers:
+        real = producer.poll
+        producer.poll = lambda t=0, p=producer, real=real: (polled.add(id(p)), real(t))[1]  # type: ignore
+    wait_until(lambda: len(polled) == 2)  # nothing is sent: the alert thread does it
+
+
 # ------------------------------------------------------------------------------------ rules
 
 

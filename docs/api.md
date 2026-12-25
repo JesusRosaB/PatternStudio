@@ -284,7 +284,9 @@ stream and tell them apart by a field instead. The template `order_payment_join`
 - The events topic carries one stream; events for another one are rejected by index.
 - One API instance should own the rules topic. If the rule database is lost, rules left in the topic
   keep running and the API cannot list or delete them.
-- There are no options for Kafka TLS or SASL.
+- **TLS and SASL.** The options come from `PATTERNSTUDIO_KAFKA_*` variables or from a file
+  (`--kafka-config-file` or `PATTERNSTUDIO_KAFKA_CONFIG_FILE`), the same ones for the API and the workers:
+  see [Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl).
 
 ## Dry-run
 
@@ -446,7 +448,9 @@ time, level and logger name, so a log collector must accept both kinds. The rout
 
 Tracebacks and exception texts are removed, because they can quote a request: an error line ends with
 the exception type only. Under another server or logging setup that protection is yours to add.
-librdkafka writes connection problems, with broker addresses, straight to stderr.
+The lines of the Kafka library about connections name broker addresses. They come from the logger
+`patternstudio.kafka.client`, at most one per minute of each kind and client, with the number of lines left
+out.
 
 Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 

@@ -10,7 +10,9 @@ rules and events go to Kafka and workers (``python -m patternstudio.runtime work
 see :mod:`patternstudio.api.kafka_backend`. ``--events-topic TOPIC=STREAM`` names the stream the
 workers give to the events topic (``default`` when omitted). Everything else is configured by the
 ``PATTERNSTUDIO_API_*`` variables (:meth:`patternstudio.api.settings.Settings.from_env`), the
-tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. ``--db``
+tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. The options
+to connect to Kafka (TLS, SASL) come from ``PATTERNSTUDIO_KAFKA_*`` variables or
+``--kafka-config-file`` (:mod:`patternstudio.runtime.kafka_config`). ``--db``
 wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
 
 Run one process per database file. On SIGINT or SIGTERM the server ends the alert streams and
@@ -145,6 +147,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--rules-topic", type=_topic, default="patternstudio.rules")
     s.add_argument("--alerts-topic", type=_topic, default="patternstudio.alerts")
+    s.add_argument(
+        "--kafka-config-file",
+        metavar="FILE",
+        help="key=value lines with the options to connect to Kafka (TLS, SASL); also from "
+        "PATTERNSTUDIO_KAFKA_* variables, e.g. PATTERNSTUDIO_KAFKA_SASL_PASSWORD",
+    )
     return parser
 
 
@@ -158,6 +166,7 @@ def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | Non
     if args.embedded:
         return None
     from patternstudio.api.kafka_backend import KafkaBackend
+    from patternstudio.runtime.kafka_config import connection_config
 
     topic, stream = args.events_topic
     return KafkaBackend(
@@ -170,12 +179,14 @@ def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | Non
         alert_buffer=settings.alert_buffer,
         alert_buffer_bytes=settings.alert_buffer_bytes,
         max_regex_field_len=settings.max_event_string_len,
+        client_config=connection_config(args.kafka_config_file),
     )
 
 
 def serve(args: argparse.Namespace, settings: Settings) -> int:
     """Run the server until a signal; returns the exit code (see the module doc)."""
     from patternstudio.runtime.kafka import KafkaUnavailableError
+    from patternstudio.runtime.kafka_config import connection_config, refused_config
 
     try:
         import uvicorn
@@ -199,10 +210,21 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     if settings.db_path == ":memory:":
         log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
     try:
-        app = create_app(settings, backend=build_backend(args, settings))
+        backend = build_backend(args, settings)
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_EXTRA
+    except ValueError as exc:  # of the Kafka options; names no value
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # the client library refused an option
+        why = refused_config(exc, connection_config(args.kafka_config_file))
+        if why is None:
+            raise
+        print(f"error: {why}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        app = create_app(settings, backend=backend)
     except (sqlite3.Error, StoreError) as exc:
         log.error("the rule database could not be opened: %s", type(exc).__name__)
         return EXIT_FAILURE

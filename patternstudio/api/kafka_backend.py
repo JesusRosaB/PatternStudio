@@ -39,8 +39,12 @@ its position, up to ``start_timeout_s``; if the broker is not there yet the API 
 the alerts published before the consumer connects are not shown. Delivery is at-least-once: after
 a worker restart the same alert may appear twice, with the same ``match_id``.
 
-Logs name error codes only. librdkafka itself writes connection problems to stderr, with broker
-addresses.
+``client_config`` holds the options every client needs to connect (TLS, SASL), see
+:mod:`patternstudio.runtime.kafka_config`. What this module sets itself wins.
+
+Logs name error codes only. The lines of librdkafka about connections, which name broker addresses,
+go to the logger ``patternstudio.kafka.client``, limited. The thread that reads the alerts also
+polls the producers, so that their lines and errors arrive while nothing is sent.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any
 
@@ -84,6 +88,7 @@ from patternstudio.runtime.kafka import (
     _exc_code,
     _is_fatal,
 )
+from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.topics import split_streams
 
 log = logging.getLogger("patternstudio.api")
@@ -211,13 +216,16 @@ class _Publisher:
         timeout_s: float,
         cooldown_s: float,
         monotonic: Callable[[], float],
+        client_config: Mapping[str, Any],
     ) -> None:
         self.topic = topic
+        self._error_logs = LogLimit()
         self._factory = factory
         self._timeout_s = timeout_s
         self._cooldown_s = cooldown_s
         self._monotonic = monotonic
         self._conf: dict[str, Any] = {
+            **client_config,
             "bootstrap.servers": bootstrap,
             "acks": "all",
             "enable.idempotence": True,
@@ -235,7 +243,9 @@ class _Publisher:
         broken: list[Any] = []
 
         def on_error(err: Any) -> None:
-            log.warning("Kafka producer error %s", _error_name(err))
+            more = self._error_logs.check(_code(err))
+            if more is not None:
+                log.warning("Kafka producer error %s%s", _error_name(err), left_out(more))
             if _is_fatal(err) and broken:
                 self._retire(broken[0])
 
@@ -310,6 +320,13 @@ class _Publisher:
                 batch.fail(index, code, type(exc).__name__)
                 return True
 
+    def serve(self) -> None:
+        """Handle what the client has to report; never waits. Any thread may call it."""
+        with self._lock:
+            producer = self._producer
+        if producer is not None:
+            producer.poll(0)
+
     def drain(self) -> None:
         """Best effort: let calls that are still running get their messages out."""
         with self._lock:
@@ -342,6 +359,7 @@ class KafkaBackend:
         cooldown_s: float = 5.0,
         start_timeout_s: float = 10.0,
         retry_s: float = 1.0,
+        client_config: Mapping[str, Any] | None = None,
         producer_factory: ClientFactory | None = None,
         consumer_factory: ClientFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -356,6 +374,7 @@ class KafkaBackend:
         self._start_timeout_s = start_timeout_s
         self._retry_s = retry_s
         self._bootstrap = bootstrap
+        self._client_config = dict(client_config or {})
         self._alerts_topic = alerts_topic
         self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
         # two producers, so that a full queue of events cannot delay a rule change
@@ -367,6 +386,7 @@ class KafkaBackend:
                 timeout_s=delivery_timeout_s,
                 cooldown_s=cooldown_s,
                 monotonic=monotonic,
+                client_config=self._client_config,
             )
             for topic in (rules_topic, events_topic)
         )
@@ -533,6 +553,7 @@ class KafkaBackend:
     def _read_alerts(self, stopping: threading.Event, ready: threading.Event) -> None:
         """Thread body: one consumer after another until ``stopping`` is set."""
         conf = {
+            **self._client_config,
             "bootstrap.servers": self._bootstrap,
             "group.id": f"patternstudio-api-{uuid.uuid4().hex}",  # every instance sees all alerts
             "auto.offset.reset": "latest",
@@ -589,6 +610,7 @@ class KafkaBackend:
     ) -> None:
         """Read until ``stopping`` is set or the consumer is unusable."""
         while not stopping.is_set():
+            self._serve_producers()
             try:
                 msg = consumer.poll(_ALERT_POLL_S)
             except Exception as exc:  # noqa: BLE001
@@ -605,6 +627,13 @@ class KafkaBackend:
                 self._poll_error(_error_name(err))
                 if _is_fatal(err):
                     return
+
+    def _serve_producers(self) -> None:
+        for publisher in (self._rules, self._events):
+            try:
+                publisher.serve()
+            except Exception as exc:  # noqa: BLE001 - this thread must outlive any client error
+                log.warning("polling a Kafka producer failed: %s", type(exc).__name__)
 
     def _poll_error(self, what: str) -> None:
         self._count("alert_poll_errors")

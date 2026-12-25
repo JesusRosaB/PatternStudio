@@ -198,7 +198,11 @@ self-consistent (state and ``next_offset`` saved together), so it only causes re
 
 **Dead letter.** ``dead_letter.put`` failures are counted (``metrics["dead_letter_failures"]``,
 logged once per worker) and the record is still consumed: dead-letter loss is accepted rather
-than blocking the partition. Without a dead-letter sink bad records are only counted.
+than blocking the partition. Without a dead-letter sink bad records are only counted. Its optional
+``flush()`` is called at each checkpoint, before the offset is committed.
+
+**Serving.** The optional ``serve()`` of the sink and of the dead-letter sink is called once per
+step, so that a client library can report errors and deliveries while there is nothing to send.
 
 **Rule rejections.** The reason of the last rejected update of each rule id is kept
 (:meth:`Worker.rejected_rules`, bounded) and logged; an accepted update of the id clears it.
@@ -1003,6 +1007,7 @@ class Worker:
                 logger.exception("sink flush failed; replaying every dirty partition")
                 self._flush_failed()
                 return False
+        self._flush_dead_letter()
         try:
             self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
         except Exception:
@@ -1025,6 +1030,17 @@ class Worker:
             self.metrics["commit_failures"] += 1
             logger.warning("commit of partition %s failed", tp, exc_info=True)
         return True
+
+    def _flush_dead_letter(self) -> None:
+        """Before the offsets move past the refused records; a failure is only counted."""
+        flush = getattr(self.dead_letter, "flush", None)
+        if not callable(flush):
+            return
+        try:
+            flush()
+        except Exception:
+            self.metrics["dead_letter_failures"] += 1
+            logger.warning("dead letter flush failed", exc_info=True)
 
     def _flush_failed(self) -> None:
         """The sink could not deliver some match emitted since its last good flush.
@@ -1191,6 +1207,10 @@ class Worker:
             self._maybe_publish_metrics()
             return 0
         self._recover_pending()
+        for component in (self.sink, self.dead_letter):
+            serve = getattr(component, "serve", None)
+            if callable(serve):
+                serve()
         records = self.source.poll(self.config.poll_max)
         backing_off = self._process(records) if records else 0
         if self._asleep:

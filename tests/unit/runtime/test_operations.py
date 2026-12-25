@@ -131,6 +131,30 @@ def _worker(
     )
 
 
+def test_dead_letters_are_flushed_before_the_offset_is_committed() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.produce("t", None, b"not json")
+    calls: list[str] = []
+
+    class Dead(MemoryDeadLetter):
+        def serve(self) -> None:
+            calls.append("serve")
+
+        def flush(self) -> None:
+            calls.append("flush")
+            raise OSError("down")  # counted, never blocks the checkpoint
+
+    dead = Dead()
+    source = broker.join("g", "w1")
+    commit = source.commit
+    source.commit = lambda offsets: (calls.append("commit"), commit(offsets))  # type: ignore
+    worker = _worker(broker, dead_letter=dead, source=source, snapshot_every_events=1)
+    worker.step()
+    assert calls[0] == "serve" and calls[-2:] == ["flush", "commit"]
+    assert len(dead) == 1 and worker.metrics["dead_letter_failures"] == 1
+    assert broker.committed("g", "t", 0) == 1
+
+
 def _drain(worker: Worker) -> int:
     total = 0
     while (n := worker.step()) > 0:

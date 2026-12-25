@@ -15,7 +15,9 @@ The worker hands a record to its dead-letter sink when it cannot be processed an
 The record is consumed either way (the partition's ``next_offset`` moves past it). A ``put``
 that raises is counted (``metrics["dead_letter_failures"]``) and the record is still consumed:
 losing a dead letter is accepted rather than blocking the partition (a dead-letter destination
-that is down would otherwise stop all processing).
+that is down would otherwise stop all processing). A sink may also have ``flush()`` and
+``serve()``, see the worker module. :class:`~patternstudio.runtime.kafka.KafkaDeadLetter` writes to
+a Kafka topic.
 """
 
 from __future__ import annotations

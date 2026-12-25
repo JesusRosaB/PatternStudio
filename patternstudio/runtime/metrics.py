@@ -225,6 +225,7 @@ class Metrics:
             ("source", "source_"),
             ("sink", "sink_"),
             ("rule_feed", "rule_feed_"),
+            ("dead_letter", "dead_letter_"),
         ):
             component_metrics = getattr(getattr(worker, attr), "metrics", None)
             if not callable(component_metrics):

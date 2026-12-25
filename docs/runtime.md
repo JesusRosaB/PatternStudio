@@ -284,9 +284,13 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   timestamp too far ahead, nesting too deep, Kafka tombstones on the events topic) and poison records go to the optional
   `DeadLetterSink.put(record, reason)` and are counted (`dead_lettered`); the record is consumed
   either way. A failing `put` is counted (`dead_letter_failures`) and the record is still consumed.
-  The shipped implementation is the in-memory `MemoryDeadLetter`; **the CLI does not configure a
-  dead-letter sink**, so under the CLI bad records are not stored: they are counted, and the first one of each partition is
-  logged (undecodable and too far ahead separately).
+  Under the CLI bad records are counted, and the first one of each partition is
+  logged (undecodable and too far ahead separately). They are **stored only with `--dead-letter-topic
+  NAME`**: the topic then gets the original key and value, and the headers `reason`, `topic`,
+  `partition`, `offset` and `timestamp`. Create the topic first and restrict who reads it: it holds event data.
+  A dead letter that cannot be delivered in 10 s is lost and counted (`dead_letter_undelivered`); it
+  never stops the partition for more than 2 s. After a crash the same record can be there twice. In Python,
+  `MemoryDeadLetter` and `KafkaDeadLetter` implement the sink.
 - **Rules that validation refuses by now.** If a snapshot holds a rule that a newer release refuses, that
   rule is left out with its open runs, logged and counted (`snapshot_rules_skipped`). The other rules keep
   theirs.
@@ -367,9 +371,35 @@ Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. A 
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
-(0 = wait forever), `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
-librdkafka properties), `--log-level`. `--lateness-ms` is a deprecated alias of
+(0 = wait forever), `--dead-letter-topic`, `--kafka-config-file`,
+`--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
+librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of
 `--max-out-of-orderness-ms`.
+
+### Connecting with TLS and SASL
+
+The workers and the API read the options to connect to Kafka from the same places, which keeps passwords
+off the command line. Any librdkafka property about the connection works (`security.*`, `sasl.*`, `ssl.*`,
+`socket.*`, `client.*`, `reconnect.*` and a few more); another one is refused, exit code 2.
+
+- **Variables:** the property in upper case with `_` for `.`, after `PATTERNSTUDIO_KAFKA_`:
+
+  ```
+  PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL=SASL_SSL
+  PATTERNSTUDIO_KAFKA_SASL_MECHANISM=SCRAM-SHA-512
+  PATTERNSTUDIO_KAFKA_SASL_USERNAME=patternstudio
+  PATTERNSTUDIO_KAFKA_SASL_PASSWORD=...
+  PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION=/certs/ca.pem
+  ```
+- **A file** of `key=value` lines with the names of librdkafka (`sasl.password=...`), `#` for comments, named
+  by `--kafka-config-file` or `PATTERNSTUDIO_KAFKA_CONFIG_FILE`. It suits a mounted secret.
+
+Variables win over the file, and the options of one client (`--consumer-config` and the like) win over both.
+Values are never logged, nor quoted in an error. Do not put passwords in `--consumer-config`: arguments are
+visible in the process list. OAuth works only with the methods that librdkafka runs by itself (`oidc`).
+
+The lines that the Kafka library writes about connections go to the log (`patternstudio.kafka.client`), at
+most one per minute of each kind and client, with the number of lines left out.
 
 Startup: the metrics endpoint comes up first (`/healthz` is `503 starting` until the worker exists),
 the rule feed is caught up **before** the event consumer joins its group, then the worker runs until
@@ -408,12 +438,12 @@ most, and closes any further one.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
-  partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
+  partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*` and `dead_letter_*` from the components.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`
   (a rule and its open runs left out),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
-  `dead_letter_failures` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
+  `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
   `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), and a growing `partition_lag` (the worker falls behind).
 

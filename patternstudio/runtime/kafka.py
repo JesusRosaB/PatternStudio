@@ -141,8 +141,22 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       count in ``permanent_errors`` (logged at ERROR once) and otherwise behave like a
       transient failure: the partition blocks with backoff until an operator fixes it.
 
+:class:`KafkaDeadLetter` (``DeadLetterSink``), optional topic of refused events
+    One message per refused record: the original key and value, and the headers ``reason``,
+    ``topic``, ``partition``, ``offset`` and ``timestamp`` (all UTF-8 text). It never blocks the
+    worker for long: a message that cannot be delivered within ``message.timeout.ms`` (10 s) is
+    dropped and counted (``dead_letter_undelivered``); one that does not fit in the queue makes
+    ``put`` raise, which the worker counts (``dead_letter_failures``). The
+    worker waits up to ``flush_timeout_s`` for the messages at each checkpoint; after a wait
+    that was not enough it does not wait again for ``RETRY_FLUSH_S``.
+
+**Logs of librdkafka** go to the logger ``patternstudio.kafka.client``, limited
+(:mod:`patternstudio.runtime.kafka_logs`), not to stderr. They are handed over by polling, so the
+worker calls the optional ``serve()`` method of its sinks at each step.
+
 Every adapter has a ``metrics() -> dict[str, int]`` method; ``Metrics.from_worker`` exports
-the sink's and the rule feed's as ``sink_*`` / ``rule_feed_*`` gauges.
+the sink's, the rule feed's and the dead letter's as ``sink_*`` / ``rule_feed_*`` /
+``dead_letter_*`` gauges.
 """
 
 from __future__ import annotations
@@ -168,6 +182,7 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
     TransientSinkError,
 )
+from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
 from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
 
 logger = logging.getLogger(__name__)
@@ -176,6 +191,7 @@ __all__ = [
     "CONSUMER_TOLERATED",
     "KAFKA_ERROR_CODES",
     "KAFKA_INSTALL_HINT",
+    "KafkaDeadLetter",
     "KafkaRuleFeed",
     "KafkaSink",
     "KafkaSource",
@@ -281,7 +297,12 @@ def _clients(
 ) -> tuple[ClientFactory, TopicPartitionFactory]:
     if factory is None:
         ck = _confluent()
-        return getattr(ck, kind), ck.TopicPartition
+        client = getattr(ck, kind)
+
+        def build(conf: dict[str, Any]) -> Any:
+            return client({**conf, "logger": client_logger()})
+
+        return build, ck.TopicPartition
     return factory, _TopicPartition if tp_factory is None else tp_factory
 
 
@@ -708,6 +729,7 @@ class KafkaRuleFeed:
         self._caught_up = False
         self._next_try = 0.0
         self._failing_since: float | None = None
+        self._error_logs = LogLimit()
         self._consumer = factory(conf)
 
     def _assign(self) -> bool:
@@ -798,7 +820,11 @@ class KafkaRuleFeed:
                     self._pos[p] = max(self._pos.get(p, 0), msg.offset())
                 else:
                     self.errors += 1
-                    logger.warning("rules consumer error: %s", _error_text(err))
+                    more = self._error_logs.check(_code(err))
+                    if more is not None:
+                        logger.warning(
+                            "rules consumer error: %s%s", _error_text(err), left_out(more)
+                        )
                 continue
             p = msg.partition()
             self._pos[p] = max(self._pos.get(p, 0), msg.offset() + 1)
@@ -908,6 +934,7 @@ class KafkaSink:
         self.truncated = 0
         self.fatal_error: str | None = None
         self._permanent_logged = False
+        self._error_logs = LogLimit()
         self._last_error: str | None = None
         self._producer = factory(conf)
 
@@ -918,8 +945,12 @@ class KafkaSink:
             if self.fatal_error is None:
                 logger.error("fatal Kafka producer error: %s", _error_text(err))
             self.fatal_error = _error_text(err)
-        else:
-            logger.warning("Kafka producer error (librdkafka retries): %s", _error_text(err))
+            return
+        more = self._error_logs.check(_code(err))
+        if more is not None:
+            logger.warning(
+                "Kafka producer error (librdkafka retries): %s%s", _error_text(err), left_out(more)
+            )
 
     def _on_delivery(self, err: Any, match: Match, truncated: bool) -> None:
         if err is None:
@@ -1007,6 +1038,10 @@ class KafkaSink:
         self._producer.poll(0)
         self._check_fatal()
 
+    def serve(self) -> None:
+        """Handle what the client has to report; never waits."""
+        self._producer.poll(0)
+
     def flush(self) -> None:
         """Wait for every emitted match; raise unless all were delivered (see module doc)."""
         self._check_fatal()
@@ -1039,4 +1074,89 @@ class KafkaSink:
 
     def close(self) -> None:
         """Flush what is queued (best effort)."""
+        self._producer.flush(self.flush_timeout_s)
+
+
+# ----------------------------------------------------------------------------- dead letter
+
+RETRY_FLUSH_S = 30.0
+
+
+class KafkaDeadLetter:
+    """Producer of refused records implementing ``DeadLetterSink`` (see the module doc)."""
+
+    def __init__(
+        self,
+        bootstrap: str,
+        topic: str,
+        *,
+        config: Mapping[str, Any] | None = None,
+        flush_timeout_s: float = 2.0,
+        producer_factory: ClientFactory | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        conf = _merge_config(
+            {"bootstrap.servers": bootstrap, "acks": "all", "message.timeout.ms": 10_000}, config
+        )
+        conf["error_cb"] = self._on_error
+        factory, _ = _clients(producer_factory, None, "Producer")
+        self.topic = topic
+        self.config = conf
+        self.flush_timeout_s = flush_timeout_s
+        self.delivered = 0
+        self.failed = 0
+        self._logs = LogLimit()
+        self._monotonic = monotonic
+        self._no_flush_until = 0.0
+        self._producer = factory(conf)
+
+    def _on_error(self, err: Any) -> None:
+        self._log("error", err)
+
+    def _log(self, what: str, err: Any) -> None:
+        more = self._logs.check((what, _code(err)))
+        if more is not None:
+            logger.warning(
+                "dead-letter topic %r: %s: %s%s", self.topic, what, _error_text(err), left_out(more)
+            )
+
+    def _on_delivery(self, err: Any, msg: Any) -> None:
+        if err is None:
+            self.delivered += 1
+        else:
+            self.failed += 1
+            self._log("a refused event was lost", err)
+
+    def put(self, record: Record, reason: str) -> None:
+        """Queue ``record``. Raises if it cannot be queued (the worker counts it)."""
+        headers = {
+            "reason": reason,
+            "topic": record.topic,
+            "partition": str(record.partition),
+            "offset": str(record.offset),
+            "timestamp": str(record.ts_ms),
+        }
+        self._producer.produce(
+            self.topic,
+            key=record.key,
+            value=record.value,
+            headers=[(k, v.encode("utf-8", "replace")) for k, v in headers.items()],
+            on_delivery=self._on_delivery,
+        )
+        self._producer.poll(0)
+
+    def serve(self) -> None:
+        self._producer.poll(0)
+
+    def flush(self) -> None:
+        """Wait a moment for the queued records; never raises for what is not delivered."""
+        if self._monotonic() < self._no_flush_until:
+            self._producer.poll(0)
+        elif self._producer.flush(self.flush_timeout_s):
+            self._no_flush_until = self._monotonic() + RETRY_FLUSH_S
+
+    def metrics(self) -> dict[str, int]:
+        return {"delivered": self.delivered, "undelivered": self.failed}
+
+    def close(self) -> None:
         self._producer.flush(self.flush_timeout_s)

@@ -8,16 +8,17 @@
 #   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
 #   # events: topic patternstudio.events (3 partitions), stream "default"
 #   # alerts: topic patternstudio.alerts, key = match_id, value = alert JSON
+#   # events that could not be processed: topic patternstudio.dead-letter, reason in a header
 #   # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
 #   # API:     http://127.0.0.1:8000/v2/health
 #
 # Every port is published on 127.0.0.1 only, because the broker and the worker metrics have no
 # authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
 # check of the API. To use them from other machines, do not just remove the address. Give Kafka a
-# listener with TLS and SASL (KAFKA_LISTENERS, KAFKA_ADVERTISED_LISTENERS) and pass the credentials
-# to the workers with --consumer-config, --rules-config and --producer-config (the API has no
-# options for them yet); put a reverse proxy with TLS in front of the API. Ports that Docker
-# publishes usually bypass the firewall of the host.
+# listener with TLS and SASL (KAFKA_LISTENERS, KAFKA_ADVERTISED_LISTENERS) and give the workers and the
+# API the credentials in PATTERNSTUDIO_KAFKA_* variables or a file (docs/runtime.md, "Connecting with
+# TLS and SASL"); put a reverse proxy with TLS in front of the API. Ports that Docker publishes usually
+# bypass the firewall of the host.
 #
 # The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
 # environment. There is no default: when it is unset the API answers 401 to everything but
@@ -94,6 +95,7 @@ services:
         $$T $$B --create --if-not-exists --topic patternstudio.events --partitions 3 --replication-factor 1
         $$T $$B --create --if-not-exists --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
         $$T $$B --create --if-not-exists --topic patternstudio.alerts --partitions 3 --replication-factor 1
+        $$T $$B --create --if-not-exists --topic patternstudio.dead-letter --partitions 1 --replication-factor 1
         $$T $$B --list
     restart: "no"
 
@@ -105,6 +107,7 @@ services:
       - --events=patternstudio.events=default
       - --state-dir=/state
       - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000
@@ -119,6 +122,7 @@ services:
       - --events=patternstudio.events=default
       - --state-dir=/state
       - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000

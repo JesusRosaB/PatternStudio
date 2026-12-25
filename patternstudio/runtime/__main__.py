@@ -13,8 +13,15 @@ It builds a :class:`~patternstudio.runtime.kafka.KafkaSource` (group ``--group``
 :class:`~patternstudio.runtime.snapshot.FileSnapshotStore` in ``--state-dir``, then runs a
 :class:`~patternstudio.runtime.worker.Worker` until SIGINT, SIGTERM (or SIGBREAK on Windows),
 after which it checkpoints every owned partition (flush, save, commit) and leaves the group.
-Extra librdkafka properties (security, SASL, timeouts) go through ``--consumer-config``
-(events), ``--rules-config`` (rule feed) and ``--producer-config`` (alerts), ``KEY=VALUE``.
+
+**Kafka options.** What every client needs to connect (TLS, SASL) comes from
+``PATTERNSTUDIO_KAFKA_*`` variables or ``--kafka-config-file``
+(:mod:`patternstudio.runtime.kafka_config`), so that no password is on the command line. Extra
+librdkafka properties of one client go through ``--consumer-config`` (events), ``--rules-config``
+(rule feed) and ``--producer-config`` (alerts and dead letters), ``KEY=VALUE``, and win.
+
+**Refused events** (not JSON, a bad timestamp, too far ahead of the clock) are counted and skipped.
+With ``--dead-letter-topic`` they are also kept in that topic, with the reason in a header.
 
 **Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
 that needs events of two topics together (a sequence, a window, ``all_of``, a cooldown) is rejected
@@ -79,6 +86,7 @@ from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
+from patternstudio.runtime.kafka_config import connection_config, refused_config
 from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore
@@ -163,6 +171,18 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--rules-topic", default="patternstudio.rules")
     w.add_argument("--alerts-topic", default="patternstudio.alerts")
     w.add_argument(
+        "--dead-letter-topic",
+        default=None,
+        help="topic that gets the events that cannot be processed (default: they are only counted)",
+    )
+    w.add_argument(
+        "--kafka-config-file",
+        default=None,
+        metavar="FILE",
+        help="key=value lines with connection options of every client (TLS, SASL); also from "
+        "PATTERNSTUDIO_KAFKA_* variables, e.g. PATTERNSTUDIO_KAFKA_SASL_PASSWORD",
+    )
+    w.add_argument(
         "--rules-catchup-timeout-s",
         type=_non_negative_float,
         default=0.0,
@@ -218,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     for flag, what in (
         ("--consumer-config", "the event consumer"),
         ("--rules-config", "the rule feed consumer (e.g. security/SASL)"),
-        ("--producer-config", "the alerts producer"),
+        ("--producer-config", "the producers of alerts and dead letters"),
     ):
         w.add_argument(
             flag,
@@ -263,6 +283,17 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
     )
 
 
+def _dead_letter_topic(args: argparse.Namespace, config: WorkerConfig) -> str | None:
+    topic = args.dead_letter_topic
+    if topic is None:
+        return None
+    if not topic.strip():
+        raise ValueError("--dead-letter-topic must not be empty")
+    if topic in {*config.topics, args.rules_topic, args.alerts_topic}:
+        raise ValueError("--dead-letter-topic must be a topic of its own")
+    return str(topic)
+
+
 class _PrefetchedFeed:
     """Returns the updates read while catching up first, then delegates to ``feed``."""
 
@@ -296,13 +327,21 @@ def run(
     The factories replace the confluent-kafka clients (tests)."""
     try:
         config = build_config(args)
-        consumer_config = parse_key_values(args.consumer_config, "--consumer-config")
-        rules_config = parse_key_values(args.rules_config, "--rules-config")
-        producer_config = parse_key_values(args.producer_config, "--producer-config")
+        dead_letter_topic = _dead_letter_topic(args, config)
+        shared = connection_config(args.kafka_config_file)
+        consumer_config, rules_config, producer_config = (
+            {**shared, **parse_key_values(values, option)}
+            for values, option in (
+                (args.consumer_config, "--consumer-config"),
+                (args.rules_config, "--rules-config"),
+                (args.producer_config, "--producer-config"),
+            )
+        )
     except (ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     from patternstudio.runtime.kafka import (
+        KafkaDeadLetter,
         KafkaRuleFeed,
         KafkaSink,
         KafkaSource,
@@ -323,11 +362,27 @@ def run(
             config=producer_config,
             producer_factory=producer_factory,
         )
+        dead_letter = (
+            None
+            if dead_letter_topic is None
+            else KafkaDeadLetter(
+                args.bootstrap,
+                dead_letter_topic,
+                config=producer_config,
+                producer_factory=producer_factory,
+            )
+        )
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_KAFKA
     except ValueError as exc:  # invalid client configuration
         print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # the client library refused an option
+        why = refused_config(exc, rules_config, producer_config)
+        if why is None:
+            raise
+        print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE
     store = FileSnapshotStore(args.state_dir)
     source: Any = None
@@ -358,6 +413,7 @@ def run(
             if stop():
                 return EXIT_OK
             prefetched.extend(feed.poll())
+            kafka_sink.serve()
             if feed.caught_up():
                 break
             if deadline is not None and monotonic() >= deadline:
@@ -371,13 +427,21 @@ def run(
         logger.info(
             "rule feed caught up (%d updates); joining group %r", len(prefetched), args.group
         )
-        source = KafkaSource(
-            args.bootstrap,
-            args.group,
-            list(config.topics),
-            config=consumer_config,
-            consumer_factory=consumer_factory,
-        )
+        try:
+            source = KafkaSource(
+                args.bootstrap,
+                args.group,
+                list(config.topics),
+                config=consumer_config,
+                consumer_factory=consumer_factory,
+            )
+        except Exception as exc:
+            why = refused_config(exc, consumer_config)
+            if why is None:
+                raise
+            print(f"error: {why}", file=sys.stderr)
+            code = EXIT_USAGE
+            return code
         worker = Worker(
             source,
             _PrefetchedFeed(feed, prefetched),
@@ -385,6 +449,7 @@ def run(
             store,
             SystemClock() if clock is None else clock,
             config,
+            dead_letter,
         )
         if server is not None:
             worker.publish_metrics()
@@ -409,6 +474,7 @@ def run(
         for close in (
             getattr(source, "close", None),
             kafka_sink.close,
+            getattr(dead_letter, "close", None),
             feed.close,
         ):
             if close is None:

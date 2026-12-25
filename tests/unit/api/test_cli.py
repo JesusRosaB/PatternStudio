@@ -239,6 +239,25 @@ def test_cli_missing_kafka_extra_exit_3(missing: str, args: list[str], hint: str
     assert "Traceback" not in out.stderr
 
 
+@pytest.mark.parametrize(
+    ("variable", "shown"),
+    [("SECURITY_PROTOCOL", "security.protocol"), ("ACKS", "PATTERNSTUDIO_KAFKA_ACKS")],
+)
+def test_bad_kafka_options_exit_2_without_their_values(variable: str, shown: str) -> None:
+    pytest.importorskip("confluent_kafka")
+    out = subprocess.run(
+        [sys.executable, "-m", "patternstudio.api", "serve", "--bootstrap", "127.0.0.1:1"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env() | {f"PATTERNSTUDIO_KAFKA_{variable}": "hunter2"},
+        timeout=60,
+    )
+    assert out.returncode == 2, out.stderr
+    assert shown in out.stderr
+    assert "hunter2" not in out.stderr and "Traceback" not in out.stderr
+
+
 def test_unusable_database_exits_1_without_its_path(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
