@@ -14,6 +14,10 @@ inside a program, as one server, or as several workers over Kafka.
   restored.
 - **Kafka workers** (`patternstudio.runtime`): one engine per partition, snapshots, recovery after a crash,
   rules changed while events flow, and alerts delivered at least once with a stable `match_id`.
+- **Workers on several machines.** With `--state-topic` the workers keep their state in a compacted Kafka
+  topic and need no shared directory; a worker that lost its partitions cannot overwrite the state of the new
+  owner. `docker-compose.cluster.yml` (first machine, TLS and a password) and `docker-compose.worker.yml` (the
+  others) replace the master and slave files of v1.
 - **HTTP API** under `/v2` (`patternstudio.api`): rules with versions, validation, explanation, dry-run on
   past events, ingestion, alerts by query, live stream and webhook, metrics. Every route but the health
   check needs a token.
@@ -50,6 +54,11 @@ inside a program, as one server, or as several workers over Kafka.
   cancelled. The pause no longer counts against `within_ms`. The new counter `stalls` shows it.
 - A worker gives up on a broker that hangs after 10 s instead of 60 s, for reading events and for sending alerts.
   Before, alerts waited for a minute, and absences could alert although the cancelling event was stored.
+- The Compose stack keeps the state of the workers in the topic `patternstudio.state` instead of a shared volume,
+  and what Kafka holds in the volume `kafka-data`, so it survives `docker compose down`. Coming from an earlier
+  build, open sequences and windows start from zero once.
+- `patternstudio_rules_position` of the API and `patternstudio_rule_feed_position` of the workers tell whether
+  each worker has read the last rule change.
 - The workers of the Compose stack forget keys without events for a day (`--state-ttl-ms`).
 - A worker that keeps crashing still raises the alerts of quiet partitions.
 - Replacing a rule with an equal one adds no version and keeps its open windows and sequences.

@@ -15,10 +15,10 @@ There are three ways to use it, with the same rules and the same engine:
 |---|---|---|
 | [**Library**](#1-library-inside-your-program) | the engine, inside your program | adding rules to a Python application |
 | [**One server**](#2-one-server) | the web console, the HTTP API and the engine in one process | trying it out, one machine |
-| [**Kafka**](#3-kafka) | the console and the API in front of Kafka, and several workers | more load, events that are already in Kafka |
+| [**Kafka**](#3-kafka) | the console and the API in front of Kafka, and several workers, on one or more machines | more load, events that are already in Kafka |
 
-> **Status: pre-release, 2.0.0.dev0.** It has only run on single machines, with one Kafka broker and with
-> three. Read [what is not verified](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#what-is-not-verified) before using it in production.
+> **Status: pre-release, 2.0.0.dev0.** It has only run on one computer at a time, with one Kafka broker
+> and with three; workers on several machines were tried as separate containers. Read [what is not verified](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#what-is-not-verified) before using it in production.
 
 **Contents:** [Quickstart](#quickstart) · [The web console](#the-web-console) ·
 [What a rule can say](#what-a-rule-can-say) · [Modes of use](#modes-of-use) ·
@@ -297,8 +297,8 @@ curl -N http://127.0.0.1:8000/v2/alerts/stream -H "Authorization: Bearer dev-tok
 ### 3. Kafka
 
 The API writes rules and events to Kafka. Workers read them, share the partitions among themselves and write
-the alerts to a topic. If a worker stops, another one continues with its saved state. An alert can
-arrive twice after a failure, with the same `match_id`.
+the alerts to a topic. If a worker stops, another one continues with its saved state. Rules change while events
+flow: in our test every worker had a change in about 0.2 s. An alert can arrive twice after a failure, with the same `match_id`.
 
 **Everything with Docker:** one broker, two workers and the API, reachable from your computer only. Stop the
 server of the quickstart first, because both use port 8000. The first start builds the images.
@@ -329,9 +329,14 @@ docker compose -f docker-compose.runtime.yml down
 docker compose -f docker-compose.runtime.yml down -v
 ```
 
+**On several machines:** `docker-compose.cluster.yml` opens Kafka on the first machine, with TLS and a password, and
+`docker-compose.worker.yml` runs workers on the others. A partition moves between machines with its open
+sequences and windows. The steps are in
+[Workers on several machines](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md#workers-on-several-machines).
+
 **With your own Kafka:** create the topics `patternstudio.events`, `patternstudio.alerts` and `patternstudio.rules` (one
 partition, `cleanup.policy=compact`), and install the `kafka` extra. Then start one or more workers, all with
-the same state directory, and one API. Replace `127.0.0.1:29092` by the address of your broker.
+the same state directory (or with `--state-topic`, if they run on several machines), and one API. Replace `127.0.0.1:29092` by the address of your broker.
 
 ```bash
 python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-dir state

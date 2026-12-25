@@ -33,4 +33,6 @@ that show the problem. There is no guaranteed response time.
   compose files publish ports on `127.0.0.1` where they can. Keep all of it on a private network.
 - To use a Kafka broker with TLS and SASL, give the password in an environment variable or a file, not on the
   command line: [docs/runtime.md](docs/runtime.md), "Connecting with TLS and SASL".
+- `docker-compose.cluster.yml` opens Kafka to other machines with TLS and one password for all of them. Whoever has
+  it can read and write every topic, rules and state included.
 - The Kafka workers trust the rules topic: whoever can write to it skips the checks of the API.

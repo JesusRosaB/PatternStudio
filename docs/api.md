@@ -219,7 +219,8 @@ It compares the runtime with the **stored** rule.
 - `pending`: stored, no outcome recorded yet.
 - `deployed`: the runtime confirmed the stored state. In embedded mode the engine has the rule. In
   Kafka mode **the broker** has it: workers apply it a moment later, and if a worker rejects the
-  rule the API does not know. Look at the worker's `rule_rejected` metric.
+  rule the API does not know. The metrics of the workers tell both: see
+  [Rule hot deploy](runtime.md#rule-hot-deploy-compacted-rules-topic).
 - `failed`: the runtime did not confirm the stored state. It does **not** mean that nothing runs.
 
 | What failed (502 `deploy_failed`) | What usually runs |
@@ -490,7 +491,7 @@ Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 `patternstudio_`: `http_requests_total`, `http_request_duration_seconds`, `ingest_events_total`,
 `alerts_emitted_total`, `ai_generate_attempts_total`, `ai_generate_failures_total`,
 `rules{deploy_status}`, `webhook_events{outcome}`, `webhook_queue_depth`, `sse_subscribers`,
-`sse_stalled_dropped_total`.
+`sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change.
 
 - Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read there are no `rules`
   samples, and an error is in the log, so alert on `absent(patternstudio_rules)` too.
@@ -556,7 +557,8 @@ leave out other directories: v1 code and some tests have older errors (92 with `
 - Kafka beyond one broker on one machine. `tests/integration` passed on 2026-12-25 against one
   `apache/kafka:3.8.0`, and the compose stack with both images was tried by hand: rules, events, alerts by
   request, by stream and on the topic, tokens, metrics, a restart, and the broker killed for half a
-  minute. Not tried: several brokers, a real fatal client error, startup with 1 000 rules, and the open
+  minute. Several brokers, and workers in separate containers, were tried for the workers only
+  ([runtime.md](runtime.md#what-is-not-verified)). Not tried: a real fatal client error, startup with 1 000 rules, and the open
   risks of the workers in [runtime.md](runtime.md).
 - Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
   over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
