@@ -178,7 +178,8 @@ The field `output` is reserved for alert templates. Nothing uses it yet, so a ru
 is refused.
 
 A replacement or restore adds a version if it changes the stored rule. If nothing changes, the rule is only
-deployed again, and `version` and `updated_at_ms` stay the same. Only the newest 100 versions are kept
+deployed again: `version` and `updated_at_ms` stay the same, and its open windows, sequences and cooldowns go
+on. Any change, also of the name, starts them again. Only the newest 100 versions are kept
 (`MAX_RULE_VERSIONS`). `GET /v2/rules/{id}/versions` returns them newest first in
 pages of `limit` (20 by default, at most 100); pass `next_before` as `before` for the next page. Restoring
 a version brings back its body but keeps the current enabled or disabled state.
@@ -231,10 +232,9 @@ can contain rejections**; always check them.
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
   ignore it and use the clock when the event is processed (in Kafka mode, the worker's). So old
-  events sent now count as happening now. One exception: the aggregate `rate` divides by the spread of
-  the events' `timestamp` fields when that is greater, so a client can send its readings in batches. **Send a
-  `timestamp` with every reading in that case**: without it, the readings of a batch are a burst.
-  Use a dry-run to test a rule on past events, or event time on a worker with `--event-time`.
+  events sent now count as happening now, and the events of one batch as a burst: the `rate` of a
+  client that sends its readings in batches is far too high.
+  Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202.
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not

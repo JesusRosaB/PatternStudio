@@ -14,10 +14,9 @@ thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
   event-time watermark policy; a configurable event-time watermark here is a later item.
 * *Processing-time rules* that keep state (sequences, windows, composites, cooldowns) use the
   clock, read for each event when it reaches the engine, and ignore ``timestamp``: old events sent
-  now count as happening now. Only ``rate`` also looks at how far apart the ``timestamp`` fields
-  are, so readings sent in one batch are not a burst for it. Their alerts carry the clock's time. A
-  single-event rule reports the event's ``timestamp``. A worker does the same with its own clock
-  (``docs/runtime.md``).
+  now count as happening now, and the events of one batch as a burst (which the ``rate`` aggregate
+  shows). Their alerts carry that time. A single-event rule reports the event's ``timestamp``. A
+  worker does the same with its own clock (``docs/runtime.md``).
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole
@@ -129,6 +128,7 @@ class EmbeddedBackend:
         self._lock = FairLock()
         self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events=max_run_events)
         self._event_seq = 0
+        self._applied: dict[str, str] = {}  # the rules the engine runs, as JSON; by ``_lock``
         self._rules_lock = threading.Lock()
         self._rule_regex_fields: dict[str, frozenset[str]] = {}  # one entry per loaded rule
         self._regex_fields: frozenset[str] = frozenset()  # their union
@@ -213,15 +213,21 @@ class EmbeddedBackend:
         return [EVENT_TIME_WARNING] if rule.time_semantics == "event" else []
 
     def apply_rule(self, rule: Rule) -> None:
+        """Run ``rule``. An equal rule that already runs keeps its open windows, sequences and
+        cooldowns, as in a worker; any change starts it again."""
         if not rule.enabled:
             self.remove_rule(rule.id)
             return
+        text = rule.model_dump_json()  # not ``==``: 1, 1.0 and true are equal in Python
         with self._lock:
+            if self._applied.get(rule.id) == text:
+                return
             try:
                 fields = regex_fields_of(rule)
                 self._engine.add_rule(rule)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not applied ({type(exc).__name__})") from None
+            self._applied[rule.id] = text
             self._set_regex_fields(rule.id, fields)
         if rule.time_semantics == "event":
             self._count("semantics_mismatch")
@@ -237,6 +243,7 @@ class EmbeddedBackend:
                 self._engine.remove_rule(rule_id)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not removed ({type(exc).__name__})") from None
+            self._applied.pop(rule_id, None)
             self._set_regex_fields(rule_id, None)
 
     def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:

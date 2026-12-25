@@ -465,7 +465,6 @@ class Engine:
             raise TypeError(msg)
         self.stats["events"] += 1
         self._ctx.event_id = event_id
-        self._ctx.event_ts = ts_ms
         table = self._table
         if table is None:
             table = self._tables()

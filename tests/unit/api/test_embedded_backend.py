@@ -355,38 +355,75 @@ def test_the_clock_is_read_for_every_event_of_a_batch() -> None:
     assert b.info()["alerts"] == 9
 
 
-def _rate(op: str, value: float, **window: Any) -> Rule:
-    window = window or {"type": "sliding", "size_ms": 60_000}
-    pattern = {
-        "kind": "window",
-        "window": window,
-        "field": "v",
-        "agg": "rate",
-        "op": op,
-        "value": value,
-    }
-    return Rule.model_validate({"id": "r", "name": "r", "pattern": pattern})
+def _rate_alerts(events: list[tuple[int, dict[str, Any]]], window: dict[str, Any]) -> int:
+    """Alerts of ``rate > 50`` for ``(clock, event)`` pairs."""
+    clock = ManualClock(events[0][0])
+    pattern = {"kind": "window", "window": window, "field": "v", "agg": "rate"}
+    b = EmbeddedBackend(clock=clock)
+    b.apply_rule(
+        Rule.model_validate({"id": "r", "name": "r", "pattern": pattern | {"op": ">", "value": 50}})
+    )
+    for now, event in events:
+        clock.advance(now - clock.now_ms())
+        b.ingest("default", [event])
+    return int(b.info()["alerts"])
 
 
-@pytest.mark.parametrize(
-    "window",
-    [
-        {"type": "sliding", "size_ms": 60_000},
-        {"type": "tumbling", "size_ms": 60_000},
-        {"type": "session", "gap_ms": 30_000},
-    ],
-    ids=lambda w: w["type"],
+NOW = 1_700_000_040_000
+RATE_WINDOWS: list[dict[str, Any]] = [
+    {"type": "sliding", "size_ms": 60_000},
+    {"type": "tumbling", "size_ms": 60_000},
+    {"type": "session", "gap_ms": 30_000},
+]
+
+
+@pytest.mark.parametrize("window", RATE_WINDOWS, ids=lambda w: w["type"])
+@pytest.mark.parametrize("clocks", ["correct", "one old", "two devices", "one has none"])
+def test_wrong_event_times_do_not_hide_a_burst(window: dict[str, Any], clocks: str) -> None:
+    """500 readings at 100/s."""
+    events = []
+    for i in range(500):
+        now = NOW + i * 10
+        event = {"v": 1, "timestamp": now}
+        if clocks == "one old" and i == 0:
+            event["timestamp"] = now - 3_600_000
+        elif clocks != "correct" and clocks != "one old" and i % 2:
+            event["timestamp"] = now - 120_000
+        elif clocks == "one has none":
+            del event["timestamp"]
+        events.append((now, event))
+    assert _rate_alerts(events, window) == 499
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="docs/runtime.md, Backlog: in processing time the readings of a batch are a burst",
 )
-def test_readings_sent_in_batches_are_not_a_burst_for_rate(window: dict[str, Any]) -> None:
-    """One reading a second, sent ten at a time: the rate is 1/s, not thousands."""
-    # (the first reading of all has no rate yet: 0)
-    for op, value, alerts in ((">", 2, 0), ("<", 0.9, 1), (">", 0.9, 29)):
-        start = 1_700_000_040_000  # the start of a tumbling window
-        clock = ManualClock(start)
-        b = EmbeddedBackend(clock=clock)
-        b.apply_rule(_rate(op, value, **window))
-        for _ in range(3):
-            now = clock.now_ms()
-            b.ingest("default", [{"v": 1, "timestamp": now - 10_000 + i * 1000} for i in range(10)])
-            clock.advance(10_000)
-        assert b.info()["alerts"] == alerts, (op, value)
+@pytest.mark.parametrize("window", RATE_WINDOWS, ids=lambda w: w["type"])
+def test_readings_sent_in_a_batch_are_not_a_burst(window: dict[str, Any]) -> None:
+    """One reading a second, ten at a time. The timestamps cannot settle it: a batch of one device
+    looks the same as ten devices whose clocks differ by a second and that really send at once."""
+    batch = [(NOW + i, {"v": 1, "timestamp": NOW - 10_000 + i * 1000}) for i in range(10)]
+    assert _rate_alerts(batch, window) == 0
+
+
+def test_an_equal_rule_keeps_the_open_windows() -> None:
+    def rule_of(value: int = 4, **extra: Any) -> Rule:
+        window = {"type": "sliding", "size_ms": 600_000}
+        pattern = {"kind": "window", "window": window, "field": "v", "agg": "count"}
+        pattern |= {"op": ">=", "value": value}
+        return Rule.model_validate({"id": "r", "name": "r", "pattern": pattern, **extra})
+
+    b, _ = mk()
+    for _ in range(8):
+        b.apply_rule(rule_of())
+        b.ingest("default", [{"v": 1}])
+    assert b.info()["alerts"] == 5
+    b.apply_rule(rule_of(value=3))  # a change starts again
+    b.ingest("default", [{"v": 1}] * 3)
+    assert b.info()["alerts"] == 6
+    b.apply_rule(rule_of(value=3, enabled=False))  # and so does off and on
+    b.apply_rule(rule_of(value=3))
+    b.ingest("default", [{"v": 1}] * 3)
+    assert b.info()["alerts"] == 7

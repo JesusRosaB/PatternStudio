@@ -197,15 +197,9 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     deadlines use the same clock. The event's `timestamp` and the Kafka record timestamp do not matter, so
     producers with wrong clocks cannot disturb them. A single-event rule without a cooldown reports the
     event's `timestamp`.
-  - *`rate` also looks at the event times.* The clock decides which events are in the window, but the
-    number of events is divided by the greater of two times: from the first to the last event on the
-    clock, and the same from the event times. So readings that a device sends in batches do not look
-    like a burst. A clock that is wrong by a constant does not matter. The spread of the event times
-    counts up to the size of the window (in a session, each step up to the gap), so one wrong
-    `timestamp` cannot hide a high rate. Events without a `timestamp` have no spread of their own.
   - *Backlog.* Events that waited in Kafka count as happening when the worker reads them: a backlog is a
     burst. Three failed logins spread over a day and read together look like three in one second, and
-    `rate` is too high if the backlog covers more time than the window.
+    `rate` (the number of events divided by the time between the first and the last one) is far too high.
     If a worker lags by more than `within_ms`, an absence can alert although the event that cancels it is
     in the topic. If results must follow the source, or be the same in a replay, use event time.
   - *Downtime does not count against `within_ms`.* A snapshot holds the time it was taken at. After a
@@ -300,6 +294,9 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   logged (undecodable and too far ahead separately). They are **stored only with `--dead-letter-topic
   NAME`**: the topic then gets the original key and value, and the headers `reason`, `topic`,
   `partition`, `offset` and `timestamp`. Create the topic first and restrict who reads it: it holds event data.
+  If the record is too large for the topic (the producer allows 1 000 000 bytes, headers included), only its
+  headers are stored, with `value-left-out` and its size. To keep such records whole, raise
+  `message.max.bytes` with `--producer-config` and `max.message.bytes` of the topic.
   A dead letter that cannot be delivered in 10 s is lost and counted (`dead_letter_undelivered`); it
   never stops the partition for more than 2 s. After a crash the same record can be there twice. In Python,
   `MemoryDeadLetter` and `KafkaDeadLetter` implement the sink.
@@ -406,8 +403,11 @@ off the command line. Any librdkafka property about the connection works (`secur
 - **A file** of `key=value` lines with the names of librdkafka (`sasl.password=...`), `#` for comments, named
   by `--kafka-config-file` or `PATTERNSTUDIO_KAFKA_CONFIG_FILE`. It suits a mounted secret.
 
+The variables that Kubernetes adds for a Service called `patternstudio-kafka` (`..._SERVICE_HOST`, `..._PORT`
+and so on) are ignored.
+
 Variables win over the file, and the options of one client (`--consumer-config` and the like) win over both.
-Values are never logged, nor quoted in an error. Do not put passwords in `--consumer-config`: arguments are
+Values are never logged. If the Kafka client refuses an option, the error gives only its name. Do not put passwords in `--consumer-config`: arguments are
 visible in the process list. OAuth works only with the methods that librdkafka runs by itself (`oidc`).
 
 The lines that the Kafka library writes about connections go to the log (`patternstudio.kafka.client`), at

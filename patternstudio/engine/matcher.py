@@ -49,9 +49,6 @@ class MatchContext:
     records it in ``RawMatch.event_ids`` (parallel to ``event_ts``); one that keeps bound
     events in its state must keep their ids too (and snapshot/restore them).
 
-    ``event_ts`` is the event's own time, which for a processing-time rule can differ from the
-    ``ts_ms`` handed to ``on_event`` (the caller's clock).
-
     ``watermark`` is the engine's current watermark (``None`` before the first one).
     ``max_run_events`` is the engine option of that name (cap on the events of a sequence run);
     ``capped`` counts the runs it dropped, by rule id.
@@ -59,7 +56,6 @@ class MatchContext:
 
     stats: dict[str, int]
     event_id: EventId = None
-    event_ts: int | None = None
     watermark: int | None = None
     max_run_events: int = DEFAULT_MAX_RUN_EVENTS
     capped: dict[str, int] = field(default_factory=dict)

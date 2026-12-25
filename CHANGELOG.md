@@ -38,13 +38,11 @@ inside a program, as one server, or as several workers over Kafka.
 
 - The default model of the Gemini provider is `gemini-3.5-flash-lite`, and the log keeps the HTTP status of a
   failed call.
-- `rate` in processing time also uses the times of the events, so readings sent in batches are no longer
-  taken for a burst.
 - Workers and API read the options to connect to Kafka (TLS, SASL) from `PATTERNSTUDIO_KAFKA_*` variables or a
   file. The worker command has `--dead-letter-topic`. The messages of the Kafka library go to the log, at most
   one per minute of each kind.
 - A worker that keeps crashing still raises the alerts of quiet partitions.
-- Replacing a rule with an equal one deploys it again but adds no version.
+- Replacing a rule with an equal one adds no version and keeps its open windows and sequences.
 - A rule change waits at most 5 s for another one, then answers 503 `rules_busy`.
 - A rule with a non-empty `output` is refused: nothing uses that field yet.
 - The dependencies have lower bounds that CI tests. In the Compose stack, images are pinned by digest,
