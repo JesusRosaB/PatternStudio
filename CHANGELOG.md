@@ -56,9 +56,22 @@ inside a program, as one server, or as several workers over Kafka.
   Before, alerts waited for a minute, and absences could alert although the cancelling event was stored.
 - The Compose stack keeps the state of the workers in the topic `patternstudio.state` instead of a shared volume,
   and what Kafka holds in the volume `kafka-data`, so it survives `docker compose down`. Coming from an earlier
-  build, open sequences and windows start from zero once.
-- `patternstudio_rules_position` of the API and `patternstudio_rule_feed_position` of the workers tell whether
-  each worker has read the last rule change.
+  build, open sequences and windows start from zero once. Kafka had no volume before, so the new stack also starts
+  without the old events, alerts and dead letters; the API publishes its rules again.
+- A restart of the broker no longer stops workers with a state topic. `confluent-kafka` 2.16 hangs then and is excluded, the images use
+  2.15.1, and a worker replaces a Kafka client that does not come back from a save, or that no longer finds the state topic after a
+  change of leader.
+- A worker that hangs ends with exit code 6 after two minutes (`--watchdog-s`), `/healthz` answers 503 before, and the Compose
+  files have a health check for the workers and a size limit for the logs.
+- A worker refuses to start, with exit code 1, if the state or rules topic would forget its content (`cleanup.policy=delete`) or if the broker
+  cannot do transactions. Partitions added to the state topic hide no state, and those added to the rules topic stop the worker.
+- A partition that moves keeps a rule that its new worker has not read yet, with its open sequences.
+- An unfinished save of a dead worker delays only the partitions that share its partition of the state topic.
+- `python -m patternstudio.runtime delete-state` removes the state of one partition from the state topic.
+- The state topic uses the connection options of `--consumer-config` and `--producer-config`.
+- On a Windows that is not in English, the text of a network error no longer stops a worker or the API.
+- `patternstudio_rules_position` of the API, also after its restart, and `patternstudio_rule_feed_position` of the workers tell
+  whether each worker has read the last rule change.
 - The workers of the Compose stack forget keys without events for a day (`--state-ttl-ms`).
 - A worker that keeps crashing still raises the alerts of quiet partitions.
 - Replacing a rule with an equal one adds no version and keeps its open windows and sequences.

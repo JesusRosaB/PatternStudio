@@ -335,16 +335,30 @@ docker compose -f docker-compose.runtime.yml down -v
 
 **En varias máquinas:** `docker-compose.cluster.yml` abre Kafka en la primera máquina, con TLS y contraseña, y
 `docker-compose.worker.yml` ejecuta workers en las demás. Una partición pasa de una máquina a otra con sus
-secuencias y ventanas abiertas. Los pasos están en
-[Workers on several machines](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md#workers-on-several-machines) (en inglés).
+secuencias y ventanas abiertas. Los pasos están [más abajo](#varias-máquinas-paso-a-paso).
 
-**Con tu propio Kafka:** crea los topics `patternstudio.events`, `patternstudio.alerts` y `patternstudio.rules` (una
-partición, `cleanup.policy=compact`) e instala el extra `kafka`. Después arranca uno o más workers, todos con
-el mismo directorio de estado (o con `--state-topic`, si están en varias máquinas), y una sola API. Cambia `127.0.0.1:29092` por la dirección de tu broker.
+**Con tu propio Kafka:** crea cuatro topics. Cambia `127.0.0.1:29092` por la dirección de tu broker, y usa
+`--replication-factor 3` si tienes tres brokers o más.
+
+```
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.events --partitions 3 --replication-factor 1
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.alerts --partitions 3 --replication-factor 1
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.state --partitions 6 --replication-factor 1 --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 --config min.cleanable.dirty.ratio=0.1
+```
+
+Las reglas y el estado necesitan `cleanup.policy=compact`; sin ella, Kafka los borra al cabo de unos días. Cada worker lo comprueba al
+arrancar. Con menos de tres brokers, pon `transaction.state.log.replication.factor=1` y `transaction.state.log.min.isr=1` en la
+configuración del broker, porque el estado se guarda en transacciones.
+
+Instala el extra `kafka` (`pip install -e ".[api,sdk,kafka]"`). Después arranca uno o más workers, en las máquinas que quieras, y una sola API:
 
 ```bash
-python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-dir state
+python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-topic patternstudio.state
 ```
+
+(Los workers de una misma máquina también pueden compartir un directorio: `--state-dir state` en lugar de `--state-topic`.) Un
+worker termina cuando algo va mal y no puede repararlo: ejecútalo con algo que lo arranque de nuevo, como systemd o Docker.
 
 En otra terminal:
 
@@ -363,6 +377,116 @@ python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.d
 Tus productores pueden escribir directamente en el topic de eventos: un objeto JSON por mensaje, con la misma clave
 para todos los eventos que una regla agrupa. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md) (en inglés) explica las
 claves, el tiempo de evento, TLS y SASL, las métricas y qué pasa cuando algo falla.
+
+#### Varias máquinas, paso a paso
+
+La primera máquina ejecuta todo; las demás, solo workers, que se conectan a su Kafka. Cada máquina necesita Docker (28 o
+posterior) y una copia de este repositorio, de la misma versión. En los ejemplos, la primera tiene la dirección 192.168.1.10.
+Las variables duran hasta que cierras la terminal.
+
+**1. En la primera máquina**, arranca todo. Usa la dirección con la que la ven las demás. Con bash:
+
+```bash
+export PATTERNSTUDIO_API_TOKENS=...                            # un token largo y aleatorio
+export PATTERNSTUDIO_ADVERTISED_HOST=192.168.1.10
+export PATTERNSTUDIO_BIND_ADDRESS=192.168.1.10                 # escucha en esta dirección; por defecto, 127.0.0.1
+export PATTERNSTUDIO_CLUSTER_PASSWORD=$(openssl rand -hex 24)  # solo letras y cifras
+export PATTERNSTUDIO_EVENT_PARTITIONS=12                       # al menos una por worker; antes del primer arranque
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
+echo $PATTERNSTUDIO_CLUSTER_PASSWORD                           # la necesitan las demás máquinas
+```
+
+Con PowerShell:
+
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "..."                          # un token largo y aleatorio
+$env:PATTERNSTUDIO_ADVERTISED_HOST = "192.168.1.10"
+$env:PATTERNSTUDIO_BIND_ADDRESS = "192.168.1.10"               # escucha en esta dirección; por defecto, 127.0.0.1
+$bytes = New-Object byte[] 24
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$env:PATTERNSTUDIO_CLUSTER_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+$env:PATTERNSTUDIO_EVENT_PARTITIONS = "12"                     # al menos una por worker; antes del primer arranque
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
+$env:PATTERNSTUDIO_CLUSTER_PASSWORD                            # la necesitan las demás máquinas
+```
+
+Las órdenes posteriores de `docker compose` necesitan los dos ficheros y las mismas variables. Para conservarlas, escríbelas
+en un fichero `.env` junto a los ficheros de Compose, una línea `NOMBRE=valor` por variable. Git lo ignora.
+
+**2. Deja que solo las demás máquinas lleguen al puerto 9094.** En Linux, los puertos que publica Docker no pasan por las
+reglas de `ufw`: usa la cadena `DOCKER-USER`, con tu tarjeta de red y tu red. La regla se pierde al reiniciar la máquina si no la
+guardas.
+
+```bash
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
+```
+
+En Windows, el cortafuegos bloquea lo que no tiene una regla. Créala en una PowerShell de administrador:
+
+```powershell
+New-NetFirewallRule -DisplayName "PatternStudio workers" -Direction Inbound -Protocol TCP -LocalPort 9094 -RemoteAddress 192.168.1.11,192.168.1.12 -Action Allow
+Get-NetFirewallRule -DisplayName "Docker Desktop Backend" | Format-Table DisplayName, Enabled, Profile, Action
+```
+
+La segunda orden muestra si Windows creó una regla para Docker Desktop. Esa regla suele dejar pasar a cualquier dirección en los
+tipos de red de la columna `Profile`: si el tuyo está ahí, limítala o desactívala.
+
+**3. Copia** `ca.pem` (no es secreto) y la contraseña (sí lo es) a cada una de las demás máquinas. Pon `ca.pem` junto a los
+ficheros de Compose.
+
+**4. En cada una de las demás máquinas**, prueba la conexión y arranca workers:
+
+```bash
+nc -vz 192.168.1.10 9094
+export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
+export PATTERNSTUDIO_CLUSTER_PASSWORD=...
+docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+docker compose -f docker-compose.worker.yml logs worker
+```
+
+```powershell
+Test-NetConnection 192.168.1.10 -Port 9094                     # TcpTestSucceeded debe ser True
+$env:PATTERNSTUDIO_BOOTSTRAP = "192.168.1.10:9094"
+$env:PATTERNSTUDIO_CLUSTER_PASSWORD = "..."
+docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+docker compose -f docker-compose.worker.yml logs worker
+```
+
+Si conecta, el log dice `rule feed caught up` y `joining group 'patternstudio-worker'`. Si no, la línea con `FAIL` dice por qué:
+
+| El log dice | Motivo |
+|---|---|
+| `Connect to ... failed: Connection refused` | ahí no escucha nadie: dirección o puerto equivocados, o falta `PATTERNSTUDIO_BIND_ADDRESS` en la primera máquina |
+| `Connect to ... failed` tras unos segundos | un cortafuegos, o la primera máquina está apagada |
+| `Authentication failed: Invalid username or password` | no es la contraseña de la primera máquina |
+| `certificate verify failed` | `ca.pem` no es el de la primera máquina, o `PATTERNSTUDIO_BOOTSTRAP` no usa la dirección del certificado, que es `PATTERNSTUDIO_ADVERTISED_HOST` |
+
+**5. Comprueba en la primera máquina** que todos los workers están en el grupo. `HOST` muestra las máquinas y `#PARTITIONS`, el
+trabajo de cada worker. En Git Bash para Windows, ejecuta antes `export MSYS_NO_PATHCONV=1`.
+
+```
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group patternstudio-worker --members
+```
+
+**6. Mira una alerta de otra máquina.** Hazlo antes de usar el sistema de verdad. En la primera máquina, detén sus workers, para
+que solo puedan responder los demás:
+
+```
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
+```
+
+Crea una regla, envía un evento y pide las alertas con las órdenes de la [sección anterior](#2-un-servidor), con tu token en lugar
+de `dev-token`. Si hay una alerta, la ha generado otra máquina. Después arranca de nuevo los workers:
+
+```
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start worker-1 worker-2
+```
+
+Para añadir o quitar una máquina, arranca o detén sus workers. Si se detiene la primera, todo espera hasta que vuelva. La
+contraseña da acceso completo a Kafka, y quien pueda usar Docker en esas máquinas puede leerla. La
+[guía en inglés](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md#workers-on-several-machines) da más detalles.
 
 ## Reglas a partir de lenguaje natural
 

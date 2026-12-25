@@ -34,5 +34,8 @@ that show the problem. There is no guaranteed response time.
 - To use a Kafka broker with TLS and SASL, give the password in an environment variable or a file, not on the
   command line: [docs/runtime.md](docs/runtime.md), "Connecting with TLS and SASL".
 - `docker-compose.cluster.yml` opens Kafka to other machines with TLS and one password for all of them. Whoever has
-  it can read and write every topic, rules and state included.
+  it can read and write every topic, rules and state included. Whoever may use Docker on one of those machines can
+  read it (`docker inspect`).
+- Use Docker 28 or newer. With older releases, computers in the same network segment can reach ports that are published
+  on `127.0.0.1`, such as the Kafka port without a password.
 - The Kafka workers trust the rules topic: whoever can write to it skips the checks of the API.

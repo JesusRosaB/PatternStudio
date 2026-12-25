@@ -331,16 +331,31 @@ docker compose -f docker-compose.runtime.yml down -v
 
 **On several machines:** `docker-compose.cluster.yml` opens Kafka on the first machine, with TLS and a password, and
 `docker-compose.worker.yml` runs workers on the others. A partition moves between machines with its open
-sequences and windows. The steps are in
+sequences and windows. The steps, for bash and PowerShell, are in
 [Workers on several machines](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/runtime.md#workers-on-several-machines).
 
-**With your own Kafka:** create the topics `patternstudio.events`, `patternstudio.alerts` and `patternstudio.rules` (one
-partition, `cleanup.policy=compact`), and install the `kafka` extra. Then start one or more workers, all with
-the same state directory (or with `--state-topic`, if they run on several machines), and one API. Replace `127.0.0.1:29092` by the address of your broker.
+**With your own Kafka:** create four topics. Replace `127.0.0.1:29092` by the address of your broker, and use
+`--replication-factor 3` if you have three brokers or more.
+
+```
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.events --partitions 3 --replication-factor 1
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.alerts --partitions 3 --replication-factor 1
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.state --partitions 6 --replication-factor 1 --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 --config min.cleanable.dirty.ratio=0.1
+```
+
+The rules and the state must be compacted (`cleanup.policy=compact`), or Kafka deletes them after some days; a worker checks this when it
+starts. With fewer than three brokers, set `transaction.state.log.replication.factor=1` and `transaction.state.log.min.isr=1` in
+the configuration of the broker, because the state is saved in transactions.
+
+Install the `kafka` extra (`pip install -e ".[api,sdk,kafka]"`). Then start one or more workers, on as many machines as you like, and one API:
 
 ```bash
-python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-dir state
+python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-topic patternstudio.state
 ```
+
+(Workers on one machine can also share a directory: `--state-dir state` instead of `--state-topic`.) A worker ends when something
+is wrong that it cannot repair, so run it under something that starts it again, such as systemd or Docker.
 
 In another terminal:
 

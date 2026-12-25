@@ -15,9 +15,9 @@ first, where nothing listens: connections then time out, not every time.
 ## What is NOT verified
 
 **Verified against one real broker (2026-12-25), not soaked.** On a Windows host with Docker Desktop
-29.10.2, `apache/kafka:3.8.0` single node (KRaft) and `confluent-kafka` 2.16.2:
+29.10.2, `apache/kafka:3.8.0` single node (KRaft) and `confluent-kafka` 2.15.1, with the state in a Kafka topic:
 
-- `tests/integration` (18 tests, about 5 minutes), always with worker processes:
+- `tests/integration` (22 tests, about 7 minutes), always with worker processes:
   - rules deployed while events flow, one of two workers killed: exactly the expected alerts;
   - a worker killed with open absences and pairs, the cancelling events waiting in the topic for longer
     than `within_ms`: no false absence and no lost pair;
@@ -31,53 +31,61 @@ first, where nothing listens: connections then time out, not every time.
     the middle of a save, and a partition that moves between workers that share no directory;
   - rules added, changed, disabled, enabled and deleted through the API while events flow to three workers, and
     workers that join, leave and are killed meanwhile: the alerts of the other rules are exactly the expected ones.
-    With a separate `--state-dir` for each worker the same test fails, as it should.
-- The compose stack with both images: workers and API start, a stopped worker or API (SIGTERM) exits
-  with code 0, and both containers run without root.
-- The broker of that stack killed for 33 s, twice, by hand: nothing had to be restarted, accepted events
-  were not lost, and absences cancelled after the outage did not alert. The workers lost their
-  partitions and skipped the save and the commit, as `on_lost` intends.
-- That stack with a read-only file system and memory limits, and a record that is not JSON: it reached the
-  dead-letter topic with its reason.
-- A listener with SASL (`SASL_PLAINTEXT`, mechanism `PLAIN`): the API and a worker connected with the
-  `PATTERNSTUDIO_KAFKA_*` variables and an alert came through; with a wrong password the worker logged the
-  refusal without the password. SCRAM was not tried.
-- **Workers on "several machines", as separate containers** on one computer: the first stack and two more, each with its own network and
-  no shared volume, connected over TLS and a password as in [Workers on several machines](#workers-on-several-machines).
-  In two runs of four minutes workers were killed, frozen for 30 s, cut from the network for 35 s,
-  added and stopped, with sequences, absences and counting windows open and a rule changing every 3 s: no alert was missing or
-  false among 67 608, and 2 percent of them came twice after the failures.
-  Clients without TLS, without a login, with a wrong password or without the certificate were refused.
-- `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
+    With a separate `--state-dir` for each worker the same test fails, as it should;
+  - **the broker restarted twice** under two workers while events flow: exactly the expected alerts, some of them twice, and no
+    worker ended. This test also passed with Python 3.13 and 3.14, and with `confluent-kafka` 2.4.0 and 2.16.2;
+  - state and rules topics that would forget their content are refused; partitions added to them later lose no state and mix up no rules.
+- **The compose stack with the workers of a second one**, as in [Workers on several machines](#workers-on-several-machines): separate
+  containers on one computer, each stack with its own network and no shared volume, connected over TLS and a password. Sequences,
+  absences and counting windows were open all the time, and every alert was compared with the expected ones:
+  - the broker killed for about 33 s, twice: no alert missing or false among 32 091, and 3 percent of them came twice. No container had to
+    be restarted, by hand or by Docker;
+  - four minutes in which workers were killed, frozen for 30 s, cut from the network for 35 s, added and stopped, while a
+    rule changed every 3 s: no alert missing or false among 33 795, and 2 percent came twice;
+  - workers with a wrong password or with the certificate of another stack were refused.
+- **The steps for several machines**, in Git Bash and in Windows PowerShell 5.1, with the two stacks on one computer. The rule for
+  `DOCKER-USER` was tried in a container that runs Docker. The rule for the Windows firewall was not created.
+- A worker whose broker is down for 153 s goes on afterwards, and so does one that starts 40 s before its broker, with a state topic and with a state directory.
+- **With an earlier build and `confluent-kafka` 2.16.2, not repeated since:**
+  - the compose stack: a stopped worker or API (SIGTERM) exits with code 0, both containers run without root, on a read-only file
+    system and with memory limits, and a record that is not JSON reached the dead-letter topic with its reason;
+  - clients without TLS or without a login are refused by the stack for several machines;
+  - a listener with SASL (`SASL_PLAINTEXT`, mechanism `PLAIN`): the API and a worker connected with the
+    `PATTERNSTUDIO_KAFKA_*` variables and an alert came through. With a wrong password the worker logged the
+    refusal without the password. SCRAM was not tried;
+  - `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
 
-**Verified against three brokers (2026-12-25).** One laptop, replication factor 3, `min.insync.replicas` 2,
-two workers and the API, about 200 events/s through the API (300 in the run of 35 minutes). At the end the events and alerts topics were
-read completely and compared with what the API had accepted. The runs with a frozen worker (60 s) and with a
-hung broker were repeated with the current worker; the others ran shortly before it got the check described in "A
-worker that stood still":
+**Verified against three brokers (2026-12-25), with the state in a topic.** One laptop, replication factor 3, `min.insync.replicas` 2,
+two workers and the API, about 160 events/s through the API (300 in the run of 35 minutes). At the end the events and alerts topics were
+read completely and compared with what the API had accepted:
 
-- **Changes of leader.** Eight kills of a broker and two freezes, in two runs, each broker away for 23 to 132 s, among them
+- **Changes of leader.** Four kills of a broker and one freeze, each broker away for 30 to 45 s, among them
   leaders and the coordinator of the group. No accepted event, pair or absence was lost, no absence was false, and
-  nothing needed a restart. Absence alerts came up to 72 s late.
-- **Workers killed** 14 times in 12 rounds, twice both at once: the same result, absences up to 54 s late.
+  nothing needed a restart. Alerts of single events came up to 33 s late, absence alerts up to 79 s.
+- **Workers killed** 14 times in 12 rounds, twice both at once: the same result, absences up to 42 s late.
 - **Workers evicted** by `max.poll.interval.ms` (a blocked main thread) and by `session.timeout.ms` (a
-  paused container), for 25 s and for 60 s: they join again by themselves. The broker **refuses the commit** of
+  paused container), for 25 s and for 60 s: they join again by themselves, with the same result. The broker **refuses the commit** of
   a worker that lost its partitions (`UNKNOWN_MEMBER_ID`). See "A worker that stood still" below.
-- **35 minutes without a fault:** 626 359 events, 387 760 alerts, none missing, false or repeated.
+- **A broker paused for 120 s**, once one that did not coordinate the group and once the coordinator: no event, pair or absence was
+  lost and no absence was false. The alerts waited for up to 23 s and 64 s (see [A broker that hangs](#a-broker-that-hangs)).
+- **35 minutes without a fault:** 626 428 events, 382 732 alerts, none missing, false or repeated. A third worker in a group of its own
+  read the same events meanwhile, with the same result.
 
 What these runs showed as limits:
 
 - **`rate` is too high after every stall and every takeover.** The events that waited are read in a burst ("Backlog" below).
-  In the runs with a frozen worker and with a hung broker, 30 to 40 of the 40 devices that send one event a second got
-  alerts of a rule for 5 a second, many of them with values of 150 and more.
+  In each of the runs with failures, nearly all of the 40 devices that send one event a second got
+  alerts of a rule for 5 a second.
+- **The Kafka client can hang** when a broker dies. In the run with changes of leader, four saves did not return, and the workers replaced
+  the client after 11 to 14 s. Before they did that, such a worker stood still until it was ended.
 - **A broker that hangs** without dying holds up alerts longer than one that dies (see [A broker that hangs](#a-broker-that-hangs)).
 - **One dead leader blocks the ingestion through the API for every partition.** After each broker kill nearly
-  all requests got 503 for 5 to 27 s, mostly 13 to 15 s, although the other partitions had a leader: a batch
+  all requests got 503 for 13 to 14 s, and for 20 s while a broker was frozen, although the other partitions had a leader: a batch
   in which nothing was confirmed stops the whole topic for 5 s. Nothing is lost if clients send again, but an event can
-  then be stored twice (19 and 26 of them in two runs). Producers that write to Kafka directly are not affected.
+  then be stored twice (19 of 64 689 in this run). Producers that write to Kafka directly are not affected.
 
-Not covered: two brokers down at once, a network partition between brokers, a full disk, SCRAM, event-time rules and
-rule changes during such faults, the state topic with more than one broker, a run of hours, and machines that are really separate, with
+Not covered: two brokers down at once, a network partition between brokers, a full disk, SCRAM, ACLs, event-time rules and
+rule changes during such faults, a run of hours, hosts with Linux, and machines that are really separate, with
 their own clocks and a real network between them. Everything
 else described below is verified against the in-memory broker (`MemoryBroker`) and fake clients, which
 model the parts of Kafka the worker relies on, not Kafka itself.
@@ -216,29 +224,32 @@ new place is empty.
 ### The state topic
 
 Create it before the first worker starts; a worker that does not find it exits with code 1 after 60 s. The
-compose file uses:
+compose file uses (one broker):
 
 ```
 kafka-topics.sh --bootstrap-server HOST:PORT --create --topic patternstudio.state --partitions 6 --replication-factor 1 \
   --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 --config min.cleanable.dirty.ratio=0.1
 ```
 
-- **`cleanup.policy=compact` is required.** With `delete`, the state of a quiet partition disappears after the
-  retention time.
+- **`cleanup.policy=compact` is required.** With `delete`, the default of Kafka, the state of a quiet partition
+  disappears after the retention time. A worker checks this when it starts and exits with code 1 if Kafka may delete
+  snapshots. If it is not allowed to read the settings of the topic, it only logs a warning.
+- **Transactions must work.** A worker tries one when it starts and exits with code 1 after 60 s without success.
+  Each broker has `transaction.state.log.replication.factor=3` and `transaction.state.log.min.isr=2` by default: with
+  fewer than 3 brokers set both to 1, as the compose file does.
 - **Replication.** With several brokers use 3, with `min.insync.replicas=2`, as for the other topics. A lost
-  state topic loses the open sequences and windows, not the events. Saves use transactions, so
-  `transaction.state.log.replication.factor` of the brokers matters too.
-- **Partitions.** Any number works; about as many as the events topic has keeps the search short. **Never add
-  partitions while the topic holds state**: snapshots would be looked for in the wrong partition. Make a new
-  topic instead, with every worker stopped.
+  state topic loses the open sequences and windows, not the events.
+- **Partitions.** Any number works; about as many as the events topic has keeps the search short. Adding some later is
+  useless, not dangerous: every record tells how many partitions there were at the first save, the workers go on
+  using those, and the log says so. To use more, stop every worker and make a new topic; the state starts from zero.
 - **Size.** Each save writes the whole state of a partition, compressed, and by default a busy partition is
   saved every 1000 events or 5 s. The segment settings make Kafka clean up soon. Watch
   `state_saved_bytes`; if it is too much, raise `--snapshot-every-events` and `--snapshot-every-ms`, which
   makes the replay after a crash longer.
 - **Message size.** Snapshots are cut into parts of 500 000 bytes, so the default limit of the brokers is enough.
 - Several groups can share one topic: the group is part of the key.
-- **ACLs**, if the cluster has them: read, write and describe on the topic, and write and describe on the
-  transactional ids that start with `<group>-state-`. The readers use consumer group names with the same prefix,
+- **ACLs**, if the cluster has them: read, write, describe and describe-configs on the topic, and write and describe on the
+  transactional ids that start with `<group>-state-`. This list was not tried with an authorizer. The readers use consumer group names with the same prefix,
   but never join them. Brokers must be 2.5 or newer.
 
 How a save works: the parts and the committed offset are **one transaction**, bound to the membership that the
@@ -249,8 +260,13 @@ recent one is found at once.
 
 If a worker dies in the middle of a save, the broker first has to end the open transaction. Partitions whose
 snapshots are in the same partition of the state topic can only be restored after that: 15 s for the transaction, and up to 10 s until
-the broker looks. Events wait meanwhile, nothing is lost, and the time does not count against `within_ms`.
-`assign_failures` grows and the log says `unfinished save`.
+the broker looks. The worker asks once a second, and its other partitions go on meanwhile: with 12 partitions, half of them
+behind an open transaction, the others alerted after 2.2 s and those after 17.3 s. Events wait, nothing is lost,
+and the time does not count against `within_ms`. `assign_failures` grows and the log says `unfinished save`.
+
+The save commits the offset, so the worker does not commit it again. It still commits through its consumer when it checks, after
+a pause, that it owns its partitions. From then on the broker logs a warning for each save, `has received offset commits from consumers as
+well as transactional producers`. It is harmless: both ways commit only what the state topic holds.
 
 ## Rule hot deploy (compacted rules topic)
 
@@ -261,7 +277,9 @@ predicate of an IR v2 document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
 authoritative and rules restored from a snapshot that the feed does not know ("zombie" rules whose
-tombstone was compacted away) are removed (`rules_reconciled`). This reconcile only happens when the
+tombstone was compacted away) are removed (`rules_reconciled`). A restored rule that is newer than what this worker has
+read of the topic is no zombie: the previous owner of the partition was faster. It stays, with its open
+sequences, until the worker has read that far. This reconcile only happens when the
 feed says its rule set is authoritative (`RuleFeed.authoritative()`, default true); a feed whose
 topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are logged and
 skipped (the previous version of the rule stays active); a rejected update is counted
@@ -275,7 +293,10 @@ Deleted rule ids keep their version entry in the partition (and its snapshot) so
 cannot resurrect them; this table grows by one small entry per distinct rule id ever deleted. Consequently **after
 recreating (or moving) the rules topic, whose offsets restart at 0, stop every worker, clear the
 state (delete the files, or delete the state topic and create it again), and restart**; otherwise restored partitions ignore the re-published
-rules. Partitions added to the rules topic later are not read (restart the workers). **If the rules
+rules. **Do not add partitions to the rules topic.** A rule would move to another partition, where its versions start again. A
+worker looks once a minute and exits with code 1, and it does not start again if it finds one rule in two partitions: make
+a new topic with one partition, and clear the state as above. **The rules topic must be compacted**: with `cleanup.policy=delete` rules disappear after the
+retention time, so a worker that finds this exits with code 1. **If the rules
 topic does not exist** the feed is never caught up, so no event is processed; after 60 s
 (`fail_after_s`) it raises and the CLI exits 1. A misspelt `--rules-topic` therefore exits non-zero
 instead of running with an empty rule set.
@@ -296,7 +317,7 @@ second apart.
 
 **Time until every worker has a change**, measured with `tests/integration/test_hot_deploy.py` (three workers,
 one broker, one laptop, about 350 events/s, 15 changes through the API): the API answered after 15 to 32 ms, and
-all three workers had the change 0.11 to 0.20 s after that.
+all three workers had the change 0.08 to 0.20 s after that.
 
 **Has every worker got it?** `deployed` in the API means that Kafka has the change. The API and the console do
 not know the workers, so they cannot tell more. The metrics can: compare `patternstudio_rules_position` of the
@@ -469,8 +490,16 @@ than an hour, or sequences without `within_ms`, an hour is right.
   `next_offset` past the log end) is counted (`snapshot_corrupt`) and by default the partition
   restarts fresh from the committed offset, **losing its open runs**. With
   `fail_on_corrupt_snapshot=True` (fail closed) the assignment fails and is retried with backoff so an
-  operator can repair or delete the file; the partition processes nothing meanwhile. The Python API
+  operator can repair or delete the snapshot; the partition processes nothing meanwhile. The Python API
   exposes this flag; the CLI has no option for it.
+- **To delete one snapshot** by hand, stop every worker first. In a state directory, delete its file. In a state topic:
+
+  ```
+  python -m patternstudio.runtime delete-state --bootstrap HOST:PORT --state-topic patternstudio.state --topic patternstudio.events --partition 2
+  ```
+
+  Add `--group` if it is not the default, and `--kafka-config-file` or the `PATTERNSTUDIO_KAFKA_*` variables for TLS and
+  passwords. The partition then starts without open sequences and windows, at the committed offset. The other partitions keep theirs.
 - **Rule errors** are isolated by the engine (`rule_errors`) and a slot that keeps failing is
   quarantined (`engine_quarantined_slots`).
 - **`WorkerConfig.strict` is a test aid** (Python API only; the CLI has no option for it). It makes
@@ -503,7 +532,8 @@ worker sets 10 s, because it waits in two places:
 - **The consumer of the events.** The partition reads nothing while its timers go on. If this takes longer than the
   rest of a `within_ms`, an absence alerts although the event that cancels it is stored ("Backlog" above).
 
-Tested by pausing one of three brokers for 120 s, one run each unless noted, `within_ms` 40 s. The broker led a partition of the
+Tested by pausing one of three brokers for 120 s, one run each unless noted, `within_ms` 40 s. **These runs used state files**
+(`--state-dir`) and an earlier build with `confluent-kafka` 2.16.2. The broker led a partition of the
 events and one of the alerts, and did not coordinate the group:
 
 | `socket.timeout.ms` of producer / consumer | 60 s / 60 s | 10 s / 60 s (two runs) | 10 s / 10 s (two runs) |
@@ -519,9 +549,26 @@ falsely** while a broker hangs: in the last column the events of a partition wai
 If the broker that hangs also coordinates the group, the workers lose their partitions and get them back: in one run with
 10 s / 10 s, 0 of 3 548 false absences and the latest one after 22 s.
 
+**With the state in a topic** and the default of 10 s / 10 s, one run each with the current build:
+
+| The broker that hangs | does not coordinate the group | coordinates the group |
+|---|---:|---:|
+| Latest alert of a single event | 23 s | 52 s |
+| Latest absence alert after its deadline | 22 s | 64 s |
+| Paid orders with a false absence alert | 0 of 3 549 | 0 of 3 547 |
+| Alerts sent more than once | 149 | 894 |
+| Saves that failed | 2 | 6 |
+
+The delay is longer with the coordinator because several waits of 10 s come one after the other: a flush of the alerts, the reading of
+the state after the partitions moved, and the saves. Nothing was lost and no worker ended.
+
 `--producer-config` and `--consumer-config socket.timeout.ms=...` change the values;
 `PATTERNSTUDIO_KAFKA_SOCKET_TIMEOUT_MS` and the configuration file change both. Raise the one of the consumer if a fetch needs
 longer than 10 s on a slow connection.
+
+**With `--state-dir`** a worker can also wait without a limit for the commit of its offsets, while the coordinator of the group
+hangs. The [watchdog](#the-watchdog) then ends it after two minutes. Seen with one broker that was frozen for 105 s: a worker
+with `--watchdog-s 30` ended, and one with the default of 120 s went on when the broker was back. With `--state-topic` both went on.
 
 ## Co-partitioning limit
 
@@ -573,10 +620,17 @@ Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), and `--state-topi
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
-(0 = wait forever), `--dead-letter-topic`, `--kafka-config-file`,
+(0 = wait forever), `--watchdog-s` (120), `--dead-letter-topic`, `--kafka-config-file`,
 `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of
 `--max-out-of-orderness-ms`.
+
+A second command, `delete-state`, removes one snapshot from a state topic ("Failure handling" above).
+
+**Version of the Kafka client.** The `kafka` extra installs `confluent-kafka` from 2.4 to before 2.16, and the images use
+2.15.1. With 2.16.0 and 2.16.2, the first save after a restart of the broker never returns, whatever its timeout says. The
+same was seen several times with 2.15.1, when brokers of a cluster of three were killed. A worker therefore leaves such a client behind
+after 15 s and makes a new one (`state_hung_calls`). The limit stays, because each of these calls costs 15 s.
 
 ### Connecting with TLS and SASL
 
@@ -599,6 +653,9 @@ off the command line. Any librdkafka property about the connection works (`secur
 The variables that Kubernetes adds for a Service called `patternstudio-kafka` (`..._SERVICE_HOST`, `..._PORT`
 and so on) are ignored.
 
+The connection to the state topic uses the variables, the file, and the connection options of `--consumer-config` and
+`--producer-config`.
+
 Variables win over the file, and the options of one client (`--consumer-config` and the like) win over both.
 Values are never logged. If the Kafka client refuses an option, the error gives only its name. Do not put passwords in `--consumer-config`: arguments are
 visible in the process list. OAuth works only with the methods that librdkafka runs by itself (`oidc`).
@@ -618,16 +675,37 @@ offsets of the group before its first start, with
 | Exit code | Meaning |
 |---:|---|
 | 0 | clean stop (signal) |
-| 1 | runtime failure (fatal or unknown consumer error, rules topic or state topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`) |
+| 1 | runtime failure: fatal or unknown consumer error; rules topic or state topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`; a topic with settings that lose rules or state; transactions that do not work |
 | 2 | invalid arguments |
 | 3 | the `kafka` extra is missing (`pip install patternstudio[kafka]`) |
 | 4 | fatal alerts producer error (`FatalSinkError`) |
 | 5 | rule feed catch-up timeout (`--rules-catchup-timeout-s`) |
+| 6 | the [watchdog](#the-watchdog) ended a worker that hung |
+
+Run the worker under something that starts it again when it exits: `restart: unless-stopped` in the compose files, systemd or
+Kubernetes elsewhere.
+
+### The watchdog
+
+The saves are protected against a Kafka client that never returns ("Version of the Kafka client" above). Any other call that
+hangs would stop a worker without a trace: the process lives and its log is
+silent. A thread therefore measures how long the current call takes. After `--watchdog-s` (120 s, or twice
+`session.timeout.ms` if that is more; 0 turns it off) it logs where the worker hangs and ends the process with
+code 6. Nothing is saved, so the partitions go on from their last snapshot, on another worker or on this one after its
+restart, and some alerts can come twice.
+
+It measures one call, not the time without events. A running worker waits for a broker with calls that return after 15 s at most, so an
+outage does not end it (tried with a broker that was down for two and a half minutes). The exception is `--state-dir` with
+[a broker that hangs](#a-broker-that-hangs). A process that was frozen as a whole, or a computer that slept, is not
+taken for one that hangs. A worker that **starts** without a broker exits with code 1 after 60 s.
+
+From half of that time on, `/healthz` answers 503 with `no progress for N s`. The compose files use it as health check:
+`docker compose ps` shows `unhealthy`. Docker does not restart a container for that; the watchdog does it.
 
 ## Metrics
 
-`GET /metrics` (Prometheus text 0.0.4) and `/healthz` on `--metrics-port`, refreshed every
-`--metrics-interval-ms`. Counters are named `patternstudio_<name>_total`, gauges
+`GET /metrics` (Prometheus text 0.0.4), refreshed every `--metrics-interval-ms`, and `/healthz` are on `--metrics-port`.
+`/healthz` answers 200, or 503 while the worker starts and when it [hangs](#the-watchdog). Counters are named `patternstudio_<name>_total`, gauges
 `patternstudio_<name>`.
 
 The endpoint has no authentication and listens on `127.0.0.1` unless `--metrics-host` says otherwise. In a
@@ -647,14 +725,14 @@ most, and closes any further one.
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,
-  `state_save_failures`, `state_saved_bytes`, `state_loads`.
+  `state_save_failures`, `state_saved_bytes`, `state_loads`, `state_hung_calls`.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`
   (a rule and its open runs left out), `stalls` (the worker stood still for seconds),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
-  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), and a growing `partition_lag` (the worker falls behind).
+  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, and a growing `partition_lag` (the worker falls behind).
 
 ## Docker compose
 
@@ -664,10 +742,12 @@ with 3 partitions or `PATTERNSTUDIO_EVENT_PARTITIONS`, `patternstudio.rules` com
 workers, and the [`/v2` API](api.md) on port 8000. What Kafka holds, the state of the workers included, is in
 the volume `kafka-data`. All ports are published on
 `127.0.0.1` only, because the broker and the metrics have no authentication. The header of the file
-says what to add before opening them. Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
+says what to add before opening them. **Use Docker 28 or newer:** with older releases, computers in the same
+network segment can reach ports that are published on `127.0.0.1`, [as Docker says](https://docs.docker.com/engine/network/port-publishing/). Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
 refuses everything but its health check and the files of the [web console](api.md#authentication), which is at
 <http://127.0.0.1:8000/ui/>. Each service has a memory limit (`mem_limit`), the workers
-can write only to `/tmp`, and the API to its volume and `/tmp`. The images are pinned by digest: update the digests to get
+can write only to `/tmp`, and the API to its volume and `/tmp`. Docker keeps up to 30 MB of log for each service. The workers have a
+[health check](#the-watchdog). The images are pinned by digest: update the digests to get
 security fixes of the base images. The workers forget keys without events for a day ([State TTL](#state-ttl)).
 
 ```
@@ -680,7 +760,9 @@ docker compose -f docker-compose.runtime.yml up -d --build
 
 **This stack ran end to end** (see "What is NOT verified" for the scope). The
 integration test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
-`PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration`.
+`PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration`. One test restarts the broker, and runs only if
+`PATTERNSTUDIO_TEST_KAFKA_RESTART` holds the command for it, such as `docker restart patternstudio-kafka-1`. Do that only with a
+broker for tests.
 
 ## Workers on several machines
 
@@ -692,52 +774,157 @@ the state, so nothing else has to be shared. This replaces `docker-compose-maste
 Without these steps no port is open to other machines. With them, one is: 9094, with TLS and a password. The ports
 without authentication (29092, the API, the metrics) stay on `127.0.0.1`.
 
-**1. On the first machine.** Use its address as the others see it (IPv4, or a name that they can resolve):
+Each machine needs Docker (28 or newer) and a copy of this repository, of the same version. In the examples the first machine
+has the address 192.168.1.10. The variables last until you close the terminal.
+
+**1. On the first machine**, start the stack. Use its address as the others see it (IPv4, or a name that they can resolve).
+
+With bash:
 
 ```bash
-export PATTERNSTUDIO_API_TOKENS=...                          # a long random token
+export PATTERNSTUDIO_API_TOKENS=...                            # a long random token
 export PATTERNSTUDIO_ADVERTISED_HOST=192.168.1.10
-export PATTERNSTUDIO_BIND_ADDRESS=192.168.1.10               # listen on this address; default 127.0.0.1
-export PATTERNSTUDIO_CLUSTER_PASSWORD=$(openssl rand -hex 24)  # letters and digits; keep it
-export PATTERNSTUDIO_EVENT_PARTITIONS=12                     # at least one for each worker; before the first start
+export PATTERNSTUDIO_BIND_ADDRESS=192.168.1.10                 # listen on this address; default 127.0.0.1
+export PATTERNSTUDIO_CLUSTER_PASSWORD=$(openssl rand -hex 24)  # letters and digits
+export PATTERNSTUDIO_EVENT_PARTITIONS=12                       # at least one for each worker; before the first start
 docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
 docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
+echo $PATTERNSTUDIO_CLUSTER_PASSWORD                           # the other machines need it
+```
+
+With PowerShell:
+
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "..."                          # a long random token
+$env:PATTERNSTUDIO_ADVERTISED_HOST = "192.168.1.10"
+$env:PATTERNSTUDIO_BIND_ADDRESS = "192.168.1.10"               # listen on this address; default 127.0.0.1
+$bytes = New-Object byte[] 24
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$env:PATTERNSTUDIO_CLUSTER_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+$env:PATTERNSTUDIO_EVENT_PARTITIONS = "12"                     # at least one for each worker; before the first start
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
+$env:PATTERNSTUDIO_CLUSTER_PASSWORD                            # the other machines need it
 ```
 
 The first start makes a certificate for that address. Without a password or an address the command stops.
-Every later `docker compose` command for this stack needs both files and the same variables: put them in a
-`.env` file, which git ignores.
+Every later `docker compose` command for this stack needs both files and the same variables. To keep them, write them to a
+file called `.env` next to the compose files, one `NAME=value` per line, saved as UTF-8. Git ignores it.
 
-**2. Copy** `ca.pem` (not secret) and the password (secret) to each other machine, where a copy of this
-repository is. Put `ca.pem` next to the compose files.
+**2. Let only the other machines reach port 9094.** The password protects the port, but whoever reaches it can try.
 
-**3. On each other machine:**
+- **Linux.** Ports that Docker publishes go past the rules of `ufw` and of the `INPUT` chain. Use the `DOCKER-USER` chain, with
+  your network card and your network:
+
+  ```bash
+  sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
+  ```
+
+  The rule is gone after a restart of the machine, unless you save it (for example with `iptables-persistent`).
+- **Windows.** The firewall blocks incoming connections without a rule. In a PowerShell of the administrator:
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "PatternStudio workers" -Direction Inbound -Protocol TCP -LocalPort 9094 -RemoteAddress 192.168.1.11,192.168.1.12 -Action Allow
+  Get-NetFirewallRule -DisplayName "Docker Desktop Backend" | Format-Table DisplayName, Enabled, Profile, Action
+  ```
+
+  The second command shows whether Windows made a rule for Docker Desktop itself. Such a rule usually lets every address reach every
+  port that Docker publishes, on the kinds of network under `Profile`. If yours is among them, limit or disable that rule.
+
+**3. Copy** `ca.pem` (not secret) and the password (secret) to each other machine. Put `ca.pem` next to the compose files.
+
+**4. On each other machine**, test the connection and start workers.
 
 ```bash
+nc -vz 192.168.1.10 9094
 export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
 export PATTERNSTUDIO_CLUSTER_PASSWORD=...
 docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+docker compose -f docker-compose.worker.yml logs worker
 ```
 
-**4. Check** on the first machine that all workers are in the group:
+```powershell
+Test-NetConnection 192.168.1.10 -Port 9094                     # TcpTestSucceeded must be True
+$env:PATTERNSTUDIO_BOOTSTRAP = "192.168.1.10:9094"
+$env:PATTERNSTUDIO_CLUSTER_PASSWORD = "..."
+docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+docker compose -f docker-compose.worker.yml logs worker
+```
+
+A worker that connected logs `rule feed caught up` and `joining group 'patternstudio-worker'`. One that cannot connect repeats
+`rules topic 'patternstudio.rules' unavailable` for 60 s, exits with code 1 and starts again. The line with `FAIL` tells why:
+
+| The log says | Reason |
+|---|---|
+| `Connect to ... failed: Connection refused` | nothing listens there: wrong address or port, or `PATTERNSTUDIO_BIND_ADDRESS` is not set on the first machine |
+| `Connect to ... failed` after some seconds | a firewall, or the first machine is off |
+| `Authentication failed: Invalid username or password` | not the password of the first machine |
+| `certificate verify failed` | `ca.pem` is not the one of the first machine, or `PATTERNSTUDIO_BOOTSTRAP` does not use the name or address in the certificate |
+
+For the last one, see on the first machine which address the certificate has. It must be the one in `PATTERNSTUDIO_BOOTSTRAP`:
+
+```
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec kafka keytool -printcert -file /certs/ca.pem
+```
+
+If the address is wrong, set `PATTERNSTUDIO_ADVERTISED_HOST`, run `up -d` again on the first machine, and copy the new `ca.pem`.
+
+**5. Check on the first machine** that all workers are in the group. `HOST` shows the machines, `#PARTITIONS` the work of each worker.
+In Git Bash on Windows, type `export MSYS_NO_PATHCONV=1` first, or it changes the paths in this command and in the one above.
 
 ```
 docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group patternstudio-worker --members
 ```
 
-`HOST` shows the machines and `#PARTITIONS` the work of each one. On a worker machine, `docker compose -f
-docker-compose.worker.yml ps` shows the ports of the metrics, from 9111, on `127.0.0.1` only.
+**6. See an alert from another machine.** Stop the workers of the first one, so that only the others can answer. Do this before
+you use the stack for real, still on the first machine and with the token of step 1.
+
+```bash
+api=http://127.0.0.1:8000/v2
+curl -X POST $api/rules -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS" -H "Content-Type: application/json" \
+  -d '{"ir_version": 2, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
+curl -X POST $api/events -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS" -H "Content-Type: application/json" \
+  -d '{"events": [{"sensor_id": "remote", "temp": 95}]}'
+sleep 5
+curl "$api/alerts?rule_id=remote-test" -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS"
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start worker-1 worker-2
+curl -X DELETE $api/rules/remote-test -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS"
+```
+
+```powershell
+$api = "http://127.0.0.1:8000/v2"
+$auth = @{ Authorization = "Bearer $env:PATTERNSTUDIO_API_TOKENS" }
+$rule = '{"ir_version": 2, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+Invoke-RestMethod "$api/rules" -Method Post -Headers $auth -ContentType "application/json" -Body $rule
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
+$events = '{"events": [{"sensor_id": "remote", "temp": 95}]}'
+Invoke-RestMethod "$api/events" -Method Post -Headers $auth -ContentType "application/json" -Body $events
+Start-Sleep 5
+(Invoke-RestMethod "$api/alerts?rule_id=remote-test" -Headers $auth).alerts
+docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start worker-1 worker-2
+Invoke-RestMethod "$api/rules/remote-test" -Method Delete -Headers $auth
+```
+
+The list must hold one alert. If it is empty, ask again after some seconds.
+
+On a worker machine, `docker compose -f docker-compose.worker.yml ps` shows the health of the workers and the ports of their metrics, from
+9111, on `127.0.0.1` only.
 
 - **To add or remove a machine**, start or stop its workers. Its partitions move with their state. A machine
   that dies is noticed after `session.timeout.ms` (10 s in these files).
 - **More workers than partitions** of the events topic leave some idle. Decide the number of partitions before
   the first start: adding some later sends keys to other partitions, away from their state.
-- **One broker.** If the first machine stops, everything waits until it is back. To survive that, use a Kafka cluster
+- **Up to 10 workers on one machine** with `--scale`, because `docker-compose.worker.yml` publishes their metrics on the ports 9111 to 9120.
+  Give a wider range there for more.
+- **One broker.** If the first machine stops, everything waits until it is back; the workers go on by themselves. To survive that, use a Kafka cluster
   with three brokers, point `--bootstrap` of all workers and the API to it, and create the topics with
   replication 3. The compose files do not set that up.
 - **Clocks.** Synchronise them (NTP); see "Hosts whose clocks disagree" above.
 - **Trust.** The password gives full access to Kafka: rules, events, alerts and state. Give it only to machines that
-  you control, let only them reach port 9094, and add ACLs if they must not trust each other.
+  you control, and add ACLs if they must not trust each other.
+- **The password is readable for whoever may use Docker** on these machines: it is in the environment of the containers (`docker inspect`)
+  and, on the first machine, in `server.properties` inside the Kafka container. Being allowed to use Docker is as good as being root anyway.
 - **Producers** on other machines use the same address, password and `ca.pem`.
 - Use the same release and the same worker options everywhere, because a partition can move to any worker.
 

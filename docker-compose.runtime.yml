@@ -1,8 +1,8 @@
 # PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers, API.
 # Status: pre-release, 2.0.0.dev0.
 #
-# Verified by hand on 2026-12-25 (Docker Desktop, one broker): workers and API, a clean stop, and a
-# broker outage of half a minute. See docs/runtime.md, "What is NOT verified".
+# Verified by hand on 2026-12-25 (Docker Desktop, one broker, state in a topic): workers and API, a clean
+# stop, and the broker killed for half a minute, twice. See docs/runtime.md, "What is NOT verified".
 #
 #   docker compose -f docker-compose.runtime.yml up -d --build
 #   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
