@@ -184,10 +184,10 @@ def test_unknown_shape_raw_depth_and_node_caps() -> None:
     for _ in range(80):
         deep = {"x": [deep]}
     r = c.post("/v2/rules", content=json.dumps(rule({"kind": "event"}) | {"output": deep}))
-    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_rule"
+    assert r.status_code == 422 and r.json()["error"]["message"] == "rule nesting too deep"
     wide = rule({"kind": "event"}) | {"output": {"a": list(range(25_000))}}
     r = c.post("/v2/rules", content=json.dumps(wide))
-    assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_rule"
+    assert r.status_code == 422 and "too large" in r.json()["error"]["message"]
 
 
 def test_lone_surrogate_nan_and_overflow_are_422() -> None:

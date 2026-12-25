@@ -99,3 +99,11 @@ def test_an_absent_step_takes_no_quantifier() -> None:
     step = {"event": {"kind": "event"}, "mode": "not", "quantifier": {"min": 3, "max": None}}
     with pytest.raises(ValueError, match="'not' step may not have a quantifier"):
         _parse(_sequence(step))
+
+
+def test_a_filled_output_is_refused_because_nothing_uses_it() -> None:
+    body = {"id": "r", "name": "r", "pattern": {"kind": "event"}}
+    for empty in (None, {}):
+        assert not Rule.model_validate({**body, "output": empty}).output
+    with pytest.raises(ValueError, match="'output' is reserved and not supported yet"):
+        Rule.model_validate({**body, "output": {"text": "too hot"}})

@@ -174,6 +174,9 @@ v2. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an existing rule and
              "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
 ```
 
+The field `output` is reserved for alert templates. Nothing uses it yet, so a rule with a non-empty `output`
+is refused.
+
 A replacement or restore adds a version if it changes the stored rule. If nothing changes, the rule is only
 deployed again, and `version` and `updated_at_ms` stay the same. Only the newest 100 versions are kept
 (`MAX_RULE_VERSIONS`). `GET /v2/rules/{id}/versions` returns them newest first in

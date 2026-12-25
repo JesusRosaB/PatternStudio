@@ -224,4 +224,6 @@ def validate_rule(rule: Rule) -> None:
         raise RuleValidationError("allowed_lateness_ms must be >= 0")
     if len(set(rule.partition_by)) != len(rule.partition_by):
         raise RuleValidationError(f"duplicate partition_by field in {rule.partition_by!r}")
+    if rule.output:  # accepting it would promise alerts with a content that no part of v2 makes
+        raise RuleValidationError("'output' is reserved and not supported yet: leave it out")
     _check_node(rule.pattern, set())

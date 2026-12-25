@@ -39,7 +39,6 @@ def make_rule(rule_id: str, name: str | None = None, **kw: Any) -> Rule:
             "value": 2,
         },
         "partition_by": ["sensor_id"],
-        "output": {"x": [1, 2, {"y": None}]},
     }
     data.update(kw)
     return Rule.model_validate(data)
