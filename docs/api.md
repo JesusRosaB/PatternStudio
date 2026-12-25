@@ -571,7 +571,6 @@ leave out other directories: v1 code and some tests have older errors (92 with `
 - Reference tables and joins between streams.
 - The evaluation set for AI generation, the work on its prompt, and the step where the user confirms
   the explanation.
-- The web frontend: it still uses the v1 API.
 - MQTT, and WebSocket ingestion.
 - Permissions per rule or per token, and tenants.
 - Storage for alerts and webhooks that survives a restart or is shared between instances.
