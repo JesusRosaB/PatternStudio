@@ -3,6 +3,7 @@ import { api, ApiError, parseJson, type Schema } from "../api/client";
 import { useLoad } from "../api/useLoad";
 import { Blocks } from "../editor/Blocks";
 import { EditingContext, type Editing, type Focus, type Undoable, undoText } from "../editor/context";
+import { focusUnfinished } from "../editor/blocks/inputs";
 import { Diagram } from "../editor/Diagram";
 import { Explain } from "../editor/Explain";
 import { JsonView, readText } from "../editor/JsonView";
@@ -12,18 +13,28 @@ import { Start } from "../editor/Start";
 import { useCheck } from "../editor/useCheck";
 import { errorText, useLang, useT } from "../i18n";
 import { isObject, type Path, readRule, type Rule } from "../rule/model";
-import { contentOf, type Draft, draft, isBlank, isDirty, type StoredRule, useDraft } from "../state/draft";
+import { contentOf, type Draft, draft, isBlank, isDirty, newWork, type StoredRule, useDraft } from "../state/draft";
 import { href, navigate, type Route, useLeaveGuard } from "../state/route";
 import { Badge, Button, ButtonLink, Card, Dialog, EmptyState, Loading, Notice, PageHeader, Segmented } from "../ui";
 
 const pathOf = (id: string) => `/v2/rules/${encodeURIComponent(id)}`;
 
-/** Asks before a page change throws the changes away. */
-function LeaveDialog({ name, onStay, onLeave }: { name: string; onStay(): void; onLeave(): void }) {
+/** Asks before the changes are thrown away. */
+function LeaveDialog({
+  title,
+  name,
+  onStay,
+  onLeave,
+}: {
+  title: string;
+  name: string;
+  onStay(): void;
+  onLeave(): void;
+}) {
   const t = useT();
   const stay = useRef<HTMLButtonElement>(null);
   return (
-    <Dialog title={t("leave.title")} onClose={onStay} initialFocus={stay}>
+    <Dialog title={title} onClose={onStay} initialFocus={stay}>
       <div className="stack">
         <p>{t("leave.text", { name })}</p>
         <div className="row end">
@@ -61,6 +72,15 @@ export function Editor({ ruleId }: { ruleId?: string }) {
   }, [refused, load.data, history.data]);
   const newer = mine && stored !== null && now.base !== null && stored.updated_at_ms > now.base.updated;
 
+  // a copy from an earlier visit can be old: it is not for editing before the server has answered
+  const [found] = useState(now.base);
+  const unsure =
+    mine &&
+    found !== null &&
+    now.base === found &&
+    !isDirty(now) &&
+    (newer || (load.data === undefined && load.error === null));
+
   useEffect(() => {
     if (other) return;
     if (ruleId === undefined) {
@@ -77,6 +97,7 @@ export function Editor({ ruleId }: { ruleId?: string }) {
   });
   const dialog = guard.to && (
     <LeaveDialog
+      title={t("leave.title")}
       name={nameOf(now, t("page.rule-new"))}
       onStay={guard.stay}
       onLeave={() => {
@@ -113,7 +134,7 @@ export function Editor({ ruleId }: { ruleId?: string }) {
       </>
     );
   }
-  if (mine) {
+  if (mine && !unsure) {
     return (
       <>
         <Workspace key={now.session} doc={now} newer={newer ? stored : null} />
@@ -154,8 +175,13 @@ type Saved =
   | { kind: "saved" | "unchanged"; version: number; enabled: boolean }
   | { kind: "failed"; error: ApiError };
 
-interface Snapshot extends Pick<Draft, "rule" | "text"> {
+/** What a change puts in the draft; `work` only if it becomes another rule. */
+type Content = Pick<Draft, "rule" | "text"> & { work?: number };
+
+interface Snapshot extends Pick<Draft, "rule" | "text" | "work"> {
   what: Undoable;
+  /** The list in which a choice was made, for `choose` */
+  list?: string;
 }
 
 function SaveNotice({ saved, onSaveAsNew }: { saved: Saved; onSaveAsNew(): void }) {
@@ -196,6 +222,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [missing, setMissing] = useState({ name: false, id: false });
+  const [loadNewer, setLoadNewer] = useState(false);
   const [restarts, setRestarts] = useState(0);
   const [, redraw] = useReducer((n: number) => n + 1, 0);
   const root = useRef<HTMLDivElement>(null);
@@ -244,14 +271,16 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     }
   });
 
-  function change(next: Rule) {
+  // Undo goes back one step, and only over the change it names: any other edit ends it.
+  function change(next: Content, before: Snapshot | null = null) {
     setSaved(null);
-    draft.change({ rule: next });
-  }
-  function replace(next: Pick<Draft, "rule" | "text">, what: Undoable) {
-    setSaved(null);
-    setUndo({ rule, text, what });
+    setUndo(before);
     draft.change(next);
+  }
+  /** For a new rule, another id means that another rule takes its place. */
+  const workOf = (next: Rule | null) => (base || next?.id === rule?.id ? doc.work : newWork());
+  function replace(next: Content, what: Undoable) {
+    change({ work: workOf(next.rule), ...next }, { rule, text, work: doc.work, what });
   }
   const editing: Editing | null = rule && {
     rule,
@@ -259,12 +288,19 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     problems: marked,
     edit(next, to) {
       focus.current = to ?? null;
-      change(next);
+      change({ rule: next, text: null });
     },
     replace(next, what, to) {
       if (next === rule) return;
       focus.current = to ?? null;
       replace({ rule: next, text: null }, what);
+    },
+    choose(list, make) {
+      const from = undo?.list === list && undo.rule ? undo.rule : rule;
+      const next = make(from);
+      if (next === rule) return;
+      const before = { rule: from, text: null, work: doc.work, what: "converted", list } as const;
+      change({ rule: next, text: null }, next === from ? null : before);
     },
     openJson: () => setView("json"),
   };
@@ -281,7 +317,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
   }
 
   async function save() {
-    if (!rule || broken || saving || generating) return;
+    if (!rule || broken || saving || generating || focusUnfinished(root.current)) return;
     if (!base) {
       const lacks = { name: rule.name.trim() === "", id: rule.id === "" };
       setMissing(lacks);
@@ -296,12 +332,14 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     setSaving(true);
     setSaved(null);
     const id = base?.id ?? rule.id;
-    const isDraft = () => draft.get().base === base && draft.get().rule !== null;
-    const accept = (stored: StoredRule) => {
-      if (!isDraft()) return;
-      draft.saved(rule, id, stored);
-      setUndo(null);
-      if (!base && onPage.current) navigate({ name: "rule", id });
+    const accept = (stored: StoredRule): boolean => {
+      const unchanged = draft.get().rule === rule;
+      if (!draft.saved(doc.work, rule, id, stored)) return false;
+      // what can be undone since then is of a rule that has its id now
+      setUndo((last) => (unchanged || !last?.rule ? null : { ...last, rule: { ...last.rule, id } }));
+      // also if the user has been on another page in between
+      if (!base && window.location.hash === href({ name: "rule-new" })) navigate({ name: "rule", id });
+      return true;
     };
     try {
       const stored = await (base
@@ -309,8 +347,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
         : api.post<Schema<"StoredRuleOut">>("/v2/rules", rule));
       const { version } = stored;
       const kind = base?.version === version ? "unchanged" : "saved";
-      setSaved({ kind, version, enabled: rule.enabled ?? true });
-      accept(stored);
+      if (accept(stored)) setSaved({ kind, version, enabled: rule.enabled ?? true });
     } catch (cause) {
       const error = cause instanceof ApiError ? cause : new ApiError(0, "unknown", String(cause));
       if (error.code === "deploy_failed") {
@@ -327,19 +364,12 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     }
   }
 
-  const onPage = useRef(true);
-  useEffect(() => {
-    onPage.current = true;
-    return () => {
-      onPage.current = false;
-    };
-  }, []);
-
   const undoButton = undo && (
     <Button
       variant="ghost"
       icon="undo"
-      onClick={() => replace({ rule: undo.rule, text: undo.text }, "undone")}
+      disabled={saving}
+      onClick={() => replace({ rule: undo.rule, text: undo.text, work: undo.work }, "undone")}
     >
       {t(undoText(undo.what))}
     </Button>
@@ -397,16 +427,21 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
             tone="warning"
             actions={
               <Button
-                onClick={() => {
-                  setUndo(null);
-                  draft.open(base.id, newer);
-                }}
+                onClick={() => setLoadNewer(true)}
               >
                 {t("editor.newer.load")}
               </Button>
             }
           >
             {t("editor.newer", { version: newer.version, yours: base.version })}
+            {loadNewer && (
+              <LeaveDialog
+                title={t("editor.newer.title")}
+                name={nameOf(doc, base.id)}
+                onStay={() => setLoadNewer(false)}
+                onLeave={() => draft.open(base.id, newer)}
+              />
+            )}
           </Notice>
         )}
         <Prompt
@@ -418,7 +453,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
             <>
               {!started && undoButton}
               {started && dirty && (
-                <Button variant="ghost" onClick={restart}>
+                <Button variant="ghost" disabled={saving} onClick={restart}>
                   {t(base ? "editor.revert" : "editor.restart")}
                 </Button>
               )}
@@ -469,8 +504,8 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
                     serverRule={broken ? serverRule : null}
                     onText={(written) => {
                       const { rule: made } = readText(t, written, base?.id);
-                      setSaved(null);
-                      draft.change(made ? { rule: made, text: null } : { text: written });
+                      const next = made ? { rule: made, text: null, work: workOf(made) } : { rule, text: written };
+                      change(next);
                       return made;
                     }}
                     onUseServerRule={(made) => replace({ rule: made, text: null }, "converted")}

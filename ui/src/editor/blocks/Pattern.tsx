@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useT } from "../../i18n";
 import { describePredicate } from "../../rule/describe";
-import { addChild, move, removeAt, setAt } from "../../rule/edit";
+import { addChild, getAt, move, removeAt, setAt } from "../../rule/edit";
 import {
   AGGREGATORS,
   type AllOf,
@@ -21,7 +21,7 @@ import {
 import { Button, Icon, IconButton } from "../../ui";
 import { useEditing } from "../context";
 import { Where } from "./Condition";
-import { convert, forbid, type Times as TimesKind, timesOf, valueFor, withTimes } from "./edits";
+import { convert, forbid, type Times as TimesKind, timesOf, withOp, withTimes } from "./edits";
 import { Duration, NumberInput, Select, Text } from "./inputs";
 import { ValueInput } from "./Value";
 
@@ -56,18 +56,27 @@ const TIMES: readonly TimesKind[] = ["once", "optional", "exactly", "atLeast", "
 /** How often a step repeats. */
 function Times({ step, path }: { step: Step; path: Path }) {
   const t = useT();
-  const { rule, edit } = useEditing();
+  const { rule, edit, choose } = useEditing();
   const { quantifier: q } = step;
   // While a number is written, 1 or two equal ones do not turn one choice into another. This holds
   // for the quantifier made here, not for another step that takes this place.
   const [chosen, setChosen] = useState<{ times: TimesKind; q: Quantifier | null } | null>(null);
   const { min = 1, max = 1 } = q ?? {};
   const times = chosen && chosen.q === (q ?? null) ? chosen.times : timesOf(q);
-  const put = (next: Quantifier | null, as: TimesKind) => {
-    setChosen({ times: as, q: next });
-    edit(setAt(rule, [...path, "quantifier"], next));
+  const place = [...path, "quantifier"];
+  const set = (change: Pick<Quantifier, "min" | "max">) => {
+    const next = { ...q, ...change };
+    setChosen({ times, q: next });
+    edit(setAt(rule, place, next));
   };
-  const set = (change: Pick<Quantifier, "min" | "max">) => put({ ...q, ...change }, times);
+  const pick = (as: TimesKind) =>
+    choose(`${path.join(".")} times`, (from) => {
+      const old = getAt(from, place) as Quantifier | null | undefined;
+      const same = as === timesOf(old);
+      const next = same ? (old ?? null) : withTimes(old, as);
+      setChosen({ times: as, q: next });
+      return same ? from : setAt(from, place, next);
+    });
   const count = t("step.count");
   return (
     <>
@@ -75,7 +84,7 @@ function Times({ step, path }: { step: Step; path: Path }) {
         label={t("step.times")}
         value={times}
         options={TIMES.map((value) => ({ value, label: t(`times.${value}`) }))}
-        onChange={(next) => put(withTimes(q, next), next)}
+        onChange={pick}
       />
       {times === "exactly" && (
         <NumberInput whole label={count} value={min} onChange={(n) => set({ min: n!, max: n })} />
@@ -120,19 +129,18 @@ function FixedPart({ step }: { step: Step }) {
 
 function StepBlock({ step, path, count }: { step: Step; path: Path; count: number }) {
   const t = useT();
-  const { rule, edit, replace, problems } = useEditing();
+  const { rule, edit, choose, problems } = useEditing();
   const index = Number(path.at(-1));
   const id = path.join(".");
   const forbidden = step.mode === "not";
   const eventPath = [...path, "event"];
 
-  function setMode(mode: "match" | "not") {
-    if (mode === "match") return edit(setAt(rule, [...path, "mode"], mode));
-    const loses = step.quantifier || step.event.alias;
-    const next = setAt(rule, path, forbid(step));
-    if (loses) replace(next, "converted");
-    else edit(next);
-  }
+  const setMode = (mode: "match" | "not") =>
+    choose(`${id} mode`, (from) => {
+      const old = getAt(from, path) as Step;
+      if ((old.mode ?? "match") === mode) return from;
+      return setAt(from, path, mode === "not" ? forbid(old) : { ...old, mode });
+    });
   return (
     <li
       className={`step ${forbidden ? "forbidden" : ""}`}
@@ -240,7 +248,7 @@ function SequenceFields({ node, path }: { node: SequenceNode; path: Path }) {
 
 function WindowFields({ node, path }: { node: WindowNode; path: Path }) {
   const t = useT();
-  const { rule, edit } = useEditing();
+  const { rule, edit, choose } = useEditing();
   const { type } = node.window;
   const length = type === "session" ? "gap_ms" : "size_ms";
   return (
@@ -263,14 +271,14 @@ function WindowFields({ node, path }: { node: WindowNode; path: Path }) {
           label={t("condition.op")}
           value={node.op}
           options={OPS.map((op) => ({ value: op, label: t(`operator.${op}`) }))}
-          onChange={(op) => edit(setAt(rule, path, { ...node, op, value: valueFor(op, node.value) }))}
+          onChange={(op) => choose(`${path.join(".")} op`, (from) => withOp(from, path, op))}
         />
         <ValueInput
           op={node.op}
           value={node.value}
           field=""
           aliases={[]}
-          onChange={(value) => edit(setAt(rule, [...path, "value"], value))}
+          path={[...path, "value"]}
         />
       </div>
       <div className="fields">
@@ -348,7 +356,7 @@ export function PatternBlock({
   place?: { index: number; count: number };
 }) {
   const t = useT();
-  const { rule, replace, problems } = useEditing();
+  const { choose, problems } = useEditing();
   const id = path.join(".");
   return (
     <section
@@ -366,7 +374,7 @@ export function PatternBlock({
           label={t(place ? "pattern.part" : "pattern.kind")}
           value={node.kind}
           options={PATTERN_KINDS.map((kind) => ({ value: kind, label: t(`kind.${kind}`) }))}
-          onChange={(kind) => replace(convert(rule, path, kind), "converted")}
+          onChange={(kind) => choose(`${id} kind`, (from) => convert(from, path, kind))}
         />
         {place && <Movers path={path} {...place} />}
       </header>

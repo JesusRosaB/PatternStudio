@@ -11,6 +11,7 @@ import {
   type Quantifier,
   type Rule,
   type Step,
+  type WindowNode,
 } from "../../rule/model";
 import { parseNumber } from "./inputs";
 
@@ -68,15 +69,21 @@ export function valueFor(op: Op, old: Cmp["value"]): Cmp["value"] {
   if (op === "exists") return null;
   if (isRef(old)) return op === "regex" ? "" : old;
   const one = Array.isArray(old) ? old[0] : old;
+  const number = isNumeric(one) ? one : (parseNumber(String(one ?? "")) ?? 0);
   if (op === "between") {
     if (Array.isArray(old) && old.length === 2 && old.every(isNumeric)) return old;
-    const n = isNumeric(one) ? one : 0;
-    return [n, n];
+    return [number, number];
   }
   if (op === "in") return Array.isArray(old) ? old : [old ?? ""];
-  if (ORDER_OPS.includes(op)) return isNumeric(one) ? one : (parseNumber(String(one ?? "")) ?? 0);
+  if (ORDER_OPS.includes(op)) return number;
   if (TEXT_OPS.includes(op)) return typeof one === "string" ? one : isNumeric(one) ? String(one) : "";
   return one ?? "";
+}
+
+/** Another operator for the comparison or the window at `path`, with a value that suits it. */
+export function withOp(rule: Rule, path: Path, op: Op): Rule {
+  const node = getAt(rule, path) as Cmp | WindowNode;
+  return node.op === op ? rule : setAt(rule, path, { ...node, op, value: valueFor(op, node.value) });
 }
 
 export type Times = "once" | "optional" | "exactly" | "atLeast" | "between";

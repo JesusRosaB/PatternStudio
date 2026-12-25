@@ -3,7 +3,7 @@ import { addChild, getAt, move, setAt, wrap } from "../../rule/edit";
 import { type Cmp, OPS, type Path, type Predicate } from "../../rule/model";
 import { Button, IconButton } from "../../ui";
 import { useEditing } from "../context";
-import { aliasesAt, removeCondition, valueFor } from "./edits";
+import { aliasesAt, removeCondition, withOp } from "./edits";
 import { Menu, Select, Text } from "./inputs";
 import { ValueInput } from "./Value";
 
@@ -54,7 +54,7 @@ function Actions({ path }: { path: Path }) {
 
 function Comparison({ node, path }: { node: Cmp; path: Path }) {
   const t = useT();
-  const { rule, edit } = useEditing();
+  const { rule, edit, choose } = useEditing();
   const aliases = aliasesAt(rule, path);
   return (
     <div className="fields">
@@ -69,14 +69,14 @@ function Comparison({ node, path }: { node: Cmp; path: Path }) {
         label={t("condition.op")}
         value={node.op}
         options={OPS.map((op) => ({ value: op, label: t(`operator.${op}`) }))}
-        onChange={(op) => edit(setAt(rule, path, { ...node, op, value: valueFor(op, node.value) }))}
+        onChange={(op) => choose(`${path.join(".")} op`, (from) => withOp(from, path, op))}
       />
       <ValueInput
         op={node.op}
         value={node.value}
         field={node.field}
         aliases={aliases}
-        onChange={(value) => edit(setAt(rule, [...path, "value"], value))}
+        path={[...path, "value"]}
       />
     </div>
   );

@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type Schema, toJson } from "../api/client";
 import { useLoad } from "../api/useLoad";
-import { Duration } from "../editor/blocks/inputs";
+import { Duration, focusUnfinished } from "../editor/blocks/inputs";
 import { toProblems } from "../editor/problems";
 import { errorText, formatNumber, useLang, useT } from "../i18n";
 import { describePattern } from "../rule/describe";
@@ -298,6 +298,7 @@ function Trial({
   const [running, setRunning] = useState(false);
   const abort = useRef<AbortController>(null);
   const box = useRef<HTMLTextAreaElement>(null);
+  const waitBox = useRef<HTMLDivElement>(null);
 
   const later = useDeferredValue(text);
   const read = useMemo(() => readEvents(later), [later]);
@@ -338,6 +339,7 @@ function Trial({
   }
 
   async function run() {
+    if (focusUnfinished(waitBox.current)) return;
     const events = readBox();
     if (!events) return;
     forget();
@@ -481,7 +483,7 @@ function Trial({
               </Notice>
             )}
             {usualWait !== null && (
-              <div className="stack tight">
+              <div className="stack tight" ref={waitBox}>
                 <Duration
                   label={t("test.wait")}
                   value={wait ?? usualWait}

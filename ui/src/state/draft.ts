@@ -4,7 +4,7 @@
  */
 import { isNumeric, parseJson, toJson } from "../api/json";
 import { newRule } from "../rule/edit";
-import { isObject, readRule, type Rule } from "../rule/model";
+import { isObject, isRule, readRule, type Rule } from "../rule/model";
 import { createStore, readStorage, useStore, writeStorage } from "./store";
 
 const KEY = "ps.draft";
@@ -27,6 +27,11 @@ export interface Draft {
   readonly text: string | null;
   /** Changes when another rule takes the place of this one; not kept with the draft. */
   readonly session: number;
+  /**
+   * The rule that this is, also before it has an id: another number, another rule. A late answer
+   * about one says nothing about the other. Not kept with the draft.
+   */
+  readonly work: number;
 }
 
 /** A rule as the API returns it. */
@@ -36,7 +41,10 @@ export interface StoredRule {
   updated_at_ms: number;
 }
 
-const EMPTY: Draft = { base: null, rule: null, text: null, session: 0 };
+const EMPTY: Draft = { base: null, rule: null, text: null, session: 0, work: 0 };
+
+let works = 0;
+export const newWork = () => ++works;
 
 function readBase(value: unknown): Base | null {
   if (!isObject(value)) return null;
@@ -57,10 +65,12 @@ function initial(): Draft {
     const base = readBase(value.base);
     if (base === null && value.base !== null) return EMPTY;
     const rule = readRule(value.rule);
-    const text = typeof value.text === "string" ? value.text : null;
+    // more levels than the server and `readRule` take: the text is still worth keeping
+    const deep = rule === null && isRule(value.rule) ? toJson(value.rule, 2) : null;
+    const text = typeof value.text === "string" ? value.text : deep;
     if (rule === null && text === null) return EMPTY;
     if (base && rule && rule.id !== base.id) return EMPTY;
-    return { base, rule, text, session: 0 };
+    return { ...EMPTY, base, rule, text };
   } catch {
     return EMPTY;
   }
@@ -86,21 +96,26 @@ export function contentOf(stored: unknown): Pick<Draft, "rule" | "text"> {
 export const draft = {
   get: store.get,
   /** Changes the rule, or the text that is not a rule yet. */
-  change: (change: Partial<Pick<Draft, "rule" | "text">>) => set({ ...store.get(), ...change }),
+  change: (change: Partial<Pick<Draft, "rule" | "text" | "work">>) => set({ ...store.get(), ...change }),
   /** Starts with a stored rule. */
   open(id: string, stored: StoredRule): void {
-    set({ base: baseOf(id, stored), ...contentOf(stored.rule), session: nextSession() });
+    set({ base: baseOf(id, stored), ...contentOf(stored.rule), session: nextSession(), work: newWork() });
   },
-  /** The server stored `sent`. Changes made since then stay. */
-  saved(sent: Rule, id: string, stored: StoredRule): void {
+  /**
+   * The server stored `sent`, which was the draft with the number `work`. Changes made since then
+   * stay. False if another rule, or a later version of this one, has taken its place.
+   */
+  saved(work: number, sent: Rule, id: string, stored: StoredRule): boolean {
     const now = store.get();
-    if (now.rule === null) return;
+    if (now.work !== work || now.rule === null) return false;
+    if (now.base && (now.base.id !== id || now.base.version > stored.version)) return false;
     const rule = now.rule === sent ? (readRule(stored.rule) ?? sent) : { ...now.rule, id };
     set({ ...now, base: baseOf(id, stored), rule });
+    return true;
   },
   /** Makes a new rule of the draft: the stored one is gone. */
-  detach: () => set({ ...store.get(), base: null }),
-  clear: () => set({ ...EMPTY, session: nextSession() }),
+  detach: () => set({ ...store.get(), base: null, work: newWork() }),
+  clear: () => set({ ...EMPTY, session: nextSession(), work: newWork() }),
   /** For tests: start as a new tab does. */
   reset: () => store.set(initial()),
 };

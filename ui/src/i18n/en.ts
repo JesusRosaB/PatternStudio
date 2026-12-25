@@ -136,6 +136,7 @@ export const en = {
   "editor.brokenJson": "The JSON has an error, so what you wrote there is not in the rule yet.",
   "editor.onlyJson": "This rule has parts that the blocks cannot show. You can correct it in the JSON.",
   "editor.newer": "The rule on the server is now version {version}. You started from version {yours}, and saving would replace the newer one.",
+  "editor.newer.title": "Load the newer version?",
   "editor.newer.load": "Load the newer one",
 
   "leave.title": "Leave without saving?",
@@ -242,6 +243,7 @@ export const en = {
   "problem.noField": "The name of the field is missing, so nothing matches yet.",
 
   "input.number": "Write a number",
+  "input.comma": "With a comma this can be two numbers. Write {whole} or {decimal}",
   "input.whole": "Write a whole number",
   "input.duration": "Write a number of time units",
   "input.unit": "Unit",

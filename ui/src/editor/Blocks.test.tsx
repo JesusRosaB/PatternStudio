@@ -98,10 +98,10 @@ test("times are written with a unit", async () => {
   expect(at("within_ms")).toBe(90_000);
   await user.type(number, "x");
   expect(limit.getByRole("alert").textContent).toBe("Write a number of time units");
-  expect(at("within_ms")).toBe(90_000);
+  expect(at("within_ms")).toBe(3_600_000); // from before "1,5x"
   await user.tab();
-  expect(limit.queryByRole("alert")).toBeNull();
-  expect(number).toHaveProperty("value", "90");
+  expect(limit.getByRole("alert")).toBeTruthy(); // what is wrong does not go away unseen
+  expect(number).toHaveProperty("value", "1,5x");
 });
 
 test("a condition: field, comparison and value of the right type", async () => {
@@ -120,10 +120,104 @@ test("a condition: field, comparison and value of the right type", async () => {
   await user.selectOptions(screen.getByLabelText("Comparison"), "between");
   await user.selectOptions(screen.getByLabelText("Comparison"), "in");
   await user.click(button("Add a value"));
-  expect(at("where", "value")).toEqual([0, 0, 0]);
+  expect(at("where", "value")).toEqual(["7.5", ""]); // made of the text, not of the range in between
   await user.selectOptions(screen.getByLabelText("Comparison"), "exists");
   expect(at("where", "value")).toBeNull();
   expect(screen.queryByLabelText("Value")).toBeNull();
+});
+
+test.each([
+  ["another type", "abc", ["Type of value", "number"]],
+  ["another comparison", ["a", "b", "c"], ["Comparison", "=="]],
+  ["no value", "abc", ["Comparison", "exists"]],
+])("%s can be undone, and is gone after the next edit", async (_, value, [label, choice]) => {
+  const op = Array.isArray(value) ? "in" : "==";
+  const rule = setAt(RULE, ["pattern", "where"], { kind: "cmp", field: "f", op, value });
+  const { user } = await openRule(rule);
+  await user.selectOptions(screen.getByLabelText(label!), choice!);
+  expect(at("where", "value")).not.toEqual(value);
+  await user.click(button("Undo the change"));
+  expect(at("where")).toEqual({ kind: "cmp", field: "f", op, value });
+  await user.click(button("Redo"));
+  await user.type(screen.getByLabelText("Field"), "x");
+  expect(screen.queryByRole("button", { name: /Undo|Redo/ })).toBeNull();
+});
+
+test("the type of a value in a list can be undone", async () => {
+  const where = { kind: "cmp", field: "f", op: "in", value: ["a", "b"] };
+  const { user } = await openRule(setAt(RULE, ["pattern", "where"], where));
+  const second = () => screen.getAllByLabelText("Type of value")[1]!;
+  await user.selectOptions(second(), "number");
+  expect(at("where", "value")).toEqual(["a", 0]);
+  await user.selectOptions(second(), "text");
+  expect(at("where", "value")).toEqual(["a", "b"]);
+});
+
+// the arrow keys on a closed list choose every option on the way
+test("options that are only passed by do not change the result", async () => {
+  const { user } = await openRule(RULE);
+  const choose = async (label: string, ...choices: string[]) => {
+    for (const choice of choices) await user.selectOptions(screen.getByLabelText(label), choice);
+  };
+  await choose("Raise an alert for", "sequence", "window", "all_of");
+  expect(at()).toEqual({ kind: "all_of", items: [RULE.pattern], within_ms: null });
+  await user.click(button("Undo the change"));
+  expect(loadDraft()).toEqual(RULE);
+
+  await choose("Raise an alert for", "sequence", "window", "event");
+  expect(loadDraft()).toEqual(RULE);
+  expect(screen.queryByRole("button", { name: "Undo the change" })).toBeNull();
+
+  await choose("Comparison", "between", "in", "exists", "==");
+  expect(at("where")).toMatchObject({ op: "==", value: 80 });
+  await choose("Type of value", "boolean", "text");
+  expect(at("where", "value")).toBe("80");
+});
+
+test("the comparison of a window and the repetitions of a step come back too", async () => {
+  const quantifier = { min: 7, max: 7, greedy: true, until: null };
+  const steps = setAt(withPattern(sequence("a", "b")), ["pattern", "steps", 1, "quantifier"], quantifier);
+  const { user, unmount } = await openRule(steps);
+  const times = () => block("pattern.steps.1").getByLabelText("How many times");
+  await user.selectOptions(times(), "atLeast");
+  await user.selectOptions(times(), "between");
+  await user.selectOptions(times(), "exactly");
+  expect(at("steps", 1, "quantifier")).toEqual(quantifier);
+  unmount();
+  freshTab();
+
+  const second = await openRule(withPattern({ ...newNode("window"), op: "between", value: [3, 9] }));
+  await second.user.selectOptions(screen.getByLabelText("Comparison"), ">");
+  expect(at("value")).toBe(3);
+  await second.user.click(button("Undo the change"));
+  expect(at("value")).toEqual([3, 9]);
+});
+
+test("a number with a comma that can mean two things is not guessed", async () => {
+  const { user } = await openRule(RULE);
+  const value = screen.getByLabelText("Value");
+  await user.clear(value);
+  await user.type(value, "1,250");
+  expect(screen.getByRole("alert").textContent).toMatch(/1250.*1\.250/);
+  expect(at("where", "value")).toBe(80); // and not the 1.25 on the way
+  await user.type(value, "5");
+  expect(String(at("where", "value"))).toBe("1.2505");
+  await user.clear(value);
+  await user.type(value, "0,125");
+  expect(at("where", "value")).toBe(0.125);
+});
+
+test("a rule is not saved while a number is not finished", async () => {
+  const { user, sent } = await openRule(RULE);
+  const value = screen.getByLabelText("Value");
+  await user.clear(value);
+  await user.click(button("Save and activate"));
+  expect(sent("PUT", "/v2/rules/hot")).toHaveLength(0);
+  expect(document.activeElement).toBe(value);
+  expect(value).toHaveProperty("value", "");
+  await user.type(value, "90");
+  await user.click(button("Save and activate"));
+  expect(sent("PUT", "/v2/rules/hot")).toHaveLength(1);
 });
 
 test("a condition can refer to the steps before it", async () => {

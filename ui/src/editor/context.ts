@@ -21,6 +21,12 @@ export interface Editing {
   edit(rule: Rule, focus?: Focus): void;
   /** An edit that loses something: it can be undone. */
   replace(rule: Rule, what: Undoable, focus?: Focus): void;
+  /**
+   * A choice in a list that can lose something. `make` gets the rule from before the first of the
+   * choices made in a row in the same `list`, because the arrow keys choose every option on the way.
+   * It returns that same rule for the option it had.
+   */
+  choose(list: string, make: (from: Rule) => Rule): void;
   openJson(): void;
 }
 

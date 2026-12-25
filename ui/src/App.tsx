@@ -66,6 +66,9 @@ export function App() {
   useEffect(() => {
     if (shown.current === page) return;
     shown.current = page;
+    // the first save of a rule changes the address and not the page: the user goes on where they are
+    const focused = document.activeElement;
+    if (focused !== main.current && main.current?.contains(focused)) return;
     window.scrollTo(0, 0);
     main.current?.focus({ preventScroll: true });
   }, [page]);

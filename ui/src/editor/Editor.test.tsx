@@ -1,7 +1,8 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, test } from "vitest";
 import { parseJson, toJson } from "../api/json";
-import { newRule } from "../rule/edit";
+import { newRule, setAt } from "../rule/edit";
+import type { Predicate } from "../rule/model";
 import { fixtures } from "../rule/test-rules";
 import { loadDraft } from "../state/draft";
 import { session } from "../state/session";
@@ -341,6 +342,67 @@ describe("saving", () => {
     await waitFor(() => expect(sent("PUT", "/v2/rules/hot")).toHaveLength(1));
   });
 
+  /** A new rule whose first save has no answer yet, seen again after a visit to the Test page. */
+  async function savingNew() {
+    let answer = (_: Response) => {};
+    const app = await openApp("#/rules/new", {
+      "POST /v2/rules": () => new Promise((resolve) => (answer = resolve)),
+      [AI]: generated({ ...RULE, id: "other", name: "Other" }),
+    });
+    await app.user.click(await screen.findByRole("button", { name: /High temperature/ }));
+    const sentRule = loadDraft()!;
+    await app.user.click(button("Save and activate"));
+    const late = () => act(async () => answer(reply(storedOut(sentRule))));
+    const comeBack = async () => {
+      await app.user.click(screen.getAllByRole("link", { name: "Test" })[1]!);
+      await screen.findByRole("heading", { level: 1, name: "Test" });
+      act(() => {
+        window.location.hash = "#/rules/new";
+      });
+      await screen.findByRole("heading", { name: "What to detect" });
+    };
+    return { ...app, sentRule, late, comeBack };
+  }
+
+  test("the late answer to a save does not give its id to another new rule", async () => {
+    const { user, late, comeBack, sent } = await savingNew();
+    expect(button("Start over")).toHaveProperty("disabled", true);
+    await comeBack();
+    await user.click(button("Start over"));
+    await user.click(button(/Empty rule/));
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "Second");
+    await late();
+    expect(loadDraft()).toMatchObject({ id: "second", name: "Second" });
+    await user.click(button("Save and activate"));
+    expect(sent("POST", "/v2/rules")).toHaveLength(2);
+    expect(sent("PUT", "/v2/rules/high-temperature")).toHaveLength(0);
+  });
+
+  test.each(["the assistant", "JSON"])("nor to one that %s put in its place", async (by) => {
+    const { user, late, comeBack } = await savingNew();
+    await comeBack();
+    if (by === "JSON") {
+      await user.click(view("JSON"));
+      write(toJson({ ...RULE, id: "other", name: "Other" }));
+    } else {
+      await user.type(promptBox(), "x{Enter}");
+      await screen.findByDisplayValue("Other");
+    }
+    await late();
+    expect(loadDraft()?.id).toBe("other");
+    expect(window.location.hash).toBe("#/rules/new");
+  });
+
+  test("the late answer still counts for the same rule", async () => {
+    const { user, late, comeBack, sentRule } = await savingNew();
+    await comeBack();
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "!");
+    await late();
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Name" }));
+    expect(window.location.hash).toBe(`#/rules/${sentRule.id}`);
+    expect(loadDraft()).toEqual({ ...sentRule, name: `${sentRule.name}!` });
+  });
+
   test("a change made while the rule is saved is not lost", async () => {
     let answer = (_: Response) => {};
     const { user } = await openApp("#/rules/hot", {
@@ -378,6 +440,10 @@ describe("the draft", () => {
     await screen.findByText(/saving would replace the newer one/);
     expect(loadDraft()?.name).toBe("Too hot!");
     await user.click(button("Load the newer one"));
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(loadDraft()?.name).toBe("Too hot!");
+    await user.click(button("Load the newer one"));
+    await user.click(await screen.findByRole("button", { name: "Discard the changes" }));
     expect(loadDraft()).toEqual({ ...RULE, enabled: false });
   });
 
@@ -418,6 +484,27 @@ describe("the draft", () => {
     draft.reset(); // reads the storage, as a new page does
     await openApp("#/rules/hot", { "GET /v2/rules/hot": () => new TypeError("gone") });
     expect(screen.getByDisplayValue("Too hot!")).toBeTruthy();
+  });
+
+  test("an unchanged copy cannot be edited before the server says that it is the last one", async () => {
+    const first = await openApp("#/rules/hot");
+    await screen.findByDisplayValue("Too hot");
+    first.unmount();
+    let answer = (_: Response) => {};
+    await openApp("#/rules/hot", { "GET /v2/rules/hot": () => new Promise((resolve) => (answer = resolve)) });
+    expect(screen.queryByDisplayValue("Too hot")).toBeNull();
+    await act(async () => answer(reply(storedOut({ ...RULE, name: "Newer" }, 2, 2000))));
+    expect(await screen.findByDisplayValue("Newer")).toBeTruthy();
+  });
+
+  test("a rule too deep for the blocks comes back as JSON", async () => {
+    let where: Predicate = { kind: "cmp", field: "a", op: "==", value: 1 };
+    for (let i = 0; i < 70; i++) where = { kind: "not", item: where };
+    const deep = setAt(RULE, ["pattern", "where"], where);
+    const { draft } = await import("../state/draft");
+    draft.change({ rule: deep });
+    draft.reset();
+    expect(draft.get()).toMatchObject({ rule: null, text: toJson(deep, 2) });
   });
 
   test.each(["{", "[]", '{"base":null,"rule":{"id":1},"text":null}', '{"base":{},"rule":null,"text":"x"}'])(

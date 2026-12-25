@@ -137,6 +137,7 @@ export const es: Messages = {
   "editor.brokenJson": "El JSON tiene un error, así que lo que escribiste ahí aún no está en la regla.",
   "editor.onlyJson": "Esta regla tiene partes que los bloques no pueden mostrar. Puedes corregirla en el JSON.",
   "editor.newer": "La regla del servidor ya es la versión {version}. Tú partiste de la versión {yours}, y al guardar sustituirías la más nueva.",
+  "editor.newer.title": "¿Cargar la versión más nueva?",
   "editor.newer.load": "Cargar la más nueva",
 
   "leave.title": "¿Salir sin guardar?",
@@ -243,6 +244,7 @@ export const es: Messages = {
   "problem.noField": "Falta el nombre del campo, así que todavía no coincide nada.",
 
   "input.number": "Escribe un número",
+  "input.comma": "Con coma puede ser dos números. Escribe {whole} o {decimal}",
   "input.whole": "Escribe un número entero",
   "input.duration": "Escribe un número de unidades de tiempo",
   "input.unit": "Unidad",

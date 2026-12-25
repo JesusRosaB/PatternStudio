@@ -101,6 +101,16 @@ test("a rule that waits for an absence gets time after the last event", async ()
   expect(bodyOf("POST", "/v2/dry-run")).toMatchObject({ final_watermark_ms: 601_000 });
 });
 
+test("no test runs while the time after the last event is not finished", async () => {
+  const { user, sent } = await open({ "POST /v2/dry-run": result([]) }, fixture("sequence"));
+  await write(user, "{}");
+  const wait = within(screen.getByRole("group", { name: "Time that passes after the last event" })).getByRole("textbox");
+  await user.clear(wait);
+  await user.click(button("Run the test"));
+  expect(sent("POST", "/v2/dry-run")).toHaveLength(0);
+  expect(document.activeElement).toBe(wait);
+});
+
 test("says what was cut and which events were refused", async () => {
   const { user } = await open({
     "POST /v2/dry-run": result(
