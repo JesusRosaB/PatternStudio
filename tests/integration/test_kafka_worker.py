@@ -7,7 +7,7 @@ Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server and ``confluent_
 installed (``pip install patternstudio[kafka]``). With the compose stack::
 
     docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
-    PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration
+    PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
 
 Scenario (fresh, uniquely named topics per run): a 3-partition events topic, a compacted
 1-partition rules topic and an alerts topic; two ``python -m patternstudio.runtime worker``

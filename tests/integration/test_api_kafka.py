@@ -4,7 +4,7 @@ Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server and ``confluent_
 installed, like ``test_kafka_worker.py``::
 
     docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
-    PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration
+    PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
 
 Scenario (fresh topics per run; the API runs in this process): two rules are created through the
 API; 60 events give 60 distinct alerts; one rule is disabled and its events give none; the API is

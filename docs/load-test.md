@@ -15,7 +15,7 @@ the load generator, the API, the workers and the broker all shared one machine.
 
 ```
 python scripts/load_test.py --mode embedded
-python scripts/load_test.py --mode kafka --bootstrap localhost:29092 --ramp-step-s 30
+python scripts/load_test.py --mode kafka --bootstrap 127.0.0.1:29092 --ramp-step-s 30
 ```
 
 The other flags (`--soak-s`, `--ramp-steps`, `--threads`, `--batch`, `--users`, `--soak-rate`,

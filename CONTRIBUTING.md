@@ -34,7 +34,7 @@ pytest -m "not integration and not benchmark"
 
   ```bash
   docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
-  PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration
+  PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
   ```
 
 ## Changes

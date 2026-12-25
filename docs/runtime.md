@@ -410,7 +410,7 @@ docker compose -f docker-compose.runtime.yml up -d --build
 
 **This stack and the image build ran once end to end** (see "What is NOT verified" for the scope). The
 integration test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
-`PATTERNSTUDIO_KAFKA=localhost:29092 python -m pytest -m integration tests/integration`.
+`PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration`.
 
 ## Embedded use
 

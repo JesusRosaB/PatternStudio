@@ -8,7 +8,7 @@ Uses only the standard library, httpx and the SDK. Nothing here is a product dep
     python scripts/load_test.py --mode embedded
 
     # Kafka: 2 workers + API against an existing broker, one worker killed at the soak midpoint
-    python scripts/load_test.py --mode kafka --bootstrap localhost:29092 --ramp-step-s 30
+    python scripts/load_test.py --mode kafka --bootstrap 127.0.0.1:29092 --ramp-step-s 30
 
 The token is random per run (or ``PATTERNSTUDIO_LOAD_TOKEN``) and only reaches the child
 processes through their environment. Kafka topics are unique per run and deleted at the end;
@@ -1102,7 +1102,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--mode", choices=("embedded", "kafka"), default="embedded")
-    p.add_argument("--bootstrap", default="localhost:29092", help="Kafka mode: broker HOST:PORT")
+    p.add_argument("--bootstrap", default="127.0.0.1:29092", help="Kafka mode: broker HOST:PORT")
     p.add_argument("--ramp-steps", type=lambda s: [float(x) for x in s.split(",")],
                    default=[1000, 2000, 5000, 10000, 20000, 40000], help="offered events/s per step")  # fmt: skip
     p.add_argument("--ramp-step-s", type=float, default=60)
