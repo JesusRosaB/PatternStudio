@@ -45,6 +45,7 @@ from patternstudio.api.settings import Settings
 
 ORDERS_PER_S = 60
 WITHIN_MS = 8000
+PAID_AFTER_S = 1.5
 LAG_S = 1.0  # an event is read at most this long after it was stored, while no worker moves
 APPLIED_S = 5.0
 
@@ -125,7 +126,7 @@ class _Load(threading.Thread):
                     self._send(order, "C", None, n=n)
                 self._probe(order)
                 if order % 5:
-                    heapq.heappush(payments, (now + 1.5, order))
+                    heapq.heappush(payments, (now + PAID_AFTER_S, order))
             while payments and payments[0][0] <= now:
                 self._send(heapq.heappop(payments)[1], "B", None)
             self.producer.poll(0.002)

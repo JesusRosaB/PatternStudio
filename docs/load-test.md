@@ -22,7 +22,7 @@ The other flags (`--soak-s`, `--ramp-steps`, `--threads`, `--batch`, `--users`, 
 `--skip-ramp`, `--no-fault`, `--session-timeout-ms`, ...) are in `--help`. The token is random per run.
 The Kafka run creates its own topics (`ps-load-<run>-events|rules|alerts`: 4, 1 compacted and 3
 partitions) and deletes them; two workers (`session.timeout.ms=6000`, `heartbeat.interval.ms=1000`,
-default snapshot settings, shared state directory) and the API (`PATTERNSTUDIO_API_EVENT_KEY_FIELDS=user`).
+default snapshot settings, shared state directory: today that needs `--state directory`) and the API (`PATTERNSTUDIO_API_EVENT_KEY_FIELDS=user`).
 
 ## Workload and how the alerts are counted
 
@@ -133,6 +133,11 @@ timeout chosen here (6 s; the librdkafka default is longer, and so would be the 
 
 The SSE lag across this run (p50 1.0 s, p95 12 s, p99 26 s) is mostly the backlog of the 40 000/s step
 and the fault; the per-phase e2e figures above come from the alerts topic.
+
+**State in a Kafka topic** (2026-12-25). The runs above kept the state in a directory. A shorter comparison, 90 s at
+5 000 events/s without a fault, same machine, one run each: with `--state topic` (now the default) the SSE lag was
+p50 17.0 ms, p95 40.9 ms, p99 52.6 ms, and with `--state directory` 17.1, 40.2 and 49.1 ms. No alert of the
+exact rules was missing or repeated in either. The knee was not measured again.
 
 ## What this does NOT prove
 

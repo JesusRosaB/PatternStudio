@@ -404,10 +404,15 @@ class KafkaTopics:
         from confluent_kafka.admin import AdminClient, NewTopic
 
         self.bootstrap = bootstrap
-        self.names = {n: f"ps-load-{run}-{n}" for n in ("events", "rules", "alerts")}
+        self.names = {n: f"ps-load-{run}-{n}" for n in ("events", "rules", "alerts", "state")}
         self.group = f"ps-load-{run}-group"
         self.admin = AdminClient({"bootstrap.servers": bootstrap})
-        spec = {"events": (4, {}), "rules": (1, {"cleanup.policy": "compact"}), "alerts": (3, {})}
+        spec: dict[str, tuple[int, dict[str, str]]] = {
+            "events": (4, {}),
+            "rules": (1, {"cleanup.policy": "compact"}),
+            "alerts": (3, {}),
+            "state": (4, {"cleanup.policy": "compact", "segment.ms": "600000"}),
+        }
         futures = self.admin.create_topics([
             NewTopic(self.names[n], num_partitions=p, replication_factor=1, config=c)
             for n, (p, c) in spec.items()
@@ -667,7 +672,8 @@ class Run:
         cmd = [sys.executable, "-m", "patternstudio.runtime", "worker",
                "--bootstrap", self.args.bootstrap, "--events", f"{t['events']}=default",
                "--rules-topic", t["rules"], "--alerts-topic", t["alerts"], "--group", self.topics.group,
-               "--state-dir", str(self.workdir / f"state-{self.id}"),
+               *(("--state-topic", t["state"]) if self.args.state == "topic"
+                 else ("--state-dir", str(self.workdir / f"state-{self.id}"))),
                "--consumer-config", f"session.timeout.ms={self.args.session_timeout_ms}",
                "--consumer-config", "heartbeat.interval.ms=1000", "--log-level", "INFO"]  # fmt: skip
         mport = free_port()
@@ -1138,6 +1144,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--drain-s", type=float, default=120, help="Kafka: longest wait for the alerts")
     p.add_argument("--no-sse", action="store_true")
+    p.add_argument("--state", choices=("topic", "directory"), default="topic",
+                   help="Kafka: where the workers keep their state")  # fmt: skip
     p.add_argument("--no-fault", action="store_true", help="Kafka: skip the worker kill")
     p.add_argument("--replace-after-s", type=float, default=10)
     p.add_argument(
