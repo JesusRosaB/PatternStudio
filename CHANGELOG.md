@@ -27,11 +27,32 @@ inside a program, as one server, or as several workers over Kafka.
 - The rules of v1 are accepted by the API and converted. Some give different results on purpose:
   [docs/v1-compat-notes.md](docs/v1-compat-notes.md) lists the differences. The `join` type is not
   converted; write it as a sequence.
+- `==` and `!=` compare two texts, or two integers, exactly. v1 compared them as floating-point numbers, so
+  two different long ids could be equal, and so were the texts `"1e5"` and `"100000"`. A rule that compares a
+  text field with `"100"` no longer matches `"100.0"`.
+- A rule with an invalid regular expression is refused when it is added.
 - The routes of v1 (`/patterns`, `/ws/alerts`) are not part of the v2 server.
 - The web interface works only with v1.
 
+### Changed since the first 2.0.0.dev0 builds
+
+- The default model of the Gemini provider is `gemini-3.5-flash-lite`, and the log keeps the HTTP status of a
+  failed call.
+- `rate` in processing time also uses the times of the events, so readings sent in batches are no longer
+  taken for a burst.
+- Workers and API read the options to connect to Kafka (TLS, SASL) from `PATTERNSTUDIO_KAFKA_*` variables or a
+  file. The worker command has `--dead-letter-topic`. The messages of the Kafka library go to the log, at most
+  one per minute of each kind.
+- A worker that keeps crashing still raises the alerts of quiet partitions.
+- Replacing a rule with an equal one deploys it again but adds no version.
+- A rule change waits at most 5 s for another one, then answers 503 `rules_busy`.
+- A rule with a non-empty `output` is refused: nothing uses that field yet.
+- The dependencies have lower bounds that CI tests. In the Compose stack, images are pinned by digest,
+  services have memory limits, and the file systems of the workers and the API are read-only.
+
 ### Security
 
+- A worker serves its metrics on `127.0.0.1` by default (`--metrics-host`), to 16 connections at once.
 - The Docker Compose files, those of v1 included, publish the ports of services without authentication on
   `127.0.0.1` only. A distributed v1 cluster needs some of them open, as its files explain.
 

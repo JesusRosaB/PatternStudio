@@ -23,6 +23,9 @@ that show the problem. There is no guaranteed response time.
 [docs/api.md](docs/api.md) describes what is protected and what is not. In short:
 
 - The API has no TLS, and every token can do everything. Put a reverse proxy in front of it.
-- Kafka, the metrics of the workers and the whole v1 stack have no authentication. Keep them on a private
-  network; the compose files publish them on `127.0.0.1` where they can.
+- The metrics of the workers, the Kafka broker of the compose file and the whole v1 stack have no
+  authentication. A worker serves its metrics on `127.0.0.1` unless `--metrics-host` says otherwise, and the
+  compose files publish ports on `127.0.0.1` where they can. Keep all of it on a private network.
+- To use a Kafka broker with TLS and SASL, give the password in an environment variable or a file, not on the
+  command line: [docs/runtime.md](docs/runtime.md), "Connecting with TLS and SASL".
 - The Kafka workers trust the rules topic: whoever can write to it skips the checks of the API.

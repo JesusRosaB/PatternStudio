@@ -220,7 +220,7 @@ lo que esa prueba no demuestra.
   tardar demasiado y, a veces, también alguna inofensiva.
 - **Acceso.** Todas las peticiones salvo la comprobación de estado necesitan un token, y cualquier token
   permite hacerlo todo. El servidor no usa TLS y escucha en `127.0.0.1`. Pon un proxy inverso por delante
-  antes de exponerlo.
+  antes de exponerlo. Las conexiones con Kafka pueden usar TLS y SASL.
 - **Solo en memoria.** Las alertas y los webhooks se pierden cuando la API se detiene. En modo embebido,
   también el estado de las ventanas y secuencias abiertas.
 

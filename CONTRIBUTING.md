@@ -23,7 +23,7 @@ These are the checks that CI runs. They must pass:
 ruff check patternstudio scripts examples tests/unit
 ruff format --check patternstudio scripts examples tests/unit
 mypy patternstudio
-pytest -m "not integration and not benchmark"
+pytest tests/unit
 ```
 
 - After changing a route of the API, run `python scripts/export_openapi.py` and commit the result. A test

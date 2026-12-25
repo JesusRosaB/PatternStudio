@@ -219,6 +219,7 @@ it does not prove.
   refused, harmless ones among them at times.
 - **Access.** Every request but the health check needs a token, and every token can do everything. The
   server has no TLS and listens on `127.0.0.1`. Put a reverse proxy in front of it before exposing it.
+  Connections to Kafka can use TLS and SASL.
 - **Memory only.** Alerts and webhooks are lost when the API stops. In embedded mode, so is the
   state of open windows and sequences.
 
