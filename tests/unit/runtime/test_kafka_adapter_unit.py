@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,6 +27,7 @@ from patternstudio.runtime import (
     WorkerConfig,
     match_to_dict,
 )
+from patternstudio.runtime import kafka as kafka_module
 from patternstudio.runtime.kafka import (
     CONSUMER_TOLERATED,
     KAFKA_ERROR_CODES,
@@ -1089,3 +1091,40 @@ def test_worker_propagates_fatal_sink_error_without_checkpoint() -> None:
         worker.run(lambda: next(steps) >= 3, idle_sleep=lambda s: None)
     assert consumer.commits == []
     assert store.load("t", 0) is None
+
+
+class _Localised:
+    """A client of confluent-kafka on a Windows that is not in English: a line of its log holds the
+    text of a system error in the code page of the computer, and the call that would log it raises."""
+
+    lines = 0
+
+    def __init__(self, conf: dict[str, Any]) -> None:
+        self.bad = self.lines
+
+    def _log(self) -> None:
+        if self.bad:
+            self.bad -= 1
+            b"conexi\xf3n".decode("utf-8")
+
+    def poll(self, timeout: float = -1) -> str:
+        self._log()
+        return "polled"
+
+    def flush(self, timeout: float = -1) -> int:
+        assert timeout <= 5
+        self._log()
+        return 0
+
+
+def test_a_log_line_that_is_not_utf8_does_not_stop_the_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = SimpleNamespace(Consumer=_Localised, Producer=_Localised, TopicPartition=object)
+    monkeypatch.setattr(kafka_module, "_confluent", lambda: fake)
+    monkeypatch.setattr(_Localised, "lines", 2)
+    consumer = kafka_module._clients(None, None, "Consumer")[0]({})
+    assert [consumer.poll(1.0) for _ in range(3)] == [None, None, "polled"]
+    producer = kafka_module._clients(None, None, "Producer")[0]({})
+    assert producer.poll(0) == 0
+    assert producer.flush(5) == 0

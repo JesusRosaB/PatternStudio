@@ -313,10 +313,35 @@ def _clients(
 ) -> tuple[ClientFactory, TopicPartitionFactory]:
     if factory is None:
         ck = _confluent()
-        client = getattr(ck, kind)
+        client = _forgiving(getattr(ck, kind), None if kind == "Consumer" else 0)
 
         def build(conf: dict[str, Any]) -> Any:
             return client({**conf, "logger": client_logger()})
+def _forgiving(client: Any, idle: Any) -> Any:
+    """The client class, for a Windows that is not in English: the text of a system error reaches
+    the client in the code page of the computer, and confluent-kafka raises ``UnicodeDecodeError``
+    from the call that would log the line. The line is lost, nothing else: librdkafka ends the call
+    before it takes a message."""
+
+    class _Client(client):  # type: ignore[misc]
+        def poll(self, timeout: float = -1) -> Any:
+            try:
+                return super().poll(timeout)
+            except UnicodeDecodeError:
+                logger.debug("a log line of the Kafka client is not UTF-8", exc_info=True)
+                return idle
+
+        def flush(self, timeout: float) -> Any:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    return super().flush(max(0.0, deadline - time.monotonic()))
+                except UnicodeDecodeError:
+                    logger.debug("a log line of the Kafka client is not UTF-8", exc_info=True)
+
+    return _Client
+
+
 
         return build, ck.TopicPartition
     return factory, _TopicPartition if tp_factory is None else tp_factory
