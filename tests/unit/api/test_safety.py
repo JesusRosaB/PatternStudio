@@ -271,7 +271,7 @@ def test_a_pattern_over_the_time_limit_is_refused(pattern: str) -> None:
     ],
 )
 def test_ordinary_patterns_fit_many_times_in_one_rule(pattern: str) -> None:
-    assert check_regex_safety(_event({"kind": "or", "items": [_cmp(pattern)] * 9})) == []
+    assert check_regex_safety(_event({"kind": "or", "items": [_cmp(pattern)] * 7})) == []
 
 
 def test_the_time_limit_is_for_all_conditions_of_a_rule() -> None:

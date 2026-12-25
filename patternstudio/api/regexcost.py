@@ -56,12 +56,13 @@ ARRIVE = 6.0  # resume at the element after a repeat or an alternation, or start
 CHAR = 2.0  # test one literal, or any character
 CLASS = 4.5  # look up a table of literals and ranges
 CATEGORY = 10.0  # test one category (``\w`` is up to four table lookups), or fold the case
-STEP = 3.0  # an anchor, a group boundary, a lookaround
+STEP = 4.5  # an anchor, a group boundary, a lookaround
 BOUNDARY = 30.0  # ``\b`` and ``\B``: test the characters on both sides
 LOOP = 25.0  # one iteration of a repeated group
 LEAVE = 10.0  # leave a group repeated at most once, which every path through its body does
-MARK = 0.2  # saved and restored per capturing group of the pattern, by loops and alternations,
+MARK = 0.4  # saved and restored per capturing group of the pattern, by loops and alternations,
 # and inside a repeated group (``{1}`` included) also at every exit of a repeat
+MARGIN = 1.15  # on the whole estimate: builds of Python differ from pattern to pattern
 
 _MAX_ENUMERATED = 256  # characters of a class that are compared one by one
 _BMP = 0xFFFF  # characters above it are never expanded by the compiler
@@ -393,4 +394,4 @@ def worst_case_seconds(parsed: Any, pattern: str, length: int) -> float:
 
     Every repeat with a maximum above 1 must have a body of fixed width without alternatives.
     """
-    return _Walk(parsed, pattern, length).cost / 1e9
+    return _Walk(parsed, pattern, length).cost * MARGIN / 1e9

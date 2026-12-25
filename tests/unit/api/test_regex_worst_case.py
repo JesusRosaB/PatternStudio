@@ -11,17 +11,23 @@ import pytest
 from patternstudio.api import regexcost, safety
 from scripts import regex_worst_case as adversary
 
-OTHER_BUILD = 1.25
-"""``slowness`` times one pattern. Another build of Python differs from pattern to pattern: with that of
-the Linux image, ``()`` repeated before ``a*(aa)*$b`` takes 2 % more than its estimate."""
-
 
 def test_no_accepted_rule_exceeds_the_limit() -> None:
     before = adversary.slowness()  # the estimates are for the reference machine
     result = adversary.search(seconds=0, seed=20261224, rules=2, only_random=150)
-    assert result.problems(OTHER_BUILD * max(before, adversary.slowness())) == []
+    assert result.problems(max(before, adversary.slowness())) == []
     assert result.accepted > len(adversary.KNOWN) / 2
     assert result.rules
+
+
+def test_the_estimate_has_a_margin_over_the_build_of_the_linux_image() -> None:
+    """Seconds measured in ``python:3.12-slim`` (Python 3.12.16) on the reference machine; the first
+    one was above its estimate there."""
+    for pattern, measured in (
+        ("()" * 60 + "a*(aa)*$b", 0.091),
+        ("()" * 90 + "(?:[^b]?a*a*[^a]){1}", 0.117),
+    ):
+        assert safety._analyse(pattern, 256)[1] * 0.8 >= measured, pattern
 
 
 def test_the_known_slow_shapes() -> None:

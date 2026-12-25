@@ -379,18 +379,19 @@ predicates, or loosen it: `^[\d.]{7,15}$`.
   a `not` and would raise false alerts.
 - **A slower machine.** The amount of work is bounded, the seconds are those of the machine below.
 
-**How it was measured** (2026-12-25, Intel i7-13620H, Windows 11, Python 3.12.0, texts of 256
-characters). `python scripts/regex_worst_case.py` generates patterns from the whole regex syntax,
-mutates them towards the highest measured time relative to the estimate, and sends one event through
-the engine with rules filled up to the limit.
+**How it was measured** (2026-12-25, Intel i7-13620H, `python:3.12-slim` in Docker Desktop, Python 3.12.16,
+texts of 256 characters, other containers running). `python scripts/regex_worst_case.py` generates patterns from
+the whole regex syntax, mutates them towards the highest measured time relative to the estimate, and sends
+one event through the engine with rules filled up to the limit. This Python build is slower than that of
+Windows for patterns with many groups, so the estimate has a margin over it.
 
-| Run with `--seconds 900 --seed 7 --rules 150` | |
+| Two runs with `--seconds 420 --rules 150`, seeds 21 and 22 | |
 |---|---|
-| Patterns tried, accepted and timed | 27 656, 9 530 (1 215 of them with more than 12 groups) |
-| Accepted searches above their estimate | none; the closest took 0.66 of it |
-| Slowest single search | 0.50 s |
-| **Slowest full rule, one event** | **0.64 s** |
-| Rules with large character classes tried, accepted | 3 455, 889 |
+| Patterns tried, accepted and timed | 23 684, 8 237 (958 of them with more than 12 groups) |
+| Accepted searches above their estimate | none; the closest took 0.76 of it |
+| Slowest single search | 0.41 s |
+| **Slowest full rule, one event** | **0.65 s** |
+| Rules with large character classes tried, accepted | 2 044, 557 |
 | Slowest check of such a rule, compilation included | 0.043 s |
 
 Times vary with the load and the temperature of the machine: the same rule was seen to take 30 % longer
