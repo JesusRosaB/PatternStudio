@@ -66,11 +66,15 @@ class Sse:
         self.status = self.response.status
 
     def event(self) -> dict[str, Any]:
-        """``{}`` at the end of the stream; a comment line is returned under ``comment``."""
+        """``{}`` at the end of the stream; a comment line is returned under ``comment``. The
+        comment that opens every stream is skipped."""
         frame: dict[str, Any] = {}
         while line := self.response.readline():
             text = line.decode().rstrip("\n")
             if not text:
+                if frame == {"comment": "open"}:
+                    frame = {}
+                    continue
                 return frame
             name, _, value = text.partition(": " if not text.startswith(":") else ":")
             key = name or "comment"

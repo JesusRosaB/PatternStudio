@@ -69,6 +69,9 @@ export interface StreamOptions<A> {
   onGap?(): void;
 }
 
+/** The comment that the server sends first, so that `fetch` resolves at once in every browser. It
+ * says nothing about how long the connection lasts, so the back-off does not start again on it. */
+const OPENING = ": open\n\n";
 const FIRST_WAIT_MS = 1_000;
 const MAX_WAIT_MS = 30_000;
 /** A connection that is silent for this long is replaced: after the computer slept it can be dead
@@ -170,10 +173,11 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
           const part = await reader.read().catch(() => null);
           if (stop.aborted) return;
           if (part === null || part.done) break;
-          failures = 0;
+          const text = decoder.decode(part.value, { stream: true });
+          if (text !== OPENING) failures = 0;
           clearTimeout(silence);
           silence = setTimeout(cutSilent, silenceMs);
-          for (const event of parse(decoder.decode(part.value, { stream: true }))) {
+          for (const event of parse(text)) {
             guard(() => handle(event));
             if (stop.aborted) return; // stopped by the callback
           }

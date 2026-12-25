@@ -96,6 +96,15 @@ def test_sse_gap_marker_when_the_ring_forgot_alerts() -> None:
         sse.close()
 
 
+def test_sse_sends_a_comment_at_once() -> None:
+    """Firefox and WebKit resolve ``fetch`` only with the first bytes of the body."""
+    app, _ = mk()  # heartbeat 15 s: the client of the test gives up after 5 s
+    with serving(app) as s:
+        sse = s.open("/v2/alerts/stream")
+        assert sse.response.readline() + sse.response.readline() == b": open\n\n"
+        sse.close()
+
+
 def test_sse_keepalive() -> None:
     app, _ = mk(sse_heartbeat_s=0.05)
     with serving(app) as s:

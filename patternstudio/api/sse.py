@@ -7,6 +7,7 @@ A client that stops reading is cut when one send takes longer than the send time
 
 Frames::
 
+    : open\n\n                                   first, at once: the response has started
     id: <seq>\\nevent: alert\\ndata: <alert JSON, one line>\\n\\n
     event: gap\\ndata: {"oldest_seq": n}\\n\\n     alerts before n were forgotten
     event: dropped\\ndata: {}\\n\\n                client too slow: reconnect; the stream ends
@@ -35,6 +36,8 @@ from patternstudio.api.backend import AlertFeed
 
 log = logging.getLogger("patternstudio.api")
 
+# Firefox and WebKit resolve ``fetch`` only when the first bytes of the body arrive
+OPEN = b": open\n\n"
 KEEPALIVE = b": keepalive\n\n"
 DROPPED = b"event: dropped\ndata: {}\n\n"
 CHUNK_BYTES = 64 * 1024
@@ -224,6 +227,7 @@ class AlertStreamResponse(StreamingResponse):
 
     @staticmethod
     async def _chunks(streams: AlertStreams, stream: AlertStream) -> AsyncIterator[bytes]:
+        yield OPEN
         while True:
             # on cancellation the thread is left behind; releasing the subscription ends it
             chunk = await anyio.to_thread.run_sync(

@@ -136,6 +136,17 @@ test("the back-off grows to 30 s and starts again after data arrived", async () 
   expect(waits.slice(0, 10)).toEqual([1, 2, 4, 8, 16, 30, 30, 30, 1, 2]);
 });
 
+test("the comment that opens a stream does not restart the back-off", async () => {
+  const times: number[] = [];
+  const start = Date.now();
+  follow(() => {
+    times.push((Date.now() - start) / 1000);
+    return stream([": open\n\n"]); // and the connection ends at once
+  });
+  await pass(31_000);
+  expect(times).toEqual([0, 1, 3, 7, 15, 31]);
+});
+
 test("waits as long as the server asks, at most 30 s", async () => {
   for (const [asked, wait] of [
     ["5", 5000],
