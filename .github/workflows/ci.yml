@@ -52,8 +52,13 @@ jobs:
             exit 1
           fi
 
-  # the committed console in a real browser, against scripts/console_demo.py
+  # the committed console in real browsers, against scripts/console_demo.py; one job each, so
+  # that the three engines do not make the workflow take longer
   browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -70,12 +75,12 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - run: python -m pip install -e "..[api]"
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: npm run e2e
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npm run e2e -- --project=${{ matrix.browser }}
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.browser }}
           path: |
             ui/playwright-report
             ui/test-results

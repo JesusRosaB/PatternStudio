@@ -54,11 +54,12 @@ CI runs these checks. Commit the result of the build together with the change:
 npm run typecheck
 npm test
 npm run build
-npx playwright install chromium   # once
+npx playwright install chromium firefox webkit   # once
 npm run e2e
 ```
 
-`npm run e2e` opens the built console in Chromium. Each test starts its own `scripts/console_demo.py`, a server
+`npm run e2e` opens the built console in Chromium, Firefox and WebKit (`npm run e2e -- --project=chromium` for
+one of them). Each test starts its own `scripts/console_demo.py`, a server
 in memory with example rules and a stand-in for the AI provider; `PYTHON` can name the Python to use. Start that
 script by hand to look at the console without Kafka, a key or a database.
 

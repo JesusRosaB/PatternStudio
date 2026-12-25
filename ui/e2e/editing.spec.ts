@@ -72,7 +72,13 @@ test("a failed generation leaves the rule as it was", async ({ page, demo }) => 
 });
 
 test.describe("when the server goes away", () => {
-  test.use({ allowed: async ({}, use) => use([/ERR_(CONNECTION|INCOMPLETE|EMPTY|NETWORK|SOCKET)/]) });
+  // what the browsers say of a request that gets no answer: Chromium, and then WebKit twice
+  const noAnswer = [
+    /ERR_(CONNECTION|INCOMPLETE|EMPTY|NETWORK|SOCKET)/,
+    /Could not connect to server/,
+    /Send failed since rewinding of the data stream failed/,
+  ];
+  test.use({ allowed: async ({}, use) => use(noAnswer) });
 
   test("the changes stay, and are saved when it is back", async ({ page, demo }) => {
     await open(page, demo, "/rules/new");

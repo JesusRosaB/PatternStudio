@@ -85,7 +85,19 @@ async function tabTo(page: Page, name: string | RegExp, key = "Tab"): Promise<vo
   throw new Error(`Tab does not reach ${name}; it goes through: ${seen.join(" | ")}`);
 }
 
-test("the same with the keyboard only", async ({ page, demo }) => {
+/** WebKit's Tab passes over links, as Safari's does unless "Press Tab to highlight each item" is
+ * on. This does what that setting does. Other browsers are left as they are. */
+async function tabReachesLinks(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const mark = () => {
+      for (const link of document.querySelectorAll("a[href]:not([tabindex])")) link.setAttribute("tabindex", "0");
+    };
+    new MutationObserver(mark).observe(document, { childList: true, subtree: true });
+  });
+}
+
+test("the same with the keyboard only", async ({ page, demo, browserName }) => {
+  if (browserName === "webkit") await tabReachesLinks(page);
   const { keyboard } = page;
   await page.goto(`${demo.origin}/ui/`);
   await expect(page.getByRole("dialog").getByLabel("API token")).toBeFocused();
