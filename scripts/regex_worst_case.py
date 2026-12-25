@@ -60,7 +60,14 @@ KNOWN = [
     "()" * 90 + "(?:[^b]?a*a*[^a]){1}",
     "()" * 92 + "(?:a*a*[^a]){1}",
     "()" * 85 + "(?:a{0,90}a{0,90}a{0,20}$b){1}",
+    # the slowest full rules of a review and of the search that followed it
+    r"a*(?:a){3}+\B((?:)(?!b)(?:a|b){1}(?=aa){1}(a*(?!b))){1}[^(?(1)a|b)a]",
+    r"a*(?:a){3}+\B((?:)(?!b)()(?:a|b){1}[\w\s\d](a*(?!b))){1}[^(?(1)a|b)a]",
 ]
+# A shape that came close to its estimate, in parts to mutate: every third climb starts here.
+CLOSEST = ["a*", "(?:a){3}+", r"\B", "((?:)", "(?!b)", "(a*(?!b))", "){1}", "[^(?(1)a|b)a]"]
+# Whole rules whose classes take long to check: characters without case are the slowest with (?i).
+KNOWN_CHECKS = [["(?i)[\uac00-\ud7a3][\uac00-\ud7a3]"] * 20, ["(?i)" + "[\x01-\uffff]" * 7]]
 
 # Characters whose tests are slow (numeric only, special case folding, outside the first plane).
 CHARS = ["a", "a", "a", "\u00bd", "\u0130", "\U0001d7d8", " "]
@@ -213,8 +220,8 @@ def _class(rng: random.Random) -> str:
 
     out = []
     for _ in range(rng.choice([1, 1, 2, 5, 20, 60])):
-        low = rng.choice([1, 0x61, 0x100, 0x4E00, 0xF000, 0x10000]) + rng.randrange(200)
-        high = rng.choice([low, low + 1, low + 300, 0xFFFF, 0x10FFFF])
+        low = rng.choice([1, 0x61, 0x100, 0x4E00, 0xAC00, 0xF000, 0x10000]) + rng.randrange(200)
+        high = rng.choice([low, low + 1, low + 300, low + 11_000, 0xFFFF, 0x10FFFF])
         out.append(char(low) if high <= low else f"{char(low)}-{char(high)}")
     return f"[{rng.choice(['', '^'])}{''.join(out)}]"
 
@@ -228,9 +235,10 @@ def search_checks(seconds: float, seed: int) -> tuple[int, int, float, list[str]
     tried = accepted = 0
     slowest: tuple[float, list[str]] = (0.0, [])
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        patterns = []
-        for _ in range(rng.choice([1, 5, 20])):
+    todo = list(KNOWN_CHECKS)
+    while todo or time.monotonic() < deadline:
+        patterns = todo.pop() if todo else []
+        for _ in range(0 if patterns else rng.choice([1, 5, 20])):
             pattern = rng.choice(["", "(?i)"])
             while len(pattern) < rng.choice([10, 100, 200]):
                 part = _class(rng) if rng.random() < 0.7 else _fixed(rng, "a")
@@ -238,6 +246,8 @@ def search_checks(seconds: float, seed: int) -> tuple[int, int, float, list[str]
                     break
                 pattern += part
             patterns.append(pattern)
+        if rng.random() < 0.3 and len(patterns) > 1:  # the same one many times fills the limit
+            patterns = patterns[:1] * len(patterns)
         rule = rule_of(patterns)
         took = float("inf")
         for _ in range(2):
@@ -347,7 +357,7 @@ def search(seconds: float, seed: int, rules: int = 10, only_random: int | None =
             found.append(m)
             this_round = len(found) // ROUND
             if len(found) % ROUND == 0:
-                pool.clear()
+                pool = [(0.0, CLOSEST)] if this_round % 3 == 1 else []
             if took > NOISE_S:
                 if this_round not in best or m.ratio > best[this_round].ratio:
                     best[this_round] = m
@@ -376,6 +386,8 @@ def main() -> int:
     args = parser.parse_args()
     result = search(args.seconds, args.seed, args.rules)
     print(f"{result.tried} patterns tried, {result.accepted} accepted by the guard and timed")
+    groups = sum(re.compile(m.pattern).groups > 12 for m in result.searches)
+    print(f"{groups} of the accepted ones have more than 12 capture groups")
     slow = [m for m in result.searches if m.measured > NOISE_S]
     print(f"{len(slow)} of them took more than {NOISE_S * 1e3:g} ms")
     print("highest measured/estimated time of one search:")

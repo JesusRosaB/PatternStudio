@@ -59,6 +59,7 @@ CATEGORY = 10.0  # test one category (``\w`` is up to four table lookups), or fo
 STEP = 3.0  # an anchor, a group boundary, a lookaround
 BOUNDARY = 30.0  # ``\b`` and ``\B``: test the characters on both sides
 LOOP = 25.0  # one iteration of a repeated group
+LEAVE = 10.0  # leave a group repeated at most once, which every path through its body does
 MARK = 0.2  # saved and restored per capturing group of the pattern, by loops and alternations,
 # and inside a repeated group (``{1}`` included) also at every exit of a repeat
 
@@ -252,8 +253,13 @@ class _Walk:
         if op in _REPEATS:
             return self.repeat(op, av, state)
         if op == _c.SUBPATTERN:
-            self.charge(paths, 2 * STEP)
-            return self.walk(av[-1], state)
+            if av[0] is None:
+                self.charge(paths, 2 * STEP)
+                return self.walk(av[-1], state)
+            self.charge(paths, STEP)
+            end = self.walk(av[-1], state)
+            self.charge(end.paths, 2 * STEP)  # more paths can end the group than start it
+            return end
         if op == _c.BRANCH:
             return self.branch(av[1], state)
         if op == _c.AT:
@@ -330,6 +336,7 @@ class _Walk:
         if hi == 1:
             out = self.walk_repeated(body, state).paths
             self.charge(paths, LOOP + self.marks)
+            self.charge(out, LEAVE)
         else:  # the body has a fixed width and one way to match (checked by the caller)
             width = body.getwidth()[0]
             starts = _runs(paths, width, hi)

@@ -47,6 +47,19 @@ def test_saved_groups_are_charged_inside_a_repeated_group(pattern: str, measured
     assert regexcost.worst_case_seconds(parsed, pattern, 256) >= measured
 
 
+@pytest.mark.parametrize(
+    ("pattern", "measured"),  # seconds on the reference machine
+    [
+        (r"(?=aa){1}a*\B((?:)()??(?=aa){1}(a*(?!b))){1}[^(?(1)a|b)a]", 0.197),
+        (r"a*(?:a){3}+\B((?:)()??(?!b)(?:a|b){1}(a*(?!b))){1}[^(?(1)a|b)a]", 0.175),
+        ("a*(()(a*)){1}[^a]", 0.044),
+    ],
+)
+def test_leaving_a_group_is_charged_for_every_path_that_does(pattern: str, measured: float) -> None:
+    """With a margin: another pattern of the family may be somewhat slower."""
+    assert safety._analyse(pattern, 256)[1] >= 1.3 * measured
+
+
 def test_the_known_shapes_are_judged_by_their_structure_or_cost() -> None:
     """All of them compile: "invalid" would mean that the guard did not understand them, and that
     the search never timed them."""
