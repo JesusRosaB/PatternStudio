@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from patternstudio.api.backend import Backend, PartitionKeyMismatch, SplitStreams
@@ -49,8 +49,23 @@ class ApiContext:
     # runtime always ends in the state of the last store write (and the rule limit holds).
     write_lock: threading.RLock = field(default_factory=threading.RLock)
 
-    def exclusive(self) -> AbstractContextManager[object]:
-        return self.write_lock
+    @contextmanager
+    def exclusive(self, *, wait_forever: bool = False) -> Iterator[None]:
+        """Hold the write lock. A change that waits for a broker that is down holds it for seconds:
+        others give up after ``rule_lock_timeout_s`` (503), so that they cannot use up the threads
+        that serve every other request."""
+        timeout = -1.0 if wait_forever else self.settings.rule_lock_timeout_s
+        if not self.write_lock.acquire(timeout=timeout):
+            raise ApiError(
+                503,
+                "rules_busy",
+                "another rule change is taking too long; nothing was changed",
+                headers={"Retry-After": "5"},
+            )
+        try:
+            yield
+        finally:
+            self.write_lock.release()
 
 
 @contextmanager

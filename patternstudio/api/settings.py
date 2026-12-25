@@ -77,6 +77,7 @@ class Settings:
     request_body_timeout_s: float = 30.0
     response_read_timeout_s: float = 30.0  # to make room when the send buffer is full
     keep_alive_s: int = 5
+    rule_lock_timeout_s: float = 5.0  # how long a rule change waits for another one (then 503)
     dryrun_timeout_s: float = 10.0
     dryrun_max_concurrent: int = 2
     ai_provider: str = ""  # "" = none (503 ai_not_configured), "gemini"
@@ -98,6 +99,8 @@ class Settings:
                 raise ValueError(f"{name} must be >= 1")
         if not math.isfinite(self.dryrun_timeout_s) or self.dryrun_timeout_s <= 0:
             raise ValueError("dryrun_timeout_s must be a finite number > 0")
+        if not math.isfinite(self.rule_lock_timeout_s) or self.rule_lock_timeout_s <= 0:
+            raise ValueError("rule_lock_timeout_s must be a finite number > 0")
         if self.dryrun_max_concurrent < 1:
             raise ValueError("dryrun_max_concurrent must be >= 1")
         if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:
@@ -201,6 +204,7 @@ class Settings:
             request_body_timeout_s=seconds("REQUEST_BODY_TIMEOUT_S", d.request_body_timeout_s),
             response_read_timeout_s=seconds("RESPONSE_READ_TIMEOUT_S", d.response_read_timeout_s),
             keep_alive_s=num("KEEP_ALIVE_S", d.keep_alive_s),
+            rule_lock_timeout_s=seconds("RULE_LOCK_TIMEOUT_S", d.rule_lock_timeout_s),
             dryrun_timeout_s=seconds("DRYRUN_TIMEOUT_S", d.dryrun_timeout_s),
             dryrun_max_concurrent=max_conc,
             ai_provider=env.get(p + "AI_PROVIDER", d.ai_provider).strip().lower(),

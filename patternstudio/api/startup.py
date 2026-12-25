@@ -18,7 +18,7 @@ def republish_rules(ctx: ApiContext) -> None:
     still hold it): it is removed again. Runs under the rule write lock. Rules are read one by
     one, so an unreadable row is marked failed without hiding the rows after it.
     """
-    with ctx.exclusive():
+    with ctx.exclusive(wait_forever=True):
         _retry_removals(ctx)
         after: str | None = None
         try:

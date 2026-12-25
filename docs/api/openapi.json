@@ -849,7 +849,7 @@
                 }
               }
             },
-            "description": "Backend unavailable or shutting down."
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Ai Generate",
@@ -1077,7 +1077,7 @@
                 }
               }
             },
-            "description": "Backend unavailable or shutting down."
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Stream Alerts",
@@ -1298,7 +1298,7 @@
                 }
               }
             },
-            "description": "Backend unavailable or shutting down."
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Ingest Batch",
@@ -1410,7 +1410,7 @@
                 }
               }
             },
-            "description": "Backend unavailable or shutting down."
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Ingest One",
@@ -1812,6 +1812,16 @@
               }
             },
             "description": "The AI provider or the runtime failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Create Rule",
@@ -1987,6 +1997,16 @@
               }
             },
             "description": "The AI provider or the runtime failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Delete Rule",
@@ -2195,6 +2215,16 @@
               }
             },
             "description": "The AI provider or the runtime failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Replace Rule",
@@ -2286,6 +2316,16 @@
               }
             },
             "description": "The AI provider or the runtime failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Disable Rule",
@@ -2387,6 +2427,16 @@
               }
             },
             "description": "The AI provider or the runtime failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Enable Rule",
@@ -2798,6 +2848,16 @@
               }
             },
             "description": "The AI provider or the runtime failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Restore Version",

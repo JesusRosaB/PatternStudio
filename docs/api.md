@@ -102,6 +102,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Stored rules | 1 000 | `MAX_RULES` | 409 `rule_limit` |
 | Versions kept per rule | 100, the current one included | `MAX_RULE_VERSIONS` | the oldest are deleted |
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
+| Wait for another rule change | 5 s | `RULE_LOCK_TIMEOUT_S` | 503 `rules_busy`, nothing was changed |
 | Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
 | Dry-run result | 10 000 matches, 2 MiB | fixed | truncated, flagged in `stats` |
@@ -155,7 +156,7 @@ Program against `code`; messages may change.
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
-| 503 | `backend_unavailable`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
+| 503 | `backend_unavailable`, `rules_busy`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
 For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
 entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
@@ -211,6 +212,9 @@ The rule is saved in spite of the 502, so repeat a failed create as a `PUT`: ano
 409. Every restart deploys the enabled rules again. A failed delete stays recorded as pending: the
 same `DELETE` tries again, and so does every startup. After a timeout in Kafka mode the broker may
 still have taken the change.
+
+Rule changes run one at a time. While the broker does not answer, one change can take 10 s. Another
+one that has waited 5 s for its turn gets 503 `rules_busy` with `Retry-After` and changes nothing.
 
 If the broker is down when the API starts, the rules are marked `failed` and stay so until they are
 written again or the API restarts.
