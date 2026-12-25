@@ -67,6 +67,10 @@ describe("conditions", () => {
     expect(describePredicate(en, { kind: "and", items: [{ kind: "or", items: [a] }, a] })).toBe(
       "f > 1 and f > 1",
     );
+    const either: Predicate = { kind: "or", items: [a, a] };
+    expect(
+      describePredicate(en, { kind: "and", items: [{ kind: "and", items: [either] }, a] }),
+    ).toBe("(f > 1 or f > 1) and f > 1");
   });
 });
 

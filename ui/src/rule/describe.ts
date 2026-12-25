@@ -67,6 +67,15 @@ function comparison(t: T, subject: string, op: Op, value: Cmp["value"]): string 
   return `${subject} ${t(`op.${op}`)} ${describeValue(value)}`;
 }
 
+/** Without the groups of one condition around it: they do not change what it means. */
+function unwrap(predicate: Predicate): Predicate {
+  let inner = predicate;
+  while ((inner.kind === "and" || inner.kind === "or") && inner.items.length === 1) {
+    inner = inner.items[0]!;
+  }
+  return inner;
+}
+
 export function describePredicate(t: T, predicate: Predicate): string {
   switch (predicate.kind) {
     case "cmp":
@@ -76,6 +85,7 @@ export function describePredicate(t: T, predicate: Predicate): string {
     case "and":
     case "or":
       return predicate.items
+        .map(unwrap)
         .map((item) => {
           const text = describePredicate(t, item);
           const joined = (item.kind === "and" || item.kind === "or") && item.items.length > 1;

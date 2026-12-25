@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import { parseJson, toJson } from "../api/json";
 import { translator } from "../i18n";
 import { diagram } from "./diagram";
-import { setAt } from "./edit";
+import { addChild, getAt, setAt, wrap } from "./edit";
 import { fixture, fixtures, places, rulesText } from "./test-rules";
 import model from "./fixtures/model.json";
 import {
@@ -20,6 +20,7 @@ import {
   type Or,
   PATTERN_KINDS,
   PREDICATE_KINDS,
+  readRule,
   type Quantifier,
   type Ref,
   type Rule,
@@ -128,4 +129,38 @@ test("whatever isRule accepts can be drawn", () => {
     }
   }
   expect(Math.min(refused, drawn)).toBeGreaterThan(100);
+});
+
+test("a window needs a value, which can be null", () => {
+  const window = (rest: string) =>
+    parseJson(`{"ir_version":2,"id":"a","name":"","pattern":{"kind":"window","field":"f",
+      "agg":"avg","op":">","window":{"type":"tumbling","size_ms":1000}${rest}}}`);
+  expect(isRule(window(""))).toBe(false);
+  expect(isRule(window(',"value":null'))).toBe(true);
+});
+
+test("readRule fills in the kind that the event of a step may leave out", () => {
+  const text = `{"ir_version":2,"id":"a","name":"","pattern":{"kind":"any_of","items":[
+    {"kind":"sequence","steps":[{"event":{"stream":"s"}},{"event":{"kind":"event"}}]}]}}`;
+  expect(isRule(parseJson(text))).toBe(false);
+  const rule = readRule(parseJson(text))!;
+  const event = ["pattern", "items", 0, "steps", 0, "event"];
+  expect(getAt(rule, event)).toEqual({ kind: "event", stream: "s" });
+  expect(getAt(addChild(rule, event, "cmp"), [...event, "where", "kind"])).toBe("cmp");
+  expect(() => wrap(rule, event, "all_of")).toThrow(RangeError);
+});
+
+test("readRule gives a complete rule back as it is and refuses the rest", () => {
+  for (const [id, rule] of Object.entries(fixtures())) expect(readRule(rule), id).toBe(rule);
+  const wrong = { kind: "sequence", steps: [{ event: { kind: "window" } }, null, { event: 1 }] };
+  for (const value of [null, 1, [], {}, { pattern: wrong }, { pattern: { kind: "any_of" } }]) {
+    expect(readRule(value)).toBeNull();
+  }
+});
+
+test("readRule refuses what is nested deeper than the server takes", () => {
+  let where: object = { kind: "cmp", field: "f", op: "exists" };
+  for (let i = 0; i < 20_000; i++) where = { kind: "not", item: where };
+  const deep = { ir_version: 2, id: "a", name: "", pattern: { kind: "event", where } };
+  expect(readRule(deep)).toBeNull();
 });

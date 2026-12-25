@@ -157,7 +157,7 @@ export function isRef(value: unknown): value is Ref {
 
 const isString: Check = (v) => typeof v === "string";
 const isBoolean: Check = (v) => typeof v === "boolean";
-const isAnything: Check = () => true;
+const isPresent: Check = (v) => v !== undefined;
 const oneOf = (choices: readonly unknown[]): Check => (v) => choices.includes(v);
 const listOf = (check: Check): Check => (v) => Array.isArray(v) && v.every(check);
 const missingOr = (check: Check): Check => (v) => v === undefined || check(v);
@@ -215,7 +215,7 @@ const pattern = byKind({
     field: isString,
     agg: oneOf(AGGREGATORS),
     op: oneOf(OPS),
-    value: isAnything,
+    value: isPresent,
   }),
   all_of: shape({ items: listOf(isPattern), within_ms: nullOr(isNumeric) }),
   any_of: shape({ items: listOf(isPattern) }),
@@ -241,7 +241,52 @@ const rule = shape({
 /**
  * Whether a document has the types of a rule, so that it can be shown and edited. This is not
  * validation: only the server knows if the rule is valid, and it also refuses unknown fields.
+ *
+ * In one way it is stricter than the server, which converts some values of another type: it takes
+ * `"5"` for a number and `"yes"` or `1` for true. Those are refused here. The rules that the API returns are already converted.
  */
 export function isRule(value: unknown): value is Rule {
   return rule(value);
+}
+
+const MAX_DEPTH = 64; // MAX_JSON_DEPTH in patternstudio/api/shape.py
+
+function tooDeep(value: unknown): boolean {
+  let level: unknown[] = [value];
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > MAX_DEPTH) return true;
+    level = level.flatMap((v) => (Array.isArray(v) ? v : isObject(v) ? Object.values(v) : []));
+  }
+  return false;
+}
+
+const mapped = (list: unknown[], change: (item: unknown) => unknown): unknown[] => {
+  const next = list.map(change);
+  return next.some((item, i) => item !== list[i]) ? next : list;
+};
+
+/** The server knows that a step holds an event, so its `kind` may be missing there. */
+function withKinds(pattern: unknown): unknown {
+  if (!isObject(pattern)) return pattern;
+  const name = pattern.kind === "sequence" ? "steps" : "items";
+  const list = pattern[name];
+  if (!Array.isArray(list)) return pattern;
+  const next = mapped(list, (item) => {
+    if (name === "items") return withKinds(item);
+    if (!isObject(item) || !isObject(item.event) || item.event.kind !== undefined) return item;
+    return { ...item, event: { ...item.event, kind: "event" } };
+  });
+  return next === list ? pattern : { ...pattern, [name]: next };
+}
+
+/**
+ * A document from outside (JSON of the user, storage, the server) as a rule that can be shown and
+ * edited, or `null` if it is none. It fills in the `kind` of the event of a step. A document that
+ * needs nothing is returned as it is.
+ */
+export function readRule(value: unknown): Rule | null {
+  if (!isObject(value) || tooDeep(value)) return null;
+  const pattern = withKinds(value.pattern);
+  const complete = pattern === value.pattern ? value : { ...value, pattern };
+  return isRule(complete) ? complete : null;
 }

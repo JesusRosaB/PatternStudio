@@ -213,3 +213,18 @@ test("new parts are rules of their own: nothing is shared", () => {
     expect(isRule({ ...newRule(), pattern: newNode(kind) }), kind).toBe(true);
   }
 });
+
+test("length is not a place of a list", () => {
+  const rule = freeze({ ...newRule(), tags: ["a", "b"] });
+  expect(getAt(rule, ["tags", "length"])).toBeUndefined();
+  expect(() => setAt(rule, ["tags", "length"], 1)).toThrow(RangeError);
+  expect(() => removeAt(rule, ["tags", "length"])).toThrow(RangeError);
+  expect(() => move(rule, ["tags", "length"], 1)).toThrow(RangeError);
+});
+
+test("addChild keeps the fields that an `and` has besides its items", () => {
+  const where = { kind: "and", items: [newPredicate("cmp")], note: "kept" };
+  const changed = addChild(setAt(newRule(), ["pattern", "where"], where), ["pattern"], "cmp");
+  expect(getAt(changed, ["pattern", "where", "note"])).toBe("kept");
+  expect(getAt(changed, ["pattern", "where", "items"])).toHaveLength(2);
+});

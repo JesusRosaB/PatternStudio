@@ -36,11 +36,15 @@ function fail(path: Path, why: string): never {
   throw new RangeError(`${path.join(".") || "the rule"}: ${why}`);
 }
 
+/** Whether a list or an object has something at `key`; the `length` of a list is no place in it. */
+const holds = (value: object, key: string | number) =>
+  Object.hasOwn(value, key) && !(Array.isArray(value) && key === "length");
+
 /** The value at `path`, or `undefined` if there is none. */
 export function getAt(rule: Rule, path: Path): unknown {
   let value: unknown = rule;
   for (const key of path) {
-    if (!(Array.isArray(value) || isObject(value)) || !Object.hasOwn(value, key)) return undefined;
+    if (!(Array.isArray(value) || isObject(value)) || !holds(value, key)) return undefined;
     value = (value as Record<string | number, unknown>)[key];
   }
   return value;
@@ -52,7 +56,7 @@ export function setAt(rule: Rule, path: Path, value: unknown): Rule {
     if (depth === path.length) return value;
     const key = path[depth]!;
     if (Array.isArray(target)) {
-      if (!Object.hasOwn(target, key)) fail(path, "no such item");
+      if (!holds(target, key)) fail(path, "no such item");
       const item = set(target[key as number], depth + 1);
       if (item === undefined) fail(path, "a list has no empty places");
       return target.with(Number(key), item);
@@ -155,8 +159,13 @@ export function addChild(rule: Rule, path: Path, kind: PatternKind | PredicateKi
     if (parent?.kind === "and" || parent?.kind === "or") return append("items", parent.items, item);
     if (parent?.kind === "event" || parent?.kind === "window") {
       const { where } = parent;
-      const items = where?.kind === "and" ? where.items : where ? [where] : null;
-      return setAt(rule, [...path, "where"], items ? { kind: "and", items: [...items, item] } : item);
+      const joined =
+        where?.kind === "and"
+          ? { ...where, items: [...where.items, item] }
+          : where
+            ? { kind: "and", items: [where, item] }
+            : item;
+      return setAt(rule, [...path, "where"], joined);
     }
   }
   return fail(path, `cannot hold ${kind}`);
@@ -174,7 +183,7 @@ export function removeAt(rule: Rule, path: Path): Rule {
   const holder = path.slice(0, -1);
   const parent = getAt(rule, holder);
   if (Array.isArray(parent)) {
-    if (!Object.hasOwn(parent, key!)) fail(path, "no such item");
+    if (!holds(parent, key!)) fail(path, "no such item");
     return setAt(rule, holder, parent.toSpliced(Number(key), 1));
   }
   if (isObject(parent) && typeof key === "string") {
