@@ -96,9 +96,14 @@ export const api = {
 
 const PROBE = "/v2/rules?limit=1";
 
-/** Ask for something that needs a token, to learn whether the current one works. */
-export async function probe(options?: RequestOptions): Promise<void> {
-  await api.get(PROBE, options);
+/** Ask for something that needs a token, to learn whether the current one works. The session keeps
+ * the answer. */
+export async function probe(): Promise<void> {
+  try {
+    await api.get(PROBE);
+  } catch (cause) {
+    if ((cause as ApiError).code !== "network") session.checkFailed(); // no effect after a 401
+  }
 }
 
 /** Try a token and use it if the server takes it; throws an `ApiError` if not. */

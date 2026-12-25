@@ -7,7 +7,8 @@ export interface Session {
   readonly token: string | null;
   /** Grows with every new token: data and streams of the old one are to be loaded again. */
   readonly version: number;
-  readonly access: "unknown" | "granted" | "denied";
+  /** "failed": the check of the token got an error that says nothing about the token. */
+  readonly access: "unknown" | "granted" | "denied" | "failed";
   /** False while the server does not answer. */
   readonly online: boolean;
   /** Whether the token dialog is open. */
@@ -52,7 +53,13 @@ export const session = {
     if (token === now.token && now.access !== "denied") update({ access: "denied", prompt: true });
   },
   granted(token: string | null): void {
-    if (token === store.get().token) update({ access: "granted" });
+    const now = store.get();
+    if (token !== now.token) return;
+    // the dialog closes only if it asked for this; the user may have opened it to change the token
+    update({ access: "granted", prompt: now.prompt && now.access !== "denied" });
+  },
+  checkFailed(): void {
+    if (store.get().access === "unknown") update({ access: "failed" });
   },
   online: (online: boolean) => update({ online }),
 

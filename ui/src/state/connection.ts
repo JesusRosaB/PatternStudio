@@ -6,6 +6,7 @@ import type { Session } from "./session";
 export function connectionState({ online, access }: Session): { key: MessageKey; tone: Tone } {
   if (!online) return { key: "state.offline", tone: "danger" };
   if (access === "denied") return { key: "state.denied", tone: "warning" };
+  if (access === "failed") return { key: "state.failed", tone: "danger" };
   if (access === "granted") return { key: "state.connected", tone: "success" };
   return { key: "state.connecting", tone: "neutral" };
 }

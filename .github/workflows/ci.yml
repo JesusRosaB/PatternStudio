@@ -43,8 +43,14 @@ jobs:
       - run: npm test
       - run: npm run types
       - run: npm run build
-      # "add -N" makes the diff show new files too
-      - run: git add -N . ../patternstudio/api/ui && git diff --exit-code . ../patternstudio/api/ui
+      - name: The committed build and types are current
+        run: |
+          changes=$(git status --porcelain -- . ../patternstudio/api/ui)
+          if [ -n "$changes" ]; then
+            echo "$changes"
+            git --no-pager diff --stat -- . ../patternstudio/api/ui
+            exit 1
+          fi
 
   # the versions that pyproject.toml promises to support
   lower-bounds:

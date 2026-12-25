@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { session } from "../state/session";
-import { json, refused, stubServer, type Reply } from "../test-server";
+import { json, refused, stubServer, type Call, type Reply } from "../test-server";
 import { sseParser, streamAlerts, type StreamState } from "./sse";
 
 const TEXT =
@@ -31,23 +31,40 @@ test("an event that was cut off is not reported", () => {
 const encoder = new TextEncoder();
 const alert = (seq: number) => `id: ${seq}\nevent: alert\ndata: {"seq": ${seq}}\n\n`;
 
+const bodies: ReadableStreamDefaultController[] = [];
+
 function stream(chunks: (string | Uint8Array)[], end = true): Response {
   const body = new ReadableStream<Uint8Array>({
     start(c) {
       for (const x of chunks) c.enqueue(typeof x === "string" ? encoder.encode(x) : x);
       if (end) c.close();
+      else bodies.push(c);
     },
   });
   return new Response(body, { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
 }
 
 let stop: () => void = () => {};
-function follow(answer: (count: number) => Reply, options = {}) {
+/** `answer` gets the number of the request for the stream; other requests get `other`. */
+function follow(
+  answer: (count: number) => Reply,
+  options = {},
+  other: (path: string) => Reply = () => new TypeError("failed"),
+) {
   const alerts: unknown[] = [];
   const states: StreamState[] = [];
   const onGap = vi.fn();
-  const calls = stubServer((_, count) => answer(count));
+  const calls: Call[] = [];
+  stubServer((call) => {
+    if (!call.path.startsWith("/v2/alerts/stream")) return other(call.path);
+    // as a browser does: aborting the request breaks its body
+    call.signal!.addEventListener("abort", () => {
+      for (const body of bodies.splice(0)) body.error(new DOMException("aborted", "AbortError"));
+    });
+    return answer(calls.push(call));
+  });
   stop = streamAlerts({
+    after: 0,
     onAlert: (a) => alerts.push(a),
     onState: (s) => states.push(s),
     onGap,
@@ -92,7 +109,7 @@ test("reconnects with the id of the last alert", async () => {
   await pass(0);
   expect(states).toEqual(["open", "retrying"]);
   await pass(1000);
-  expect(calls.map((c) => c.headers.get("Last-Event-ID"))).toEqual([null, "2"]);
+  expect(calls.map((c) => c.headers.get("Last-Event-ID"))).toEqual(["0", "2"]);
   expect(alerts).toEqual([{ seq: 1 }, { seq: 2 }, { seq: 3 }]);
   expect(states).toEqual(["open", "retrying", "open"]);
 });
@@ -141,12 +158,104 @@ test("a page that is not a stream is not read as one", async () => {
   expect(states).toEqual(["retrying"]);
 });
 
-test("a silent connection is replaced", async () => {
-  const { calls } = follow(() => stream([alert(4)], false));
+test("a silent connection is replaced, each time after a longer silence", async () => {
+  // the heartbeat of the server has no upper limit
+  const { calls, states } = follow(() => stream([alert(4)], false));
   await pass(89_000);
   expect(calls).toHaveLength(1);
   await pass(1000);
   expect(calls[0]!.signal!.aborted).toBe(true);
+  await pass(1000);
+  expect(calls).toHaveLength(2);
+  await pass(179_000);
+  expect(calls).toHaveLength(2);
+  await pass(2000);
+  expect(calls).toHaveLength(3);
+  expect(calls[2]!.headers.get("Last-Event-ID")).toBe("4");
+  expect(states.at(-1)).toBe("open");
+});
+
+test("an alert that cannot be read or shown does not end the stream", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const seen: number[] = [];
+  const bad = "id: 2\nevent: alert\ndata: {nope\n\n";
+  const badGap = 'event: gap\ndata: {"oldest_seq": "x"}\n\n';
+  const gap = 'event: gap\ndata: {"oldest_seq": 4}\n\n';
+  const { calls, states } = follow(
+    (n) =>
+      n === 1 ? stream([alert(1) + bad + badGap + alert(3) + gap, alert(4)]) : stream([], false),
+    {
+      onAlert: ({ seq }: { seq: number }) => {
+        seen.push(seq);
+        if (seq === 1) throw new Error("page");
+      },
+      onGap: () => {
+        throw new Error("page");
+      },
+    },
+  );
+  await pass(1000);
+  expect(seen).toEqual([1, 3, 4]);
+  expect(calls[1]!.headers.get("Last-Event-ID")).toBe("4");
+  expect(states).toEqual(["open", "retrying", "open"]);
+  expect(log).toHaveBeenCalledTimes(4);
+});
+
+test("a failing onState does not end the stream", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const { alerts } = follow(() => stream([alert(1)], false), {
+    onState: () => {
+      throw new Error("page");
+    },
+  });
+  await pass(0);
+  expect(alerts).toEqual([{ seq: 1 }]);
+});
+
+test("goes on by itself when the refused token works again", async () => {
+  session.accept("t");
+  const { calls, states } = follow((n) => (n === 1 ? refused() : stream([], false)));
+  await pass(60_000);
+  expect(calls).toHaveLength(1);
+  session.granted("t"); // another request was accepted
+  await pass(0);
+  expect(calls).toHaveLength(2);
+  expect(states).toEqual(["denied", "open"]);
+  expect(session.get().prompt).toBe(false);
+});
+
+test("changes to a new token at once, and keeps its place", async () => {
+  session.accept("old");
+  const { calls } = follow(() => stream([alert(7)], false));
+  await pass(0);
+  session.accept("new");
+  await pass(0);
+  expect(calls[0]!.signal!.aborted).toBe(true);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.headers.get("Authorization")).toBe("Bearer new");
+  expect(calls[1]!.headers.get("Last-Event-ID")).toBe("7");
+});
+
+test("a server that is gone shows in the session, and the stream is back with it", async () => {
+  let up = false;
+  const { calls } = follow(
+    () => (up ? stream([], false) : new TypeError("failed")),
+    {},
+    () => (up ? json({}) : new TypeError("failed")),
+  );
+  await pass(20_000);
+  expect(session.get().online).toBe(false);
+  const count = calls.length;
+  up = true;
+  session.online(true); // the check of the shell
+  await pass(0);
+  expect(calls).toHaveLength(count + 1);
+});
+
+test("a stream that alone fails does not count as a server that is gone", async () => {
+  follow(() => new TypeError("failed"), {}, () => json({}));
+  await pass(5000);
+  expect(session.get().online).toBe(true);
 });
 
 test("stops on 401 and asks for a token", async () => {

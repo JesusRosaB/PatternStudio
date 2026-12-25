@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 import { setLang } from "./i18n";
 import { session } from "./state/session";
@@ -84,6 +84,29 @@ test("says that the server is gone and recovers", async () => {
   await waitFor(() => expect(screen.queryByText(/What you wrote stays/)).toBeNull());
   expect(await screen.findByText("2.0.0")).toBeTruthy(); // the page loaded its data again
   expect(await screen.findAllByText("Connected")).not.toHaveLength(0);
+});
+
+test("a check that fails is shown as such and repeated", async () => {
+  vi.useFakeTimers();
+  try {
+    let status = 500;
+    const calls = stubServer((c) =>
+      c.path === "/v2/health" ? json(HEALTH) : json({ rules: [] }, status),
+    );
+    render(<App />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getAllByText("Server error").length).toBeGreaterThan(0);
+    const count = calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(9_000));
+    expect(calls).toHaveLength(count);
+    status = 200;
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.getAllByText("Connected").length).toBeGreaterThan(0);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(calls).toHaveLength(count + 1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("switches language and theme", async () => {

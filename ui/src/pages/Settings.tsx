@@ -15,6 +15,7 @@ const THEMES: readonly Theme[] = ["system", "light", "dark"];
 function explanation({ online, access, token }: Session): MessageKey {
   if (!online) return "settings.connection.offline";
   if (access === "denied") return "settings.connection.denied";
+  if (access === "failed") return "settings.connection.failed";
   if (access === "unknown") return "settings.connection.unknown";
   return token === null ? "settings.connection.open" : "settings.connection.token";
 }

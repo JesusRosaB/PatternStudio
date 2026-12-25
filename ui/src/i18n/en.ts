@@ -25,6 +25,7 @@ export const en = {
   "state.connected": "Connected",
   "state.connecting": "Connecting",
   "state.denied": "Token needed",
+  "state.failed": "Server error",
   "state.offline": "No answer",
 
   "banner.denied": "The server does not accept the token of this tab, or there is none. Nothing you wrote is lost.",
@@ -46,6 +47,7 @@ export const en = {
   "settings.connection.token": "The token of this tab works.",
   "settings.connection.open": "This server needs no token.",
   "settings.connection.unknown": "Not checked yet.",
+  "settings.connection.failed": "The server answered with an error. It is checked again every few seconds.",
   "settings.connection.denied": "The server does not accept the token, or there is none.",
   "settings.connection.offline": "The server does not answer.",
   "settings.appearance": "Appearance",

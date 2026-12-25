@@ -26,6 +26,7 @@ export const es: Messages = {
   "state.connected": "Conectado",
   "state.connecting": "Conectando",
   "state.denied": "Falta el token",
+  "state.failed": "Error del servidor",
   "state.offline": "Sin respuesta",
 
   "banner.denied": "El servidor no acepta el token de esta pestaña, o no hay ninguno. No se pierde nada de lo que has escrito.",
@@ -47,6 +48,7 @@ export const es: Messages = {
   "settings.connection.token": "El token de esta pestaña funciona.",
   "settings.connection.open": "Este servidor no necesita token.",
   "settings.connection.unknown": "Aún sin comprobar.",
+  "settings.connection.failed": "El servidor ha respondido con un error. Se vuelve a comprobar cada pocos segundos.",
   "settings.connection.denied": "El servidor no acepta el token, o no hay ninguno.",
   "settings.connection.offline": "El servidor no responde.",
   "settings.appearance": "Aspecto",

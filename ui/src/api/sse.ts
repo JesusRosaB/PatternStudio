@@ -1,6 +1,6 @@
 /** The live alerts. Read with `fetch`, as `EventSource` cannot send the token header. */
 import { session } from "../state/session";
-import { authHeaders } from "./client";
+import { api, authHeaders } from "./client";
 import { parseJson } from "./json";
 
 export interface SseEvent {
@@ -60,8 +60,9 @@ export type StreamState = "open" | "retrying" | "denied";
 
 export interface StreamOptions<A> {
   ruleId?: string;
-  /** Start after this alert (`latest_seq` of `GET /v2/alerts`); without it, with the next one. */
-  after?: number;
+  /** Start after this alert: `latest_seq` of `GET /v2/alerts`, or 0 for all that are kept. Needed,
+   * as without a position the alerts of an interruption before the first one would be lost. */
+  after: number;
   onAlert(alert: A): void;
   onState(state: StreamState): void;
   /** Alerts between the last one received and the next one are lost, or the server restarted. */
@@ -70,57 +71,97 @@ export interface StreamOptions<A> {
 
 const FIRST_WAIT_MS = 1_000;
 const MAX_WAIT_MS = 30_000;
-/** The server sends a heartbeat every 15 s by default. A connection that is silent for longer than
- * this is dead, as after the computer slept. */
-const SILENCE_MS = 90_000;
+/** A connection that is silent for this long is replaced: after the computer slept it can be dead
+ * without an error. The server sends a heartbeat every 15 s, but its setting can be any time, so
+ * the limit doubles with each replacement. */
+const FIRST_SILENCE_MS = 90_000;
+const MAX_SILENCE_MS = 900_000;
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+/** Wait for `ms`, or less: until `stop`, or until a change of the session makes `wake` true. */
+function pause(ms: number, stop: AbortSignal, wake: () => boolean): Promise<void> {
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);
-      signal.removeEventListener("abort", done);
+      unsubscribe();
+      stop.removeEventListener("abort", done);
       resolve();
     };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done);
+    const timer = ms === Infinity ? undefined : setTimeout(done, ms);
+    const unsubscribe = session.subscribe(() => {
+      if (wake()) done();
+    });
+    stop.addEventListener("abort", done);
+    if (stop.aborted || wake()) done();
   });
+}
+
+/** Run a callback of the page, or read an event: a failure must not end the stream. */
+function guard(action: () => void): void {
+  try {
+    action();
+  } catch (error) {
+    console.error("alert stream:", error);
+  }
 }
 
 async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> {
   const query = opts.ruleId === undefined ? "" : `?rule_id=${encodeURIComponent(opts.ruleId)}`;
-  let lastId = opts.after === undefined ? null : String(opts.after);
+  let lastId = String(opts.after);
   let failures = 0;
+  let silenceMs = FIRST_SILENCE_MS;
   let state: StreamState | null = null;
   const report = (next: StreamState) => {
-    if (next !== state) opts.onState((state = next));
+    if (next === state) return;
+    state = next;
+    guard(() => opts.onState(next));
+  };
+
+  const handle = ({ event, data, id }: SseEvent) => {
+    if (event === "alert") {
+      if (id !== null) lastId = id; // first: an alert that fails is not asked for again
+      opts.onAlert(parseJson(data) as A);
+    } else if (event === "gap") {
+      // After a restart the numbers start again at 1: our old id would skip new alerts.
+      const { oldest_seq } = parseJson(data) as { oldest_seq: unknown };
+      if (!Number.isSafeInteger(oldest_seq)) throw new Error("a gap without a position");
+      lastId = String((oldest_seq as number) - 1);
+      opts.onGap?.();
+    }
   };
 
   while (!stop.aborted) {
+    const { token } = session.get();
+    const newToken = () => session.get().token !== token;
     const connection = new AbortController();
     const cut = () => connection.abort();
+    const cutSilent = () => {
+      silenceMs = Math.min(MAX_SILENCE_MS, silenceMs * 2);
+      cut();
+    };
     stop.addEventListener("abort", cut);
-    let silence = setTimeout(cut, SILENCE_MS);
+    const unsubscribe = session.subscribe(() => {
+      if (newToken()) cut();
+    });
+    let silence = setTimeout(cutSilent, silenceMs);
     let retryAfterMs = 0;
+    let refused = false;
     try {
-      const { token } = session.get();
-      const headers: Record<string, string> = {
-        Accept: "text/event-stream",
-        ...authHeaders(token),
-      };
-      if (lastId !== null) headers["Last-Event-ID"] = lastId;
       const response = await fetch(`/v2/alerts/stream${query}`, {
-        headers,
+        headers: { Accept: "text/event-stream", "Last-Event-ID": lastId, ...authHeaders(token) },
         cache: "no-store",
         signal: connection.signal,
       }).catch(() => null);
       if (stop.aborted) return;
-      if (response?.status === 401) {
-        session.denied(token);
-        report("denied");
-        return;
+      if (response) session.online(true);
+      else if (!connection.signal.aborted && session.get().online) {
+        // Is the server gone, or only this stream? The client notes the answer in the session.
+        void api.get("/v2/health").catch(() => {});
       }
       const type = response?.headers.get("Content-Type") ?? "";
-      if (response?.ok && response.body && type.startsWith("text/event-stream")) {
+      if (response?.status === 401) {
+        refused = true;
+        session.denied(token);
+      } else if (response?.ok && response.body && type.startsWith("text/event-stream")) {
         report("open");
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -131,17 +172,9 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
           if (part === null || part.done) break;
           failures = 0;
           clearTimeout(silence);
-          silence = setTimeout(cut, SILENCE_MS);
-          for (const { event, data, id } of parse(decoder.decode(part.value, { stream: true }))) {
-            if (event === "alert") {
-              if (id !== null) lastId = id; // first, so that a failing callback gets it once
-              opts.onAlert(parseJson(data) as A);
-            } else if (event === "gap") {
-              // After a restart the numbers start again at 1: our old id would skip new alerts.
-              const { oldest_seq } = parseJson(data) as { oldest_seq: number };
-              lastId = String(oldest_seq - 1);
-              opts.onGap?.();
-            }
+          silence = setTimeout(cutSilent, silenceMs);
+          for (const event of parse(decoder.decode(part.value, { stream: true }))) {
+            guard(() => handle(event));
             if (stop.aborted) return; // stopped by the callback
           }
         }
@@ -150,18 +183,29 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
       }
     } finally {
       clearTimeout(silence);
+      unsubscribe();
       stop.removeEventListener("abort", cut);
-      connection.abort();
+      cut();
+    }
+    if (newToken()) continue;
+    if (refused) {
+      report("denied");
+      await pause(Infinity, stop, () => newToken() || session.get().access === "granted");
+      continue;
     }
     report("retrying");
-    if (stop.aborted) return;
     const backOff = FIRST_WAIT_MS * 2 ** Math.min(failures++, 5);
-    await sleep(Math.min(MAX_WAIT_MS, Math.max(backOff, retryAfterMs)), stop);
+    let { online } = session.get();
+    await pause(Math.min(MAX_WAIT_MS, Math.max(backOff, retryAfterMs)), stop, () => {
+      const back = !online && session.get().online;
+      online = session.get().online;
+      return back || newToken();
+    });
   }
 }
 
-/** Follow the alerts until the returned function is called. It reconnects by itself, except after
- * "denied": start it again when the token changes (`useSession().version`). */
+/** Follow the alerts until the returned function is called. It reconnects by itself. After "denied"
+ * it makes no request until the session has another token, or the server takes the old one again. */
 export function streamAlerts<A = Record<string, unknown>>(opts: StreamOptions<A>): () => void {
   const stop = new AbortController();
   void run(opts, stop.signal);

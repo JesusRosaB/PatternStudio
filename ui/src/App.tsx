@@ -9,7 +9,7 @@ import { TokenDialog } from "./TokenDialog";
 import { Badge, Button, EmptyState, Icon, Notice, PageHeader } from "./ui";
 
 const NAV = ["rules", "test", "alerts", "settings"] as const;
-const OFFLINE_CHECK_MS = 10_000;
+const CHECK_MS = 10_000;
 
 function title(t: T, route: Route): string {
   switch (route.name) {
@@ -38,7 +38,8 @@ function Page({ route }: { route: Route }): ReactNode {
   );
 }
 
-const ignore = () => {}; // the session keeps what a failed check means
+// the session keeps what the answer means
+const checkHealth = () => api.get("/v2/health").catch(() => {});
 
 export function App() {
   const t = useT();
@@ -73,14 +74,15 @@ export function App() {
   }, [prompt]);
 
   useEffect(() => {
-    if (online && session.get().access !== "granted") probe().catch(ignore);
+    if (online && session.get().access !== "granted") void probe();
   }, [online, version]);
 
   useEffect(() => {
-    if (online) return;
-    const timer = setInterval(() => api.get("/v2/health").catch(ignore), OFFLINE_CHECK_MS);
+    if (online && access !== "failed") return;
+    const check = online ? probe : checkHealth;
+    const timer = setInterval(() => void check(), CHECK_MS);
     return () => clearInterval(timer);
-  }, [online]);
+  }, [online, access]);
 
   const connection = connectionState(current);
   return (
@@ -130,9 +132,7 @@ export function App() {
             tone="danger"
             icon="offline"
             actions={
-              <Button onClick={() => void api.get("/v2/health").catch(ignore)}>
-                {t("action.retry")}
-              </Button>
+              <Button onClick={() => void checkHealth()}>{t("action.retry")}</Button>
             }
           >
             {t("banner.offline")}

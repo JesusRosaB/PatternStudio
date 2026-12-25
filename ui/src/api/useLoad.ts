@@ -10,10 +10,10 @@ export interface Loaded<T> {
   reload(): void;
 }
 
-/** GET a path (`null`: nothing yet). It loads again with a new token, and when a server that did not
- * answer is back. */
+/** GET a path (`null`: nothing yet). It loads again with a new token, when a server that did not
+ * answer is back, and when a refused token works again. */
 export function useLoad<T>(path: string | null): Loaded<T> {
-  const { version, online } = useSession();
+  const { version, online, access } = useSession();
   const [round, setRound] = useState(0);
   const [state, setState] = useState<{
     path: string | null;
@@ -40,10 +40,14 @@ export function useLoad<T>(path: string | null): Loaded<T> {
   }, [path, version, round]);
 
   const reload = useCallback(() => setRound((n) => n + 1), []);
-  const offline = state.error?.code === "network";
+  // An error that the session has got over since. No loop: such an error sets the session back
+  // first, so it takes the success of another request to get here again.
+  const over =
+    (state.error?.code === "network" && online) ||
+    (state.error?.status === 401 && access === "granted");
   useEffect(() => {
-    if (online && offline) reload();
-  }, [online]); // only when it comes back, not for each new error
+    if (over) reload();
+  }, [over, state.error, reload]); // also for a second such error in a row
 
   const current = state.path === path;
   return {
