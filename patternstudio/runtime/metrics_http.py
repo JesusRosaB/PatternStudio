@@ -82,7 +82,7 @@ class _BoundedServer(ThreadingHTTPServer):
                         pass
 
     def handle_error(self, request: Any, client_address: Any) -> None:
-        logger.debug("metrics http: a connection failed", exc_info=True)  # not to stderr
+        logger.debug("metrics http: a connection failed", exc_info=True)  # noqa: LOG014 - called in one
 
 
 class MetricsServer:
