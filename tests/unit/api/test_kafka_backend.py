@@ -21,6 +21,7 @@ from patternstudio.api.kafka_backend import (
     KafkaBackend,
     event_key,
 )
+from patternstudio.api.metrics import Metrics
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.runtime.decode import MAX_DEPTH
@@ -111,6 +112,30 @@ def test_remove_rule_produces_tombstone(cluster: Cluster) -> None:
     b.apply_rule(rule(threshold("off", enabled=False)))
     assert cluster.sent[1:] == [("ru", b"hot", None), ("ru", b"off", None)]
     assert b.info()["rules_loaded"] == 0
+
+
+def test_the_position_in_the_rules_topic_is_reported_for_comparison_with_the_workers(
+    cluster: Cluster,
+) -> None:
+    b = mk(cluster)
+    assert b.info()["rules_position"] is None  # nothing published: unknown, not 0
+    b.apply_rule(rule(threshold("hot")))
+    b.remove_rule("hot")
+    b.start()
+    b.ingest("default", [{"sensor_id": "a"}])
+    b.stop()
+    assert b.info()["rules_position"] == 2
+    cluster.fail_all = MSG_TIMED_OUT
+    with pytest.raises(BackendError):
+        b.remove_rule("hot")
+    assert b.info()["rules_position"] == 2
+
+    def sample(info: dict[str, Any]) -> list[str]:
+        text = Metrics().render(backend=info, rules_by_status=None, webhooks={}, sse={})
+        return [ln for ln in text.splitlines() if ln.startswith("patternstudio_rules_position")]
+
+    assert sample(b.info()) == ["patternstudio_rules_position 2"]
+    assert sample({"rules_position": None}) == sample({}) == []
 
 
 @pytest.mark.parametrize("how", ["report", "raise", "stuck", "queue-full"])

@@ -60,7 +60,7 @@ class Producer:
             code = self.cluster.fail(topic, key, value)
             if code is None:
                 self.cluster.sent.append((topic, key, value))
-                report(None, None)
+                report(None, Msg(value, len(self.cluster.topic(topic)) - 1))
             else:
                 report(Err(code, code == FATAL), None)
         return len(batch)

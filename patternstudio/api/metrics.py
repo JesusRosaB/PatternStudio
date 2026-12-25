@@ -165,6 +165,15 @@ class Metrics:
                     f"patternstudio_rules{_labels(deploy_status=status)} "
                     f"{rules_by_status.get(status, 0)}"
                 )
+        position = backend.get("rules_position")
+        if position is not None:
+            family(
+                "patternstudio_rules_position",
+                "gauge",
+                "Offset after the last rule change that Kafka confirmed; a worker with the same "
+                "patternstudio_rule_feed_position has it.",
+            )
+            out.append(f"patternstudio_rules_position {_number(position)}")
         family(
             "patternstudio_webhook_events",
             "gauge",

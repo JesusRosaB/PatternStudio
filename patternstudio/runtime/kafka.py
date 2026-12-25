@@ -120,6 +120,9 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       :meth:`KafkaRuleFeed.poll` raises :class:`SourceError`: a misspelt ``--rules-topic``
       makes the CLI exit 1 instead of running with an empty rule set.
 
+    ``metrics()["position"]`` is the next offset to read (of all partitions together): two workers
+    that show the same number have read the same rule changes.
+
     ``authoritative()`` (optional ``RuleFeed`` method) is false while the topic is missing:
     a worker never removes restored rules on the word of a feed that could not read the
     topic.
@@ -895,6 +898,7 @@ class KafkaRuleFeed:
             "errors": self.errors,
             "topic_missing": int(self.topic_missing),
             "caught_up": int(self._caught_up),
+            "position": sum(self._pos.values()),
         }
 
     def _invalid(self, msg: Any, why: str) -> None:

@@ -728,7 +728,9 @@ def test_rule_feed_caught_up_tracks_start_high_watermark_and_latches() -> None:
     assert feed.caught_up()
     cluster.produce("rules", 0, b"late", _rule_json("late"))
     assert feed.caught_up()  # latched: later updates are just returned by later polls
+    assert feed.metrics()["position"] == 5
     assert [u.rule_id for u in feed.poll()] == ["late"]
+    assert feed.metrics()["position"] == 6
 
 
 def test_rule_feed_caught_up_via_eof_when_the_tail_is_compacted() -> None:

@@ -8,6 +8,8 @@ injected client factories, never when this module is imported.
 Rule changes and removals wait for the broker's delivery report for at most
 ``delivery_timeout_s``; no report or a failed one raises :class:`BackendError`. "Deployed" means
 the broker has the rule: each worker applies it a moment later, and reports its own rejections.
+``info()["rules_position"]`` is the offset after the last confirmed change; a worker whose metric
+``rule_feed_position`` is as high has read it (with one partition in the rules topic).
 After a timeout the outcome is unknown: the producer gives a message up before the call does, but
 the broker may have stored it and lost the reply. The API then records ``deploy_status=failed``;
 the previous version of the rule usually keeps running. For ``cooldown_s`` after a timeout further
@@ -163,6 +165,7 @@ class _Batch:
         self._errors: set[str] = set()  # names, for the log
         self.timed_out = False
         self.fatal = False
+        self.end = 0  # offset after the last message delivered
 
     def expect(self, index: int) -> None:
         with self._lock:
@@ -185,6 +188,7 @@ class _Batch:
             with self._lock:
                 self._waiting.discard(index)
                 self._outcome[index] = None
+                self.end = max(self.end, msg.offset() + 1)
         else:
             self.fatal = self.fatal or _is_fatal(err)
             self.fail(index, _code(err), _error_name(err))
@@ -237,6 +241,7 @@ class _Publisher:
         }
         self._lock = threading.Lock()
         self._down_until = -math.inf
+        self.end: int | None = None  # offset after the last message known to be delivered
         self._producer = self._connect()
 
     def _connect(self) -> Any:
@@ -279,6 +284,9 @@ class _Publisher:
         while batch.waiting and time.monotonic() < deadline:
             producer.poll(_POLL_S)
         outcome, errors = batch.result()
+        if batch.end:
+            with self._lock:
+                self.end = max(self.end or 0, batch.end)
         if batch.fatal:
             self._retire(producer)
         if errors:
@@ -674,6 +682,7 @@ class KafkaBackend:
         return {
             "mode": "kafka",
             "rules_loaded": loaded,
+            "rules_position": self._rules.end,
             "regex_fields": sorted(regex_fields),
             "event_key_fields": list(self._key_fields),
             "alert_consumer_ready": self._ready.is_set(),
