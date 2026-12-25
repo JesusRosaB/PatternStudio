@@ -368,6 +368,14 @@ def test_the_limit_of_a_stall_follows_the_session_timeout(
     assert _kafka(FakeCluster(), **config)[0].stall_ms == expected
 
 
+def test_the_consumer_gives_up_on_a_hung_broker_early() -> None:
+    """While a fetch waits for it, the timers go on: an absence would alert although the
+    cancelling event is already stored on the new leader."""
+    assert _kafka(FakeCluster())[1].conf["socket.timeout.ms"] == 10_000
+    config = {"socket.timeout.ms": "30000"}
+    assert _kafka(FakeCluster(), **config)[1].conf["socket.timeout.ms"] == "30000"
+
+
 # ------------------------------------------------------------ the alert producer
 def test_the_alert_producer_gives_up_on_a_hung_broker_early() -> None:
     def sink(**config: Any) -> KafkaSink:

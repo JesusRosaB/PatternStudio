@@ -2,8 +2,8 @@
 
 **Verification status.** These adapters are unit-tested against fake clients shaped like
 ``confluent_kafka.Consumer`` / ``Producer``. The integration tests (``tests/integration``) and the
-compose stack ran against a single ``apache/kafka:3.8.0`` broker and passed (see
-``docs/runtime.md``, "What is NOT verified"); that was no soak. The error codes below were
+compose stack ran against one ``apache/kafka:3.8.0`` broker, and fault tests against three (see
+``docs/runtime.md``, "What is NOT verified"). The error codes below were
 checked against the ``confluent_kafka.KafkaError`` constants of the library, not against broker
 behaviour.
 
@@ -25,8 +25,11 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       wiped state directory plus reset offsets) replays the whole retained event topic. Rules in
       processing time see that history as a burst that happens now, so windows and absences do
       not give the alerts they gave live; rules in event time give the same alerts again (with
-      new ``match_id``\\ s only where the offsets differ). Use a fresh
-      group deliberately, or set ``auto.offset.reset=latest`` via ``config``.
+      new ``match_id``\\ s only where the offsets differ). Use a fresh group deliberately.
+      ``auto.offset.reset=latest`` does not avoid it: the worker seeks to 0 when there is no
+      committed offset, so commit one for the group first.
+    * ``socket.timeout.ms=10000`` (librdkafka: 60 s): a fetch that waits for a broker that hangs
+      keeps its partition from reading from the new leader, while the timers go on.
     * Ownership (:meth:`KafkaSource.assign`) is tracked here, from the callbacks: a revoked
       partition is still owned **during** its ``on_revoke`` callback (so the worker's revoke
       checkpoint may commit it) and removed right after; a **lost** partition (``on_lost``:
@@ -120,7 +123,9 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
 :class:`KafkaSink` (``Sink``), alerts topic
     One message per match: key ``match_id`` (ASCII), value
     :func:`~patternstudio.runtime.serialize.match_to_json`. Producer defaults: ``acks=all``,
-    ``enable.idempotence=true``; an ``error_cb`` is always registered.
+    ``enable.idempotence=true``, ``socket.timeout.ms=10000`` (a broker that hangs keeps the
+    alerts sent to it for that long; librdkafka's 60 s is six flushes); an ``error_cb`` is always
+    registered.
 
     * :meth:`KafkaSink.emit` produces, then serves delivery reports with ``poll(0)``; a full
       local queue (``BufferError``) is retried after ``poll(buffer_wait_s)`` up to
@@ -385,6 +390,9 @@ class KafkaSource:
                 "enable.auto.offset.store": False,
                 "auto.offset.reset": "earliest",
                 "partition.assignment.strategy": "range",
+                # a fetch from a broker that hangs: until it ends, the partition reads nothing
+                # from the new leader while its timers go on
+                "socket.timeout.ms": 10_000,
             },
             config,
         )
