@@ -132,7 +132,10 @@ class _Alerts:
             self.drain(1.0)
 
 
-def _worker(name: str, topics: dict[str, str], state: Path, logs: Path) -> subprocess.Popen[bytes]:
+def _worker(
+    name: str, topics: dict[str, str], state: Path, logs: Path, *extra: str
+) -> subprocess.Popen[bytes]:
+    """Starts a worker process; ``extra`` arguments come last, so they win."""
     cmd = [
         sys.executable, "-m", "patternstudio.runtime", "worker",
         "--bootstrap", BOOTSTRAP,
@@ -146,6 +149,7 @@ def _worker(name: str, topics: dict[str, str], state: Path, logs: Path) -> subpr
         "--consumer-config", "session.timeout.ms=6000",
         "--consumer-config", "heartbeat.interval.ms=1000",
         "--log-level", "INFO",
+        *extra,
     ]  # fmt: skip
     env = {**os.environ, "PYTHONPATH": str(REPO)}
     out = (logs / f"{name}.log").open("wb")
