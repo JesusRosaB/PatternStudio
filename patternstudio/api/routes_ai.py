@@ -3,7 +3,7 @@
 The model output is untrusted: it goes through the same ``parse_rule_payload`` +
 ``ensure_safe_regex`` pipeline as user-submitted rules. Prompts, model output, feedback and
 provider exception messages are never logged (only token id, attempts, validity, duration and
-the error class).
+the error class and the provider's HTTP status, a number).
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from patternstudio.nl.gemini import GeminiProvider
 from patternstudio.nl.generate import generate_rule
 from patternstudio.nl.provider import (
     NLProvider,
+    ProviderError,
     ProviderUnavailable,
     RuleRejected,
 )
@@ -140,7 +141,8 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
             raise ApiError(503, "ai_not_configured", "the AI provider is not available") from None
         except Exception as exc:  # noqa: BLE001 - provider text must not reach the response
             ctx.metrics.ai_failure("provider_error")
-            _log(token, 0, False, started, type(exc).__name__)
+            status = exc.status if isinstance(exc, ProviderError) else None
+            _log(token, 0, False, started, type(exc).__name__, status)
             raise ApiError(502, "ai_provider_error", "the AI provider request failed") from None
         finally:
             slots.release()
@@ -164,12 +166,20 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
     return router
 
 
-def _log(token: str, attempts: int, valid: bool, started: float, error: str | None) -> None:
+def _log(
+    token: str,
+    attempts: int,
+    valid: bool,
+    started: float,
+    error: str | None,
+    provider_status: int | None = None,
+) -> None:
     log.info(
-        "ai-generate token=%s attempts=%d valid=%s duration_ms=%d error=%s",
+        "ai-generate token=%s attempts=%d valid=%s duration_ms=%d error=%s provider_status=%s",
         token,
         attempts,
         valid,
         int((time.monotonic() - started) * 1000),
         error or "-",
+        provider_status or "-",
     )

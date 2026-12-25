@@ -3,8 +3,9 @@
     GEMINI_API_KEY=... python scripts/gemini_smoke.py [--model NAME] [--timeout SECONDS] [--raw]
 
 The key is read from the environment only and is never printed. Prints ``ok`` or the failure type
-(``ProviderUnavailable`` / ``ProviderError``) and the latency. It is the only check of the model
-name and of the SDK's timeout behaviour against the live service.
+(``ProviderUnavailable`` / ``ProviderError``), the HTTP status if there was one (429: quota, 503:
+overloaded, ``-``: no answer in time or none at all) and the latency. It is the only check of the
+model name and of the SDK's timeout behaviour against the live service.
 """
 
 from __future__ import annotations
@@ -43,7 +44,11 @@ def main() -> int:
             detail = f"valid={result.rule is not None} errors={len(result.errors)}"
     except (ProviderUnavailable, ProviderError) as exc:
         ms = (time.monotonic() - started) * 1000
-        print(f"FAIL {type(exc).__name__}: {exc} model={args.model} latency_ms={ms:.0f}")
+        status = getattr(exc, "status", None) or "-"
+        print(
+            f"FAIL {type(exc).__name__}: {exc} status={status} model={args.model} "
+            f"latency_ms={ms:.0f}"
+        )
         return 1
     ms = (time.monotonic() - started) * 1000
     print(f"ok model={args.model} {detail} latency_ms={ms:.0f}")

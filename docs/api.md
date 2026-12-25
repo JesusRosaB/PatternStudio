@@ -413,14 +413,20 @@ that ends in a provider error still counts; one that ends in `busy` does not.
 
 - **The provider is a small PoC adapter, easy to replace** (`patternstudio/nl/gemini.py`, one class
   implementing `NLProvider`). It uses the maintained `google-genai` package (extra `ai`). The model
-  is `PATTERNSTUDIO_API_AI_MODEL` (1-100 characters of `A-Za-z0-9._/-`), default `gemini-3.8-flash`.
-- **Verified only against the installed SDK source, never against the live service.** The default
-  model name was taken from the SDK's own examples and may not exist or may be retired. The SDK
-  timeout is in milliseconds and the SDK makes one attempt unless told otherwise, so the adapter asks
-  for one attempt (retries are `AI_MAX_ATTEMPTS`). The SDK's timeout applies per connection phase,
-  not to the whole call, so the adapter also stops waiting after `AI_TIMEOUT_S` plus 2 s and abandons
-  the worker thread. Run `GEMINI_API_KEY=... python scripts/gemini_smoke.py` to check the model and
-  the latency with a real call; it is not part of the test suite.
+  is `PATTERNSTUDIO_API_AI_MODEL` (1-100 characters of `A-Za-z0-9._/-`), default
+  `gemini-3.5-flash-lite`.
+- **Tried against the live service on 2026-12-25, by hand.** The default model answered in 1 to 8 s
+  with valid rules that said what was asked, for seven English and Spanish sentences. `gemini-3.8-flash`
+  took 24 to 72 s, answered 503 or 504 at times, and gave no rule within 45 s in three tries: a slower
+  model needs a higher `AI_TIMEOUT_S`. Models get retired; run
+  `GEMINI_API_KEY=... python scripts/gemini_smoke.py` to check the model and the latency with a real
+  call. It is not part of the test suite.
+- The SDK's timeout applies per connection phase, not to the whole call, so the adapter also stops
+  waiting after `AI_TIMEOUT_S` plus 2 s and abandons the worker thread. It asks the SDK for a single
+  attempt; `AI_MAX_ATTEMPTS` repeats only replies that are not a valid rule, not failed calls.
+- When the provider fails the client gets 502 `ai_provider_error`, whatever the reason. The log line
+  `ai-generate` has the HTTP status of the provider as `provider_status`: 429 is a quota, 503 an
+  overloaded service, `-` no answer in time or no HTTP answer.
 - The text is sent to Google. Do not put secrets in it.
 - **Prompt injection is contained, not prevented.** The model's output passes the same checks as a
   rule from a user, so it cannot get an invalid rule or a refused regex accepted, and it triggers no
@@ -515,7 +521,8 @@ leave out other directories: v1 code and some tests have older errors (92 with `
 - Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
   over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
 - Several API instances behind a load balancer, or any reverse proxy.
-- `ai-generate` against a real model.
+- `ai-generate` beyond a handful of sentences: the service was tried by hand with seven, and how often the
+  generated rule is the intended one has not been measured.
 - Webhooks over TLS with a real certificate, or to a public host.
 - The upgrade of a real older rule database (only a simulated one).
 

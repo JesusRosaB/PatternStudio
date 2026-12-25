@@ -176,6 +176,28 @@ def test_sdk_exception_wrapped_without_sdk_text(
     assert KEY not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [(429, 429), (503, 503), (None, None), (KEY, None), (True, None), (0, None), (1006, None)],
+)
+def test_http_status_of_the_sdk_error_is_kept_as_a_number(
+    install: Any, monkeypatch: pytest.MonkeyPatch, code: Any, status: int | None
+) -> None:
+    error = RuntimeError(f"bad key {KEY}")
+    error.code = code  # type: ignore[attr-defined]
+    install(make_sdk(raises=error))
+    monkeypatch.setenv("GEMINI_API_KEY", KEY)
+    with pytest.raises(ProviderError) as ei:
+        GeminiProvider().complete("s", "u", timeout_s=1)
+    assert ei.value.status == status
+    assert KEY not in str(ei.value) + repr(ei.value) + repr(vars(ei.value))
+
+
+def test_real_sdk_error_has_the_code_we_read() -> None:
+    errors = pytest.importorskip("google.genai.errors")
+    assert errors.APIError(503, {"error": {"code": 503, "message": "busy"}}).code == 503
+
+
 def test_non_string_response_is_provider_error(
     install: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

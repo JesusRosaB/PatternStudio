@@ -169,7 +169,8 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
     print(answer["valid"], answer["rule"])
 ```
 
-This has been checked against the types of the Gemini SDK, not against the live service. See
+The default model, `gemini-3.5-flash-lite`, was tried against the live service with seven sentences in
+English and Spanish. That is a check, not a measurement of how often it is right. See
 [AI generation](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#ai-generation).
 
 ## Architecture

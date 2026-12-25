@@ -152,6 +152,16 @@ def test_provider_error_502_without_leak(caplog: pytest.LogCaptureFixture) -> No
     assert r2.status_code == 502 and secret not in r2.text
 
 
+def test_provider_status_is_logged_but_not_returned(caplog: pytest.LogCaptureFixture) -> None:
+    c, _ = mk(nl=Fake(error=ProviderError("x", 429)))
+    with caplog.at_level(logging.INFO):
+        r = gen(c)
+    plain, _ = mk(nl=Fake(error=ProviderError("x")))
+    assert r.status_code == 502 and r.json() == gen(plain).json()
+    assert "Retry-After" not in r.headers
+    assert "error=ProviderError provider_status=429" in caplog.text
+
+
 @pytest.mark.parametrize(
     "payload",
     [

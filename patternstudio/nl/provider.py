@@ -12,12 +12,24 @@ class NLProvider(Protocol):
         ...
 
 
+def http_status(value: object) -> int | None:
+    """``value`` if it is a plain integer that can be an HTTP status, else ``None``."""
+    return value if type(value) is int and 100 <= value <= 599 else None
+
+
 class ProviderUnavailable(Exception):
     """The provider cannot be used at all (no key, SDK not installed)."""
 
 
 class ProviderError(Exception):
-    """A provider call failed. The message is fixed text: no SDK text, prompt or key."""
+    """A provider call failed. The message is fixed text: no SDK text, prompt or key.
+
+    ``status`` is the HTTP status of the provider's answer, if it gave one (429, 503, ...).
+    Anything that is not an integer between 100 and 599 is dropped, so it cannot carry text."""
+
+    def __init__(self, message: str = "provider request failed", status: object = None) -> None:
+        super().__init__(message)
+        self.status = http_status(status)
 
 
 class RuleRejected(ValueError):

@@ -2,7 +2,8 @@
 
 ``google.genai`` (extra ``ai``) is imported lazily, inside ``complete``. The key comes from the
 constructor or ``GEMINI_API_KEY`` and is never logged, echoed or put in an exception. Any SDK
-failure becomes ``ProviderError("provider request failed")`` with no SDK text.
+failure becomes ``ProviderError("provider request failed")`` with no SDK text; its ``status`` is the
+HTTP status when the SDK gives one.
 
 Time limit, read from the SDK source (google-genai 3.12.0), not from the live service:
 
@@ -23,10 +24,11 @@ import os
 import threading
 from typing import Any
 
-from patternstudio.nl.provider import ProviderError, ProviderUnavailable
+from patternstudio.nl.provider import ProviderError, ProviderUnavailable, http_status
 
-# Taken from the examples in the installed SDK; NOT verified against the live service.
-DEFAULT_MODEL = "gemini-3.8-flash"
+# Tried against the live service on 2026-12-25: 1-8 s per rule. gemini-3.8-flash took 24-72 s and
+# sometimes answered 503 or 504, which is too slow for the default time limit.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_OUTPUT_TOKENS = 2048
 _GRACE_S = 2.0
 
@@ -68,7 +70,8 @@ class GeminiProvider:
                     ),
                 )
                 box["text"] = response.text
-            except Exception:  # noqa: BLE001 - SDK errors may hold the key, URLs or the prompt
+            except Exception as exc:  # noqa: BLE001 - its text may hold the key, URLs, the prompt
+                box["status"] = http_status(getattr(exc, "code", None))
                 box["failed"] = True
 
         worker = threading.Thread(target=call, name="gemini-call", daemon=True)
@@ -76,5 +79,5 @@ class GeminiProvider:
         worker.join(timeout_s + _GRACE_S)
         text = box.get("text")
         if worker.is_alive() or box.get("failed") or not isinstance(text, str):
-            raise ProviderError("provider request failed")
+            raise ProviderError("provider request failed", box.get("status"))
         return text

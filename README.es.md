@@ -169,7 +169,8 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
     print(answer["valid"], answer["rule"])
 ```
 
-Se ha comprobado con los tipos del SDK de Gemini, no con el servicio real. Consulta
+El modelo por defecto, `gemini-3.5-flash-lite`, se ha probado contra el servicio real con siete frases en
+inglés y español. Es una comprobación, no una medida de cuántas veces acierta. Consulta
 [AI generation](https://github.com/JesusRosaB/PatternStudio/blob/master/docs/api.md#ai-generation).
 
 ## Arquitectura
