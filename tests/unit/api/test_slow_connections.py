@@ -110,6 +110,11 @@ REQUEST = b"GET /v2/rules HTTP/1.1\r\nHost: x\r\n\r\n"  # no token: 401 is enoug
 
 def _pipelining(served: Served, requests: int = 20_000) -> socket.socket:
     """A client that sends many requests at once and does not read the answers."""
+    # Linux lets the send buffer grow to megabytes, and reports room in it only after a third of it
+    # was read: with the short times of these tests, a slow reader would look like a stalled one.
+    # Accepted connections inherit the size.
+    for listener in served.server.servers[0].sockets:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
     sock = socket.socket()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     sock.settimeout(10)
