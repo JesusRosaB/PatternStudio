@@ -17,6 +17,10 @@ inside a program, as one server, or as several workers over Kafka.
 - **HTTP API** under `/v2` (`patternstudio.api`): rules with versions, validation, explanation, dry-run on
   past events, ingestion, alerts by query, live stream and webhook, metrics. Every route but the health
   check needs a token.
+- **Web console** at `/ui/`, served by the API, in English and Spanish: write a rule in your own words, with
+  blocks or as JSON, change it by asking, try it on example events, switch rules on and off, restore an older
+  version, and see the alerts live. It needs no Node.js and loads nothing from other hosts.
+  `PATTERNSTUDIO_API_CONSOLE=false` turns it off.
 - **Python client** (`patternstudio.sdk`).
 - **Rules from natural language** through a replaceable provider, off by default, and rules explained in
   English and Spanish.
@@ -32,7 +36,7 @@ inside a program, as one server, or as several workers over Kafka.
   text field with `"100"` no longer matches `"100.0"`.
 - A rule with an invalid regular expression is refused when it is added.
 - The routes of v1 (`/patterns`, `/ws/alerts`) are not part of the v2 server.
-- The web interface works only with v1.
+- The web interface of v1 works only with v1. The v2 server has its own.
 
 ### Changed since the first 2.0.0.dev0 builds
 
@@ -50,6 +54,11 @@ inside a program, as one server, or as several workers over Kafka.
 - A worker that keeps crashing still raises the alerts of quiet partitions.
 - Replacing a rule with an equal one adds no version and keeps its open windows and sequences.
 - A rule change waits at most 5 s for another one, then answers 503 `rules_busy`.
+- `/v2/ai-generate` takes a `rule` and changes it as the text asks.
+- Messages of the API are in Spanish for a client that asks for it with `Accept-Language`. The codes do not change.
+- `PUT /v2/rules/{id}` takes `expected_version` and `expected_updated_at_ms`, both optional, and answers 409
+  `version_conflict` if somebody else changed the rule in between.
+- `/v2/dry-run` takes a stream for each event (`streams`), so that rules that join streams can be tried.
 - A rule with a non-empty `output` is refused: nothing uses that field yet.
 - The dependencies have lower bounds that CI tests. In the Compose stack, images are pinned by digest,
   services have memory limits, and the file systems of the workers and the API are read-only.

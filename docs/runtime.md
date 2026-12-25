@@ -571,7 +571,8 @@ with 3 partitions, `patternstudio.rules` compacted with 1, `patternstudio.alerts
 workers sharing one state volume, and the [`/v2` API](api.md) on port 8000. All ports are published on
 `127.0.0.1` only, because the broker and the metrics have no authentication. The header of the file
 says what to add before opening them. Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
-refuses everything but its health check. Each service has a memory limit (`mem_limit`), and the workers and
+refuses everything but its health check and the files of the [web console](api.md#authentication), which is at
+<http://127.0.0.1:8000/ui/>. Each service has a memory limit (`mem_limit`), and the workers and
 the API can write only to their volume and `/tmp`. The images are pinned by digest: update the digests to get
 security fixes of the base images. The workers forget keys without events for a day ([State TTL](#state-ttl)).
 

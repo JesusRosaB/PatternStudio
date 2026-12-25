@@ -11,6 +11,7 @@
 #   # events that could not be processed: topic patternstudio.dead-letter, reason in a header
 #   # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
 #   # API:     http://127.0.0.1:8000/v2/health
+#   # console: http://127.0.0.1:8000/ui/ (it asks for one of the PATTERNSTUDIO_API_TOKENS)
 #
 # Every port is published on 127.0.0.1 only, because the broker and the worker metrics have no
 # authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
@@ -23,7 +24,7 @@
 #
 # The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
 # environment. There is no default: when it is unset the API answers 401 to everything but
-# /v2/health. PATTERNSTUDIO_API_EVENT_KEY_FIELDS (default sensor_id) are the event fields that make
+# /v2/health and the files of the console. PATTERNSTUDIO_API_EVENT_KEY_FIELDS (default sensor_id) are the event fields that make
 # the Kafka message key: every rule needs them in its partition_by.
 #
 # AI generation is off unless PATTERNSTUDIO_API_AI_PROVIDER=gemini and GEMINI_API_KEY are set in the
@@ -159,6 +160,7 @@ services:
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}
       PATTERNSTUDIO_API_AI_PROVIDER:  # passed through as well; unset means no AI generation
       GEMINI_API_KEY:
+      PATTERNSTUDIO_API_CONSOLE:  # passed through as well; false turns the web console off
     command:
       - serve
       - --host=0.0.0.0
