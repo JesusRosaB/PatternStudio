@@ -114,6 +114,7 @@ services:
       - --state-dir=/state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # a day; no less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000
@@ -129,6 +130,7 @@ services:
       - --state-dir=/state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # a day; no less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000

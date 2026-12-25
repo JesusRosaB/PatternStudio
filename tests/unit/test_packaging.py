@@ -59,3 +59,8 @@ def test_kafka_is_advertised_with_the_address_it_is_published_on(path: Path) -> 
     for line in path.read_text(encoding="utf-8").splitlines():
         if "ADVERTISED_LISTENERS:" in line:
             assert "//localhost" not in line
+
+
+def test_the_workers_of_the_compose_file_forget_idle_keys_after_a_day() -> None:
+    text = (ROOT / "docker-compose.runtime.yml").read_text(encoding="utf-8")
+    assert re.findall(r"--state-ttl-ms=(\d+)", text) == ["86400000"] * 2
