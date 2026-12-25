@@ -30,6 +30,8 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       committed offset, so commit one for the group first.
     * ``socket.timeout.ms=10000`` (librdkafka: 60 s): a fetch that waits for a broker that hangs
       keeps its partition from reading from the new leader, while the timers go on.
+    * ``topic.metadata.refresh.interval.ms=10000`` (librdkafka: 5 min): a leader that is cut off
+      from the other brokers goes on answering, and only the other brokers know the new one.
     * Ownership (:meth:`KafkaSource.assign`) is tracked here, from the callbacks: a revoked
       partition is still owned **during** its ``on_revoke`` callback (so the worker's revoke
       checkpoint may commit it) and removed right after; a **lost** partition (``on_lost``:
