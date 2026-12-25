@@ -1,6 +1,7 @@
 # PatternStudio web console — Design
 
-Status: draft for approval. Date: 2026-12-25. Applies to branch `v2`.
+Status: approved by the owner on 2026-12-25, with refinement: the sentence box can also change the current
+rule ("make the limit 5 minutes"), so `/v2/ai-generate` accepts the current rule. Date: 2026-12-25. Applies to branch `v2`.
 
 ## Intent
 
