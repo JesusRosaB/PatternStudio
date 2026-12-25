@@ -218,8 +218,8 @@ It compares the runtime with the **stored** rule.
 
 - `pending`: stored, no outcome recorded yet.
 - `deployed`: the runtime confirmed the stored state. In embedded mode the engine has the rule. In
-  Kafka mode **the broker** has it: workers apply it a moment later, and if a worker rejects the
-  rule the API does not know. The metrics of the workers tell both: see
+  Kafka mode **the broker** has it, not yet the workers: they apply it a moment later, or seconds later while
+  Kafka has a fault, and if a worker rejects the rule the API does not know. The metrics of the workers tell both: see
   [Rule hot deploy](runtime.md#rule-hot-deploy-compacted-rules-topic).
 - `failed`: the runtime did not confirm the stored state. It does **not** mean that nothing runs.
 

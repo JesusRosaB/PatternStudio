@@ -65,7 +65,15 @@ inside a program, as one server, or as several workers over Kafka.
   files have a health check for the workers and a size limit for the logs.
 - A worker refuses to start, with exit code 1, if the state or rules topic would forget its content (`cleanup.policy=delete`) or if the broker
   cannot do transactions. Partitions added to the state topic hide no state, and those added to the rules topic stop the worker.
-- A partition that moves keeps a rule that its new worker has not read yet, with its open sequences.
+- A partition that moves waits until its new worker has read every rule change that the previous one knew.
+- Workers no longer go on with old rules when the leader of the rules topic is cut off from the other brokers or hangs: each worker asks several
+  brokers how far the topic reaches, and reads on from one that has more.
+- `/healthz` of a worker answers 503 and the reason when for 30 s it cannot confirm that it has every rule change, or when a partition cannot be read, written or
+  saved for a minute. Do not use it to restart workers: an outage of Kafka makes all of them unhealthy.
+- A worker writes and reads a test record in the state topic when it starts, and names a missing permission.
+- A rules topic that was deleted and created again stops the workers instead of leaving deleted rules active. The rules topic must have exactly one partition.
+- `GET /v2/alerts` and its stream answer 503 `alerts_unavailable` if Kafka does not let the API read the alerts.
+- The guide lists the [permissions](docs/runtime.md#permissions) for a cluster with ACLs.
 - An unfinished save of a dead worker delays only the partitions that share its partition of the state topic.
 - `python -m patternstudio.runtime delete-state` removes the state of one partition from the state topic.
 - The state topic uses the connection options of `--consumer-config` and `--producer-config`.

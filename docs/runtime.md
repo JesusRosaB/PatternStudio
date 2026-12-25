@@ -17,7 +17,7 @@ first, where nothing listens: connections then time out, not every time.
 **Verified against one real broker (2026-12-25), not soaked.** On a Windows host with Docker Desktop
 29.10.2, `apache/kafka:3.8.0` single node (KRaft) and `confluent-kafka` 2.15.1, with the state in a Kafka topic:
 
-- `tests/integration` (22 tests, about 7 minutes), always with worker processes:
+- `tests/integration` (25 tests, about 10 minutes), nearly always with worker processes:
   - rules deployed while events flow, one of two workers killed: exactly the expected alerts;
   - a worker killed with open absences and pairs, the cancelling events waiting in the topic for longer
     than `within_ms`: no false absence and no lost pair;
@@ -34,7 +34,8 @@ first, where nothing listens: connections then time out, not every time.
     With a separate `--state-dir` for each worker the same test fails, as it should;
   - **the broker restarted twice** under two workers while events flow: exactly the expected alerts, some of them twice, and no
     worker ended. This test also passed with Python 3.13 and 3.14, and with `confluent-kafka` 2.4.0 and 2.16.2;
-  - state and rules topics that would forget their content are refused; partitions added to them later lose no state and mix up no rules.
+  - state and rules topics that would forget their content are refused; partitions added to them later lose no state and mix up no rules;
+  - a rules topic that is deleted and created again stops the worker, while it runs and at its next start.
 - **The compose stack with the workers of a second one**, as in [Workers on several machines](#workers-on-several-machines): separate
   containers on one computer, each stack with its own network and no shared volume, connected over TLS and a password. Sequences,
   absences and counting windows were open all the time, and every alert was compared with the expected ones:
@@ -52,7 +53,7 @@ first, where nothing listens: connections then time out, not every time.
   - clients without TLS or without a login are refused by the stack for several machines;
   - a listener with SASL (`SASL_PLAINTEXT`, mechanism `PLAIN`): the API and a worker connected with the
     `PATTERNSTUDIO_KAFKA_*` variables and an alert came through. With a wrong password the worker logged the
-    refusal without the password. SCRAM was not tried;
+    refusal without the password;
   - `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
 
 **Verified against three brokers (2026-12-25), with the state in a topic.** One laptop, replication factor 3, `min.insync.replicas` 2,
@@ -84,9 +85,31 @@ What these runs showed as limits:
   in which nothing was confirmed stops the whole topic for 5 s. Nothing is lost if clients send again, but an event can
   then be stored twice (19 of 64 689 in this run). Producers that write to Kafka directly are not affected.
 
-Not covered: two brokers down at once, a network partition between brokers, a full disk, SCRAM, ACLs, event-time rules and
-rule changes during such faults, a run of hours, hosts with Linux, and machines that are really separate, with
-their own clocks and a real network between them. Everything
+**Rule changes while Kafka fails (2026-12-25).** Three brokers and three workers with a state topic; two clients changed six rules without a pause through the API.
+Every alert was compared with the versions that were possible at that moment. No event, pair or absence was lost, no absence was false,
+no alert came from a wrong version, no worker ended, and at the end the API, the rules topic, every worker and every saved state had the same rules:
+
+- the leader of the rules killed for 30 s, frozen for 90 s twice, and restarted;
+- the leader of the rules, then the coordinator, cut off from the other brokers for 60 s each, and one link between two brokers cut for 60 s;
+- one worker cut off from all brokers, from the coordinator and from one other broker, for 40 to 60 s, and the API from the leader of the rules for 45 s.
+
+How long old rules were used: [When a broker is cut off](#when-a-broker-is-cut-off). Events that were stored on the new
+leader while the old one was cut off for 180 s waited less than a second for their alert (those of the other partitions up to 10 s), and 126 s before the consumer asked for the leader every 10 s
+(`topic.metadata.refresh.interval.ms`, which `--consumer-config` changes).
+A worker that could not reach one broker for 4 minutes answered 503 on `/healthz` 74 s and 27 s after the cut (two runs), and 200 again 15 s after it ended.
+
+**With a build of the same day, before the last changes of the workers and the API, and not repeated since:**
+
+- the same rule changes with **one broker** that was killed, frozen and restarted, also with event-time rules, and with **two of three brokers down** at once, for up to 150 s:
+  nothing lost, nothing false. The API refused events for up to 172 s, and for 14 s after a plain restart of a single broker;
+- **login and encryption**: `PLAIN`, `SCRAM-SHA-256` and `SCRAM-SHA-512`, with and without TLS. A wrong password, another CA or no login ends the worker with code 1;
+- **the steps for several machines on Linux**, on three "machines" that were containers with a Docker of their own, with clocks up to 30 s apart;
+- `scripts/load_test.py` at 5 000 events/s for 90 s with a killed worker: no alert of the exactly checked rules lost.
+
+[Permissions](#permissions) were tried with this build, on one broker.
+
+Not covered: a full disk, a run of hours, ACLs on Kafka 4, OAuth, client certificates, and machines that are really separate, with
+a real network between them. Everything
 else described below is verified against the in-memory broker (`MemoryBroker`) and fake clients, which
 model the parts of Kafka the worker relies on, not Kafka itself.
 
@@ -234,7 +257,8 @@ kafka-topics.sh --bootstrap-server HOST:PORT --create --topic patternstudio.stat
 - **`cleanup.policy=compact` is required.** With `delete`, the default of Kafka, the state of a quiet partition
   disappears after the retention time. A worker checks this when it starts and exits with code 1 if Kafka may delete
   snapshots. If it is not allowed to read the settings of the topic, it only logs a warning.
-- **Transactions must work.** A worker tries one when it starts and exits with code 1 after 60 s without success.
+- **Transactions must work.** When a worker starts it writes a test record (key `["check", GROUP]`, no value) in a transaction,
+  commits it and reads it back. If that does not succeed for 60 s it exits with code 1, and says which permission is missing if that is the reason.
   Each broker has `transaction.state.log.replication.factor=3` and `transaction.state.log.min.isr=2` by default: with
   fewer than 3 brokers set both to 1, as the compose file does.
 - **Replication.** With several brokers use 3, with `min.insync.replicas=2`, as for the other topics. A lost
@@ -248,9 +272,7 @@ kafka-topics.sh --bootstrap-server HOST:PORT --create --topic patternstudio.stat
   makes the replay after a crash longer.
 - **Message size.** Snapshots are cut into parts of 500 000 bytes, so the default limit of the brokers is enough.
 - Several groups can share one topic: the group is part of the key.
-- **ACLs**, if the cluster has them: read, write, describe and describe-configs on the topic, and write and describe on the
-  transactional ids that start with `<group>-state-`. This list was not tried with an authorizer. The readers use consumer group names with the same prefix,
-  but never join them. Brokers must be 2.5 or newer.
+- **ACLs**, if the cluster has them: see [Permissions](#permissions). Brokers must be 2.5 or newer.
 
 How a save works: the parts and the committed offset are **one transaction**, bound to the membership that the
 worker had when it got its partitions. So a snapshot is there completely or not at all, and never without its
@@ -270,16 +292,16 @@ well as transactional producers`. It is harmless: both ways commit only what the
 
 ## Rule hot deploy (compacted rules topic)
 
-Rules live in a compacted topic (default `patternstudio.rules`, one partition recommended). Key =
+Rules live in a compacted topic (default `patternstudio.rules`) with **exactly one partition**: a worker refuses any
+other number and exits with code 1. Key =
 `rule_id`, value = rule JSON (an IR v2 document with `ir_version` 2, or a v1 rule compiled by
 `compile_v1`); an empty value is a delete tombstone. `kind` is required on every pattern node and
 predicate of an IR v2 document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule without it is rejected. Every worker reads the topic from the beginning
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
 authoritative and rules restored from a snapshot that the feed does not know ("zombie" rules whose
-tombstone was compacted away) are removed (`rules_reconciled`). A restored rule that is newer than what this worker has
-read of the topic is no zombie: the previous owner of the partition was faster. It stays, with its open
-sequences, until the worker has read that far. This reconcile only happens when the
+tombstone was compacted away) are removed (`rules_reconciled`). If the previous owner of a partition had read more rule changes
+than this worker has, the partition waits until this worker has read them too. This reconcile only happens when the
 feed says its rule set is authoritative (`RuleFeed.authoritative()`, default true); a feed whose
 topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are logged and
 skipped (the previous version of the rule stays active); a rejected update is counted
@@ -292,9 +314,11 @@ the rule's open runs; changed content, or a delete followed by a re-add, resets 
 Deleted rule ids keep their version entry in the partition (and its snapshot) so a stale replay
 cannot resurrect them; this table grows by one small entry per distinct rule id ever deleted. Consequently **after
 recreating (or moving) the rules topic, whose offsets restart at 0, stop every worker, clear the
-state (delete the files, or delete the state topic and create it again), and restart**; otherwise restored partitions ignore the re-published
-rules. **Do not add partitions to the rules topic.** A rule would move to another partition, where its versions start again. A
-worker looks once a minute and exits with code 1, and it does not start again if it finds one rule in two partitions: make
+state (delete the files, or delete the state topic and create it again), and restart**. Workers that find a recreated topic stop with
+exit code 1 and `was deleted and created again`, also when they start with a state that is older than the topic; they do not go on with
+rules that the topic no longer holds. They cannot tell if the new topic has already grown past the old one and holds a newer
+message for each rule of the state; then the new rules apply. **Do not add partitions to the rules topic.** A rule would move to another partition, where its versions start again. A
+worker looks once a minute and exits with code 1, and it does not start again: make
 a new topic with one partition, and clear the state as above. **The rules topic must be compacted**: with `cleanup.policy=delete` rules disappear after the
 retention time, so a worker that finds this exits with code 1. **If the rules
 topic does not exist** the feed is never caught up, so no event is processed; after 60 s
@@ -323,8 +347,39 @@ all three workers had the change 0.08 to 0.20 s after that.
 not know the workers, so they cannot tell more. The metrics can: compare `patternstudio_rules_position` of the
 API (`GET /v2/metrics`) with `patternstudio_rule_feed_position` of each worker. A worker with the same number
 or a higher one has read the change; `rules_rejected` above 0 means that it refused a rule, and its log says why.
-This needs a rules topic with one partition. The worker's number is as old as its
+The worker's number is as old as its
 last `--metrics-interval-ms` (5 s).
+
+### When a broker is cut off
+
+A worker reads the rules from one broker, the leader of their topic. If that broker is cut off from the others, they choose a new
+leader, but the old one does not know it. It goes on answering that there is nothing new, and a Kafka client that is
+connected to it believes that: it asks only brokers that it is connected to who the leader is. A shorter
+`topic.metadata.refresh.interval.ms` does not help here, because the client asks the same broker. (It does help the consumer of the events, which is
+usually connected to several brokers: the worker sets it to 10 s there.) In a test of seven minutes the workers
+used the old rules all the time, without any error.
+
+So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches. If any of them has
+more than the worker has read for 2 s, the worker reads on from that broker. The log says
+`rule changes are late`, and `rule_feed_reconnects` grows. If no majority of these brokers answers, the worker cannot know
+whether it has every change: after 30 s it is [not healthy](#is-a-worker-healthy). It goes on with the rules
+that it has. It never starts with old rules in silence: at the start it waits up to 30 s for the answer of the majority, then it logs an error.
+
+Tried with three brokers and three workers. The columns say for how long after the API confirmed a change a worker still used
+the old version, before and after this check was built in:
+
+| Fault | Before | Now |
+|---|---:|---:|
+| Leader of the rules cut off from the other brokers for 7 minutes, a change every 30 s | the whole time | about 7 s for the first change; every later one was there when looked at, 3 s after it |
+| The same and two more cuts, 60 s each, with changes all the time | 43 s | 9, 9 and 21 s in three runs |
+| Leader of the rules frozen for 90 s, twice; killed and restarted | 49 s | 3 s and less than 1 s in two runs |
+
+The figures are the longest delay of each run, not limits.
+
+**What remains: one worker that cannot reach the leader of the rules**, while the others can. No other broker may give it the
+rules, so it uses the old ones for the partitions that it still can read: up to 57 s in one of two runs with a cut of 60 s. `/healthz` answers
+503 after 30 s and the log has the error, and about 5 s after the cut the worker had every change. End such a worker if
+old rules do more harm than a missing worker; its partitions go to the others.
 
 ## Watermarks and timers
 
@@ -675,7 +730,7 @@ offsets of the group before its first start, with
 | Exit code | Meaning |
 |---:|---|
 | 0 | clean stop (signal) |
-| 1 | runtime failure: fatal or unknown consumer error; rules topic or state topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`; a topic with settings that lose rules or state; transactions that do not work |
+| 1 | runtime failure: fatal or unknown consumer error; rules topic or state topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`; a topic with settings that lose rules or state; a rules topic that was created again or has several partitions; transactions that do not work; a missing permission |
 | 2 | invalid arguments |
 | 3 | the `kafka` extra is missing (`pip install patternstudio[kafka]`) |
 | 4 | fatal alerts producer error (`FatalSinkError`) |
@@ -699,13 +754,63 @@ outage does not end it (tried with a broker that was down for two and a half min
 [a broker that hangs](#a-broker-that-hangs). A process that was frozen as a whole, or a computer that slept, is not
 taken for one that hangs. A worker that **starts** without a broker exits with code 1 after 60 s.
 
-From half of that time on, `/healthz` answers 503 with `no progress for N s`. The compose files use it as health check:
-`docker compose ps` shows `unhealthy`. Docker does not restart a container for that; the watchdog does it.
+From half of that time on, [`/healthz`](#is-a-worker-healthy) answers 503 with `no progress for N s`.
+
+### Is a worker healthy?
+
+`/healthz` answers 200 `ok`, or 503 and the reason. A worker tries again after nearly every failure of Kafka, so it can live and
+do nothing. It answers 503
+
+- while it starts, and when the [watchdog](#the-watchdog) sees one call that takes too long;
+- when for 30 s it could not make sure that it has every rule change ([When a broker is cut off](#when-a-broker-is-cut-off));
+- when a partition makes no progress for a minute: it cannot be taken over, its alerts cannot be written, its state or its offset
+  cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get.
+
+The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
+(`not healthy: ...`), the way back a `WARNING`. A partition that is only behind is healthy: watch `partition_lag` for that.
+
+**An outage of Kafka makes every worker unhealthy** after 30 s to a minute. So use `/healthz` for alarms and as a readiness check, not
+to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker that has to be restarted. The compose files use it as health check:
+`docker compose ps` shows `unhealthy`, and Docker does not restart a container for that.
+
+### Permissions
+
+The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3.8:
+
+| User of | Resource | Operation |
+|---|---|---|
+| Worker | events topics, rules topic | Read |
+| Worker | alerts topic, and the dead-letter topic if there is one | Write |
+| Worker | state topic | Read, Write |
+| Worker | group `GROUP` (`--group`) | Read |
+| Worker | transactional ids with the prefix `GROUP-state-` | Write |
+| Worker, better with | rules topic, state topic | DescribeConfigs: without it nobody checks that the topics are compacted, and the log warns |
+| API | rules topic, events topics | Write |
+| API | alerts topic | Read |
+| API | groups with the prefix `patternstudio-api-` | Read |
+
+Describe need not be granted: it comes with Read and Write. The reader of the rules has a group name `patternstudio-rules-...` and never
+joins the group. Without rights on it, the log of each worker has one harmless `GROUP_AUTHORIZATION_FAILED`.
+
+What happens if one is missing, as tried:
+
+| Missing | What happens |
+|---|---|
+| Worker: events Read, group Read | exit code 1 within seconds, and the log says what was refused |
+| Worker: rules Read, state Read, state Write, transactional ids Write | exit code 1 after 60 s, and the log says what was refused |
+| Worker: alerts Write | runs without alerting and repeats; error in the log, `/healthz` 503 after a minute |
+| Worker: dead-letter Write | warning; a refused record is counted, but not kept |
+| API: rules Write | rule changes answer 502 `deploy_failed`; reason in the log |
+| API: events Write | 503 `backend_unavailable`; reason in the log |
+| API: alerts Read, groups Read | `GET /v2/alerts` and its stream answer 503 `alerts_unavailable`; the log names the permission |
+
+If a permission is taken away from a running worker: without events Read or group Read it ends with code 1. Without rules Read, state Write, alerts Write
+or the transactional ids it goes on trying, `/healthz` answers 503 after 30 s to about a minute, and it recovers by itself when it has the permission again.
 
 ## Metrics
 
 `GET /metrics` (Prometheus text 0.0.4), refreshed every `--metrics-interval-ms`, and `/healthz` are on `--metrics-port`.
-`/healthz` answers 200, or 503 while the worker starts and when it [hangs](#the-watchdog). Counters are named `patternstudio_<name>_total`, gauges
+`/healthz` tells [whether the worker does its work](#is-a-worker-healthy). Counters are named `patternstudio_<name>_total`, gauges
 `patternstudio_<name>`.
 
 The endpoint has no authentication and listens on `127.0.0.1` unless `--metrics-host` says otherwise. In a
@@ -726,13 +831,17 @@ most, and closes any further one.
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,
   `state_save_failures`, `state_saved_bytes`, `state_loads`, `state_hung_calls`.
+- Of the rule feed: `rule_feed_position` (how far it has read), `rule_feed_end` (how far the topic reaches, as far as the worker knows),
+  `rule_feed_unconfirmed_seconds` (since when no majority of the brokers confirmed that there is nothing newer; some
+  seconds are normal) and `rule_feed_reconnects`.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`
   (a rule and its open runs left out), `stalls` (the worker stood still for seconds),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
-  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, and a growing `partition_lag` (the worker falls behind).
+  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, and a growing `partition_lag` (the worker falls behind). Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
+  a minute, and on `patternstudio_rules_position` of the API above `patternstudio_rule_feed_position` of a worker for more than a minute.
 
 ## Docker compose
 
@@ -840,7 +949,7 @@ nc -vz 192.168.1.10 9094
 export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
 export PATTERNSTUDIO_CLUSTER_PASSWORD=...
 docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs worker
+docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C ends the log, not the workers
 ```
 
 ```powershell
@@ -848,10 +957,10 @@ Test-NetConnection 192.168.1.10 -Port 9094                     # TcpTestSucceede
 $env:PATTERNSTUDIO_BOOTSTRAP = "192.168.1.10:9094"
 $env:PATTERNSTUDIO_CLUSTER_PASSWORD = "..."
 docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs worker
+docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C ends the log, not the workers
 ```
 
-A worker that connected logs `rule feed caught up` and `joining group 'patternstudio-worker'`. One that cannot connect repeats
+After some seconds, a worker that connected logs `rule feed caught up` and `joining group 'patternstudio-worker'`. One that cannot connect repeats
 `rules topic 'patternstudio.rules' unavailable` for 60 s, exits with code 1 and starts again. The line with `FAIL` tells why:
 
 | The log says | Reason |

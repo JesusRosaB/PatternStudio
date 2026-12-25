@@ -443,7 +443,7 @@ nc -vz 192.168.1.10 9094
 export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
 export PATTERNSTUDIO_CLUSTER_PASSWORD=...
 docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs worker
+docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C cierra el log, no los workers
 ```
 
 ```powershell
@@ -451,10 +451,10 @@ Test-NetConnection 192.168.1.10 -Port 9094                     # TcpTestSucceede
 $env:PATTERNSTUDIO_BOOTSTRAP = "192.168.1.10:9094"
 $env:PATTERNSTUDIO_CLUSTER_PASSWORD = "..."
 docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs worker
+docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C cierra el log, no los workers
 ```
 
-Si conecta, el log dice `rule feed caught up` y `joining group 'patternstudio-worker'`. Si no, la línea con `FAIL` dice por qué:
+Si conecta, tras unos segundos el log dice `rule feed caught up` y `joining group 'patternstudio-worker'`. Si no, la línea con `FAIL` dice por qué:
 
 | El log dice | Motivo |
 |---|---|
