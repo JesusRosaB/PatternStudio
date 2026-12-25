@@ -13,7 +13,7 @@ from patternstudio.runtime.__main__ import EXIT_USAGE, build_parser, run
 from patternstudio.runtime.kafka import KafkaDeadLetter, KafkaSink
 from patternstudio.runtime.kafka_config import connection_config, refused_config
 from patternstudio.runtime.kafka_logs import LogLimit, _LimitFilter, client_logger
-from tests.unit.runtime.test_kafka_adapter_unit import FakeError
+from tests.unit.runtime.fakes import FakeError
 
 SECRET = "hunter2-Secret"
 

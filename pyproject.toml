@@ -74,9 +74,15 @@ packages = ["patternstudio"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit", "tests/integration"]
+addopts = ["--strict-markers"]
+filterwarnings = [
+    "error",
+    # raised when the garbage collector runs, so in a test that has nothing to do with it
+    "default::ResourceWarning",
+    "default::pytest.PytestUnraisableExceptionWarning",
+]
 markers = [
     "integration: tests requiring external services",
-    "benchmark: performance benchmarks",
 ]
 
 [tool.ruff]

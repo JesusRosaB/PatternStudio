@@ -16,7 +16,7 @@ from patternstudio.ir.models import Rule
 
 from ..timing import within
 from .conftest import TOKEN
-from .test_ai_api import Fake
+from .fakes import Fake
 
 H = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
 LEAF: dict[str, Any] = {"kind": "cmp", "field": "t", "op": ">", "value": 1}

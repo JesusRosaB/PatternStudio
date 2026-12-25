@@ -13,7 +13,8 @@ from patternstudio.api.safety import check_regex_safety
 from patternstudio.ir.models import Rule
 
 from ..timing import within
-from .test_ai_api import Fake, mk
+from .fakes import Fake
+from .fakes import mk_ai as mk
 
 # 59 ranges of about 65 000 characters each: 0.2 s to compile, and seconds on a busy machine
 WIDE_RANGES = "".join(f"{chr(k)}-{chr(0xFFEF - k)}" for k in range(0x100, 0x100 + 59))

@@ -10,55 +10,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
-from patternstudio.api.deploy import DeployError
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore, StoredRule, StoreError
 from patternstudio.ir.models import Rule
 
 from ..timing import join_all
 from .conftest import TOKEN
-
-H = {"Authorization": f"Bearer {TOKEN}"}
-
-
-class FakeDeployer:
-    def __init__(self) -> None:
-        self.applied: list[StoredRule] = []
-        self.removed: list[str] = []
-        self.fail: str | None = None
-
-    def apply(self, stored: StoredRule) -> None:
-        if self.fail:
-            raise DeployError(self.fail)
-        self.applied.append(stored)
-
-    def remove(self, rule_id: str) -> None:
-        if self.fail:
-            raise DeployError(self.fail)
-        self.removed.append(rule_id)
-
-
-def mk(
-    settings: Settings | None = None, store: Any = None, deployer: Any = None
-) -> tuple[TestClient, FakeDeployer]:
-    d = deployer or FakeDeployer()
-    app = create_app(settings or Settings(tokens=(TOKEN,)), store=store, deployer=d)
-    return TestClient(app, raise_server_exceptions=False, headers=H), d
+from .fakes import FakeDeployer, H, mk, v2
 
 
 @pytest.fixture
 def c() -> TestClient:
     return mk()[0]
-
-
-def v2(rid: str = "r1", name: str | None = None, **extra: Any) -> dict[str, Any]:
-    return {
-        "ir_version": 2,
-        "id": rid,
-        "name": name or f"name-{rid}",
-        "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "t", "op": ">", "value": 1}},
-        **extra,
-    }
 
 
 def _code(r: Any) -> str:

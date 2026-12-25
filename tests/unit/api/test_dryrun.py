@@ -16,7 +16,7 @@ from patternstudio.runtime.serialize import match_to_dict
 
 from ..timing import join_all
 from .conftest import TOKEN
-from .test_rules_api import FakeDeployer, mk, v2
+from .fakes import FakeDeployer, mk, seq_rule, v2
 
 
 @pytest.fixture
@@ -26,19 +26,6 @@ def c() -> TestClient:
 
 def _cmp(field: str, op: str, value: Any) -> dict[str, Any]:
     return {"kind": "cmp", "field": field, "op": op, "value": value}
-
-
-def seq_rule(rid: str = "seq") -> dict[str, Any]:
-    def step(t: str, alias: str) -> dict[str, Any]:
-        return {"event": {"kind": "event", "alias": alias, "where": _cmp("t", "==", t)}}
-
-    return {
-        "ir_version": 2,
-        "id": rid,
-        "name": f"n-{rid}",
-        "partition_by": ["k"],
-        "pattern": {"kind": "sequence", "steps": [step("a", "a"), step("b", "b")]},
-    }
 
 
 def absence_rule() -> dict[str, Any]:

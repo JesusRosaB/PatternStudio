@@ -7,7 +7,6 @@ loopback port. Every wait is bounded and the server is stopped whatever happens.
 from __future__ import annotations
 
 import http.client
-import os
 import secrets
 import socket
 import subprocess
@@ -19,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from .envs import clean_env
+
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLES = REPO / "examples"
 START_TIMEOUT_S = 60.0
@@ -28,13 +29,7 @@ START_ATTEMPTS = 3  # another process can take the free port before the server b
 
 
 def _env(**extra: str) -> dict[str, str]:
-    """The environment without the developer's own settings and proxies."""
-    base = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PATTERNSTUDIO_") and not k.lower().endswith("_proxy")
-    }
-    return base | {"PYTHONPATH": str(REPO), "PYTHONIOENCODING": "utf-8"} | extra
+    return clean_env(**({"PYTHONPATH": str(REPO), "PYTHONIOENCODING": "utf-8"} | extra))
 
 
 def _run(name: str, cwd: Path, **env: str) -> subprocess.CompletedProcess[str]:

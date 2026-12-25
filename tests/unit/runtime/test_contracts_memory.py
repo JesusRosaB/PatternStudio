@@ -1,4 +1,3 @@
-import os
 import subprocess
 import sys
 from typing import Any
@@ -23,6 +22,8 @@ from patternstudio.runtime import (
     SystemClock,
     partition_for_key,
 )
+
+from ..envs import clean_env
 
 TP = tuple[str, int]
 
@@ -83,7 +84,7 @@ def test_same_key_same_partition_across_processes() -> None:
         f"print([partition_for_key(k, 7) for k in {keys!r}])"
     )
     for seed in ("0", "1", "12345"):
-        env = {**os.environ, "PYTHONHASHSEED": seed}
+        env = clean_env(PYTHONHASHSEED=seed)
         out = subprocess.run(
             [sys.executable, "-c", code],
             env=env,

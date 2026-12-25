@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from patternstudio.api.settings import Settings
 
 from .conftest import TOKEN
-from .test_rules_api import mk, v2
+from .fakes import mk, v2
 
 
 @pytest.fixture

@@ -144,6 +144,13 @@ def test_disjoint_characters_really_are(a: str, b: str) -> None:
                 assert both == []
 
 
+def test_characters_that_are_plainly_disjoint_are_seen_as_such() -> None:
+    """Without this, a ``_disjoint`` that always says no would pass the test above."""
+    for a, b in ((r"\d", r"\s"), (r"\w", r"\W"), ("[a-z]", "[0-9]"), (r"[^,]", ",")):
+        items = [safety._parser.parse(p, 0).data[0] for p in (a, b)]
+        assert regexcost._disjoint(*items, False), (a, b)
+
+
 def test_a_run_followed_by_another_character_keeps_one_path() -> None:
     assert _arrivals(r"\d+\.", 256) <= 257
     assert _arrivals(r"\d+1", 256) > 30_000

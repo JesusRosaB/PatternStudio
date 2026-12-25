@@ -16,8 +16,7 @@ from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
 
 from .conftest import TOKEN
-from .test_ai_api import GOOD, Fake
-from .test_rules_api import FakeDeployer
+from .fakes import GOOD, Fake, FakeDeployer
 
 H = {"Authorization": f"Bearer {TOKEN}"}
 ROOT = Path(__file__).resolve().parents[3]

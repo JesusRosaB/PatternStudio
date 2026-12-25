@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +12,8 @@ import pytest
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match, make_match_id
 from patternstudio.ir.models import Rule
+
+from ..envs import clean_env
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -193,7 +194,7 @@ def test_ids_stable_across_processes() -> None:
             check=True,
             timeout=60,
             cwd=ROOT,
-            env={**os.environ, "PYTHONHASHSEED": seed},
+            env=clean_env(PYTHONHASHSEED=seed),
         )
         assert proc.stdout.split() == here
 

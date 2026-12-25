@@ -27,11 +27,10 @@ from patternstudio.sdk import (
     RateLimited,
 )
 from tests.unit.api.conftest import TOKEN
+from tests.unit.api.fakes import GOOD_RULE, Fake, FakeDeployer, v2
 from tests.unit.api.live_rules import rule as live_rule
 from tests.unit.api.live_rules import threshold
 from tests.unit.api.serving import serving
-from tests.unit.api.test_ai_api import GOOD_RULE, Fake
-from tests.unit.api.test_rules_api import FakeDeployer, v2
 
 Handler = Callable[[httpx.Request], httpx.Response]
 

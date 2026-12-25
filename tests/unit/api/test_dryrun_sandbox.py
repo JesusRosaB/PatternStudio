@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -18,19 +19,27 @@ from patternstudio.api.settings import Settings
 from ..timing import join_all, within
 from . import dryrun_hooks
 from .conftest import TOKEN
+from .fakes import mk, seq_rule, v2
 from .serving import wait_until
-from .test_dryrun import seq_rule
-from .test_rules_api import mk, v2
 
 
 def _client(**kw: Any) -> TestClient:
     return mk(replace(Settings(tokens=(TOKEN,)), **kw))[0]
 
 
+@pytest.fixture
+def no_new_child() -> Iterator[None]:
+    """The test leaves no child process behind (one left by an earlier test does not count)."""
+    before = set(multiprocessing.active_children())
+    yield
+    assert set(multiprocessing.active_children()) <= before
+
+
 def _children() -> list[int]:
     return [p.pid for p in psutil.Process().children(recursive=True)]
 
 
+@pytest.mark.usefixtures("no_new_child")
 def test_pathological_regex_times_out_and_api_survives() -> None:
     cl = _client(dryrun_timeout_s=1.5)
     rule = v2()
@@ -43,9 +52,9 @@ def test_pathological_regex_times_out_and_api_survives() -> None:
     assert "1.5 seconds" in r.json()["error"]["message"]
     assert within(time.monotonic() - t0, 1.5 + 3)
     assert cl.get("/v2/health").status_code == 200
-    assert multiprocessing.active_children() == []
 
 
+@pytest.mark.usefixtures("no_new_child")
 def test_timeout_via_hook_kills_child() -> None:
     cl = _client(dryrun_timeout_s=1.0, dryrun_child_target=dryrun_hooks.sleep_forever)
     before = set(_children())
@@ -53,14 +62,13 @@ def test_timeout_via_hook_kills_child() -> None:
     assert r.status_code == 422 and r.json()["error"]["code"] == "dryrun_timeout"
     time.sleep(0.2)
     assert set(_children()) <= before
-    assert multiprocessing.active_children() == []
 
 
+@pytest.mark.usefixtures("no_new_child")
 def test_child_crash_is_502_without_zombie() -> None:
     cl = _client(dryrun_child_target=dryrun_hooks.crash)
     r = cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": []})
     assert r.status_code == 502 and r.json()["error"]["code"] == "dryrun_failed"
-    assert multiprocessing.active_children() == []
 
 
 def test_second_concurrent_request_gets_429() -> None:
@@ -69,9 +77,10 @@ def test_second_concurrent_request_gets_429() -> None:
     t = threading.Thread(
         target=lambda: first.append(cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": []}))
     )
+    before = set(multiprocessing.active_children())
     t.start()
     # the slot is taken before the child starts, and kept until it ends (it sleeps 2 s)
-    wait_until(lambda: len(multiprocessing.active_children()) > 0)
+    wait_until(lambda: bool(set(multiprocessing.active_children()) - before))
     r = cl.post("/v2/dry-run", json={"rule": seq_rule(), "events": []})
     assert r.status_code == 429 and r.json()["error"]["code"] == "busy"
     assert r.headers["retry-after"] == "1"
@@ -105,6 +114,7 @@ def _deep(n: int) -> dict[str, Any]:
     return d
 
 
+@pytest.mark.usefixtures("no_new_child")
 def test_deep_events_reported_by_index_and_no_children_leak() -> None:
     cl = _client()
     for _ in range(10):
@@ -115,9 +125,9 @@ def test_deep_events_reported_by_index_and_no_children_leak() -> None:
         assert [e["index"] for e in body["event_errors"]] == [1]
         assert body["event_errors"][0]["reason"] == "value is nested too deeply"
         assert len(body["matches"]) == 1
-        assert len(multiprocessing.active_children()) == 0
 
 
+@pytest.mark.usefixtures("no_new_child")
 def test_start_failure_releases_everything(monkeypatch: pytest.MonkeyPatch) -> None:
     from patternstudio.api.sandbox import DryRunSandbox
 
@@ -138,6 +148,5 @@ def test_start_failure_releases_everything(monkeypatch: pytest.MonkeyPatch) -> N
             max_string_len=10,
         )
     assert ei.value.status == 502
-    assert multiprocessing.active_children() == []
     assert sb._sem.acquire(blocking=False)
     sb._sem.release()

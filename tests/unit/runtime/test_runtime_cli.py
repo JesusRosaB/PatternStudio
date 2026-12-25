@@ -43,7 +43,7 @@ from patternstudio.runtime.__main__ import (
 )
 from patternstudio.runtime.metrics import Metrics
 from patternstudio.runtime.metrics_http import CONTENT_TYPE, MetricsServer
-from tests.unit.runtime.test_kafka_adapter_unit import (
+from tests.unit.runtime.fakes import (
     FakeCluster,
     FakeConsumer,
     FakeError,

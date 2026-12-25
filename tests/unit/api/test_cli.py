@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.client
 import json
 import logging
-import os
 import signal
 import socket
 import subprocess
@@ -31,6 +30,7 @@ from patternstudio.api.__main__ import (
 )
 from patternstudio.api.settings import Settings
 
+from ..envs import clean_env
 from .conftest import TOKEN
 from .live_rules import threshold
 
@@ -41,8 +41,8 @@ REPO = Path(__file__).resolve().parents[3]
 
 
 def env(**extra: str) -> dict[str, str]:
-    base = {k: v for k, v in os.environ.items() if not k.startswith("PATTERNSTUDIO_")}
-    return base | {"PYTHONPATH": str(REPO), "PATTERNSTUDIO_API_TOKENS": TOKEN} | extra
+    base = {"PYTHONPATH": str(REPO), "PATTERNSTUDIO_API_TOKENS": TOKEN}
+    return clean_env(**(base | extra))
 
 
 def request(port: int, method: str, path: str, body: Any = None) -> tuple[int, Any]:
