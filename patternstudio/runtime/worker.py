@@ -71,8 +71,10 @@ events to be read. A partition rebuilt after a failure without having processed 
 snapshot continues from the failure instead of from the snapshot, which may be old. After a crash
 nobody knows how long the worker lived on after its last snapshot, so that time counts as downtime
 too and an absence alerts that much later. To keep it short, a quiet partition with pending
-deadlines is saved again every ``QUIET_SAVE_MS``; a worker that crashes more often than that never
-gets to its alerts. With an event-time policy nothing sleeps or moves.
+deadlines is saved again: ``snapshot_every_ms`` after its last save or restore, then after twice as
+long each time, up to every ``QUIET_SAVE_MS``. So a worker that keeps crashing still gets to its
+alerts, later, if it lives longer than ``snapshot_every_ms`` each time. With an event-time policy
+nothing sleeps or moves.
 
 **Timestamps ahead of the clock.** An event whose time is more than
 ``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
@@ -353,7 +355,7 @@ class _Failures:
 
 
 QUIET_SAVE_MS = 60_000
-"""How often a partition without new records is saved again while a deadline is pending."""
+"""Longest time between two saves of a partition without new records and a pending deadline."""
 
 
 FIRST_FETCH_MS = 10_000
@@ -511,6 +513,7 @@ class Worker:
         self._pending: set[TopicPartition] = set()  # owned, runtime missing: retried each step
         self._since: dict[TopicPartition, int] = {}  # records since the last checkpoint attempt
         self._last_ckpt_ms: dict[TopicPartition, int] = {}  # clock of that attempt
+        self._quiet_ms: dict[TopicPartition, int] = {}  # wait before the next quiet save
         self._dirty: set[TopicPartition] = set()  # records since the last successful save
         self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
         self._wm_policies: dict[TopicPartition, WatermarkPolicy] = {}  # private copies
@@ -817,6 +820,7 @@ class Worker:
         self._rule_errors_seen.pop(tp, None)
         self._since.pop(tp, None)
         self._last_ckpt_ms.pop(tp, None)
+        self._quiet_ms.pop(tp, None)
         self._dirty.discard(tp)
         self._pending.discard(tp)
         self._seek_check.pop(tp, None)
@@ -996,6 +1000,8 @@ class Worker:
             return False
         self._since[tp] = 0
         self._last_ckpt_ms[tp] = self.clock.now_ms()
+        if tp in self._dirty:
+            self._quiet_ms.pop(tp, None)
         flush = getattr(self.sink, "flush", None)
         if callable(flush):
             try:
@@ -1062,10 +1068,13 @@ class Worker:
     def _checkpoint_due(self) -> None:
         now = self.clock.now_ms()
         if not self._event_time and self._wm_policies:
+            first = min(self.config.snapshot_every_ms, QUIET_SAVE_MS)
             for tp in sorted(set(self._runtimes) - self._dirty - set(self._asleep) - self._lost):
-                if 0 <= now - self._last_ckpt_ms[tp] < QUIET_SAVE_MS:
+                wait = self._quiet_ms.get(tp, first)
+                if 0 <= now - self._last_ckpt_ms[tp] < wait:
                     continue  # (below 0: the clock jumped backwards)
                 self._last_ckpt_ms[tp] = now
+                self._quiet_ms[tp] = min(2 * wait, QUIET_SAVE_MS)
                 if self._runtimes[tp].engine.has_pending_deadlines():
                     self._checkpoint(tp)
         if not self._dirty:

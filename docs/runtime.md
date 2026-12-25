@@ -213,8 +213,8 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     its first fetch arrives, so a partition whose log holds unread records, or whose log end is unknown,
     waits up to 10 s for its first record. From then on the events that cancel a run must be read within the rest of its `within_ms`.
   - *After a crash* the time since the last snapshot counts as downtime too. A partition with new events
-    is saved every 5 s (`snapshot_every_ms`), and one without, but with pending deadlines, every minute. So
-    its absence alerts can come up to a minute later.
+    is saved every 5 s (`snapshot_every_ms`). One without, but with pending deadlines, is saved after 5 s, then
+    after 10 s, 20 s and so on, up to once a minute. So its absence alerts can come up to a minute later.
   - *When the clock steps back* in a running worker (a correction), windows, `all_of` and cooldowns continue with the new
     time: a window starts to fill again and a cooldown lasts at most its own length from there. A sequence
     ignores an event that is older than the last one it bound, so an `A` from before a correction is not
@@ -224,9 +224,10 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     - *The first record takes more than 10 s after a restart.* The timers start without it. A run with less
       time left than the fetch still needs then alerts, although its cancelling event is in the topic.
       If the broker did not tell the log end at the restore, a real absence waits those 10 s too.
-    - *A worker that crashes more than once a minute.* A partition without new events is only saved every 60 s, and
-      each restart continues from the last save. If no life lasts 60 s, its timers never advance and its
-      absences **never alert** until the crashes stop. A clean stop saves, so it does not count.
+    - *A worker that keeps crashing.* Each restart continues from the last save, so the end of every life is
+      lost and absences alert later: up to about three times `within_ms`, plus the downtime. If no life
+      lasts longer than `--snapshot-every-ms` (5 s), or than the first fetch above, the timers never advance
+      and absences **never alert** until the crashes stop. A clean stop saves, so it does not count.
     - *A worker that is frozen but not restarted* (the host sleeps, a container is paused, a sink flush
       blocks). Only a restore leaves time out. For the worker the pause is lag: after 60 s
       frozen, an absence within 60 s alerts although its cancelling event waits in the topic, while a restart of

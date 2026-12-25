@@ -475,7 +475,7 @@ def test_a_crash_delays_the_alert_of_a_quiet_partition_by_a_minute_at_most() -> 
     for _ in range(59 * 60):
         d.worker.step()
         d.clock.advance(1000)
-    assert d.worker.metrics["checkpoints"] <= 60
+    assert d.worker.metrics["checkpoints"] <= 64
     d.broker.leave("g", "w1", graceful=False)
     d.start()
     while not d.alerts and d.clock.now_ms() < T0 + 3 * HOUR:
@@ -488,6 +488,28 @@ def test_a_crash_delays_the_alert_of_a_quiet_partition_by_a_minute_at_most() -> 
     d.clock.advance(HOUR)
     d.run()
     assert d.worker.metrics["checkpoints"] == saved  # nothing pending: not saved again
+
+
+@pytest.mark.parametrize("life", [7, 20, 45])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_worker_that_keeps_crashing_still_gets_to_its_absences(
+    life: int, cancelled: bool
+) -> None:
+    d = _Deployment(_seq(120_000, _step("A"), _step("B", mode="not")))
+    d.start()
+    d.produce(0, t="A")
+    for second in range(1, 1200):
+        d.worker.step()
+        d.clock.advance(1000)
+        if second % life == 0:  # no life is as long as the longest time between two saves
+            d.broker.leave("g", f"w{d.lives}", graceful=False)
+            d.start()
+        if cancelled and second == 100:
+            d.produce(0, t="B")
+    if cancelled:
+        assert d.alerts == []
+    else:  # the lost ends of the lives are left out of ``within_ms``, so it is late
+        assert len(d.alerts) == 1 and 120_000 <= d.alerts[0] <= 400_000
 
 
 # ----------------------------------------------------------------- partitions rebuilt in process

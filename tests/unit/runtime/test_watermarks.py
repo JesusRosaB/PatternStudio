@@ -487,9 +487,11 @@ def test_watermark_only_matches_trigger_time_based_checkpoint() -> None:
     w.stop()
     saved = w.metrics["checkpoints"]
     clock.advance(500)
-    w.step()  # a tick without match: no unsaved work, no checkpoint ever
+    w.step()  # a tick without match: no unsaved work
+    assert w.metrics["checkpoints"] == saved
     clock.advance(2000)
-    w.step()
+    w.step()  # a deadline is pending: saved so that a crash does not lose the time
+    saved += 1
     assert w.metrics["checkpoints"] == saved
     clock.advance(1000)
     w.step()  # fires at 3500: dirty, and the interval since the last save elapsed
