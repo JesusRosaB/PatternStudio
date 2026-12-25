@@ -192,9 +192,15 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     deadlines use the same clock. The event's `timestamp` and the Kafka record timestamp do not matter, so
     producers with wrong clocks cannot disturb them. A single-event rule without a cooldown reports the
     event's `timestamp`.
+  - *`rate` also looks at the event times.* The clock decides which events are in the window, but the
+    number of events is divided by the greater of two times: from the first to the last event on the
+    clock, and the same from the event times. So readings that a device sends in batches do not look
+    like a burst. A clock that is wrong by a constant does not matter. The spread of the event times
+    counts up to the size of the window (in a session, each step up to the gap), so one wrong
+    `timestamp` cannot hide a high rate. Events without a `timestamp` have no spread of their own.
   - *Backlog.* Events that waited in Kafka count as happening when the worker reads them: a backlog is a
     burst. Three failed logins spread over a day and read together look like three in one second, and
-    `rate` (the number of events divided by the time between the first and the last one) is far too high.
+    `rate` is too high if the backlog covers more time than the window.
     If a worker lags by more than `within_ms`, an absence can alert although the event that cancels it is
     in the topic. If results must follow the source, or be the same in a replay, use event time.
   - *Downtime does not count against `within_ms`.* A snapshot holds the time it was taken at. After a

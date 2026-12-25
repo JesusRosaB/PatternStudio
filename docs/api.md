@@ -228,9 +228,10 @@ can contain rejections**; always check them.
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
   ignore it and use the clock when the event is processed (in Kafka mode, the worker's). So old
-  events sent now count as happening now, and the events of one batch as a burst: the `rate` of a
-  client that sends its readings in batches is far too high.
-  Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
+  events sent now count as happening now. One exception: the aggregate `rate` divides by the spread of
+  the events' `timestamp` fields when that is greater, so a client can send its readings in batches. **Send a
+  `timestamp` with every reading in that case**: without it, the readings of a batch are a burst.
+  Use a dry-run to test a rule on past events, or event time on a worker with `--event-time`.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202.
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not

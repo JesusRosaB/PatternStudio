@@ -21,11 +21,19 @@ time of the last event) therefore keeps what is within one window of the last **
 drops the rest, older or newer. One event far ahead costs nothing, and after a correction the
 window fills again from the first event, instead of waiting for time to catch up.
 
+``rate`` is the one aggregate that divides by time, and the clock says little about events that
+were sent in one batch. For processing-time rules the clock still decides which events are in the
+window, but the time ``rate`` divides by is the greater of their spread on the clock and the
+spread of the events' own times (``_rate_times``). A producer clock that is wrong by a constant
+does not matter. One wrong time cannot hide a high rate: the spread of the events' times counts up
+to the size of the window (session: every step between them up to the gap).
+
 History entries are ``[ts_ms, number | None]``: like v1, every event carrying the field is
 recorded in timestamp order (so ``rate`` spans first to last entry, non-numeric ones included),
-but only entries with a number feed the aggregate. v1 numeric rule: ``float(str(value))``
-succeeds; booleans, lists, dicts and non-numeric strings are ignored. Deviation: non-finite
-results (nan/inf) are ignored too, to keep the state JSON-safe.
+but only entries with a number feed the aggregate. A ``rate`` rule in processing time adds the
+event's own time when it differs: ``[ts_ms, number | None, 0, event_ts]``. v1 numeric rule:
+``float(str(value))`` succeeds; booleans, lists, dicts and non-numeric strings are ignored.
+Deviation: non-finite results (nan/inf) are ignored too, to keep the state JSON-safe.
 
 An aggregate that cannot be computed on finite inputs (``OverflowError`` in ``fmean`` /
 ``variance`` on values near ``1e308``, ...) or whose result is not finite (``sum`` overflowing
@@ -39,6 +47,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import pairwise
 from operator import itemgetter
 from typing import Any
 
@@ -53,6 +62,10 @@ Span = tuple[int, int | None]
 
 _TS = itemgetter(0)
 _MARK = 1  # third item of a session entry that only records activity (event without the field)
+
+
+def _is_mark(entry: list[Any]) -> bool:
+    return len(entry) > 2 and entry[2] == _MARK
 
 
 def _to_number(value: Any) -> float | None:
@@ -110,6 +123,13 @@ class WindowMatcher:
         """Record ``event`` and return the entries of its window; prunes the state."""
         value = event.get(self.node.field)
         entry = None if value is None else [ts_ms, _to_number(value)]
+        if (
+            entry is not None
+            and self.node.agg == "rate"
+            and not self.event_time
+            and ctx.event_ts not in (None, ts_ms)
+        ):
+            entry += [0, ctx.event_ts]
         spec = self.node.window
         if spec.type == "tumbling":
             return self._tumbling(state, spec.size_ms or 1, ts_ms, entry, ctx)
@@ -168,11 +188,11 @@ class WindowMatcher:
             lo -= 1
         while hi < len(history) and history[hi][0] - history[hi - 1][0] <= gap:
             hi += 1
-        window = [h for h in history[lo:hi] if len(h) == 2]
+        window = [h for h in history[lo:hi] if not _is_mark(h)]
         for j in (i + 1, i, i - 1):  # drop marks that no longer hold a session together
             if (
                 0 < j < len(history) - 1
-                and len(history[j]) > 2
+                and _is_mark(history[j])
                 and history[j + 1][0] - history[j - 1][0] <= gap
             ):
                 del history[j]
@@ -194,6 +214,20 @@ class WindowMatcher:
                     del history[j:]
         return window
 
+    def _rate_times(self, history: History) -> list[int]:
+        """The times ``rate`` divides by (first to last); see the module doc."""
+        times = [h[0] for h in history]
+        if self.node.agg != "rate" or not any(len(h) > 3 for h in history):
+            return times
+        own = sorted(h[3] if len(h) > 3 else h[0] for h in history)
+        spec = self.node.window
+        if spec.type == "session":
+            gap = spec.gap_ms or 0
+            spread = sum(min(b - a, gap) for a, b in pairwise(own))
+        else:
+            spread = min(own[-1] - own[0], spec.size_ms or 0)
+        return times if spread <= times[-1] - times[0] else [0, spread]
+
     def on_event(
         self,
         state: dict[str, Any],
@@ -212,7 +246,7 @@ class WindowMatcher:
         if not values:
             return []
         try:
-            result = aggregate(node.agg, values, [h[0] for h in history])
+            result = aggregate(node.agg, values, self._rate_times(history))
         except (OverflowError, ValueError, ZeroDivisionError):
             return []  # e.g. fsum/variance overflow on huge finite values: no match
         if not math.isfinite(result) or not compare(result, node.op, node.value):
@@ -236,7 +270,7 @@ class WindowMatcher:
     def is_empty(self, state: dict[str, Any]) -> bool:
         if "buckets" in state:
             return all(not b[1] for b in state["buckets"])
-        return all(len(h) > 2 for h in state["history"])  # activity marks alone hold nothing
+        return all(_is_mark(h) for h in state["history"])  # activity marks alone hold nothing
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}

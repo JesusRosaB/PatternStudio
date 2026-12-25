@@ -353,3 +353,40 @@ def test_the_clock_is_read_for_every_event_of_a_batch() -> None:
     b.apply_rule(Rule.model_validate({"id": "r", "name": "r", "pattern": pattern}))
     b.ingest("default", [{"v": 1}] * 10)
     assert b.info()["alerts"] == 9
+
+
+def _rate(op: str, value: float, **window: Any) -> Rule:
+    window = window or {"type": "sliding", "size_ms": 60_000}
+    pattern = {
+        "kind": "window",
+        "window": window,
+        "field": "v",
+        "agg": "rate",
+        "op": op,
+        "value": value,
+    }
+    return Rule.model_validate({"id": "r", "name": "r", "pattern": pattern})
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"type": "sliding", "size_ms": 60_000},
+        {"type": "tumbling", "size_ms": 60_000},
+        {"type": "session", "gap_ms": 30_000},
+    ],
+    ids=lambda w: w["type"],
+)
+def test_readings_sent_in_batches_are_not_a_burst_for_rate(window: dict[str, Any]) -> None:
+    """One reading a second, sent ten at a time: the rate is 1/s, not thousands."""
+    # (the first reading of all has no rate yet: 0)
+    for op, value, alerts in ((">", 2, 0), ("<", 0.9, 1), (">", 0.9, 29)):
+        start = 1_700_000_040_000  # the start of a tumbling window
+        clock = ManualClock(start)
+        b = EmbeddedBackend(clock=clock)
+        b.apply_rule(_rate(op, value, **window))
+        for _ in range(3):
+            now = clock.now_ms()
+            b.ingest("default", [{"v": 1, "timestamp": now - 10_000 + i * 1000} for i in range(10)])
+            clock.advance(10_000)
+        assert b.info()["alerts"] == alerts, (op, value)

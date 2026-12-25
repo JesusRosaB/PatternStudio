@@ -123,8 +123,8 @@ exact v2 output for D1, D3, D4, D5 and D7.
 - **v1:** windows and sequences use the event's `timestamp`, also for a backlog.
 - **v2:** the worker (without `--event-time`) and the embedded API give compiled v1 rules the time at which
   they process the event, by their own clock, as `time_semantics: "processing"` says. A device with a wrong clock cannot disturb a window, but events
-  that a device sends late, or in one go, count as happening when they are processed. Aggregates over time
-  such as `rate` see the difference most. The engine as a library, the dry-run and a worker with
+  that a device sends late, or in one go, count as happening when they are processed. `rate` still uses
+  the spread of the event times, up to the size of the window. The engine as a library, the dry-run and a worker with
   `--event-time` use the event timestamps. Definition: `docs/runtime.md`, "Watermarks and timers".
 - **Tests:** the parity suite drives the engine with event timestamps, so it does not cover this;
   `tests/unit/runtime/test_processing_time.py`, `test_processing_time_window_ignores_event_timestamps`

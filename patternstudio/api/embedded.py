@@ -14,9 +14,10 @@ thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
   event-time watermark policy; a configurable event-time watermark here is a later item.
 * *Processing-time rules* that keep state (sequences, windows, composites, cooldowns) use the
   clock, read for each event when it reaches the engine, and ignore ``timestamp``: old events sent
-  now count as happening now, and the events of one batch as a burst (which the ``rate`` aggregate
-  shows). Their alerts carry that time. A single-event rule reports the event's ``timestamp``. A
-  worker does the same with its own clock (``docs/runtime.md``).
+  now count as happening now. Only ``rate`` also looks at how far apart the ``timestamp`` fields
+  are, so readings sent in one batch are not a burst for it. Their alerts carry the clock's time. A
+  single-event rule reports the event's ``timestamp``. A worker does the same with its own clock
+  (``docs/runtime.md``).
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole
