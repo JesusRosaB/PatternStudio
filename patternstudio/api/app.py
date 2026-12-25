@@ -29,6 +29,7 @@ from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.metrics import ObservabilityMiddleware, RouteTemplates
 from patternstudio.api.openapi import build_openapi
 from patternstudio.api.routes_ai import build_ai_router
@@ -279,17 +280,21 @@ def create_app(
     app.state.token_digests = digests(settings.tokens)
 
     @app.exception_handler(ApiError)
-    async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
-        return error_response(exc.status, exc.code, exc.message, exc.details, exc.headers)
+    async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
+        lang = lang_of(request)
+        message = translate(exc.message, lang)
+        details = translate_details(exc.details, lang)
+        return error_response(exc.status, exc.code, message, details, exc.headers)
 
     @app.exception_handler(StarletteHTTPException)
-    async def _http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = _HTTP_CODES.get(exc.status_code, "http_error")
         headers = dict(exc.headers) if exc.headers else None
-        return error_response(exc.status_code, code, str(exc.detail), None, headers)
+        message = translate(str(exc.detail), lang_of(request))
+        return error_response(exc.status_code, code, message, None, headers)
 
     @app.exception_handler(RequestValidationError)
-    async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         details = [
             {
                 "loc": [trunc(str(p)) for p in e.get("loc", ())[:MAX_LOC_PARTS]],
@@ -298,7 +303,9 @@ def create_app(
             }
             for e in exc.errors()[:MAX_DETAILS]
         ]
-        return error_response(422, "validation_error", "request validation failed", details)
+        lang = lang_of(request)
+        message = translate("request validation failed", lang)
+        return error_response(422, "validation_error", message, translate_details(details, lang))
 
     @app.exception_handler(RecursionError)
     async def _too_deep(_: Request, exc: RecursionError) -> JSONResponse:

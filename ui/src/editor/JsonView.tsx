@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { parseJson, toJson } from "../api/json";
 import { useT, type T } from "../i18n";
+import { syntaxText } from "../i18n/syntax";
 import { readRule, type Rule } from "../rule/model";
 import { Button, Icon } from "../ui";
 
@@ -18,8 +19,7 @@ export function readText(t: T, text: string, id: string | undefined): Read {
   try {
     value = parseJson(text);
   } catch (cause) {
-    const message = cause instanceof RangeError ? t("json.tooDeep") : (cause as Error).message;
-    return { value: null, rule: null, error: t("json.syntax", { message }) };
+    return { value: null, rule: null, error: t("json.syntax", { message: syntaxText(t, cause) }) };
   }
   const rule = readRule(value);
   if (!rule) return { value, rule: null, error: t("json.notRule") };

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any, TypedDict
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.backend import BackendError, Rejection
 from patternstudio.api.context import ApiContext, log
 from patternstudio.api.errors import ApiError
 from patternstudio.api.ingest import ingest_events
+from patternstudio.api.messages import lang_of, translate_details
 from patternstudio.api.schemas import RULE_ID_PATTERN, STREAM_NAME_PATTERN, StreamName
 
 _INT64 = 2**63 - 1
@@ -35,7 +36,7 @@ class AlertsOut(TypedDict):
 def build_events_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["events"])
 
-    def _ingest(stream: str, events: list[Any]) -> IngestOut:
+    def _ingest(stream: str, events: list[Any], request: Request) -> IngestOut:
         try:
             result = ingest_events(ctx.backend, ctx.settings, stream, events)
         except BackendError as exc:
@@ -43,10 +44,11 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
             raise ApiError(
                 503, "backend_unavailable", "the backend could not accept the events"
             ) from None
-        return {"accepted": result.accepted, "rejected": result.rejected}
+        rejected = translate_details(result.rejected, lang_of(request))
+        return {"accepted": result.accepted, "rejected": rejected}
 
     @router.post("/events", status_code=202, response_model=IngestOut)
-    def ingest_batch(body: EventBatch) -> IngestOut:
+    def ingest_batch(body: EventBatch, request: Request) -> IngestOut:
         """Ingest a batch; invalid events are reported by index, the others are accepted."""
         if len(body.events) > ctx.settings.max_ingest_batch:
             raise ApiError(
@@ -54,14 +56,16 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
                 "batch_too_large",
                 f"at most {ctx.settings.max_ingest_batch} events per batch",
             )
-        return _ingest(body.stream, body.events)
+        return _ingest(body.stream, body.events, request)
 
     @router.post("/events/{stream}", status_code=202, response_model=IngestOut)
-    def ingest_one(stream: StreamName, event: Annotated[Any, Body()]) -> IngestOut:
+    def ingest_one(
+        stream: StreamName, event: Annotated[Any, Body()], request: Request
+    ) -> IngestOut:
         """Ingest one event: the body is the event object itself."""
         if not isinstance(event, dict):
             raise ApiError(422, "validation_error", "the body must be one JSON object (the event)")
-        return _ingest(stream, [event])
+        return _ingest(stream, [event], request)
 
     @router.get("/alerts", response_model=AlertsOut)
     def query_alerts(

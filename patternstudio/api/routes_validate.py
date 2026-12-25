@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Annotated, Any, TypedDict
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Request
 
 from patternstudio.api.context import ApiContext, problem_details
 from patternstudio.api.errors import ApiError
 from patternstudio.api.lint import rule_warnings
+from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.schemas import parse_rule_payload
 from patternstudio.api.templates import build_templates
@@ -31,20 +32,26 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["rules"])
 
     @router.post("/rules/validate", response_model=ValidateOut)
-    def validate_rule(payload: Annotated[Any, Body()]) -> ValidateOut:
+    def validate_rule(payload: Annotated[Any, Body()], request: Request) -> ValidateOut:
         """Never stores or deploys; reports problems in ``errors`` instead of failing."""
+        lang = lang_of(request)
+
+        def refused(errors: list[dict[str, str]]) -> ValidateOut:
+            errors = translate_details(errors, lang)
+            return {"valid": False, "rule": None, "errors": errors, "warnings": []}
+
         try:
             rule = parse_rule_payload(payload, ctx.settings)
         except ApiError as exc:
-            return {"valid": False, "rule": None, "errors": _errors_of(exc), "warnings": []}
+            return refused(_errors_of(exc))
         unsafe = check_regex_safety(rule, ctx.settings.max_event_string_len)
         if unsafe:
-            return {"valid": False, "rule": None, "errors": problem_details(unsafe), "warnings": []}
+            return refused(problem_details(unsafe))
         return {
             "valid": True,
             "rule": rule.model_dump(mode="json"),
             "errors": [],
-            "warnings": rule_warnings(rule, ctx.streams, ctx.backend),
+            "warnings": [translate(w, lang) for w in rule_warnings(rule, ctx.streams, ctx.backend)],
         }
 
     @router.get("/templates")

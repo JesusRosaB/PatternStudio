@@ -34,7 +34,14 @@ test("the block of a place is its nearest pattern, step or condition", () => {
   );
 });
 
-test("known messages are translated and others stay", () => {
+test("an id that is missing, and one that is not possible", () => {
+  const say = (id: string) =>
+    toProblems(t, { ...fixture("groups"), id }, [{ path: "id", message: "id must match [a-z]" }])[0]!.message;
+  expect(say("a b")).toBe(t("problem.id"));
+  expect(say("")).toBe(t("details.id.missing"));
+});
+
+test("known messages are put in plainer words and others stay", () => {
   const [known, other] = toProblems(t, null, [
     { path: "$", message: "reference to unknown or later alias: 'a.<b>'" },
     { path: "x", message: "something new" },

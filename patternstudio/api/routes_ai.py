@@ -16,12 +16,13 @@ import time
 import unicodedata
 from typing import Annotated, Any, Literal, TypedDict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
 
 from patternstudio.api.auth import require_token
 from patternstudio.api.context import ApiContext, ensure_safe_regex, log
 from patternstudio.api.errors import ApiError
+from patternstudio.api.messages import lang_of, translate_line
 from patternstudio.api.ratelimit import TokenBucket
 from patternstudio.api.routes_rules import ExplainOut
 from patternstudio.api.schemas import parse_rule_payload
@@ -118,7 +119,9 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
         return rule
 
     @router.post("/ai-generate", response_model=AiOut)
-    def ai_generate(body: AiBody, token: Annotated[str, Depends(require_token)]) -> AiOut:
+    def ai_generate(
+        body: AiBody, token: Annotated[str, Depends(require_token)], request: Request
+    ) -> AiOut:
         text = _clean_text(body.text, s.ai_max_text_chars)
         current = None if body.rule is None else current_rule(body.rule)
         nl = provider()
@@ -177,7 +180,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
                 else {"summary": e.summary, "steps": list(e.steps), "notes": list(e.notes)}
             ),
             "attempts": result.attempts,
-            "errors": result.errors,
+            "errors": [translate_line(e, lang_of(request)) for e in result.errors],
         }
 
     return router

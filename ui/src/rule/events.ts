@@ -513,7 +513,7 @@ export function exampleEvents(rule: Rule, now: number): Example {
 export interface ReadEvents {
   events: unknown[];
   /** `line` is `null` for a list, which is read as a whole. */
-  errors: { line: number | null; message: string }[];
+  errors: { line: number | null; cause: unknown }[];
 }
 
 /** A list of events, one event per line, or a single one over several lines. */
@@ -525,8 +525,8 @@ export function readEvents(text: string): ReadEvents {
     try {
       const value = parseJson(whole);
       return { events: Array.isArray(value) ? value : [value], errors: [] };
-    } catch (error) {
-      if (isList) return { events: [], errors: [{ line: null, message: (error as Error).message }] };
+    } catch (cause) {
+      if (isList) return { events: [], errors: [{ line: null, cause }] };
     }
   }
   const out: ReadEvents = { events: [], errors: [] };
@@ -534,8 +534,8 @@ export function readEvents(text: string): ReadEvents {
     if (line.trim() === "") return;
     try {
       out.events.push(parseJson(line));
-    } catch (error) {
-      out.errors.push({ line: i + 1, message: (error as Error).message });
+    } catch (cause) {
+      out.errors.push({ line: i + 1, cause });
     }
   });
   return out;

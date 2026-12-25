@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useLang } from "../i18n";
 import { useSession } from "../state/session";
 import { api, ApiError } from "./client";
 
@@ -10,10 +11,11 @@ export interface Loaded<T> {
   reload(): void;
 }
 
-/** GET a path (`null`: nothing yet). It loads again with a new token, when a server that did not
+/** GET a path (`null`: nothing yet). It loads again in another language, with a new token, when a server that did not
  * answer is back, and when a refused token works again. */
 export function useLoad<T>(path: string | null): Loaded<T> {
   const { version, online, access } = useSession();
+  const lang = useLang(); // some answers have messages
   const [round, setRound] = useState(0);
   const [state, setState] = useState<{
     path: string | null;
@@ -37,7 +39,7 @@ export function useLoad<T>(path: string | null): Loaded<T> {
       },
     );
     return () => abort.abort();
-  }, [path, version, round]);
+  }, [path, version, round, lang]);
 
   const reload = useCallback(() => setRound((n) => n + 1), []);
   // An error that the session has got over since. No loop: such an error sets the session back

@@ -94,6 +94,7 @@ extend-select = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 # v1 code and tests (long expected strings) are not held to the line length
+"patternstudio/api/messages_es.py" = ["E501"]  # one message per line
 "api/**" = ["E501"]
 "datagen/**" = ["E501"]
 "flink_job/**" = ["E501"]

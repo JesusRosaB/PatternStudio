@@ -4,6 +4,7 @@ import { useLoad } from "../api/useLoad";
 import { Duration, focusUnfinished } from "../editor/blocks/inputs";
 import { toProblems } from "../editor/problems";
 import { errorText, formatNumber, formatTime, useLang, useT } from "../i18n";
+import { syntaxText } from "../i18n/syntax";
 import { describePattern } from "../rule/describe";
 import { exampleEvents, lastTime, type ReadEvents, readEvents, streamsOf, waitOf, writeEvents } from "../rule/events";
 import { type Num, readRule, type Rule } from "../rule/model";
@@ -279,9 +280,11 @@ function EventErrors({ read, empty }: { read: ReadEvents; empty: boolean }) {
   const shown = read.errors.slice(0, 5);
   return (
     <span>
-      {shown.map(({ line, message }) => (
+      {shown.map(({ line, cause }) => (
         <span className="line" key={line}>
-          {line === null ? t("test.events.list", { message }) : t("test.events.line", { line, message })}
+          {line === null
+            ? t("test.events.list", { message: syntaxText(t, cause) })
+            : t("test.events.line", { line, message: syntaxText(t, cause) })}
         </span>
       ))}
       {read.errors.length > shown.length && t("test.events.moreErrors", { n: read.errors.length - shown.length })}

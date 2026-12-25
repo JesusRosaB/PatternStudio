@@ -1,4 +1,5 @@
 import { beforeEach, expect, test } from "vitest";
+import { setLang } from "../i18n";
 import { session } from "../state/session";
 import { json, refused, stubServer } from "../test-server";
 import { api, ApiError, connect } from "./client";
@@ -108,4 +109,13 @@ test("a token is only kept after the server took it, and only in the session sto
   expect(JSON.stringify(localStorage)).not.toContain("good");
   session.forget();
   expect(sessionStorage.length).toBe(0);
+});
+
+test("asks for messages in the language of the console", async () => {
+  const calls = stubServer(() => json({}));
+  setLang("es");
+  await api.get("/v2/rules");
+  setLang("en");
+  await api.get("/v2/rules");
+  expect(calls.map((c) => c.headers.get("Accept-Language"))).toEqual(["es", "en"]);
 });

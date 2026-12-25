@@ -1,3 +1,4 @@
+import { currentLang } from "../i18n";
 import { session } from "../state/session";
 import { parseJson, toJson } from "./json";
 import type { components } from "./types";
@@ -45,7 +46,11 @@ async function send<T>(
   candidate?: string,
 ): Promise<T> {
   const token = candidate ?? session.get().token;
-  const headers: Record<string, string> = { Accept: "application/json", ...authHeaders(token) };
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Accept-Language": currentLang(),
+    ...authHeaders(token),
+  };
   const init: RequestInit = { method, headers, cache: "no-store", signal: signal ?? null };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";

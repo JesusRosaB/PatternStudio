@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.context import ApiContext, ensure_safe_regex, store_errors
 from patternstudio.api.errors import ApiError
+from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.sandbox import DryRunSandbox
 from patternstudio.api.schemas import RULE_ID_PATTERN, parse_rule_payload
 
@@ -33,7 +34,7 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
     )
 
     @router.post("/dry-run")
-    def dry_run(body: DryRunBody) -> dict[str, Any]:
+    def dry_run(body: DryRunBody, request: Request) -> dict[str, Any]:
         has_rule = "rule" in body.model_fields_set and body.rule is not None
         if has_rule == (body.rule_id is not None):
             raise ApiError(422, "validation_error", "provide exactly one of rule or rule_id")
@@ -49,7 +50,7 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
         else:
             rule = parse_rule_payload(body.rule, ctx.settings)
         ensure_safe_regex(rule, ctx.settings)
-        return sandbox.run(
+        out = sandbox.run(
             rule=rule.model_dump(mode="json"),
             events=body.events,
             final_watermark_ms=body.final_watermark_ms,
@@ -58,5 +59,11 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
             max_string_len=ctx.settings.max_event_string_len,
             max_run_events=ctx.settings.max_run_events,
         )
+        lang = lang_of(request)
+        out["event_errors"] = translate_details(out.get("event_errors", []), lang)
+        stats = out.get("stats")
+        if isinstance(stats, dict) and isinstance(stats.get("hint"), str):
+            stats["hint"] = translate(stats["hint"], lang)
+        return out
 
     return router

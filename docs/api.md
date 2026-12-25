@@ -146,7 +146,11 @@ Every error of the API has the same body:
 {"error": {"code": "rule_not_found", "message": "rule not found", "details": null}}
 ```
 
-Program against `code`; messages may change.
+Program against `code`; messages may change. They are in English, or in Spanish if the request has the header
+`Accept-Language: es` (the console sends it). That also covers the `errors` and `warnings` of a validation, the
+`reason` of a rejected event, the `invalid` of a stored rule and the `errors` of the assistant. A message
+without a translation stays in English, and so do the logs and `deploy_error`. A browser sends the header by
+itself.
 
 | Status | Codes |
 |---|---|

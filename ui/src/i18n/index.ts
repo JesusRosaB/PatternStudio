@@ -23,6 +23,9 @@ export function setLang(lang: Lang): void {
   store.set(lang);
 }
 
+/** For a request: the server writes its messages in this language. */
+export const currentLang = (): Lang => store.get();
+
 export const useLang = (): Lang => useStore(store);
 
 /** For code outside a component; components call `useT`. */
@@ -41,7 +44,7 @@ export const useT = (): T => translators[useLang()];
 /** The parts of the console where the same error needs other words */
 export type Area = "rules" | "test" | "webhooks";
 
-/** What to tell the user about a failed request. Texts of the API itself are in English. */
+/** What to tell the user about a failed request. The API writes its own in the language of the request. */
 export function errorText(t: T, error: { code: string; message: string }, area?: Area): string {
   for (const key of [`${area}.error.${error.code}`, `error.${error.code}`]) {
     if (Object.hasOwn(en, key)) return t(key as MessageKey, { message: error.message });

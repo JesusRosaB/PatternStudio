@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Query, Response
+from fastapi import APIRouter, Body, Query, Request, Response
 from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict
 
@@ -19,6 +19,7 @@ from patternstudio.api.context import (
     store_errors,
 )
 from patternstudio.api.errors import ApiError
+from patternstudio.api.messages import lang_of, translate
 from patternstudio.api.schemas import (
     RuleId,
     StoredRuleOut,
@@ -27,7 +28,7 @@ from patternstudio.api.schemas import (
     stored_out,
 )
 from patternstudio.api.store import InvalidVersion, RuleNotFound, RuleVersion
-from patternstudio.explain import Explanation, explain
+from patternstudio.explain import Explanation, Lang, explain
 
 
 class RuleListOut(TypedDict):
@@ -62,13 +63,13 @@ MAX_VERSION_PAGE = 100
 VersionNo = Annotated[int, PathParam(ge=1, le=MAX_VERSION_NO)]
 
 
-def _version_out(v: RuleVersion | InvalidVersion) -> VersionOut:
+def _version_out(v: RuleVersion | InvalidVersion, lang: Lang) -> VersionOut:
     return {
         "version": v.version,
         "created_at_ms": v.created_at_ms,
         "note": v.note,
         "rule": v.document if isinstance(v, InvalidVersion) else v.rule.model_dump(mode="json"),
-        "invalid": v.reason if isinstance(v, InvalidVersion) else None,
+        "invalid": translate(v.reason, lang) if isinstance(v, InvalidVersion) else None,
     }
 
 
@@ -94,6 +95,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     @router.get("/rules", response_model=RuleListOut)
     def list_rules(
+        request: Request,
         enabled: bool | None = None,
         tag: Annotated[str | None, Query(max_length=128)] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
@@ -105,7 +107,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             items = ctx.store.list(enabled=enabled, tag=tag, limit=limit, after=after)
         more = len(items) == limit
         return {
-            "rules": [stored_out(s) for s in items],
+            "rules": [stored_out(s, lang_of(request)) for s in items],
             "next_after": items[-1].rule_id if more and items else None,
         }
 
@@ -191,6 +193,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     @router.get("/rules/{rule_id}/versions", response_model=VersionListOut)
     def list_versions(
+        request: Request,
         rule_id: RuleId,
         limit: Annotated[int, Query(ge=1, le=MAX_VERSION_PAGE)] = 20,
         before: Annotated[int | None, Query(ge=1, le=MAX_VERSION_NO)] = None,
@@ -202,14 +205,14 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             found = ctx.store.versions(rule_id, limit=limit + 1, before=before)
         page = found[-limit:][::-1]
         return {
-            "versions": [_version_out(v) for v in page],
+            "versions": [_version_out(v, lang_of(request)) for v in page],
             "next_before": page[-1].version if len(found) > limit else None,
         }
 
     @router.get("/rules/{rule_id}/versions/{version}", response_model=VersionOut)
-    def get_version(rule_id: RuleId, version: VersionNo) -> VersionOut:
+    def get_version(rule_id: RuleId, version: VersionNo, request: Request) -> VersionOut:
         with store_errors():
-            return _version_out(ctx.store.get_version(rule_id, version))
+            return _version_out(ctx.store.get_version(rule_id, version), lang_of(request))
 
     @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=StoredRuleOut)
     def restore_version(rule_id: RuleId, version: VersionNo) -> StoredRuleOut:
