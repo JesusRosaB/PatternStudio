@@ -710,6 +710,19 @@ def test_the_same_rule_is_no_conflict() -> None:
     assert (r.status_code, r.json()["version"]) == (200, 2)
 
 
+@pytest.mark.parametrize(("mine", "theirs"), [(True, 1), (1, 1.0), (False, 0)])
+def test_values_that_python_takes_as_equal_are_a_conflict(mine: Any, theirs: Any) -> None:
+    def rule(value: Any) -> dict[str, Any]:
+        where = {"kind": "cmp", "field": "x", "op": "==", "value": value}
+        return {**v2("a"), "pattern": {"kind": "event", "stream": "default", "where": where}}
+
+    c, _ = mk()
+    c.post("/v2/rules", json=rule(mine))
+    assert _put(c, rule(theirs), expected_version=1).json()["version"] == 2
+    r = _put(c, rule(mine), expected_version=1)
+    assert (r.status_code, r.json()["error"]["code"]) == (409, "version_conflict")
+
+
 def test_expected_version_of_a_missing_rule_and_bad_values() -> None:
     c, _ = mk()
     assert _put(c, v2("a"), expected_version=1).status_code == 404

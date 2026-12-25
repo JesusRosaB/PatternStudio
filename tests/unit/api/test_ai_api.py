@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 
 from patternstudio.api.settings import Settings
 from patternstudio.ir.models import Rule
-from patternstudio.nl.generate import MAX_OUTPUT_CHARS
+from patternstudio.nl.gemini import MAX_OUTPUT_TOKENS
+from patternstudio.nl.generate import MAX_CURRENT_CHARS, MAX_OUTPUT_CHARS
 from patternstudio.nl.provider import ProviderError, ProviderUnavailable
 
 from .conftest import TOKEN
@@ -386,12 +387,18 @@ def test_refine_refuses_a_bad_current_rule_without_calling_the_provider(
     assert fake.calls == []
 
 
-def test_refine_refuses_a_rule_longer_than_any_accepted_reply() -> None:
+def test_refine_refuses_a_rule_too_long_for_a_reply() -> None:
     fake = Fake()
     c, _ = mk_ai(nl=fake)
-    r = gen(c, REFINE, rule={**GOOD_RULE, "description": "d" * MAX_OUTPUT_CHARS})
+    r = gen(c, REFINE, rule={**GOOD_RULE, "description": "d" * MAX_CURRENT_CHARS})
     assert r.status_code == 413 and r.json()["error"]["code"] == "rule_too_large"
     assert fake.calls == []
+
+
+def test_a_rule_that_can_be_refined_fits_in_a_reply_of_the_provider() -> None:
+    chars_per_token = 3  # a cautious guess for JSON
+    assert MAX_CURRENT_CHARS <= chars_per_token * MAX_OUTPUT_TOKENS
+    assert MAX_CURRENT_CHARS < MAX_OUTPUT_CHARS
 
 
 def test_refine_with_a_null_rule_is_a_plain_generation() -> None:

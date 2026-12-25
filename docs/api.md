@@ -430,8 +430,8 @@ answer is 200 also when no valid rule came out.
 
 With `"rule"` in the body, `text` says what to change in that rule ("change the time limit to 5
 minutes") and the answer is the whole changed rule. The rule passes the same checks as in
-`POST /v2/rules` before the provider is called, and may have at most 20 000 characters as JSON (413
-`rule_too_large`). The model is told to change nothing else and to keep the `id`, but the server does not
+`POST /v2/rules` before the provider is called, and may have at most 6 000 characters as JSON (413
+`rule_too_large`), because the answer of the model has a limit too. The model is told to change nothing else and to keep the `id`, but the server does not
 check that: compare the two rules before you replace the old one. In the SDK:
 `client.ai_generate(text, rule=rule)`.
 

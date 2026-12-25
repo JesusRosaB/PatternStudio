@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 
 import patternstudio
-from patternstudio.api.messages import request_lang, translate
+from patternstudio.api.messages import MAX_CHARS, request_lang, translate
+from patternstudio.api.messages_es import ES as ES_TEXTS
 from patternstudio.api.schemas import trunc
 
 from .fakes import Fake, mk, mk_ai, seq_rule, v2
@@ -99,12 +100,24 @@ def test_every_message_of_the_api_has_a_translation() -> None:
             "«Está entre» necesita dos números, en un paso de la secuencia.",
         ),
         ("duplicate alias: 'a (b)'", "Dos eventos tienen el mismo nombre: 'a (b)'."),
+        ("Input should be greater than or equal to 1", "Debe ser mayor o igual que 1."),
+        ("Input should be less than or equal to 1000", "Debe ser menor o igual que 1000."),
+        ("Input should be greater than 0", "Debe ser mayor que 0."),
+        ("Input should be less than 5", "Debe ser menor que 5."),
+        ("Input should be 'a', 'b' or 'c'", "Debe ser 'a', 'b' o 'c'."),
         ("something new", "something new"),
     ],
 )
 def test_translate(message: str, expected: str) -> None:
     assert translate(message, "es") == expected
     assert translate(message, "en") == message
+
+
+def test_a_very_long_text_is_left_as_it_is() -> None:
+    """The time to match the templates grows faster than the length."""
+    text = "duplicate alias: " + "x" * MAX_CHARS
+    assert translate(text, "es") == text
+    assert max(map(len, ES_TEXTS)) * 2 < MAX_CHARS
 
 
 def test_a_message_that_was_cut_is_translated_too() -> None:

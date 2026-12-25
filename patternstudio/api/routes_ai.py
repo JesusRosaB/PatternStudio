@@ -28,7 +28,7 @@ from patternstudio.api.routes_rules import ExplainOut
 from patternstudio.api.schemas import parse_rule_payload
 from patternstudio.ir.models import Rule
 from patternstudio.nl.gemini import GeminiProvider
-from patternstudio.nl.generate import MAX_OUTPUT_CHARS, current_rule_json, generate_rule
+from patternstudio.nl.generate import MAX_CURRENT_CHARS, current_rule_json, generate_rule
 from patternstudio.nl.provider import (
     NLProvider,
     ProviderError,
@@ -100,12 +100,12 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
     def current_rule(payload: dict[str, Any]) -> Rule:
         rule = parse_rule_payload(payload, s)
         ensure_safe_regex(rule, s)
-        # the reply is the whole rule: a longer one could only fail, after paying every attempt
-        if len(current_rule_json(rule)) > MAX_OUTPUT_CHARS:
+        # the reply is the whole rule: a longer one is cut every time, and every attempt is paid
+        if len(current_rule_json(rule)) > MAX_CURRENT_CHARS:
             raise ApiError(
                 413,
                 "rule_too_large",
-                f"a rule to change may have at most {MAX_OUTPUT_CHARS} characters as JSON",
+                f"a rule to change may have at most {MAX_CURRENT_CHARS} characters as JSON",
             )
         return rule
 

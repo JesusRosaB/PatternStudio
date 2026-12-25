@@ -139,7 +139,8 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         if version in (None, now[0]) and updated_at_ms in (None, now[1]):
             return
         try:
-            if ctx.store.get(rule.id).rule == rule:
+            # as text, like the store: for Python the values true, 1 and 1.0 are equal
+            if ctx.store.get(rule.id).rule.model_dump_json() == rule.model_dump_json():
                 return  # the change is there already: the answer to an earlier try was lost
         except UnreadableRule:
             pass

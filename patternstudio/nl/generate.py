@@ -26,6 +26,9 @@ from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import NLProvider, RuleRejected
 
 MAX_OUTPUT_CHARS = 20_000  # of one model reply
+# Of a rule to change, as JSON. The reply is the whole rule, so it has to fit in what the provider
+# writes: 2048 tokens for Gemini, at a cautious guess of 3 characters each.
+MAX_CURRENT_CHARS = 6000
 MAX_PREVIOUS_OUTPUT = 2000
 MAX_ERROR_CHARS = 300
 MAX_ERRORS = 10

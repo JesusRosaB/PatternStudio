@@ -19,6 +19,7 @@ from patternstudio.api.messages_es import ES
 from patternstudio.explain import Lang
 
 _SLOT = re.compile(r"\{(\w+)\}")
+MAX_CHARS = 1000  # matching a longer text takes too long, and no message of the API is so long
 _CUT = "..."  # the end of a message that was too long (see ``trunc``)
 
 
@@ -37,7 +38,7 @@ _TEMPLATES = [(re.compile(_pattern(t), re.DOTALL), t.rpartition("}")[2], ES[t]) 
 @lru_cache(maxsize=2048)
 def translate(message: str, lang: Lang) -> str:
     """``message`` in ``lang``, or as it is when there is no translation."""
-    if lang == "en":
+    if lang == "en" or len(message) > MAX_CHARS:
         return message
     if message in ES:
         return ES[message]
