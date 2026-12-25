@@ -1080,6 +1080,7 @@ class KafkaSink:
 # ----------------------------------------------------------------------------- dead letter
 
 RETRY_FLUSH_S = 30.0
+_MSG_SIZE_TOO_LARGE = 10  # of the client before sending, and of the broker
 
 
 class KafkaDeadLetter:
@@ -1136,14 +1137,36 @@ class KafkaDeadLetter:
             "offset": str(record.offset),
             "timestamp": str(record.ts_ms),
         }
+        try:
+            self._produce(record, headers, whole=True)
+        except Exception as exc:
+            if not exc.args or _code(exc.args[0]) != _MSG_SIZE_TOO_LARGE:
+                raise
+            self._produce(record, headers, whole=False)
+        self._producer.poll(0)
+
+    def _produce(self, record: Record, headers: dict[str, str], *, whole: bool) -> None:
+        """``whole=False``: without key and value, which the topic or the client finds too large;
+        the headers say where the record is."""
+
+        def delivered(err: Any, msg: Any) -> None:
+            if whole and err is not None and _code(err) == _MSG_SIZE_TOO_LARGE:
+                try:
+                    self._produce(record, headers, whole=False)
+                    return
+                except Exception as exc:  # noqa: BLE001 - counted as lost, like any other error
+                    err = exc.args[0] if exc.args else exc
+            self._on_delivery(err, msg)
+
+        if not whole:
+            headers = {**headers, "value-left-out": f"{len(record.value or b'')} bytes"}
         self._producer.produce(
             self.topic,
-            key=record.key,
-            value=record.value,
+            key=record.key if whole else None,
+            value=record.value if whole else None,
             headers=[(k, v.encode("utf-8", "replace")) for k, v in headers.items()],
-            on_delivery=self._on_delivery,
+            on_delivery=delivered,
         )
-        self._producer.poll(0)
 
     def serve(self) -> None:
         self._producer.poll(0)

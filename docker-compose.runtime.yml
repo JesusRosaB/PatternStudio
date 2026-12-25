@@ -16,8 +16,9 @@
 # authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
 # check of the API. To use them from other machines, do not just remove the address. Give Kafka a
 # listener with TLS and SASL (KAFKA_LISTENERS, KAFKA_ADVERTISED_LISTENERS) and give the workers and the
-# API the credentials in PATTERNSTUDIO_KAFKA_* variables or a file (docs/runtime.md, "Connecting with
-# TLS and SASL"); put a reverse proxy with TLS in front of the API. Ports that Docker publishes usually
+# API the credentials (docs/runtime.md, "Connecting with TLS and SASL"): add the PATTERNSTUDIO_KAFKA_*
+# variables to "environment" of worker-1, worker-2 and api, because this file does not pass them on from
+# the calling shell, or mount a file; put a reverse proxy with TLS in front of the API. Ports that Docker publishes usually
 # bypass the firewall of the host.
 #
 # The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
@@ -86,6 +87,7 @@ services:
       retries: 20
 
   kafka-init:
+    mem_limit: 1g
     image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
     depends_on:
       kafka:

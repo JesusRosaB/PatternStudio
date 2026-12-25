@@ -13,7 +13,8 @@ The workers and the API connect with the same options, so both read them here
   named by ``--kafka-config-file`` or ``PATTERNSTUDIO_KAFKA_CONFIG_FILE``. It suits a mounted
   secret.
 * ``PATTERNSTUDIO_KAFKA_<NAME>`` variables: the property name in upper case with ``_`` for ``.``,
-  e.g. ``PATTERNSTUDIO_KAFKA_SASL_PASSWORD``. An empty variable is ignored.
+  e.g. ``PATTERNSTUDIO_KAFKA_SASL_PASSWORD``. An empty variable is ignored, and so are those that
+  Kubernetes adds for a Service.
 
 Only options about the connection are accepted (``ALLOWED_PREFIXES``): the others belong to one
 client (the worker has ``--consumer-config`` and similar) or would break the delivery guarantees.
@@ -23,6 +24,7 @@ Values may be secrets: no error message and no log line of this module holds one
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -44,6 +46,10 @@ ALLOWED_PREFIXES = (
     "socket.",
     "ssl.",
 )
+
+# Kubernetes describes each Service to the pods of its namespace in such variables; a Service called
+# ``patternstudio-kafka`` gives them our prefix. No Kafka property has a name like these.
+_KUBERNETES = re.compile(r".*_(SERVICE_HOST|SERVICE_PORT(_\w+)?|PORT(_\d+_(TCP|UDP|SCTP)(_\w+)?)?)")
 
 
 def _allowed(name: str) -> bool:
@@ -82,6 +88,8 @@ def connection_config(
     for variable, value in env.items():
         if not variable.startswith(ENV_PREFIX) or variable == FILE_VARIABLE or not value.strip():
             continue
+        if _KUBERNETES.fullmatch(variable):
+            continue
         name = variable[len(ENV_PREFIX) :].lower().replace("_", ".")
         if not _allowed(name):
             raise ValueError(f"{variable} is not a Kafka connection option")
@@ -90,14 +98,25 @@ def connection_config(
 
 
 def refused_config(exc: BaseException, *configs: Mapping[str, Any]) -> str | None:
-    """Why the Kafka client library refused its options, with every option value replaced by
-    ``***``; ``None`` if ``exc`` is not such an error."""
+    """Which options the Kafka client library refused; ``None`` if ``exc`` is not such an error.
+
+    Only names are given. The text of the library quotes values, and a value can be a secret that
+    was put in the wrong option.
+    """
     if type(exc).__name__ != "KafkaException" or not exc.args:
         return None
     text_of = getattr(exc.args[0], "str", None)
-    text = str(text_of()) if callable(text_of) else "invalid options"
-    values = {str(v) for config in configs for v in config.values() if v}
-    for value in sorted(values, key=len, reverse=True):
-        if not value.isdigit():
-            text = text.replace(value, "***")
-    return f"the Kafka client refused its options: {text}"
+    text = str(text_of()) if callable(text_of) else ""
+    names = sorted({name for config in configs for name in config})
+    said = [n for n in names if n in text]
+    if not said and "SASL mechanism" in text:  # the library does not name this option
+        said = [n for n in names if n.startswith("sasl.mechanism")]
+    if not said:
+        given = ", ".join(names) or "none"
+        return f"the Kafka client refused its options; check these: {given}"
+    hint = "; check that the file exists and can be read" if _names_a_file(said) else ""
+    return f"the Kafka client refused the option {', '.join(said)}{hint}"
+
+
+def _names_a_file(names: list[str]) -> bool:
+    return any(name.endswith((".location", ".keytab")) for name in names)

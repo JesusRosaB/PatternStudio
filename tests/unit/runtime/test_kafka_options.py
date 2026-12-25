@@ -71,16 +71,39 @@ def test_missing_file_and_unknown_variable(tmp_path: Path) -> None:
     assert SECRET not in str(exc.value)
 
 
+def test_variables_that_kubernetes_adds_are_ignored() -> None:
+    added = {
+        "PATTERNSTUDIO_KAFKA_SERVICE_HOST": "10.0.0.1",
+        "PATTERNSTUDIO_KAFKA_SERVICE_PORT": "9092",
+        "PATTERNSTUDIO_KAFKA_SERVICE_PORT_CLIENTS": "9092",
+        "PATTERNSTUDIO_KAFKA_PORT": "tcp://10.0.0.1:9092",
+        "PATTERNSTUDIO_KAFKA_PORT_9092_TCP": "tcp://10.0.0.1:9092",
+        "PATTERNSTUDIO_KAFKA_PORT_9092_TCP_ADDR": "10.0.0.1",
+        "PATTERNSTUDIO_KAFKA_CLIENT_SERVICE_HOST": "10.0.0.2",
+    }
+    assert connection_config(env=added | {"PATTERNSTUDIO_KAFKA_CLIENT_ID": "x"}) == {
+        "client.id": "x"
+    }
+
+
 def test_refused_options_are_named_without_their_values() -> None:
     ck = pytest.importorskip("confluent_kafka")
-    for conf in (
-        {"security.protocol": SECRET},
-        {"security.protocol": "SASL_PLAINTEXT", "sasl.mechanism": SECRET},
+    for secret, name, conf in (
+        (SECRET, "security.protocol", {"security.protocol": SECRET}),
+        (SECRET, "sasl.mechanism", {"security.protocol": "SASL_SSL", "sasl.mechanism": SECRET}),
+        (
+            "987654321",
+            "sasl.mechanism",
+            {"security.protocol": "SASL_SSL", "sasl.mechanism": "987654321"},
+        ),
+        ("nofile", "ssl.key.location", {"security.protocol": "SSL", "ssl.key.location": "nofile"}),
+        (SECRET, "no.such.option", {"no.such.option": SECRET}),
     ):
         with pytest.raises(ck.KafkaException) as exc:
             ck.Producer({"bootstrap.servers": "127.0.0.1:1", **conf})
         why = refused_config(exc.value, conf)
-        assert why is not None and "***" in why and SECRET not in why
+        assert why is not None and name in why and secret not in why, why
+        assert "can be read" in why or not name.endswith(".location")
     assert refused_config(RuntimeError("x")) is None
 
 
@@ -220,6 +243,40 @@ def test_dead_letter_keeps_the_record_and_says_why() -> None:
     kw["on_delivery"](None, None)
     kw["on_delivery"](FakeError(3, "UNKNOWN_TOPIC_OR_PART"), None)
     assert dl.metrics() == {"delivered": 1, "undelivered": 1}
+
+
+class _KafkaException(Exception):
+    pass
+
+
+def test_the_real_client_refuses_a_large_record_and_takes_its_position() -> None:
+    pytest.importorskip("confluent_kafka")
+    dl = KafkaDeadLetter("127.0.0.1:1", "dead", flush_timeout_s=0.0)
+    dl.put(Record("t", 2, 7, b"k", b"x" * 1_000_000, 1234), "why")
+    assert len(dl._producer) == 1
+
+
+@pytest.mark.parametrize("refused_by", ["client", "broker"])
+def test_a_record_too_large_for_the_dead_letter_topic_leaves_its_position(refused_by: str) -> None:
+    too_large = FakeError(10, "MSG_SIZE_TOO_LARGE")
+
+    class Small(Producer):
+        def produce(self, topic: str, **kw: Any) -> None:
+            if refused_by == "client" and kw["value"]:
+                raise _KafkaException(too_large)
+            super().produce(topic, **kw)
+
+    producer = Small({})
+    dl = KafkaDeadLetter("b:1", "dead", producer_factory=lambda conf: producer)
+    dl.put(Record("t", 2, 7, b"k", b"x" * 100, 1234), "why")
+    if refused_by == "broker":
+        producer.sent.pop()[1]["on_delivery"](too_large, None)
+    [(_, kw)] = producer.sent
+    assert kw["value"] is None and kw["key"] is None
+    headers = dict(kw["headers"])
+    assert (headers["offset"], headers["value-left-out"]) == (b"7", b"100 bytes")
+    kw["on_delivery"](too_large, None)  # not tried a third time
+    assert len(producer.sent) == 1 and dl.metrics()["undelivered"] == 1
 
 
 def test_an_unreachable_dead_letter_topic_does_not_slow_every_checkpoint() -> None:
