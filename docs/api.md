@@ -487,7 +487,7 @@ Known limitations:
 | the same with Python 3.14.6, on 2026-12-24 at commit `9b7d311` | `1832 passed, 14 xfailed in 154.19s` |
 | `mypy patternstudio` | `Success: no issues found in 86 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
-| `ruff format --check patternstudio scripts tests/unit examples` | `184 files already formatted` |
+| `ruff format --check patternstudio scripts tests/unit examples` | `185 files already formatted` |
 
 The Kafka integration tests are not in this run, because they need a broker. The suite includes
 `tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real
