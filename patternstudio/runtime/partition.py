@@ -221,7 +221,7 @@ class PartitionRuntime:
     def stopped_since(self, now_ms: int) -> int:
         """The wall time from which to count downtime if this runtime is dropped at ``now_ms`` and
         restored from its last snapshot, provided it processed no event after it."""
-        return now_ms - self.shift_ms if self.stopped_ms is None else self.stopped_ms
+        return (now_ms if self.stopped_ms is None else self.stopped_ms) - self.shift_ms
 
     def apply_rule(self, update: RuleUpdate) -> None:
         """Apply an upsert or tombstone if it is newer than the applied update.

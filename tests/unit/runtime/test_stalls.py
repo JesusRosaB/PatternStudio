@@ -226,6 +226,30 @@ def test_a_second_stall_before_a_save_adds_up() -> None:
     assert len(d.alerts) == 1
 
 
+def _fail(*_: Any) -> None:
+    raise OSError("disk full")
+
+
+def test_a_reset_during_a_second_stall_counts_the_first_one() -> None:
+    """The snapshot is older than both pauses, so its run must be moved by both."""
+    d = _Deployment(ABSENCE)
+    worker, _ = _member(d, snapshot_every_ms=3_600_000)
+    d.produce(0, t="A")
+    _tick(d, 1)
+    worker.stop()  # the last save that works
+    save, d.store.save = d.store.save, _fail  # type: ignore[method-assign]
+    d.clock.advance(STALL_MS)
+    _tick(d, 12)  # nothing to read: the timers start again after 10 s
+    assert worker.partition_runtimes[TP].shift_ms >= STALL_MS
+    d.clock.advance(STALL_MS)
+    d.worker.step()
+    d.store.save = save  # type: ignore[method-assign]
+    worker._reset(TP)
+    d.produce(0, t="B")
+    _tick(d, 30)
+    assert d.alerts == []
+
+
 def test_an_unconfirmed_step_puts_the_records_back() -> None:
     """The broker does not answer for a while, but nothing was lost."""
     d = _Deployment(_window("count", ">=", 3))
