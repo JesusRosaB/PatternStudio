@@ -57,7 +57,8 @@ def _with_timeouts(
     does not extend it. After a response the keep-alive time is added to that of the next head.
     There is no limit while the app works on a request, nor on the length of a response. But when
     the send buffer is full (the client may have sent many requests at once and read nothing) the
-    client has ``read_timeout_s`` to make room in it.
+    client has ``read_timeout_s`` to make room in it. It has as long to take what is left when the
+    server closes the connection: closing waits for the buffer to empty, however long that takes.
     """
 
     class TimedProtocol(base):  # type: ignore[valid-type, misc]
@@ -81,17 +82,34 @@ def _with_timeouts(
 
         def pause_writing(self) -> None:
             super().pause_writing()
-            if self._read_timer is None:
-                self._read_timer = self.loop.call_later(read_timeout_s, self.transport.abort)
+            self._start_read_timer()
 
         def resume_writing(self) -> None:
             self._cancel_read_timer()
             super().resume_writing()
+            self._watch_close()  # below the mark is not empty yet
+
+        def timeout_keep_alive_handler(self) -> None:
+            super().timeout_keep_alive_handler()
+            self._watch_close()
+
+        def shutdown(self) -> None:
+            super().shutdown()
+            self._watch_close()
 
         def connection_lost(self, exc: Exception | None) -> None:
             self._cancel()
             self._cancel_read_timer()
             super().connection_lost(exc)
+
+        def _start_read_timer(self) -> None:
+            if self._read_timer is None:
+                self._read_timer = self.loop.call_later(read_timeout_s, self.transport.abort)
+
+        def _watch_close(self) -> None:
+            """``connection_lost`` ends the timer; it comes at once if nothing is left to send."""
+            if self.transport.is_closing():
+                self._start_read_timer()
 
         def _cancel_read_timer(self) -> None:
             if self._read_timer is not None:
@@ -105,6 +123,7 @@ def _with_timeouts(
 
         def _watch(self) -> None:
             """Start the timer of what the server waits for now, unless it is running already."""
+            self._watch_close()
             cycle = self.cycle
             if cycle is None or cycle.response_complete:
                 waits_for: tuple[str, object] = ("head", cycle)
@@ -132,8 +151,8 @@ class ApiServer(uvicorn.Server):
 
     A connection is closed when it does not deliver the head of a request within
     ``head_timeout_s``, or its body within ``body_timeout_s``, and when it leaves a full send
-    buffer unread for ``read_timeout_s``. This needs uvicorn's h11 protocol
-    (``http="h11"``); with another one a warning is logged.
+    buffer, or the rest of a connection that is being closed, unread for ``read_timeout_s``.
+    This needs uvicorn's h11 protocol (``http="h11"``); with another one a warning is logged.
     """
 
     def __init__(

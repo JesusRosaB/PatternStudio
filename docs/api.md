@@ -109,7 +109,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Connections at once (`serve`) | 256 | `MAX_CONNECTIONS` | 503 from the server, not in the API's error format |
 | Time to send the head of a request (`serve`) | 10 s | `REQUEST_HEAD_TIMEOUT_S` | connection closed |
 | Time to send the body of a request (`serve`) | 30 s | `REQUEST_BODY_TIMEOUT_S` | connection closed |
-| Time without reading, once the send buffer (64 KiB) is full (`serve`) | 30 s | `RESPONSE_READ_TIMEOUT_S` | connection closed |
+| Time without reading, once the send buffer (64 KiB) is full or the connection is being closed (`serve`) | 30 s | `RESPONSE_READ_TIMEOUT_S` | connection closed |
 | Idle time between two requests (`serve`) | 5 s | `KEEP_ALIVE_S` (whole seconds) | connection closed |
 
 The limit on text length applies to **every** text value of an event, not only to those a regex

@@ -149,6 +149,55 @@ def test_clients_that_do_not_read_are_closed() -> None:
                 sock.close()
 
 
+CLOSE = REQUEST.replace(b"Host: x", b"Host: x\r\nConnection: close")
+
+
+def _leaving(served: Served, requests: int, last: bytes) -> socket.socket:
+    """A client that does not read, and whose last bytes make the server close the connection
+    when some answers are still in its own buffer."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.settimeout(10)
+    sock.connect(("127.0.0.1", served.port))
+    sock.sendall(REQUEST * requests + last)
+    return sock
+
+
+def _closing_unread(served: Served) -> int:
+    transports = [c.transport for c in list(served.server.server_state.connections)]
+    return sum(t.is_closing() and t.get_write_buffer_size() > 0 for t in transports)
+
+
+@pytest.mark.parametrize("last", [CLOSE, b"not http\r\n\r\n"], ids=["close", "invalid"])
+def test_clients_that_leave_without_reading_give_their_place_back(last: bytes) -> None:
+    app = create_app(Settings(tokens=(TOKEN,)))
+    with serving(app, lambda a: _server(a, 1.0, read_s=2.0, limit=20)) as served:
+        # accepted connections inherit it: how much the system holds is then about the same anywhere
+        served.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        clients = []
+        try:
+            for i in range(19):
+                clients.append(_leaving(served, 150 + 50 * (i % 7), last))
+                time.sleep(0.03)
+            wait_until(lambda: _closing_unread(served) > 0, timeout_s=5)
+            started = time.monotonic()
+            wait_until(lambda: _open_connections(served) == 0, timeout_s=15)
+            assert time.monotonic() - started < 6  # the read time, and some more
+            assert _health(served) == 200
+        finally:
+            for sock in clients:
+                sock.close()
+
+
+def test_a_closing_connection_still_delivers_to_a_slow_reader(served: Served) -> None:
+    with _leaving(served, 350, CLOSE) as sock:
+        received = b""
+        while data := sock.recv(4096):
+            received += data
+            time.sleep(0.01)
+    assert received.count(b"HTTP/1.1 ") == 351
+
+
 def test_a_slow_reader_is_not_cut(served: Served) -> None:
     """The time starts again whenever the client has made room."""
     with _pipelining(served) as sock:
