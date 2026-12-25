@@ -25,3 +25,4 @@ tests/benchmarks/env.*
 *.log
 *.db
 *.db-*
+ca.pem

@@ -1,0 +1,70 @@
+# PatternStudio v2 on several machines, FIRST machine: opens Kafka to the workers of other machines.
+# Used together with docker-compose.runtime.yml, never alone. The other machines run docker-compose.worker.yml.
+# The steps are in docs/runtime.md, "Workers on several machines".
+#
+#   export PATTERNSTUDIO_ADVERTISED_HOST=192.168.1.10   # how the other machines reach this one: IPv4 or name
+#   export PATTERNSTUDIO_BIND_ADDRESS=192.168.1.10      # the address of this machine to listen on
+#   export PATTERNSTUDIO_CLUSTER_PASSWORD=$(openssl rand -hex 24)   # letters and digits only
+#   docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
+#   docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
+#
+# It adds one listener, on port 9094, with TLS and a password (SASL PLAIN, user "patternstudio"). There
+# is no default password, and without PATTERNSTUDIO_BIND_ADDRESS the port stays on 127.0.0.1. The
+# listeners without authentication stay where they were: inside the network of this stack and on
+# 127.0.0.1:29092. Whoever has the password can read and write every topic, rules included: let
+# only the machines of the cluster reach the port, and use an ACL authorizer if they must not trust each other.
+#
+# The certificate is made at the first start, for PATTERNSTUDIO_ADVERTISED_HOST, and kept in the volume
+# kafka-certs. It signs itself, so ca.pem is all that the other machines need. It is no secret, the
+# key stays in the volume. To replace a certificate, delete that volume and copy ca.pem again.
+
+services:
+  kafka-cert:
+    image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+    user: root  # a new volume belongs to root; the files are handed to the user of the broker
+    network_mode: none
+    mem_limit: 512m
+    restart: "no"
+    environment:
+      HOST: ${PATTERNSTUDIO_ADVERTISED_HOST:?set it to the address that other machines use for this one}
+    volumes:
+      - kafka-certs:/certs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        case "$$HOST" in *[!0-9.]*) SAN="dns:$$HOST";; *) SAN="ip:$$HOST";; esac
+        cd /certs
+        # the password only satisfies the file format; the permissions protect the key
+        if [ ! -f "$$HOST.p12" ]; then
+          rm -f new.p12
+          keytool -genkeypair -alias broker -keyalg RSA -keysize 3072 -validity 3650 \
+            -dname CN=patternstudio-kafka -ext "SAN=$$SAN" -storetype PKCS12 -keystore new.p12 -storepass patternstudio
+          mv new.p12 "$$HOST.p12"
+        fi
+        keytool -exportcert -rfc -alias broker -keystore "$$HOST.p12" -storepass patternstudio > ca.pem
+        chown 1000 "$$HOST.p12" ca.pem
+        chmod 400 "$$HOST.p12"
+
+  kafka:
+    depends_on:
+      kafka-cert:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092,CLUSTER://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:29092,CLUSTER://${PATTERNSTUDIO_ADVERTISED_HOST:?}:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT,CLUSTER:SASL_SSL
+      KAFKA_LISTENER_NAME_CLUSTER_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_LISTENER_NAME_CLUSTER_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        user_patternstudio="${PATTERNSTUDIO_CLUSTER_PASSWORD:?choose a long random password of letters and digits}";
+      KAFKA_LISTENER_NAME_CLUSTER_SSL_KEYSTORE_TYPE: PKCS12
+      KAFKA_LISTENER_NAME_CLUSTER_SSL_KEYSTORE_LOCATION: /certs/${PATTERNSTUDIO_ADVERTISED_HOST:?}.p12
+      KAFKA_LISTENER_NAME_CLUSTER_SSL_KEYSTORE_PASSWORD: patternstudio
+    volumes:
+      - kafka-certs:/certs:ro
+    ports:
+      - "${PATTERNSTUDIO_BIND_ADDRESS:-127.0.0.1}:9094:9094"
+
+volumes:
+  kafka-certs:

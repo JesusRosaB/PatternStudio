@@ -31,11 +31,18 @@ def test_every_dependency_has_a_lower_bound_that_ci_installs() -> None:
     )
 
 
+COMPOSE_V2 = (
+    "docker-compose.runtime.yml",
+    "docker-compose.cluster.yml",
+    "docker-compose.worker.yml",
+)
+
+
 def test_the_images_are_pinned_by_digest() -> None:
-    files = [*ROOT.glob("Dockerfile.*"), ROOT / "docker-compose.runtime.yml"]
+    files = [*ROOT.glob("Dockerfile.*"), *(ROOT / name for name in COMPOSE_V2)]
     lines = [line for p in files for line in p.read_text(encoding="utf-8").splitlines()]
     used = [s for s in map(str.strip, lines) if s.startswith(("FROM ", "image: apache"))]
-    assert len(used) == 4
+    assert len(used) == 5
     assert all(re.search(r"@sha256:[0-9a-f]{64}$", s) for s in used)
 
 
@@ -65,6 +72,28 @@ def test_kafka_is_advertised_with_the_address_it_is_published_on(path: Path) -> 
             assert "//localhost" not in line
 
 
-def test_the_workers_of_the_compose_file_forget_idle_keys_after_a_day() -> None:
-    text = (ROOT / "docker-compose.runtime.yml").read_text(encoding="utf-8")
-    assert re.findall(r"--state-ttl-ms=(\d+)", text) == ["86400000"] * 2
+def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
+    """A partition can move to any of them. Idle keys are forgotten after a day."""
+    options = []
+    for name in ("docker-compose.runtime.yml", "docker-compose.worker.yml"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for command in re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE):
+            lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
+            options.append([line for line in lines if not line.startswith("bootstrap=")])
+    assert len(options) == 3 and options[0] == options[1] == options[2]
+    assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
+
+
+def test_the_compose_files_publish_on_this_computer_only() -> None:
+    """Other machines reach one port, the one with a password, and only if an address is given."""
+    ports = []
+    for name in COMPOSE_V2:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for block in re.findall(r"^    ports:\n((?:      - .*\n)+)", text, re.MULTILINE):
+            ports += re.findall(r'- "([^"]+)"', block)
+    assert len(ports) == 6
+    opened = [p for p in ports if not p.startswith("127.0.0.1:")]
+    assert opened == ["${PATTERNSTUDIO_BIND_ADDRESS:-127.0.0.1}:9094:9094"]
+    cluster = (ROOT / "docker-compose.cluster.yml").read_text(encoding="utf-8")
+    assert "CLUSTER:SASL_SSL" in cluster
+    assert "${PATTERNSTUDIO_CLUSTER_PASSWORD:?" in cluster  # no default

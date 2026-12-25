@@ -6,7 +6,7 @@
 #
 #   docker compose -f docker-compose.runtime.yml up -d --build
 #   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
-#   # events: topic patternstudio.events (3 partitions), stream "default"
+#   # events: topic patternstudio.events (3 partitions, or PATTERNSTUDIO_EVENT_PARTITIONS), stream "default"
 #   # alerts: topic patternstudio.alerts, key = match_id, value = alert JSON
 #   # events that could not be processed: topic patternstudio.dead-letter, reason in a header
 #   # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
@@ -15,12 +15,12 @@
 #
 # Every port is published on 127.0.0.1 only, because the broker and the worker metrics have no
 # authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
-# check of the API. To use them from other machines, do not just remove the address. Give Kafka a
-# listener with TLS and SASL (KAFKA_LISTENERS, KAFKA_ADVERTISED_LISTENERS) and give the workers and the
-# API the credentials (docs/runtime.md, "Connecting with TLS and SASL"): add the PATTERNSTUDIO_KAFKA_*
-# variables to "environment" of worker-1, worker-2 and api, because this file does not pass them on from
-# the calling shell, or mount a file; put a reverse proxy with TLS in front of the API. Ports that Docker publishes usually
-# bypass the firewall of the host.
+# check of the API. To use them from other machines, do not just remove the address:
+#   * workers and event producers on other machines: add docker-compose.cluster.yml, which gives Kafka a
+#     listener with TLS and a password, and start docker-compose.worker.yml on each of those machines
+#     (docs/runtime.md, "Workers on several machines");
+#   * the API: put a reverse proxy with TLS in front of it.
+# Ports that Docker publishes usually bypass the firewall of the host.
 #
 # The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
 # environment. There is no default: when it is unset the API answers 401 to everything but
@@ -34,12 +34,10 @@
 #   docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
 #   PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
 #
-# Snapshots: both workers mount the SAME volume (/state). A partition that moves to the other
-# worker (rebalance, crash) must find the previous owner's snapshot, otherwise its open runs
-# are lost (restart from the committed offset). Files are per (topic, partition) and written
-# atomically (temp file + rename), so concurrent workers never corrupt each other's files.
-# With one volume per worker instead, a handed-over partition restarts from the committed
-# offset without its state (or from a stale local snapshot, which only costs replay).
+# State: the workers keep their snapshots in the compacted topic patternstudio.state, so they need no
+# volume and share nothing but Kafka. A partition that moves to another worker, on this machine or on
+# another one, continues with its open sequences and windows. Everything Kafka holds (events, rules,
+# alerts, state) is in the volume kafka-data: "docker compose down" keeps it, "down -v" deletes it.
 
 x-worker: &worker
   build:
@@ -54,16 +52,15 @@ x-worker: &worker
   stop_grace_period: 30s
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  read_only: true  # only the state volume and /tmp can be written
+  read_only: true  # only /tmp can be written
   tmpfs: [/tmp]
   mem_limit: 512m  # raise it if many partitions hold many open runs
-  volumes:
-    - worker-state:/state
 
 services:
   kafka:
     image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
     hostname: kafka
+    restart: unless-stopped
     mem_limit: 2g  # its Java heap takes up to 1 GB
     environment:
       KAFKA_NODE_ID: 1
@@ -79,6 +76,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
     ports:
       - "127.0.0.1:29092:29092" # IPv4 only: connect to 127.0.0.1, not to localhost
     healthcheck:
@@ -93,16 +93,24 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+    environment:
+      # at most this many workers have something to do, on all machines together; read only when the
+      # topic is made, and changing it later mixes up which worker has which key
+      EVENT_PARTITIONS: ${PATTERNSTUDIO_EVENT_PARTITIONS:-3}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         set -e
         T=/opt/kafka/bin/kafka-topics.sh
         B="--bootstrap-server kafka:9092"
-        $$T $$B --create --if-not-exists --topic patternstudio.events --partitions 3 --replication-factor 1
+        $$T $$B --create --if-not-exists --topic patternstudio.events --partitions $${EVENT_PARTITIONS} --replication-factor 1
         $$T $$B --create --if-not-exists --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
         $$T $$B --create --if-not-exists --topic patternstudio.alerts --partitions 3 --replication-factor 1
         $$T $$B --create --if-not-exists --topic patternstudio.dead-letter --partitions 1 --replication-factor 1
+        # the state of the workers; never add partitions to it while it is in use
+        $$T $$B --create --if-not-exists --topic patternstudio.state --partitions 6 --replication-factor 1 \
+          --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 \
+          --config min.cleanable.dirty.ratio=0.1
         $$T $$B --list
     restart: "no"
 
@@ -112,7 +120,7 @@ services:
       - worker
       - --bootstrap=kafka:9092
       - --events=patternstudio.events=default
-      - --state-dir=/state
+      - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
       - --state-ttl-ms=86400000  # a day; no less than your longest window (docs/runtime.md, "State TTL")
@@ -128,7 +136,7 @@ services:
       - worker
       - --bootstrap=kafka:9092
       - --events=patternstudio.events=default
-      - --state-dir=/state
+      - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
       - --state-ttl-ms=86400000  # a day; no less than your longest window (docs/runtime.md, "State TTL")
@@ -176,5 +184,5 @@ services:
       - "127.0.0.1:8000:8000"
 
 volumes:
-  worker-state:
+  kafka-data:
   api-data:

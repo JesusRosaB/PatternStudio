@@ -23,3 +23,5 @@ ui/playwright-report/
 # made by the commands of the README
 /rules*.db*
 /state/
+# made by the steps of docs/runtime.md, "Workers on several machines"
+/ca.pem
