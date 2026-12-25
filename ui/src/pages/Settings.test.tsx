@@ -32,6 +32,10 @@ test("streams: add, refuse a name that is there, edit and delete", async () => {
       return reply(streams[1], 201);
     },
     "PUT /v2/streams/auth": () => reply(streams[0]),
+    "GET /v2/streams/pay": () => fail(404, "stream_not_found"),
+    // someone else described it after the list was loaded
+    "GET /v2/streams/late": () => reply({ name: "late", fields: {}, description: "" }),
+    "GET /v2/streams/auth": () => reply(streams[0]),
     "DELETE /v2/streams/auth": () => {
       streams = streams.slice(1);
       return new Response(null, { status: 204 });
@@ -43,7 +47,12 @@ test("streams: add, refuse a name that is there, edit and delete", async () => {
   let dialog = within(screen.getByRole("dialog"));
   await user.type(dialog.getByLabelText("Name"), "auth");
   await user.click(dialog.getByRole("button", { name: "Save" }));
-  expect(dialog.getByRole("alert").textContent).toContain("described already");
+  expect((await dialog.findByRole("alert")).textContent).toContain("described already");
+  await user.clear(dialog.getByLabelText("Name"));
+  await user.type(dialog.getByLabelText("Name"), "late");
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  expect((await dialog.findByRole("alert")).textContent).toContain("described already");
+  expect(sent("PUT", "/v2/streams/late")).toHaveLength(0);
   await user.clear(dialog.getByLabelText("Name"));
   await user.type(dialog.getByLabelText("Name"), "pay");
   await user.type(dialog.getByLabelText("Field 1"), "amount");

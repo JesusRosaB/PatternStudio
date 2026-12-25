@@ -3,7 +3,7 @@ import { api, ApiError, type Schema, toJson } from "../api/client";
 import { formatTime, type T, useLang, useT } from "../i18n";
 import { describePattern } from "../rule/describe";
 import { readRule } from "../rule/model";
-import { Badge, Button, Dialog, Loading, Notice } from "../ui";
+import { Badge, Button, ConfirmDialog, Dialog, Loading, Notice } from "../ui";
 import { forgetCopy, isSavedAnyway, pathOf, ruleError, type Stored } from "./rule-paths";
 
 type Version = Schema<"VersionOut">;
@@ -67,11 +67,14 @@ function VersionItem({
 export function History({
   id,
   name,
+  version,
   onChange,
   onClose,
 }: {
   id: string;
   name: string;
+  /** The version that the page knows as the current one */
+  version: number;
   onChange(stored: Stored): void;
   onClose(): void;
 }) {
@@ -82,6 +85,9 @@ export function History({
   const [restoring, setRestoring] = useState<number | null>(null);
   const [error, setError] = useState<{ error: ApiError; retry(): void } | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  const [asking, setAsking] = useState<number | null>(null);
+  // the list can be older than the last change of the rule, and the other way round
+  const current = Math.max(version, versions[0]?.version ?? 0);
   const abort = useRef<AbortController>(null);
 
   async function load(before: number | null) {
@@ -109,22 +115,23 @@ export function History({
     return () => abort.current?.abort();
   }, [id]);
 
-  async function restore(version: number) {
-    setRestoring(version);
+  async function restore(from: number) {
+    setAsking(null);
+    setRestoring(from);
     setError(null);
     setDone(null);
     const accept = (stored: Stored) => {
-      const same = stored.version === versions[0]?.version;
+      const same = stored.version === current;
       setDone(
         same
-          ? t("history.same", { from: version })
-          : t("history.restored", { from: version, version: stored.version }),
+          ? t("history.same", { from })
+          : t("history.restored", { from, version: stored.version }),
       );
       forgetCopy(id);
       onChange(stored);
     };
     try {
-      accept(await api.post<Stored>(`${pathOf(id)}/versions/${version}/restore`));
+      accept(await api.post<Stored>(`${pathOf(id)}/versions/${from}/restore`));
       await load(null);
     } catch (cause) {
       const failed = cause as ApiError;
@@ -133,43 +140,55 @@ export function History({
         if (stored) accept(stored);
         await load(null);
       }
-      setError({ error: failed, retry: () => void restore(version) });
+      setError({ error: failed, retry: () => void restore(from) });
     } finally {
       setRestoring(null);
     }
   }
 
   return (
-    <Dialog title={t("history.title", { name })} onClose={onClose} wide>
-      <div className="stack">
-        <p className="muted">{t("history.intro")}</p>
-        {done && <Notice tone="success">{done}</Notice>}
-        {error && (
-          <Notice tone="danger" actions={<Button onClick={error.retry}>{t("action.retry")}</Button>}>
-            {ruleError(t, error.error)}
-          </Notice>
-        )}
-        <ol className="list plain" aria-busy={state === "loading"}>
-          {versions.map((item, i) => (
-            <VersionItem
-              key={item.version}
-              item={item}
-              current={i === 0}
-              busy={restoring === item.version}
-              onRestore={() => restoring === null && void restore(item.version)}
-            />
-          ))}
-        </ol>
-        {state === "loading" && <Loading />}
-        <div className="row end">
-          {next !== null && state === "ready" && (
-            <Button variant="ghost" onClick={() => void load(next)}>
-              {t("history.more")}
-            </Button>
+    <>
+      <Dialog title={t("history.title", { name })} onClose={onClose} wide>
+        <div className="stack">
+          <p className="muted">{t("history.intro")}</p>
+          {done && <Notice tone="success">{done}</Notice>}
+          {error && (
+            <Notice tone="danger" actions={<Button onClick={error.retry}>{t("action.retry")}</Button>}>
+              {ruleError(t, error.error)}
+            </Notice>
           )}
-          <Button onClick={onClose}>{t("action.close")}</Button>
+          <ol className="list plain" aria-busy={state === "loading"}>
+            {versions.map((item) => (
+              <VersionItem
+                key={item.version}
+                item={item}
+                current={item.version === current}
+                busy={restoring === item.version}
+                onRestore={() => restoring === null && setAsking(item.version)}
+              />
+            ))}
+          </ol>
+          {state === "loading" && <Loading />}
+          <div className="row end">
+            {next !== null && state === "ready" && (
+              <Button variant="ghost" onClick={() => void load(next)}>
+                {t("history.more")}
+              </Button>
+            )}
+            <Button onClick={onClose}>{t("action.close")}</Button>
+          </div>
         </div>
-      </div>
-    </Dialog>
+      </Dialog>
+      {asking !== null && (
+        <ConfirmDialog
+          title={t("history.ask", { version: asking })}
+          confirm={t("history.restore")}
+          onConfirm={() => void restore(asking)}
+          onCancel={() => setAsking(null)}
+        >
+          <p>{t("history.ask.text", { version: asking, current })}</p>
+        </ConfirmDialog>
+      )}
+    </>
   );
 }

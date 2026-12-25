@@ -1,16 +1,18 @@
 import { screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import { parseJson } from "../api/json";
 import { button, fail, freshTab, openApp, reply, RULE, type Routes, storedOut } from "../editor/test-app";
 import { newRule } from "../rule/edit";
 import type { Rule } from "../rule/model";
 import { fixture } from "../rule/test-rules";
 import { draft } from "../state/draft";
+import { live } from "../state/live";
 import { trial } from "../state/trial";
 
 beforeEach(() => {
   freshTab();
   trial.reset();
+  live.reset();
 });
 
 const ALL = "GET /v2/rules?limit=1000";
@@ -231,4 +233,148 @@ test("more events than a test may have are not sent", async () => {
   await user.click(button("Run the test"));
   await screen.findByText(/at most 3 events at once, and these are 4/);
   expect(sent("POST", "/v2/dry-run")).toHaveLength(0);
+});
+
+const visit = async (user: Awaited<ReturnType<typeof open>>["user"]) => {
+  await user.click(screen.getByRole("link", { name: "Settings" }));
+  await user.click(screen.getByRole("link", { name: "Test" }));
+  await screen.findByRole("textbox", { name: "Events to try" });
+};
+
+test("the stream stays with the events while the user is on another page, and goes back with them", async () => {
+  const { user, bodyOf } = await open(
+    { "POST /v2/events": () => reply({ accepted: 1, rejected: [] }, 202) },
+    fixture("tpl_order_payment_join"),
+  );
+  await user.selectOptions(screen.getByRole("combobox", { name: "Stream" }), "payment");
+  await write(user, '{"mine":1}');
+  await visit(user);
+  expect((screen.getByRole("combobox", { name: "Stream" }) as HTMLSelectElement).value).toBe("payment");
+  await sendLive(user);
+  await screen.findByText("Accepted: 1.");
+  expect(bodyOf("POST", "/v2/events")).toMatchObject({ stream: "payment" });
+});
+
+test("live: goes on while the user is on another page, and the result is there afterwards", async () => {
+  const answers: ((r: Response) => void)[] = [];
+  const { user, sent } = await open({
+    "GET /v2/health": HEALTH(2),
+    "POST /v2/events": () => new Promise<Response>((resolve) => answers.push(resolve)),
+  });
+  await write(user, "{}\n{}\n{}");
+  await sendLive(user);
+  await waitFor(() => expect(answers).toHaveLength(1));
+  await user.click(screen.getByRole("link", { name: "Settings" }));
+  expect(sent("POST", "/v2/events")[0]!.signal?.aborted ?? false).toBe(false);
+  const leave = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(true);
+  answers[0]!(reply({ accepted: 2, rejected: [] }, 202));
+  await waitFor(() => expect(answers).toHaveLength(2));
+  await user.click(screen.getByRole("link", { name: "Test" }));
+  await screen.findByText("Sending: 2 of 3");
+  await user.click(screen.getByRole("link", { name: "Settings" }));
+  answers[1]!(reply({ accepted: 1, rejected: [] }, 202));
+  await waitFor(() => expect(live.get()?.state).toBe("done"));
+  await user.click(screen.getByRole("link", { name: "Test" }));
+  await screen.findByText("Accepted: 3.");
+});
+
+test("live: the result goes away when the events or the rule change", async () => {
+  const { user } = await open({ "POST /v2/events": () => reply({ accepted: 1, rejected: [] }, 202) });
+  await write(user, "{}");
+  await sendLive(user);
+  await screen.findByText("Accepted: 1.");
+  await user.type(events(), " ");
+  expect(screen.queryByText("Accepted: 1.")).toBeNull();
+  await sendLive(user);
+  await screen.findByText("Accepted: 1.");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Rule" }), "Too cold");
+  expect(screen.queryByText("Accepted: 1.")).toBeNull();
+});
+
+test("live: after a failure only the rest is sent, and the counts go on", async () => {
+  let n = 0;
+  const { user, bodyOf } = await open({
+    "GET /v2/health": HEALTH(2),
+    "POST /v2/events": () =>
+      ++n === 2 ? fail(503, "backend_unavailable")
+      : n === 1 ? reply({ accepted: 1, rejected: [{ index: 1, reason: "too deep" }] }, 202)
+      : reply({ accepted: 0, rejected: [{ index: 0, reason: "too odd" }] }, 202),
+  });
+  await write(user, '{"i":1}\n{"i":2}\n{"i":3}');
+  await sendLive(user);
+  await user.click(await screen.findByRole("button", { name: "Send the rest…" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/Events: 1\./)).toBeTruthy();
+  await user.click(dialog.getByRole("button", { name: "Send live" }));
+  await screen.findByText("Accepted: 1.");
+  expect(bodyOf("POST", "/v2/events")).toMatchObject({ events: [{ i: 3 }] });
+  expect(screen.getByText("Event 2: too deep")).toBeTruthy();
+  expect(screen.getByText("Event 3: too odd")).toBeTruthy();
+});
+
+test("live: when there was no answer, sending the rest warns that events can be there twice", async () => {
+  const { user } = await open({ "POST /v2/events": () => new TypeError("offline") });
+  await write(user, "{}");
+  await sendLive(user);
+  await user.click(await screen.findByRole("button", { name: "Send the rest…" }));
+  expect(within(screen.getByRole("dialog")).getByText(/twice/)).toBeTruthy();
+});
+
+test("live: an event that no request can hold is left out and named; the others go", async () => {
+  const { user, sent } = await open({
+    "GET /v2/health": HEALTH(2),
+    "POST /v2/events": (call) => reply({ accepted: (parseJson(call.body!) as { events: unknown[] }).events.length, rejected: [] }, 202),
+  });
+  await write(user, `{"i":1}\n{"x":"${"y".repeat(100_000)}"}\n{"i":3}`);
+  await sendLive(user);
+  await screen.findByText("Accepted: 2.");
+  expect(sent("POST", "/v2/events")).toHaveLength(2);
+  expect(screen.getByText("Event 2: it is larger than a request can be")).toBeTruthy();
+});
+
+test("live: an example goes with the current time, and the question says that it is one", async () => {
+  const { user, bodyOf } = await open({ "POST /v2/events": () => reply({ accepted: 2, rejected: [] }, 202) });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+  try {
+    await user.click(button("Load an example"));
+    clock.mockReturnValue(1_700_000_600_000);
+    await user.click(button("Send live…"));
+    expect(within(screen.getByRole("dialog")).getByText(/example events that this page made/)).toBeTruthy();
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Send live" }));
+    await screen.findByText("Accepted: 2.");
+    const { events: sentEvents } = bodyOf("POST", "/v2/events") as { events: { timestamp: number }[] };
+    expect(sentEvents.at(-1)!.timestamp).toBeGreaterThan(1_700_000_590_000);
+    expect(events().value).toContain(String(sentEvents[0]!.timestamp));
+    await user.type(events(), "\n");
+    clock.mockReturnValue(1_700_009_000_000);
+    await user.click(button("Send live…"));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.queryByText(/example events that this page made/)).toBeNull();
+    expect(dialog.getByText(/The newest of these events is from/)).toBeTruthy();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("a chosen rule that is not there is not replaced in silence", async () => {
+  trial.change({ ruleId: "gone" });
+  const { user } = await open();
+  await screen.findByText(/“gone” is not available/);
+  await user.click(button("Use this one"));
+  expect(screen.queryByText(/is not available/)).toBeNull();
+  expect(trial.get().ruleId).toBeNull();
+});
+
+test("the doubt about an example of a stored rule is still there after a visit to another page", async () => {
+  const odd = storedOut({ ...RULE, id: "odd", name: "Odd", pattern: { kind: "event", stream: "s", alias: null, where: { kind: "and", items: [
+    { kind: "cmp", field: "a", op: ">", value: 5 }, { kind: "cmp", field: "a", op: "<", value: 3 },
+  ] } } });
+  trial.change({ ruleId: "odd" });
+  const { user } = await open({ [ALL]: () => reply({ rules: [odd], next_after: null }) }, null);
+  await user.click(await screen.findByRole("button", { name: "Load an example" }));
+  expect(screen.getByText(/may not raise an alert/)).toBeTruthy();
+  await visit(user);
+  expect(screen.getByText(/may not raise an alert/)).toBeTruthy();
 });

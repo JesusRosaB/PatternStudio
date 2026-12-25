@@ -558,17 +558,28 @@ export interface Batch {
   events: unknown[];
 }
 
-/** Splits events so that no request has more events or bytes than the server takes. An event that is
- * too large on its own goes alone, and the server says so. */
-export function splitBatches(stream: string, events: unknown[], limits: { events: number; bytes: number }): Batch[] {
+/** Splits events so that no request has more events or bytes than the server takes. `tooLarge` has the
+ * positions of the events that are too large for a request of their own: they are in no batch. */
+export function splitBatches(
+  stream: string,
+  events: unknown[],
+  limits: { events: number; bytes: number },
+): { batches: Batch[]; tooLarge: number[] } {
   const bytesOf = (value: unknown) => new TextEncoder().encode(toJson(value)).length;
   const empty = bytesOf({ stream, events: [] });
   const batches: Batch[] = [];
+  const tooLarge: number[] = [];
   let size = 0;
   events.forEach((event, i) => {
     const bytes = bytesOf(event) + 1; // and a comma
+    if (empty + bytes - 1 > limits.bytes) {
+      tooLarge.push(i);
+      return;
+    }
     const batch = batches.at(-1);
-    if (batch && batch.events.length < limits.events && size + bytes <= limits.bytes) {
+    // the events of a batch follow each other, as the server counts them from its first one
+    const next = batch && batch.start + batch.events.length === i;
+    if (next && batch.events.length < limits.events && size + bytes <= limits.bytes) {
       batch.events.push(event);
       size += bytes;
     } else {
@@ -576,5 +587,5 @@ export function splitBatches(stream: string, events: unknown[], limits: { events
       size = empty + bytes - 1; // no comma after the first one
     }
   });
-  return batches;
+  return { batches, tooLarge };
 }

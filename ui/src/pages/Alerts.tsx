@@ -16,12 +16,18 @@ const REFRESH_MS = 200;
 
 const keyOf = (a: Alert) => `${String(a.seq)} ${a.match_id}`;
 
-/** Newest first, without repetitions, at most `MAX_ALERTS`. */
+/** Newest first, without repetitions, at most `MAX_ALERTS` of each severity: many of one do not push
+ * out the few of another. */
 function merge(fresh: Alert[], old: Alert[]): Alert[] {
   const seen = new Set<string>();
-  return [...fresh, ...old]
-    .filter((a) => !seen.has(keyOf(a)) && seen.add(keyOf(a)))
-    .slice(0, MAX_ALERTS);
+  const counts = new Map<string, number>();
+  return [...fresh, ...old].filter((a) => {
+    const count = counts.get(a.severity) ?? 0;
+    if (count >= MAX_ALERTS || seen.has(keyOf(a))) return false;
+    seen.add(keyOf(a));
+    counts.set(a.severity, count + 1);
+    return true;
+  });
 }
 
 type Connection = StreamState | "connecting";
@@ -38,40 +44,39 @@ function useAlerts(ruleId: string | null, paused: boolean) {
   const [start, setStart] = useState<Schema<"AlertsOut"> | null>(null);
   // Once: after that the stream continues by itself, also with another token.
   const load = useLoad<Schema<"AlertsOut">>(start ? null : `/v2/alerts?limit=${MAX_ALERTS}${query}`);
-  const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [waiting, setWaiting] = useState<Alert[]>([]);
+  /** `waiting`: those that came during a pause. Together, so that none gets lost between the two. */
+  const [{ alerts, waiting }, setLists] = useState<{ alerts: Alert[]; waiting: Alert[] }>({ alerts: [], waiting: [] });
   const [connection, setConnection] = useState<Connection>("connecting");
   const [gap, setGap] = useState(false);
 
   if (load.data && !start) {
     setStart(load.data);
-    setAlerts(((load.data.alerts ?? []) as unknown as Alert[]).toReversed());
+    setLists({ alerts: ((load.data.alerts ?? []) as unknown as Alert[]).toReversed(), waiting: [] });
   }
 
   const stopped = useRef(paused);
   useEffect(() => {
     stopped.current = paused;
     if (paused) return;
-    setAlerts((old) => (waiting.length > 0 ? merge(waiting, old) : old));
-    setWaiting([]);
+    setLists((old) => (old.waiting.length > 0 ? { alerts: merge(old.waiting, old.alerts), waiting: [] } : old));
   }, [paused]);
 
   useEffect(() => {
     if (!start) return;
-    let fresh: Alert[] = []; // newest first
+    let fresh: Alert[] = []; // in the order of arrival
     let timer: ReturnType<typeof setTimeout> | undefined;
     const show = () => {
       timer = undefined;
-      const batch = fresh;
+      const batch = fresh.reverse();
       fresh = [];
-      (stopped.current ? setWaiting : setAlerts)((old) => merge(batch, old));
+      const list = stopped.current ? "waiting" : "alerts";
+      setLists((old) => ({ ...old, [list]: merge(batch, old[list]) }));
     };
     const stop = streamAlerts<Alert>({
       after: Number(start.latest_seq ?? 0),
       ...(ruleId === null ? {} : { ruleId }),
       onAlert(alert) {
-        fresh.unshift(alert);
-        if (fresh.length > MAX_ALERTS) fresh.pop();
+        fresh.push(alert);
         timer ??= setTimeout(show, REFRESH_MS);
       },
       onState: setConnection,
@@ -83,7 +88,9 @@ function useAlerts(ruleId: string | null, paused: boolean) {
     };
   }, [start, ruleId]);
 
-  return { ready: start !== null, load, alerts, waiting: waiting.length, connection, gap };
+  /** The server may keep alerts from before those of the first answer. */
+  const older = (start?.alerts?.length ?? 0) >= MAX_ALERTS;
+  return { ready: start !== null, older, load, alerts, waiting: waiting.length, connection, gap };
 }
 
 function Feed({
@@ -102,9 +109,9 @@ function Feed({
   onClear(): void;
 }) {
   const t = useT();
-  const { ready, load, alerts, waiting, connection, gap } = useAlerts(ruleId, paused);
+  const { ready, older, load, alerts, waiting, connection, gap } = useAlerts(ruleId, paused);
   const shown = useMemo(
-    () => (severity === null ? alerts : alerts.filter((a) => a.severity === severity)),
+    () => (severity === null ? alerts : alerts.filter((a) => a.severity === severity)).slice(0, MAX_ALERTS),
     [alerts, severity],
   );
   if (!ready) {
@@ -159,7 +166,10 @@ function Feed({
           {t(firstRule ? "alerts.noRules.text" : "alerts.empty.text")}
         </EmptyState>
       )}
-      {alerts.length >= MAX_ALERTS && <p className="muted small">{t("alerts.kept", { max: MAX_ALERTS })}</p>}
+      {shown.length >= MAX_ALERTS && <p className="muted small">{t("alerts.kept", { max: MAX_ALERTS })}</p>}
+      {severity !== null && older && shown.length < MAX_ALERTS && (
+        <p className="muted small">{t("alerts.older", { max: MAX_ALERTS })}</p>
+      )}
     </>
   );
 }

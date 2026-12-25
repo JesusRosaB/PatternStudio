@@ -1,5 +1,6 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, expect, test } from "vitest";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, expect, test, vi } from "vitest";
+import { parseJson } from "../api/json";
 import { button, freshTab, openApp, reply, RULE, type Routes, storedOut } from "../editor/test-app";
 import { session } from "../state/session";
 import type { Call } from "../test-server";
@@ -85,6 +86,19 @@ test("opens an alert to see its events", async () => {
   expect(screen.getByRole("link", { name: "Open the rule" }).getAttribute("href")).toBe("#/rules/hot");
 });
 
+test("shows measures with all their digits, without the noise of a fraction", async () => {
+  const cases = [
+    ["123456789", "123456789"], ["12345678901234567890", "12345678901234567890"], ["9007199254740993.0", "9007199254740993"],
+    ["1234567.891", "1234567.891"], ["88.33333333333333", "88.333333"], ["0.30000000000000004", "0.3"], ["-250000001", "-250000001"],
+  ];
+  const { user } = await open(
+    cases.map(([value], i) => alert(i + 1, { details: { agg: "sum", value: parseJson(value!), count: 3 } })),
+  );
+  await screen.findByText("Live");
+  for (const row of rows()) await user.click(row.querySelector("summary")!);
+  for (const [, shown] of cases) await screen.findByText(`Measured sum: ${shown} (events: 3)`);
+});
+
 test("names the key of an alert only if its events have the fields", async () => {
   await open([alert(1, { partition_key: [null] }), alert(2, { partition_key: ["a", null, 7] })]);
   await screen.findByText("Live");
@@ -128,6 +142,43 @@ test("pause stops the list, not the stream", async () => {
   await waitFor(() => expect(times()).toBe(3));
   expect(live.open).toHaveLength(1);
 });
+
+test("alerts that arrive at the moment of resuming are not lost", async () => {
+  const { user, live } = await open([alert(1)]);
+  await screen.findByText("Live");
+  await user.click(button("Pause"));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    live.open[0]!.send(sse(alert(2), alert(3)));
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    act(() => {
+      vi.advanceTimersByTime(1000);
+      fireEvent.click(button("Resume"));
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  await waitFor(() => expect(times()).toBe(3));
+});
+
+test("many alerts of one severity do not push out those of another", async () => {
+  const { user, live } = await open([alert(1, { severity: "critical", rule_name: "Fire" })]);
+  await screen.findByText("Live");
+  live.open[0]!.send(sse(...Array.from({ length: 600 }, (_, i) => alert(2 + i, { severity: "info", rule_name: `Info ${i}` }))));
+  await screen.findByText("Info 599");
+  expect(times()).toBe(500);
+  expect(screen.queryByText("Fire")).toBeNull();
+  await user.selectOptions(screen.getByRole("combobox", { name: "Severity" }), "Critical");
+  await screen.findByText("Fire");
+  expect(times()).toBe(1);
+}, 30_000);
+
+test("a filter says that older alerts were not loaded", async () => {
+  const { user } = await open(Array.from({ length: 500 }, (_, i) => alert(i + 1)));
+  await screen.findByText("Live");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Severity" }), "Critical");
+  await screen.findByText(/may have older ones/);
+}, 30_000);
 
 test("shows that it reconnects, and a gap", async () => {
   const { live } = await open([alert(1)]);

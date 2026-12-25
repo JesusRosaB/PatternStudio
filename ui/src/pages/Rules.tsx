@@ -6,6 +6,7 @@ import { describePattern } from "../rule/describe";
 import { readRule, type Rule } from "../rule/model";
 import { draft, isDirty } from "../state/draft";
 import { href, navigate } from "../state/route";
+import { useSession } from "../state/session";
 import { trial } from "../state/trial";
 import {
   Badge,
@@ -69,6 +70,14 @@ function useRules() {
     }
     if (abort.current?.signal === signal) setLoadingMore(false);
   }, [rest, page]);
+
+  // an error that the session has got over since, as in `useLoad`
+  const { online, access } = useSession();
+  const { error } = rest;
+  const over = (error?.code === "network" && online) || (error?.status === 401 && access === "granted");
+  useEffect(() => {
+    if (over) void loadMore();
+  }, [over, error]);
 
   const rules = useMemo(() => {
     const own = changes.of === page ? changes.byId : new Map<string, Stored | null>();
@@ -208,9 +217,9 @@ export function Rules() {
   const t = useT();
   const { first, rules, next, moreError, loadingMore, loadMore, change } = useRules();
   const [query, setQuery] = useState("");
-  const [history, setHistory] = useState<{ id: string; name: string } | null>(null);
+  const [history, setHistory] = useState<{ id: string; name: string; version: number } | null>(null);
   const [asking, setAsking] = useState<{ id: string; name: string } | null>(null);
-  const [deleted, setDeleted] = useState<Deleted | null>(null);
+  const [deleted, setDeleted] = useState<Deleted[]>([]);
   const top = useRef<HTMLDivElement>(null);
 
   // a search has to know all rules
@@ -219,11 +228,16 @@ export function Rules() {
   useEffect(() => {
     if (complete && !loadingMore && !moreError) void loadMore();
   }, [complete, loadingMore, moreError, loadMore]);
+  useEffect(() => {
+    if (complete && moreError) void loadMore(); // other words, another try
+  }, [wanted]);
   const shown = useMemo(() => (wanted === "" ? rules : rules.filter((r) => contains(r, wanted))), [rules, wanted]);
 
   async function remove({ id, name }: { id: string; name: string }) {
     setAsking(null);
-    setDeleted(null);
+    // what went well needs no more attention; the rest stays until it is solved
+    const others = (list: Deleted[]) => list.filter((d) => d.id !== id && d.state !== "done");
+    setDeleted(others);
     let result: Deleted = { id, name, state: "done" };
     try {
       await api.del(pathOf(id));
@@ -240,7 +254,7 @@ export function Rules() {
         else draft.clear();
       }
     }
-    setDeleted(result);
+    setDeleted((list) => [...others(list), result]);
     top.current?.focus(); // the button that had it is gone
   }
 
@@ -264,18 +278,25 @@ export function Rules() {
         }
       />
       <div className="stack">
-        {deleted?.state === "done" && (
-          <Notice tone="success">{t("rules.deleted", { name: deleted.name })}</Notice>
+        {deleted.map((item) =>
+          item.state === "done" ? (
+            <Notice key={item.id} tone="success">
+              {t("rules.deleted", { name: item.name })}
+            </Notice>
+          ) : item.state === "pending" ? (
+            <Notice
+              key={item.id}
+              tone="warning"
+              actions={<Button onClick={() => void remove(item)}>{t("rules.deleteRetry")}</Button>}
+            >
+              {t("rules.deletedPending", { name: item.name })}
+            </Notice>
+          ) : (
+            <Notice key={item.id} tone="danger">
+              {t("rules.deleteFailed", { name: item.name, reason: ruleError(t, item.error) })}
+            </Notice>
+          ),
         )}
-        {deleted?.state === "pending" && (
-          <Notice
-            tone="warning"
-            actions={<Button onClick={() => void remove(deleted)}>{t("rules.deleteRetry")}</Button>}
-          >
-            {t("rules.deletedPending", { name: deleted.name })}
-          </Notice>
-        )}
-        {deleted?.state === "failed" && <Notice tone="danger">{ruleError(t, deleted.error)}</Notice>}
         <LoadError error={first.error} retry={first.reload} area="rules" />
         {!first.data && first.loading && <Loading />}
         {empty && (
@@ -314,7 +335,7 @@ export function Rules() {
                       key={who.id || i}
                       stored={stored}
                       onChange={(changed) => change(who.id, changed)}
-                      onHistory={() => setHistory(who)}
+                      onHistory={() => setHistory({ ...who, version: stored.version })}
                       onDelete={() => setAsking(who)}
                     />
                   );
@@ -335,7 +356,14 @@ export function Rules() {
         )}
       </div>
       {history && (
-        <History {...history} onChange={(stored) => change(history.id, stored)} onClose={() => setHistory(null)} />
+        <History
+          {...history}
+          onChange={(stored) => {
+            change(history.id, stored);
+            setHistory({ ...history, version: stored.version });
+          }}
+          onClose={() => setHistory(null)}
+        />
       )}
       {asking && (
         <ConfirmDialog

@@ -165,19 +165,19 @@ describe("batches", () => {
   const size = (stream: string, events: unknown[]) => new TextEncoder().encode(toJson({ stream, events })).length;
 
   test("by number of events", () => {
-    const batches = splitBatches("s", [1, 2, 3, 4, 5], { events: 2, bytes: 1000 });
+    const { batches } = splitBatches("s", [1, 2, 3, 4, 5], { events: 2, bytes: 1000 });
     expect(batches).toEqual([
       { start: 0, events: [1, 2] },
       { start: 2, events: [3, 4] },
       { start: 4, events: [5] },
     ]);
-    expect(splitBatches("s", [], { events: 2, bytes: 1000 })).toEqual([]);
+    expect(splitBatches("s", [], { events: 2, bytes: 1000 })).toEqual({ batches: [], tooLarge: [] });
   });
 
   test("by bytes, not characters, up to the last one", () => {
     const events = Array.from({ length: 20 }, (_, i) => ({ text: "ñ€".repeat(i) }));
     const bytes = 200;
-    const batches = splitBatches("señal", events, { events: 1000, bytes });
+    const { batches } = splitBatches("señal", events, { events: 1000, bytes });
     expect(batches.flatMap((b) => b.events)).toEqual(events);
     for (const [i, b] of batches.entries()) {
       expect(size("señal", b.events)).toBeLessThanOrEqual(bytes);
@@ -186,8 +186,11 @@ describe("batches", () => {
     }
   });
 
-  test("an event larger than a whole batch goes alone", () => {
+  test("an event larger than a whole batch stays out, and the positions of the others are kept", () => {
     const big = { text: "x".repeat(300) };
-    expect(splitBatches("s", [1, big, 2], { events: 10, bytes: 100 }).map((b) => b.events)).toEqual([[1], [big], [2]]);
+    expect(splitBatches("s", [big, 1, big, 2, 3], { events: 10, bytes: 100 })).toEqual({
+      batches: [{ start: 1, events: [1] }, { start: 3, events: [2, 3] }],
+      tooLarge: [0, 2],
+    });
   });
 });

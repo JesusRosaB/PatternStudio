@@ -52,6 +52,24 @@ test("search looks at names, ids, descriptions and tags, also in pages not loade
   await row("Too hot");
 });
 
+test("a search goes on after an error, with other words or when the server is back", async () => {
+  let answer: () => Response | Error = () => fail(500, "store_corrupt");
+  const { user } = await open({
+    [`GET ${FIRST}`]: list(two, "hot"),
+    [`GET ${FIRST}&after=hot`]: () => answer(),
+  });
+  await row("Too hot");
+  const box = screen.getByRole("searchbox", { name: "Search the rules" });
+  await user.type(box, "n");
+  await screen.findByText("store_corrupt message");
+  answer = () => new TypeError("offline");
+  await user.type(box, "i");
+  await screen.findByText(/server does not answer/);
+  answer = list([named("z", "Night door")]);
+  await user.click(button("Try again"));
+  await row("Night door");
+});
+
 test("more pages on request", async () => {
   const { user } = await open({
     [`GET ${FIRST}`]: list(two, "hot"),
@@ -122,6 +140,20 @@ test("a deletion that the runtime did not follow can be finished", async () => {
   await screen.findByText("“Too hot” is deleted.");
 });
 
+test("the outcome of one deletion does not hide that of another", async () => {
+  const { user } = await open({
+    "DELETE /v2/rules/hot": () => fail(502, "deploy_failed", { deleted: true }),
+    "DELETE /v2/rules/cold": () => new Response(null, { status: 204 }),
+  });
+  for (const name of ["Too hot", "Too cold"]) {
+    await user.click((await row(name)).getByRole("button", { name: `Delete ${name}` }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await screen.findByText(new RegExp(`“${name}” is deleted`));
+  }
+  expect(screen.getByText(/“Too hot” is deleted, but/)).toBeTruthy();
+  expect(button("Finish the deletion")).toBeTruthy();
+});
+
 test("unsaved changes of a deleted rule become a new rule", async () => {
   const { user } = await open({ "DELETE /v2/rules/hot": () => new Response(null, { status: 204 }) });
   draft.open("hot", storedOut(RULE));
@@ -151,7 +183,7 @@ const version = (n: number, note = "", more = {}) => ({
 
 test("version history: older pages, and restoring one", async () => {
   let restored = false;
-  const { user } = await open({
+  const { user, sent } = await open({
     "GET /v2/rules/hot/versions?limit=20": () =>
       reply({ versions: [...(restored ? [version(4, "restore of version 1")] : []), version(3), version(2)], next_before: 2 }),
     "GET /v2/rules/hot/versions?limit=20&before=2": () =>
@@ -168,10 +200,37 @@ test("version history: older pages, and restoring one", async () => {
   expect(dialog.queryByRole("button", { name: "Restore version 3" })).toBeNull();
   await user.click(dialog.getByRole("button", { name: "Show older versions" }));
   await user.click(await dialog.findByRole("button", { name: "Restore version 1" }));
+  const question = within(screen.getByRole("dialog", { name: "Restore version 1?" }));
+  expect(document.activeElement).toBe(question.getByRole("button", { name: "Cancel" }));
+  expect(sent("POST", "/v2/rules/hot/versions/1/restore")).toHaveLength(0);
+  await user.click(question.getByRole("button", { name: "Restore" }));
   await dialog.findByText("Version 1 is back, as version 4.");
   await dialog.findByText("Restored from version 1");
   await user.click(dialog.getByRole("button", { name: "Close" }));
   await row("Old name");
+});
+
+test("after a restore the old version is not the current one, even if the list does not load again", async () => {
+  let restored = false;
+  const { user } = await open({
+    "GET /v2/rules/hot/versions?limit=20": () =>
+      restored ? fail(500, "store_corrupt") : reply({ versions: [version(1, "", { name: "Old name" })], next_before: null }),
+    "GET /v2/rules/hot": () => reply(storedOut(RULE, 1)),
+    "POST /v2/rules/hot/versions/1/restore": () => {
+      restored = true;
+      return reply(storedOut({ ...RULE, name: "Old name" }, 3));
+    },
+    [`GET ${FIRST}`]: list([storedOut(RULE, 2)]),
+  });
+  await user.click((await row("Too hot")).getByRole("button", { name: "Versions of Too hot" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Versions of “Too hot”" }));
+  await dialog.findByText("Version 1");
+  expect(dialog.queryByText("Current")).toBeNull(); // version 2 is
+  await user.click(dialog.getByRole("button", { name: "Restore version 1" }));
+  await user.click(within(screen.getByRole("dialog", { name: "Restore version 1?" })).getByRole("button", { name: "Restore" }));
+  await dialog.findByText("Version 1 is back, as version 3.");
+  await dialog.findByText("store_corrupt message");
+  expect(dialog.queryByText("Current")).toBeNull();
 });
 
 test("an error of the list can be tried again", async () => {

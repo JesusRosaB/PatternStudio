@@ -3,11 +3,12 @@ import { api, ApiError, type Schema, toJson } from "../api/client";
 import { useLoad } from "../api/useLoad";
 import { Duration, focusUnfinished } from "../editor/blocks/inputs";
 import { toProblems } from "../editor/problems";
-import { errorText, formatNumber, useLang, useT } from "../i18n";
+import { errorText, formatNumber, formatTime, useLang, useT } from "../i18n";
 import { describePattern } from "../rule/describe";
-import { exampleEvents, lastTime, type ReadEvents, readEvents, splitBatches, streamsOf, waitOf, writeEvents } from "../rule/events";
+import { exampleEvents, lastTime, type ReadEvents, readEvents, streamsOf, waitOf, writeEvents } from "../rule/events";
 import { type Num, readRule, type Rule } from "../rule/model";
 import { isBlank, isDirty, useDraft } from "../state/draft";
+import { live, type Refusal, useLive } from "../state/live";
 import { href } from "../state/route";
 import { trial, useTrial } from "../state/trial";
 import {
@@ -26,7 +27,6 @@ import { LoadError } from "./LoadError";
 import { ALL_RULES, identity } from "./rule-paths";
 
 type Limits = Schema<"HealthOut">["limits"];
-type Rejection = { index: number; reason: string };
 
 /** What the server enforces unless its settings say otherwise, in case it does not tell. */
 const DEFAULTS: Limits = {
@@ -43,7 +43,7 @@ interface Subject {
   rule: Rule;
 }
 
-function RejectedEvents({ items, cut = false }: { items: Rejection[]; cut?: boolean }) {
+function RejectedEvents({ items, cut = false }: { items: Refusal[]; cut?: boolean }) {
   const t = useT();
   if (items.length === 0) return null;
   const shown = items.slice(0, 20);
@@ -52,7 +52,7 @@ function RejectedEvents({ items, cut = false }: { items: Rejection[]; cut?: bool
       <h3>{t("test.rejected")}</h3>
       <ul>
         {shown.map(({ index, reason }) => (
-          <li key={index}>{t("test.rejected.item", { n: index + 1, reason })}</li>
+          <li key={index}>{t("test.rejected.item", { n: index + 1, reason: reason ?? t("live.tooLarge") })}</li>
         ))}
         {items.length > shown.length && <li>{t("test.rejected.more", { n: items.length - shown.length })}</li>}
         {cut && <li>{t("test.rejected.many")}</li>}
@@ -65,7 +65,7 @@ function RejectedEvents({ items, cut = false }: { items: Rejection[]; cut?: bool
 
 interface DryRun {
   matches: Alert[];
-  event_errors: Rejection[];
+  event_errors: Refusal[];
   stats: Record<string, unknown>;
 }
 
@@ -155,58 +155,58 @@ function Failure({ outcome, rule }: { outcome: Exclude<Outcome, { kind: "result"
 
 /* --- the live server --- */
 
-type Sending =
-  | { state: "running"; done: number; total: number }
-  | { state: "done" | "stopped"; done: number; total: number; accepted: number; rejected: Rejection[]; error: ApiError | null };
+/** Older events than this are worth a word before they go to the live server. */
+const OLD_MS = 5 * 60_000;
 
 function Live({
   stream,
+  page,
   unsaved,
   off,
   limits,
   read,
+  refresh,
 }: {
   stream: string;
+  /** What the page has now: the result of a send is for that */
+  page: string;
   unsaved: boolean;
   off: boolean;
   limits: Limits;
   /** The events of the box, or `null` after saying what is wrong with them */
   read(): unknown[] | null;
+  /** If the box has an example: writes it again with the current time. */
+  refresh: (() => unknown[]) | null;
 }) {
   const t = useT();
   const lang = useLang();
-  const [asking, setAsking] = useState<unknown[] | null>(null);
-  const [sending, setSending] = useState<Sending | null>(null);
-  const abort = useRef<AbortController>(null);
-  useEffect(() => () => abort.current?.abort(), []);
+  const [asking, setAsking] = useState<{ events: unknown[]; rest: boolean } | null>(null);
+  const sending = useLive();
+  useEffect(() => live.seen(page), [page, sending]);
+  const shown = sending && (sending.seenWith ?? page) === page ? sending : null;
+  const running = shown?.state === "running";
 
-  async function send(events: unknown[]) {
+  function send(events: unknown[]) {
     setAsking(null);
-    const { signal } = (abort.current = new AbortController());
-    const total = events.length;
-    let done = 0;
-    let accepted = 0;
-    const rejected: Rejection[] = [];
-    setSending({ state: "running", done, total });
-    const batches = splitBatches(stream, events, { events: limits.max_ingest_batch, bytes: limits.max_body_bytes });
-    for (const batch of batches) {
-      try {
-        const answer = await api.post<Schema<"IngestOut">>("/v2/events", { stream, events: batch.events }, { signal });
-        accepted += answer.accepted;
-        rejected.push(...answer.rejected.map((r) => ({ index: batch.start + r.index, reason: r.reason })));
-        done += batch.events.length;
-        setSending({ state: "running", done, total });
-      } catch (cause) {
-        if (!signal.aborted) setSending({ state: "stopped", done, total, accepted, rejected, error: cause as ApiError });
-        return;
-      }
-    }
-    setSending({ state: "done", done, total, accepted, rejected, error: null });
+    live.send({
+      stream,
+      events: refresh?.() ?? events,
+      limits: { events: limits.max_ingest_batch, bytes: limits.max_body_bytes },
+    });
+  }
+  function ask() {
+    const events = read();
+    if (events) setAsking({ events, rest: false });
   }
 
   const numbers = (values: Record<string, number>) =>
     Object.fromEntries(Object.entries(values).map(([k, v]) => [k, formatNumber(lang, v)]));
   const seeAlerts = <ButtonLink href={href({ name: "alerts" })}>{t("live.see")}</ButtonLink>;
+  const total = shown?.events.length ?? 0;
+  const example = asking !== null && !asking.rest && refresh !== null;
+  const newest = asking ? lastTime(asking.events) : 0;
+  // without times of their own the events count as 0, 1, 2…
+  const old = asking !== null && !example && newest >= asking.events.length && Date.now() - newest > OLD_MS;
   return (
     <section className="card live" aria-labelledby="live-title">
       <header>
@@ -216,34 +216,54 @@ function Live({
       {unsaved && <p className="muted">{t("live.unsaved")}</p>}
       {off && <p className="muted">{t("live.off")}</p>}
       <div className="row">
-        <Button icon="send" busy={sending?.state === "running"} onClick={() => setAsking(read())}>
+        <Button icon="send" busy={running} onClick={ask}>
           {t("live.send")}
         </Button>
-        {sending?.state === "running" && (
-          <span className="muted">{t("live.progress", numbers({ done: sending.done, n: sending.total }))}</span>
-        )}
+        {running && <span className="muted">{t("live.progress", numbers({ done: shown.done, n: total }))}</span>}
       </div>
-      {sending?.state === "done" && (
-        <Notice tone={sending.accepted > 0 ? "success" : "warning"} actions={seeAlerts}>
-          {t("live.done", numbers({ n: sending.accepted }))}
+      {shown?.state === "done" && (
+        <Notice tone={shown.accepted > 0 ? "success" : "warning"} actions={seeAlerts}>
+          {t("live.done", numbers({ n: shown.accepted }))}
         </Notice>
       )}
-      {sending?.state === "stopped" && (
-        <Notice tone="danger" actions={sending.accepted > 0 && seeAlerts}>
-          <p>{t("live.stopped", numbers({ done: sending.done, n: sending.total, accepted: sending.accepted }))}</p>
-          {sending.error && <p>{errorText(t, sending.error)}</p>}
-          {sending.error?.status === 0 && <p>{t("live.unknown", numbers({ from: sending.done + 1 }))}</p>}
+      {shown?.state === "stopped" && (
+        <Notice
+          tone="danger"
+          actions={
+            <>
+              <Button onClick={() => setAsking({ events: shown.events.slice(shown.done), rest: true })}>
+                {t("live.rest")}
+              </Button>
+              {shown.accepted > 0 && seeAlerts}
+            </>
+          }
+        >
+          <p>{t("live.stopped", numbers({ done: shown.done, n: total, accepted: shown.accepted }))}</p>
+          {shown.error && <p>{errorText(t, shown.error)}</p>}
+          {shown.error?.status === 0 && <p>{t("live.unknown", numbers({ from: shown.done + 1 }))}</p>}
         </Notice>
       )}
-      {sending && sending.state !== "running" && <RejectedEvents items={sending.rejected} />}
+      {shown && !running && <RejectedEvents items={shown.rejected} />}
       {asking && (
         <ConfirmDialog
           title={t("live.confirm.title")}
           confirm={t("live.confirm.send")}
-          onConfirm={() => void send(asking)}
+          onConfirm={() => {
+            if (!asking.rest) return send(asking.events);
+            setAsking(null);
+            live.resume();
+          }}
           onCancel={() => setAsking(null)}
         >
-          <p>{t("live.confirm.text", { n: formatNumber(lang, asking.length), stream })}</p>
+          <p>
+            {t("live.confirm.text", {
+              n: formatNumber(lang, asking.events.length),
+              stream: asking.rest ? (sending?.stream ?? stream) : stream,
+            })}
+          </p>
+          {example && <p>{t("live.confirm.example")}</p>}
+          {old && <p>{t("live.confirm.old", { time: formatTime(lang, newest) })}</p>}
+          {asking.rest && sending?.error?.status === 0 && <p>{t("live.confirm.twice")}</p>}
           <p>{t("live.text")}</p>
         </ConfirmDialog>
       )}
@@ -281,14 +301,14 @@ function Trial({
 }) {
   const t = useT();
   const lang = useLang();
-  const { text, example } = useTrial();
+  const { text, example: last, stream: chosen } = useTrial();
+  const example = last?.text === text ? last : null;
   const now = useDraft();
   const { rule } = subject;
   const health = useLoad<Schema<"HealthOut">>("/v2/health");
   const limits: Limits = { ...DEFAULTS, ...health.data?.limits };
 
   const streams = useMemo(() => streamsOf(rule), [rule]);
-  const [chosen, setChosen] = useState<string | null>(null);
   const stream = chosen !== null && streams.includes(chosen) ? chosen : streams[0]!;
   const usualWait = useMemo(() => waitOf(rule), [rule]);
   const [wait, setWait] = useState<Num | null>(null); // `null`: what the rule needs
@@ -299,6 +319,11 @@ function Trial({
   const abort = useRef<AbortController>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const waitBox = useRef<HTMLDivElement>(null);
+
+  // by its content: a stored rule is another object each time that the page loads the list
+  const ruleText = useMemo(() => toJson(rule), [rule]);
+  const exampleRule = useMemo(() => example && toJson(example.rule), [example]);
+  const page = `${subject.id ?? ""}\n${stream}\n${ruleText}\n${text}`;
 
   const later = useDeferredValue(text);
   const read = useMemo(() => readEvents(later), [later]);
@@ -313,8 +338,8 @@ function Trial({
     return forget;
   }, [rule]);
 
-  function write(next: string) {
-    trial.change({ text: next });
+  function write(next: string, to = chosen) {
+    trial.change({ text: next, stream: to });
     setChecked(false);
     forget();
   }
@@ -324,10 +349,20 @@ function Trial({
     // of `any_of` the example has one part, which can be of another stream
     const from = events.some((e) => e.stream === stream) ? stream : (events[0]?.stream ?? stream);
     const made = writeEvents(events.filter((e) => e.stream === from).map((e) => e.event));
-    setChosen(from);
-    const before = example?.text === text ? example.before : text; // the user's own, not an example
-    write(made);
-    trial.change({ example: { text: made, rule, before, sure } });
+    const before = example?.before ?? { text, stream: chosen }; // the user's own, not an example
+    write(made, from);
+    trial.change({ example: { text: made, stream: from, rule, before, sure } });
+  }
+
+  /** The example in the box, with times up to now. */
+  function refresh(): unknown[] {
+    const { stream: from, rule: its } = example!;
+    const { events } = exampleEvents(its, Date.now());
+    const fresh = events.filter((e) => e.stream === from).map((e) => e.event);
+    const made = writeEvents(fresh);
+    write(made, from);
+    trial.change({ example: { ...example!, text: made } });
+    return fresh;
   }
 
   function readBox(): unknown[] | null {
@@ -431,7 +466,7 @@ function Trial({
                       {...control}
                       value={stream}
                       onChange={(e) => {
-                        setChosen(e.target.value);
+                        trial.change({ stream: e.target.value });
                         forget();
                       }}
                     >
@@ -461,16 +496,16 @@ function Trial({
                 />
               )}
             </Field>
-            {example && example.text === text && example.rule === rule && (
+            {example && exampleRule === ruleText && (
               <Notice
                 tone={example.sure ? "info" : "warning"}
                 actions={
-                  example.before.trim() !== "" && (
+                  example.before.text.trim() !== "" && (
                     <Button
                       variant="ghost"
                       icon="undo"
                       onClick={() => {
-                        write(example.before);
+                        write(example.before.text, example.before.stream);
                         trial.change({ example: null });
                       }}
                     >
@@ -523,6 +558,8 @@ function Trial({
         off={!unsaved && rule.enabled === false}
         limits={limits}
         read={readBox}
+        page={page}
+        refresh={example && refresh}
       />
     </div>
   );
@@ -549,12 +586,24 @@ export function Test() {
   const found = usable.find((s) => s.id === ruleId) ?? (draftRule ? undefined : usable[0]);
   const waiting = !list.data && !list.error && (ruleId !== null || !draftRule);
   const rule = found?.rule ?? draftRule;
+  // the chosen rule is gone or does not run
+  const instead = !waiting && ruleId !== null && found?.id !== ruleId && rule ? rule : null;
 
   return (
     <>
       <PageHeader title={t("nav.test")} intro={t("test.intro")} />
       <div className="stack">
         <LoadError error={list.error} retry={list.reload} />
+        {instead && (
+          <Notice
+            tone="warning"
+            actions={
+              <Button onClick={() => trial.change({ ruleId: found?.id ?? null })}>{t("test.rule.useThis")}</Button>
+            }
+          >
+            {t("test.rule.gone", { id: ruleId ?? "", name: found?.name ?? (instead.name || t("page.rule-new")) })}
+          </Notice>
+        )}
         {waiting ? (
           <Loading />
         ) : rule ? (

@@ -12,6 +12,16 @@ const TYPES: readonly FieldType[] = ["string", "number", "boolean", "any"];
 const pathOf = (name: string) => `/v2/streams/${encodeURIComponent(name)}`;
 const typeText = (type: string) => `streams.type.${type}` as MessageKey;
 
+async function isTaken(name: string): Promise<boolean> {
+  try {
+    await api.get(pathOf(name));
+    return true;
+  } catch (cause) {
+    if ((cause as ApiError).code === "stream_not_found") return false;
+    throw cause;
+  }
+}
+
 interface Row {
   key: number;
   name: string;
@@ -23,13 +33,11 @@ const newRow = (name = "", type: FieldType = "string"): Row => ({ key: keys++, n
 
 function StreamForm({
   stream,
-  taken,
   onSaved,
   onClose,
 }: {
   /** `null`: a new one */
   stream: Stream | null;
-  taken: string[];
   onSaved(): void;
   onClose(): void;
 }) {
@@ -52,18 +60,26 @@ function StreamForm({
     if (saving) return;
     const id = name.trim();
     const bad = !/^[A-Za-z0-9_.-]{1,64}$/.test(id) || /^\.\.?$/.test(id); // a browser resolves . and ..
-    const problem = bad ? "streams.name.bad" : stream === null && taken.includes(id) ? "streams.name.taken" : null;
-    setNameError(problem && t(problem));
+    setNameError(bad ? t("streams.name.bad") : null);
     const fields = rows.map((row) => ({ ...row, name: row.name.trim() })).filter((row) => row.name !== "");
     const twice = fields.find((row, i) => fields.findIndex((other) => other.name === row.name) !== i);
     setError(twice ? t("streams.repeated", { name: twice.name }) : null);
-    if (problem || twice) {
-      const form = e.currentTarget as HTMLElement;
+    const form = e.currentTarget as HTMLElement;
+    const focusWrong = () =>
       requestAnimationFrame(() => form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
+    if (bad || twice) {
+      focusWrong();
       return;
     }
     setSaving(true);
     try {
+      // saving replaces what is there, and the list can be old
+      if (stream === null && (await isTaken(id))) {
+        setNameError(t("streams.name.taken"));
+        setSaving(false);
+        focusWrong();
+        return;
+      }
       await api.put(pathOf(id), {
         description: description.trim(),
         fields: Object.fromEntries(fields.map((row) => [row.name, row.type])),
@@ -221,7 +237,6 @@ export function Streams() {
       {form && (
         <StreamForm
           stream={form.stream}
-          taken={streams.map((s) => s.name)}
           onClose={() => setForm(null)}
           onSaved={() => {
             setForm(null);

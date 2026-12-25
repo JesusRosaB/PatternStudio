@@ -30,9 +30,14 @@ const text = (value: unknown): string => (typeof value === "string" ? value : to
 
 export const isSeverity = (value: unknown): value is Severity => (SEVERITIES as readonly unknown[]).includes(value);
 
-/** Results such as 88.33333333333333 are shorter and read better. */
+/** 88.33333333333333 reads better as 88.333333. What is before the point stays as it is. */
 function short(value: unknown): string {
-  return isNumeric(value) ? String(Number(Number(String(value)).toPrecision(8))) : text(value);
+  if (!isNumeric(value)) return text(value);
+  const [, whole, fraction] = /^(-?\d+)(?:\.(\d+))?$/.exec(String(value)) ?? [];
+  if (whole === undefined) return String(value); // 1e+22
+  if (fraction === undefined || /^0+$/.test(fraction)) return whole;
+  const digits = Math.min(15, Math.max(8, whole.replace("-", "").length + 6));
+  return String(Number(Number(String(value)).toPrecision(digits)));
 }
 
 function aliasTitle(t: T, alias: string): string | null {
