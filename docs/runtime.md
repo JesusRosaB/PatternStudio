@@ -40,7 +40,7 @@ first, where nothing listens: connections then time out, not every time.
 - `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
 
 **Verified against three brokers (2026-12-25).** One laptop, replication factor 3, `min.insync.replicas` 2,
-two workers and the API, about 300 events/s through the API. At the end the events and alerts topics were
+two workers and the API, about 200 events/s through the API (300 in the run of 35 minutes). At the end the events and alerts topics were
 read completely and compared with what the API had accepted. The runs with a frozen worker (60 s) and with a
 hung broker were repeated with the current worker; the others ran shortly before it got the check described in "A
 worker that stood still":
