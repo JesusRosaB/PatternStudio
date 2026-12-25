@@ -37,6 +37,11 @@ three `pay_fail`, 14 % `logout`; about 6-8 % of the events give an alert.
 it is checked against the engine through `/v2/dry-run` (3 000 events, all five rules: identical
 counts). A run is "exact" only if no event was rejected and no request failed; both runs were.
 
+Since these runs, processing-time windows follow the worker's clock instead of the time of the event.
+A burst of `pay_fail` that is processed after the minute in which it was sent counts in the next window,
+so the count of that rule is now approximate (a few alerts more or less, mostly after a worker was
+killed) and the script leaves it out of the Kafka totals.
+
 A ramp step **passes** if accepted >= 95 % of offered, only 2xx answers, ingest p99 <= 1 s, no health
 probe failed and health p99 <= 1 s (Kafka: also the alerts caught up within 30 s of the end of the step).
 The knee is the last passing step; the soak runs at 70 % of its accepted rate.

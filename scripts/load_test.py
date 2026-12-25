@@ -18,6 +18,8 @@ The workload is built so that the number of alerts is computable (see ``Oracle``
 user key space split between the client threads, so the events of one user keep their order.
 Before the run the oracle is checked against the engine through ``/v2/dry-run``. A run is only
 "exact" if every event was accepted; otherwise the expected count is a best effort and says so.
+The count of the burst rule is always approximate (see ``EXACT_RULES``), so the Kafka totals and the
+drain check leave it out.
 """
 
 # ruff: noqa: E501
@@ -59,6 +61,9 @@ from patternstudio.sdk import Client
 WINDOW_MS = 60_000  # tumbling window and sequence bound of the rules
 BOT_RE = r"^bot-[a-z]{2,8}-\d+$"
 RULE_IDS = ("seq-login-transfer", "burst-pay-fail", "big-transfer", "watch-logout", "bot-agent")
+# The window of the burst rule follows the worker's clock, but the oracle only knows when an event
+# was sent: a burst sent just before a minute ends and processed after it counts in the next window.
+EXACT_RULES = tuple(r for r in RULE_IDS if r != "burst-pay-fail")
 # weights of the units a client thread generates (events per unit in brackets)
 UNITS = (("view", 0.80), ("seq", 0.04), ("fail", 0.02), ("logout", 0.14))  # 1, 2, 3, 1
 
@@ -107,7 +112,8 @@ class Oracle:
 
     Valid because (a) every user belongs to one client thread, so its events arrive in the order
     they were generated, (b) a user's sequence events strictly alternate login, transfer, and
-    (c) a user's three ``pay_fail`` events of a burst share one timestamp, so one window bucket.
+    (c) a user's three ``pay_fail`` events of a burst share one timestamp, so one window bucket;
+    the worker may still put a burst in the next one (see ``EXACT_RULES``).
     """
 
     def __init__(self) -> None:
@@ -794,7 +800,7 @@ class Run:
         for w in self.workers:
             self.expected_total.update(w.counts())
         drain = self._drain(
-            sum(self.expected_total.values()), a.drain_s if a.mode == "kafka" else 15
+            sum(self.expected_total[r] for r in EXACT_RULES), a.drain_s if a.mode == "kafka" else 15
         )
         res["drain"] = drain
         if a.mode == "embedded":
@@ -820,7 +826,7 @@ class Run:
         last, last_change = -1, t0
         while time.monotonic() - t0 < limit_s:
             if self.tap:
-                have = sum(self.tap.unique(r) for r in RULE_IDS)
+                have = sum(self.tap.unique(r) for r in EXACT_RULES)
             else:
                 have = int(self._emitted() or 0)
             if self.tap and have >= expected_total:
@@ -830,7 +836,9 @@ class Run:
             elif time.monotonic() - last_change > (20 if self.tap else 2):
                 break
             time.sleep(0.5)
-        have = sum(self.tap.unique(r) for r in RULE_IDS) if self.tap else int(self._emitted() or 0)
+        have = (
+            sum(self.tap.unique(r) for r in EXACT_RULES) if self.tap else int(self._emitted() or 0)
+        )
         return {
             "complete": self.tap is not None and have >= expected_total,
             "s": time.monotonic() - t0,
@@ -1009,7 +1017,7 @@ class Run:
                           "missing": max(0, expected[r] - uniq), "unexpected": max(0, uniq - expected[r]),
                           "duplicates": msgs - uniq}  # fmt: skip
             out["kafka_alerts"] = per
-            out["kafka_alerts_total"] = {k: sum(v[k] for v in per.values())
+            out["kafka_alerts_total"] = {k: sum(per[r][k] for r in EXACT_RULES)
                                          for k in ("expected", "unique", "messages", "missing", "unexpected", "duplicates")}  # fmt: skip
             out["canary_ids"] = len(t.ids.get("canary", ()))
         else:
