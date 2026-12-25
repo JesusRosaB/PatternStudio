@@ -116,7 +116,34 @@ class TestRuleStoreContract:
             store.replace(make_rule("r2", "same"))
         assert store.get("r2").version == 1
         # replace keeping its own name is fine
-        assert store.replace(make_rule("r2", "different")).version == 2
+        assert store.replace(make_rule("r2", "different", severity="info")).version == 2
+
+    def test_an_unchanged_rule_adds_no_version_but_is_deployed_again(
+        self, store: RuleStore
+    ) -> None:
+        store.create(make_rule("r1"))
+        store.mark_deploy("r1", "failed", "boom")
+        before = store.get("r1")
+        same = store.replace(make_rule("r1"), note="again")
+        assert (same.version, same.updated_at_ms) == (1, before.updated_at_ms)
+        assert (same.deploy_status, same.deploy_error) == ("pending", None)
+        assert same.generation == before.generation + 1
+        assert [v.version for v in store.versions("r1")] == [1]
+        store.set_enabled("r1", False)
+        # the enabled state counts: this turns the rule on again
+        changed = store.replace(make_rule("r1"))
+        assert changed.version == 2 and changed.rule.enabled
+        store.set_enabled("r1", False)
+        assert store.replace(make_rule("r1", enabled=False)).version == 2
+
+    def test_equal_numbers_of_another_type_are_a_change(self, store: RuleStore) -> None:
+        def of(value: Any) -> Rule:
+            where = {"kind": "cmp", "field": "a", "op": "==", "value": value}
+            return make_rule("r1", pattern={"kind": "event", "where": where})
+
+        store.create(of(1))
+        assert store.replace(of(True)).version == 2
+        assert store.replace(of(1.0)).version == 3
 
     def test_replace_bumps_version_and_keeps_history(self, store: RuleStore) -> None:
         store.create(make_rule("r1"), note="v1")
@@ -133,8 +160,8 @@ class TestRuleStoreContract:
 
     def test_versions_can_be_read_in_pages(self, store: RuleStore) -> None:
         store.create(make_rule("r1"))
-        for _ in range(6):
-            store.replace(make_rule("r1"))
+        for i in range(6):
+            store.replace(make_rule("r1", description=str(i)))
         assert [v.version for v in store.versions("r1", limit=3)] == [5, 6, 7]
         assert [v.version for v in store.versions("r1", limit=3, before=5)] == [2, 3, 4]
         assert [v.version for v in store.versions("r1", before=3)] == [1, 2]
@@ -253,7 +280,7 @@ class TestRuleStoreContract:
 
     def test_generation_bumps_on_every_write_but_not_mark_deploy(self, store: RuleStore) -> None:
         assert store.create(make_rule("r1")).generation == 1
-        assert store.replace(make_rule("r1")).generation == 2
+        assert store.replace(make_rule("r1", severity="info")).generation == 2
         out = store.set_enabled("r1", False)
         assert (out.generation, out.version) == (3, 2)
         assert store.replace(store.get_version("r1", 1).rule).generation == 4
@@ -278,14 +305,14 @@ class TestRuleStoreContract:
         store.create(make_rule("r1"))
         errors: list[BaseException] = []
 
-        def work() -> None:
+        def work(n: int) -> None:
             try:
-                for _ in range(5):
-                    store.replace(make_rule("r1"))
+                for i in range(5):
+                    store.replace(make_rule("r1", description=f"{n}-{i}"))
             except BaseException as e:  # noqa: BLE001
                 errors.append(e)
 
-        threads = [threading.Thread(target=work) for _ in range(8)]
+        threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
         for th in threads:
             th.start()
         join_all(threads)
@@ -499,7 +526,7 @@ def test_only_the_newest_versions_are_kept(kind: str) -> None:
     for rid in ("r1", "r2"):
         store.create(make_rule(rid, rid))
     for n in range(2, 7):
-        assert store.replace(make_rule("r1", "r1"), note=str(n)).version == n
+        assert store.replace(make_rule("r1", "r1", description=str(n)), note=str(n)).version == n
     assert [(v.version, v.note) for v in store.versions("r1")] == [(4, "4"), (5, "5"), (6, "6")]
     assert [v.version for v in store.versions("r2")] == [1]  # of another rule: not touched
     with pytest.raises(VersionNotFound):
@@ -510,8 +537,8 @@ def test_a_lower_limit_prunes_an_existing_database_at_the_next_write(tmp_path: P
     path = str(tmp_path / "rules.db")
     old = SqliteRuleStore(path)
     old.create(make_rule("r1"))
-    for _ in range(9):
-        old.replace(make_rule("r1"))
+    for i in range(9):
+        old.replace(make_rule("r1", description=str(i)))
     old.close()
     store = SqliteRuleStore(path, max_versions=2)
     assert len(store.versions("r1")) == 10

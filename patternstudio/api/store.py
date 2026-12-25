@@ -11,6 +11,7 @@ refuse a stored rule: reading it alone raises :class:`UnreadableRule`, and the l
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import json
 import sqlite3
 import threading
@@ -106,7 +107,11 @@ class InvalidVersion:
 
 class RuleStore(Protocol):
     def create(self, rule: Rule, note: str = "") -> StoredRule: ...
-    def replace(self, rule: Rule, note: str = "") -> StoredRule: ...
+    def replace(self, rule: Rule, note: str = "") -> StoredRule:
+        """Store ``rule`` as a new version. If it equals the stored rule, only its deploy state
+        starts again (``pending``, next generation): no new version, same ``updated_at_ms``."""
+        ...
+
     def get(self, rule_id: str) -> StoredRule: ...
     def list(
         self,
@@ -234,6 +239,12 @@ class MemoryRuleStore:
                 raise RuleNotFound(rule.id)
             if any(s.rule.name == rule.name and s.rule.id != rule.id for s in self._rules.values()):
                 raise RuleExists("rule name already exists")
+            if _dump(cur.rule) == _dump(rule):
+                same = dataclasses.replace(
+                    cur, deploy_status="pending", deploy_error=None, generation=cur.generation + 1
+                )
+                self._rules[rule.id] = same
+                return self._out(same)
             now = self._clock()
             version = cur.version + 1
             stored = StoredRule(
@@ -564,6 +575,13 @@ class SqliteRuleStore:
             now = self._clock()
             try:
                 with self._conn:
+                    same = self._conn.execute(
+                        "UPDATE rules SET deploy_status = 'pending', deploy_error = NULL,"
+                        " generation = generation + 1 WHERE id = ? AND rule_json = ?",
+                        (rule.id, text),
+                    )
+                    if same.rowcount:
+                        return self._get_unlocked(rule.id)
                     cur = self._conn.execute(
                         "UPDATE rules SET name = ?, rule_json = ?, enabled = ?, tags_json = ?,"
                         " version = version + 1, updated_at_ms = ?, deploy_status = 'pending',"

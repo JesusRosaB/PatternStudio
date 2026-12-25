@@ -174,9 +174,9 @@ v2. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an existing rule and
              "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
 ```
 
-Every replacement or restore adds a version, also when nothing changed. Only the newest 100 are kept
-(`MAX_RULE_VERSIONS`), so a script that writes its rules every minute pushes older versions out in under
-two hours: write a rule only when it changed. `GET /v2/rules/{id}/versions` returns them newest first in
+A replacement or restore adds a version if it changes the stored rule. If nothing changes, the rule is only
+deployed again, and `version` and `updated_at_ms` stay the same. Only the newest 100 versions are kept
+(`MAX_RULE_VERSIONS`). `GET /v2/rules/{id}/versions` returns them newest first in
 pages of `limit` (20 by default, at most 100); pass `next_before` as `before` for the next page. Restoring
 a version brings back its body but keeps the current enabled or disabled state.
 

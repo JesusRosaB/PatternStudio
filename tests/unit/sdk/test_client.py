@@ -63,8 +63,8 @@ def api(sleeps: Sleeps) -> Iterator[Client]:
 
 def test_versions_are_read_page_by_page(api: Client) -> None:
     api.rules.create(v2("r1"))
-    for _ in range(44):
-        api.rules.replace(v2("r1"))
+    for i in range(44):
+        api.rules.replace(v2("r1", description=str(i)))
     assert [v["version"] for v in api.rules.versions("r1")] == list(range(45, 0, -1))
     assert [v["version"] for v in api.rules.versions("r1", limit=3)] == [45, 44, 43]
     assert len(api.rules.versions("r1", limit=25)) == 25

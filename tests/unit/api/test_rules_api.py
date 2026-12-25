@@ -221,8 +221,8 @@ def test_versions_are_pruned_and_paged() -> None:
     app = create_app(Settings(tokens=(TOKEN,), max_rule_versions=5), deployer=FakeDeployer())
     c = TestClient(app, headers=H)
     c.post("/v2/rules", json=v2("a"))
-    for _ in range(7):
-        assert c.put("/v2/rules/a", json=v2("a")).status_code == 200
+    for i in range(7):
+        assert c.put("/v2/rules/a", json=v2("a", description=str(i))).status_code == 200
 
     def page(**params: int) -> tuple[list[int], int | None]:
         body = c.get("/v2/rules/a/versions", params=params).json()
@@ -242,8 +242,8 @@ def test_versions_are_pruned_and_paged() -> None:
 
 def test_a_page_of_versions_is_bounded_by_default(c: TestClient) -> None:
     c.post("/v2/rules", json=v2("a"))
-    for _ in range(24):
-        c.put("/v2/rules/a", json=v2("a"))
+    for i in range(24):
+        c.put("/v2/rules/a", json=v2("a", description=str(i)))
     body = c.get("/v2/rules/a/versions").json()
     assert len(body["versions"]) == 20 and body["next_before"] == 6
 
