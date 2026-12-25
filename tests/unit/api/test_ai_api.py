@@ -9,10 +9,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.settings import Settings
+from patternstudio.ir.models import Rule
+from patternstudio.nl.generate import MAX_OUTPUT_CHARS
 from patternstudio.nl.provider import ProviderError, ProviderUnavailable
 
 from .conftest import TOKEN
-from .fakes import GOOD, GOOD_RULE, Fake, mk_ai
+from .fakes import GOOD, GOOD_RULE, Fake, mk_ai, seq_rule
 
 
 def gen(c: TestClient, text: str = "alert when t > 80", **extra: Any) -> Any:
@@ -324,3 +326,85 @@ def test_ai_model_setting_from_env_and_wired_into_the_provider(
     c, _ = mk_ai(ai_provider="gemini", ai_model="my-model")
     c.post("/v2/ai-generate", json={"text": "alert on x", "lang": "en"})
     assert seen == ["my-model"]
+
+
+REFINE = "change the time limit to 5 minutes"
+
+
+def test_refine_sends_the_current_rule_and_returns_the_new_one() -> None:
+    new = {**GOOD_RULE, "name": "Hotter"}
+    fake = Fake(json.dumps(new))
+    c, deployer = mk_ai(nl=fake)
+    r = gen(c, REFINE, rule=seq_rule("mine"))
+    assert r.status_code == 200 and r.json()["rule"]["name"] == "Hotter"
+    system, user, _ = fake.calls[0]
+    sent = user.split("<current_rule>\n", 1)[1].split("\n</current_rule>", 1)[0]
+    assert json.loads(sent) == Rule.model_validate(seq_rule("mine")).model_dump(mode="json")
+    assert f"<request>\n{REFINE}\n</request>" in user
+    assert "<current_rule>" in system
+    assert c.get("/v2/rules").json()["rules"] == [] and deployer.applied == []
+
+
+def test_refine_accepts_a_v1_rule_and_keeps_large_integers() -> None:
+    fake = Fake()
+    c, _ = mk_ai(nl=fake)
+    v1 = {
+        "id": "v1",
+        "name": "old",
+        "window_type": "simple",
+        "logic": {"field": "v", "operator": ">", "value": 9007199254740993},
+    }
+    assert gen(c, REFINE, rule=v1).status_code == 200
+    assert "9007199254740993" in fake.calls[0][1] and "window_type" not in fake.calls[0][1]
+
+
+@pytest.mark.parametrize(
+    ("rule", "code"),
+    [
+        ({**GOOD_RULE, "severity": "nope"}, "invalid_rule"),
+        ({}, "unknown_rule_format"),
+        (
+            {
+                **GOOD_RULE,
+                "pattern": {
+                    "kind": "event",
+                    "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"},
+                },
+            },
+            "unsafe_regex",
+        ),
+        ([], "validation_error"),
+    ],
+)
+def test_refine_refuses_a_bad_current_rule_without_calling_the_provider(
+    rule: Any, code: str
+) -> None:
+    fake = Fake()
+    c, _ = mk_ai(nl=fake)
+    r = gen(c, REFINE, rule=rule)
+    assert r.status_code == 422 and r.json()["error"]["code"] == code
+    assert fake.calls == []
+
+
+def test_refine_refuses_a_rule_longer_than_any_accepted_reply() -> None:
+    fake = Fake()
+    c, _ = mk_ai(nl=fake)
+    r = gen(c, REFINE, rule={**GOOD_RULE, "description": "d" * MAX_OUTPUT_CHARS})
+    assert r.status_code == 413 and r.json()["error"]["code"] == "rule_too_large"
+    assert fake.calls == []
+
+
+def test_refine_with_a_null_rule_is_a_plain_generation() -> None:
+    fake = Fake()
+    c, _ = mk_ai(nl=fake)
+    gen(c)
+    gen(c, rule=None)
+    assert fake.calls[0] == fake.calls[1]
+
+
+def test_refine_does_not_log_the_rule(caplog: pytest.LogCaptureFixture) -> None:
+    c, _ = mk_ai(nl=Fake())
+    with caplog.at_level(logging.DEBUG):
+        gen(c, REFINE, rule={**GOOD_RULE, "name": "SECRET-RULE-NAME"})
+        gen(c, REFINE, rule={**GOOD_RULE, "severity": "SECRET-RULE-NAME"})
+    assert "SECRET-RULE-NAME" not in caplog.text

@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 from starlette.websockets import WebSocketDisconnect
 
 import patternstudio
@@ -287,11 +287,19 @@ def _routes(routes: Iterable[Any]) -> Iterator[tuple[str, str]]:
         if isinstance(route, Route):
             for method in route.methods or ():
                 yield method.lower(), route.path
+        elif isinstance(route, Mount):
+            yield "get", route.path + "/"
         else:  # recent versions of FastAPI keep the included routers as they are
             yield from _routes(route.original_router.routes)
 
 
-def test_every_route_but_health_refuses_requests_without_a_valid_token() -> None:
+# the health check, and the static files of the console with the redirects to them
+OPEN_ROUTES = {("get", "/v2/health")} | {
+    (method, path) for method in ("get", "head") for path in ("/", "/ui", "/ui/")
+}
+
+
+def test_every_route_but_the_open_ones_refuses_requests_without_a_valid_token() -> None:
     """Whatever a route declares: one that is added later is covered too."""
     app = create_app(Settings(tokens=(TOKEN,)))
 
@@ -303,7 +311,7 @@ def test_every_route_but_health_refuses_requests_without_a_valid_token() -> None
     documented = {(m, p) for p, item in app.openapi()["paths"].items() for m in item}
     assert len(documented) > 25 and ("get", "/v2/health") in documented
     assert routes >= documented | {("get", "/v2/_hidden")}
-    for method, path in sorted(routes - {("get", "/v2/health")}):
+    for method, path in sorted(routes - OPEN_ROUTES):
         url = re.sub(r"\{[^}]*\}", "1", path)
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}):
             r = c.request(method, url, headers=headers)

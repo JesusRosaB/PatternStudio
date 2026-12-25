@@ -145,6 +145,23 @@ def test_explain_dry_run_ai_and_alerts(api: Client) -> None:
     assert api.alerts(limit=5) == {"alerts": [], "latest_seq": 0}
 
 
+def test_ai_generate_sends_the_rule_to_change_only_when_given(sleeps: Sleeps) -> None:
+    bodies: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"valid": True})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://t")
+    with http, Client("http://t", TOKEN, http=http, sleep=sleeps) as c:
+        c.ai_generate("x")
+        c.ai_generate("x", rule=GOOD_RULE)
+        c.ai_generate("x", "es", rule=Rule.model_validate(GOOD_RULE))
+    assert bodies[0] == {"text": "x", "lang": "en"}
+    assert bodies[1] == {"text": "x", "lang": "en", "rule": GOOD_RULE}
+    assert bodies[2]["lang"] == "es" and bodies[2]["rule"]["id"] == GOOD_RULE["id"]
+
+
 def test_streams_and_webhooks_roundtrip(sleeps: Sleeps) -> None:
     http = make_app(allow_private_webhooks=True)
     with Client("http://testserver", TOKEN, http=http, sleep=sleeps) as api:

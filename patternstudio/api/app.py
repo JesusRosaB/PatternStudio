@@ -24,6 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import patternstudio
 from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorized
 from patternstudio.api.backend import Backend, BackendDeployer
+from patternstudio.api.console import console_routes, is_console_request
 from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
@@ -146,13 +147,17 @@ class HealthOut(TypedDict):
 
 
 class AuthMiddleware:
-    """Default-deny auth for every http/websocket request; only ``GET /v2/health`` is open."""
+    """Default-deny auth for every http/websocket request.
+
+    Open are ``GET /v2/health`` and, unless it is off, the static files of the console.
+    """
 
     def __init__(self, app: ASGIApp, settings: Settings, cors: bool) -> None:
         self.app = app
         self.disabled = settings.auth_disabled
         self.known = digests(settings.tokens)
         self.cors = cors
+        self.console = settings.console
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
@@ -167,6 +172,9 @@ class AuthMiddleware:
         if kind == "http":
             method = scope["method"]
             if method == "GET" and scope["path"] == "/v2/health":
+                await self.app(scope, receive, send)
+                return
+            if self.console and is_console_request(scope):
                 await self.app(scope, receive, send)
                 return
             preflight = "origin" in headers and "access-control-request-method" in headers
@@ -324,6 +332,8 @@ def create_app(
     app.include_router(build_webhooks_router(ctx))
     app.include_router(build_ai_router(ctx))
     app.include_router(build_metrics_router(ctx))
+    if settings.console:
+        app.router.routes.extend(console_routes())
 
     def _openapi() -> dict[str, Any]:
         if app.openapi_schema is None:

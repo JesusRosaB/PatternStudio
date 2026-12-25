@@ -5,10 +5,11 @@ Framework-free: nothing here imports FastAPI or ``patternstudio.api``. LLM outpu
 """
 
 from patternstudio.nl.generate import GenerationResult, generate_rule
-from patternstudio.nl.prompt import SYSTEM_PROMPT_V2
+from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import NLProvider, ProviderError, ProviderUnavailable, RuleRejected
 
 __all__ = [
+    "SYSTEM_PROMPT_REFINE",
     "SYSTEM_PROMPT_V2",
     "GenerationResult",
     "NLProvider",

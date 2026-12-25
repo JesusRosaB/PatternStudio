@@ -292,9 +292,15 @@ class Client:
         out: JsonDict = self._request("POST", "/v2/dry-run", body=body)
         return out
 
-    def ai_generate(self, text: str, lang: Lang = "en") -> JsonDict:
-        """Never retried: every call costs a model request."""
-        out: JsonDict = self._request("POST", "/v2/ai-generate", body={"text": text, "lang": lang})
+    def ai_generate(self, text: str, lang: Lang = "en", *, rule: Any = None) -> JsonDict:
+        """A rule from ``text``, or ``rule`` changed as ``text`` says. Nothing is stored.
+
+        Never retried: every call costs a model request.
+        """
+        body: JsonDict = {"text": text, "lang": lang}
+        if rule is not None:
+            body["rule"] = _rule_payload(rule)
+        out: JsonDict = self._request("POST", "/v2/ai-generate", body=body)
         return out
 
     def alerts(

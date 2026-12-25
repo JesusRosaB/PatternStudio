@@ -13,6 +13,18 @@
             "title": "Lang",
             "type": "string"
           },
+          "rule": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule"
+          },
           "text": {
             "title": "Text",
             "type": "string"

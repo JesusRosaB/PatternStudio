@@ -65,6 +65,9 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
 
 - With no tokens configured, everything but health answers 401. The API is never open by accident:
   only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it.
+- The files of the web console (`GET` and `HEAD` under `/ui/`, and `/`, which leads there) are public.
+  They hold no data: every call the console makes to `/v2` needs a token.
+  `PATTERNSTUDIO_API_CONSOLE=false` turns the console off.
 - Unknown paths also answer 401 without a token. Tokens in the query string are ignored.
 - All tokens have the same rights. There are no roles, no per-rule permissions and no tenants.
 - Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of
@@ -78,7 +81,7 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
   included). A reverse proxy with its own timeouts
   and a limit per client address prevents that.
 
-`GET /v2/health` is the only open route. **`HEAD /v2/health` answers 401** (405 with a token), so
+`GET /v2/health` is the only open route of the API. **`HEAD /v2/health` answers 401** (405 with a token), so
 configure load balancer probes to use GET. The open route is matched on the path the server
 receives: a proxy that adds a prefix (`/ps/v2/health`) must strip it, otherwise health answers 401
 too.
@@ -129,7 +132,7 @@ dry-runs; a worker has `--max-run-events`. Raising it is expensive for rules wit
 "Sequence bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max`
 never lose a match this way.
 
-Other variables: `DB`, `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
+Other variables: `DB`, `CONSOLE` (`true`), `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
 (3 600 000), `EVENT_KEY_FIELDS`, `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
 `WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
 `serve` with exit code 2.
@@ -409,6 +412,13 @@ Linux image took 1.03 times the estimate for one pattern, and 1.05 s for a full 
 deploys anything: a person should read the explanation, then create the rule. Check `valid`, since the
 answer is 200 also when no valid rule came out.
 
+With `"rule"` in the body, `text` says what to change in that rule ("change the time limit to 5
+minutes") and the answer is the whole changed rule. The rule passes the same checks as in
+`POST /v2/rules` before the provider is called, and may have at most 20 000 characters as JSON (413
+`rule_too_large`). The model is told to change nothing else and to keep the `id`, but the server does not
+check that: compare the two rules before you replace the old one. In the SDK:
+`client.ai_generate(text, rule=rule)`.
+
 It is off (503 `ai_not_configured`) until the extra is installed and both variables are set:
 
 ```
@@ -439,7 +449,7 @@ that ends in a provider error still counts; one that ends in `busy` does not.
 - When the provider fails the client gets 502 `ai_provider_error`, whatever the reason. The log line
   `ai-generate` has the HTTP status of the provider as `provider_status`: 429 is a quota, 503 an
   overloaded service, `-` no answer in time or no HTTP answer.
-- The text is sent to Google. Do not put secrets in it.
+- The text, and the rule to change, are sent to Google. Do not put secrets in them.
 - **Prompt injection is contained, not prevented.** The model's output passes the same checks as a
   rule from a user, so it cannot get an invalid rule or a refused regex accepted, and it triggers no
   action. But a hostile text can still produce a valid rule that does something other than asked.

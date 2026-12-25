@@ -22,15 +22,16 @@ from patternstudio.explain import Explanation, explain
 from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
 from patternstudio.ir.models import Rule
 from patternstudio.ir.validate import RuleValidationError
-from patternstudio.nl.prompt import SYSTEM_PROMPT_V2
+from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import NLProvider, RuleRejected
 
+MAX_OUTPUT_CHARS = 20_000  # of one model reply
 MAX_PREVIOUS_OUTPUT = 2000
 MAX_ERROR_CHARS = 300
 MAX_ERRORS = 10
 _MAX_START_POINTS = 20  # how many '{' are tried as the start of the object (prose with braces)
 _DELIMITER_TAGS = re.compile(
-    r"<(\s*/?\s*(?:request|previous_output|validation_errors)\b)", re.IGNORECASE
+    r"<(\s*/?\s*(?:request|current_rule|previous_output|validation_errors)\b)", re.IGNORECASE
 )
 
 Validator = Callable[[dict[str, Any]], Rule]
@@ -52,6 +53,13 @@ def _clip(text: str, limit: int) -> str:
 def _escape_tags(text: str) -> str:
     """Stop untrusted text from closing or opening the delimiters used in the prompt."""
     return _DELIMITER_TAGS.sub(r"&lt;\1", text)
+
+
+def current_rule_json(rule: Rule) -> str:
+    """``rule`` as it is put in the prompt. Delimiters inside its strings are escaped the JSON way,
+    so the model still reads the same values."""
+    text = json.dumps(rule.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"))
+    return _DELIMITER_TAGS.sub(r"\\u003c\1", text)
 
 
 def _balanced_end(text: str, start: int) -> int | None:
@@ -162,8 +170,12 @@ def _default_validator(key_field: str) -> Validator:
     return validate
 
 
-def _user_message(text: str, previous: str | None, errors: list[str]) -> str:
+def _user_message(
+    text: str, previous: str | None, errors: list[str], current: Rule | None = None
+) -> str:
     msg = f"<request>\n{_escape_tags(text)}\n</request>"
+    if current is not None:
+        msg = f"<current_rule>\n{current_rule_json(current)}\n</current_rule>\n\n{msg}"
     if previous is None:
         return msg
     listed = "\n".join(f"- {_escape_tags(e)}" for e in errors)
@@ -175,14 +187,16 @@ def _user_message(text: str, previous: str | None, errors: list[str]) -> str:
     )
 
 
-def _try(output: str, validator: Validator, max_output_chars: int) -> tuple[Rule | None, list[str]]:
+def _try(
+    output: str, validator: Validator, max_output_chars: int, current: Rule | None
+) -> tuple[Rule | None, list[str]]:
     if len(output) > max_output_chars:
         return None, [f"reply too long (more than {max_output_chars} characters)"]
     payload, reason = extract_object(output)
     if payload is None:
         return None, [reason or "no JSON object found in the reply"]
-    payload.setdefault("id", "ai-generated")
-    payload.setdefault("name", "AI generated rule")
+    payload.setdefault("id", "ai-generated" if current is None else current.id)
+    payload.setdefault("name", "AI generated rule" if current is None else current.name)
     try:
         return validator(payload), []
     except Exception as exc:  # noqa: BLE001 - any validator failure means "not valid"
@@ -197,14 +211,17 @@ def generate_rule(
     max_attempts: int = 3,
     key_field: str = "sensor_id",
     timeout_s: float = 20.0,
-    max_output_chars: int = 20_000,
+    max_output_chars: int = MAX_OUTPUT_CHARS,
     validator: Validator | None = None,
+    current: Rule | None = None,
 ) -> GenerationResult:
     """Turn ``text`` into a validated rule, re-prompting with the errors up to ``max_attempts``.
 
     Provider exceptions propagate. ``validator`` (dict -> Rule, raising anything on failure,
-    ``RuleRejected`` to carry messages) defaults to plain IR v2 / v1 validation.
+    ``RuleRejected`` to carry messages) defaults to plain IR v2 / v1 validation. With ``current``
+    the text says what to change in that rule, and the result is the whole changed rule.
     """
+    system = SYSTEM_PROMPT_V2 if current is None else SYSTEM_PROMPT_REFINE
     check = validator if validator is not None else _default_validator(key_field)
     attempts = max(1, max_attempts)
     raw = ""
@@ -212,10 +229,10 @@ def generate_rule(
     previous: str | None = None
     for attempt in range(1, attempts + 1):
         output = provider.complete(
-            SYSTEM_PROMPT_V2, _user_message(text, previous, errors), timeout_s=timeout_s
+            system, _user_message(text, previous, errors, current), timeout_s=timeout_s
         )
         raw = output[:max_output_chars]
-        rule, errors = _try(output, check, max_output_chars)
+        rule, errors = _try(output, check, max_output_chars, current)
         if rule is not None:
             return GenerationResult(rule, raw, attempt, [], explain(rule, lang))
         previous = raw

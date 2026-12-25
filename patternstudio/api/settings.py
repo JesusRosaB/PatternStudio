@@ -31,6 +31,7 @@ _AT_LEAST_1 = (
     "max_run_events",
 )
 _TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
 
 
 def _csv(value: str) -> tuple[str, ...]:
@@ -41,6 +42,7 @@ def _csv(value: str) -> tuple[str, ...]:
 class Settings:
     tokens: tuple[str, ...] = field(default=(), repr=False)
     auth_disabled: bool = False
+    console: bool = True  # serve the web console at /ui/ (its static files need no token)
     max_body_bytes: int = 1_048_576
     max_ingest_batch: int = 1000
     max_dryrun_events: int = 10_000
@@ -142,6 +144,12 @@ class Settings:
         def flag(name: str) -> bool:
             return env.get(p + name, "").strip().lower() in _TRUE
 
+        def switch(name: str, default: bool) -> bool:
+            raw = env.get(p + name, "").strip().lower()
+            if raw and raw not in _TRUE | _FALSE:
+                raise ValueError(f"{p + name} must be 1/true or 0/false")
+            return raw in _TRUE if raw else default
+
         def num(name: str, default: int) -> int:
             raw = env.get(p + name)
             if raw is None or not raw.strip():
@@ -177,6 +185,7 @@ class Settings:
         return cls(
             tokens=_csv(env.get(p + "TOKENS", "")),
             auth_disabled=flag("AUTH_DISABLED"),
+            console=switch("CONSOLE", d.console),
             max_body_bytes=num("MAX_BODY_BYTES", d.max_body_bytes),
             max_ingest_batch=num("MAX_INGEST_BATCH", d.max_ingest_batch),
             max_dryrun_events=num("MAX_DRYRUN_EVENTS", d.max_dryrun_events),

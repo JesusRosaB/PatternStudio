@@ -1,7 +1,9 @@
 """``POST /v2/ai-generate``: natural language -> validated rule. Never stores or deploys.
 
+With ``rule`` in the body the text says what to change in that rule.
+
 The model output is untrusted: it goes through the same ``parse_rule_payload`` +
-``ensure_safe_regex`` pipeline as user-submitted rules. Prompts, model output, feedback and
+``ensure_safe_regex`` pipeline as user-submitted rules. Prompts, rules, model output, feedback and
 provider exception messages are never logged (only token id, attempts, validity, duration and
 the error class and the provider's HTTP status, a number).
 """
@@ -25,7 +27,7 @@ from patternstudio.api.routes_rules import ExplainOut
 from patternstudio.api.schemas import parse_rule_payload
 from patternstudio.ir.models import Rule
 from patternstudio.nl.gemini import GeminiProvider
-from patternstudio.nl.generate import generate_rule
+from patternstudio.nl.generate import MAX_OUTPUT_CHARS, current_rule_json, generate_rule
 from patternstudio.nl.provider import (
     NLProvider,
     ProviderError,
@@ -40,6 +42,7 @@ class AiBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str
     lang: Literal["en", "es"] = "en"
+    rule: dict[str, Any] | None = None
 
 
 class AiOut(TypedDict):
@@ -93,6 +96,18 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
                 return lazy[0]
         raise ApiError(503, "ai_not_configured", "no AI provider is configured")
 
+    def current_rule(payload: dict[str, Any]) -> Rule:
+        rule = parse_rule_payload(payload, s)
+        ensure_safe_regex(rule, s)
+        # the reply is the whole rule: a longer one could only fail, after paying every attempt
+        if len(current_rule_json(rule)) > MAX_OUTPUT_CHARS:
+            raise ApiError(
+                413,
+                "rule_too_large",
+                f"a rule to change may have at most {MAX_OUTPUT_CHARS} characters as JSON",
+            )
+        return rule
+
     def validator(payload: dict[str, Any]) -> Rule:
         """The user-rule pipeline (shape guards, size limit, v1 compile, regex safety)."""
         try:
@@ -105,6 +120,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
     @router.post("/ai-generate", response_model=AiOut)
     def ai_generate(body: AiBody, token: Annotated[str, Depends(require_token)]) -> AiOut:
         text = _clean_text(body.text, s.ai_max_text_chars)
+        current = None if body.rule is None else current_rule(body.rule)
         nl = provider()
         if not slots.acquire(blocking=False):
             raise ApiError(
@@ -132,6 +148,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
                 key_field=s.v1_key_field,
                 timeout_s=s.ai_timeout_s,
                 validator=validator,
+                current=current,
             )
         except ApiError:
             raise
