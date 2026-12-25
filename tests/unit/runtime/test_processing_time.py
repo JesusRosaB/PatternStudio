@@ -19,7 +19,7 @@ from patternstudio.runtime import (
     Worker,
     WorkerConfig,
 )
-from patternstudio.runtime.memory import partition_for_key
+from patternstudio.runtime.memory import MemorySource, partition_for_key
 
 T0 = 1_700_000_000_000
 HOUR = 3_600_000
@@ -401,6 +401,25 @@ def test_a_busy_partition_does_not_hold_the_alerts_of_a_quiet_one_for_ever() -> 
         clock.advance(1000)
     assert len(d.alerts) == 1
     assert 70_000 <= d.alerts[0] <= 131_000
+
+
+@pytest.mark.parametrize("end", [None, -1001])
+@pytest.mark.parametrize(("fetch_ms", "alerts"), [(2500, []), (HOUR, [20_000])])
+def test_an_unknown_log_end_counts_as_records_waiting(
+    monkeypatch: pytest.MonkeyPatch, end: int | None, fetch_ms: int, alerts: list[int]
+) -> None:
+    """1 s is left for the ``A``. Its ``B`` comes with the first fetch, or never: then the alert
+    comes 10 s later."""
+    monkeypatch.setattr(MemorySource, "end_offset", lambda self, t, p: end)
+    d = _Deployment(ABSENCE)
+    _open_run(d, 9000)
+    d.start()
+    for ms in range(0, 20_000, 500):
+        if ms == fetch_ms:
+            d.produce(0, t="B")
+        d.worker.step()
+        d.clock.advance(500)
+    assert d.alerts == alerts
 
 
 def test_an_unknown_log_end_and_empty_polls_after_a_restart() -> None:

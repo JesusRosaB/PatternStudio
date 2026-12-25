@@ -65,13 +65,14 @@ catches up must not hold back alerts for ever. If the clock is behind the snapsh
 or set back) the runs move back by the difference, so they keep the time they had left; the
 watermark does not go back, so an absence alerts once the clock has also passed it. A real consumer
 polls empty until its first fetch arrives, so while the log end read at the restore says that
-records are waiting, the partition sleeps for at least ``FIRST_FETCH_MS`` unless its first record
-arrives. After that the clock runs, so a run has the rest of its ``within_ms`` for its events to be
-read. A partition rebuilt after a failure without having processed anything since its snapshot
-continues from the failure instead of from the snapshot, which may be old. After a crash nobody
-knows how long the worker lived on after its last snapshot, so that time counts as downtime too and
-an absence alerts that much later. To keep it short, a quiet partition with pending deadlines is
-saved again every ``QUIET_SAVE_MS``. With an event-time policy nothing sleeps or moves.
+records are waiting, or is unknown, the partition sleeps for at least ``FIRST_FETCH_MS`` unless its
+first record arrives. After that the clock runs, so a run has the rest of its ``within_ms`` for its
+events to be read. A partition rebuilt after a failure without having processed anything since its
+snapshot continues from the failure instead of from the snapshot, which may be old. After a crash
+nobody knows how long the worker lived on after its last snapshot, so that time counts as downtime
+too and an absence alerts that much later. To keep it short, a quiet partition with pending
+deadlines is saved again every ``QUIET_SAVE_MS``; a worker that crashes more often than that never
+gets to its alerts. With an event-time policy nothing sleeps or moves.
 
 **Timestamps ahead of the clock.** An event whose time is more than
 ``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
@@ -512,7 +513,7 @@ class Worker:
         self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
         # partitions asleep since a restore (module doc, Downtime): clock of the restore
         self._asleep: dict[TopicPartition, int] = {}
-        self._waiting: set[TopicPartition] = set()  # restored before the end of their log
+        self._waiting: set[TopicPartition] = set()  # restored before the (known) end of their log
         # of a partition dropped after a failure: its next_offset, and when its timers stopped
         self._stopped: dict[TopicPartition, tuple[int, int]] = {}
         self._no_save_time_logged = False
@@ -734,7 +735,7 @@ class Worker:
             if type(end) is int and end >= 0 and rt.next_offset > end:  # < 0: unknown
                 self._corrupt(tp, f"snapshot next_offset {rt.next_offset} past log end {end}")
                 return self._fresh_runtime(tp)
-            if type(end) is int and rt.next_offset < end:
+            if type(end) is not int or end < 0 or rt.next_offset < end:  # unknown: be patient
                 self._waiting.add(tp)
         self.metrics["snapshots_restored"] += 1
         if rt.stopped_ms is None and not self._event_time and not self._no_save_time_logged:
