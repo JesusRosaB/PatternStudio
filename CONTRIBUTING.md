@@ -66,6 +66,8 @@ script by hand to look at the console without Kafka, a key or a database.
 - After a change of `patternstudio/ir/models.py`, the templates or the examples of the prompt, run
   `python scripts/export_ui_fixtures.py`, and bring `ui/src/rule/model.ts` in line with the model.
 - Every text is in `ui/src/i18n/en.ts` and `es.ts`. Colours are in `ui/src/styles/tokens.css`.
+- `ui/screenshots.mjs` takes the pictures of the README again; its first lines say how. Look at each one before
+  you commit it: it must show example data only.
 - The console loads nothing from other hosts, and its content security policy blocks inline scripts.
 
 ## Changes
