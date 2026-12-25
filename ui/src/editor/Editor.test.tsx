@@ -534,7 +534,8 @@ describe("the draft", () => {
   test.each([1, 0])("Test takes the rule in the editor, not the one chosen before (link %i)", async (link) => {
     const { user, sent, bodyOf } = await openApp("#/rules/hot", {
       "GET /v2/rules": () => json(toJson({ rules: [storedOut(RULE), storedOut({ ...RULE, id: "b", name: "B" })] })),
-      "POST /v2/dry-run": () => json({ matches: [], rejected: [], truncated: false, warnings: [] }),
+      "POST /v2/dry-run": () =>
+        json({ matches: [], event_errors: [], stats: { events_processed: 1, events_rejected: 0, matches: 0 } }),
     });
     await screen.findByDisplayValue("Too hot");
     act(() => trial.change({ ruleId: "b" }));
@@ -546,7 +547,8 @@ describe("the draft", () => {
     expect(chosen.selectedOptions[0]!.textContent).toBe("In the editor, not saved: Too hot!");
     await user.click(button("Load an example"));
     await user.click(button("Run the test"));
-    await waitFor(() => expect(sent("POST", "/v2/dry-run")).toHaveLength(1));
+    await screen.findByText(/raises no alert/);
+    expect(sent("POST", "/v2/dry-run")).toHaveLength(1);
     expect(bodyOf("POST", "/v2/dry-run")).toMatchObject({ rule: { name: "Too hot!" } });
   });
 
