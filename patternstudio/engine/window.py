@@ -54,7 +54,7 @@ from typing import Any
 from patternstudio.engine.aggregates import aggregate
 from patternstudio.engine.match import RawMatch
 from patternstudio.engine.matcher import MatchContext, register_matcher
-from patternstudio.engine.predicates import Compiled, compare, compile_predicate
+from patternstudio.engine.predicates import Compiled, check_regex, compare, compile_predicate
 from patternstudio.ir.models import Rule, WindowNode
 
 History = list[list[Any]]
@@ -85,6 +85,8 @@ class WindowMatcher:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "where", compile_predicate(self.node.where))
+        if self.node.op == "regex":
+            check_regex(str(self.node.value))
 
     @property
     def streams(self) -> frozenset[str]:

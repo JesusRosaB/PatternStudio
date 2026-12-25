@@ -141,11 +141,20 @@ exact v2 output for D1, D3, D4, D5 and D7.
 - **Why:** such a condition is a mistake that would never, or always, alert.
 - **Tests:** `test_deviation_unusable_between`, `test_deviation_between_text_bounds`.
 
+### D10. An invalid regular expression is refused
+
+- **v1:** the comparison raises for every event; the engine swallows the error and the rule never alerts.
+- **v2:** the engine raises `RuleValidationError` when the rule is added, the API answers 422, and a worker
+  rejects the rule.
+- **Why:** the author learns of the mistake. As a condition that is always false, it would also alert on
+  every event under `NOT`.
+- **Tests:** `test_the_engine_refuses_a_rule_with_an_invalid_regex` in
+  `tests/unit/engine/test_predicates_compiled.py`.
+
 ## Not deviations (checked)
 
 - Session reset is `ts - last_ts > gap` (strict), in both (except after timestamp 0, D5).
 - `rate` spans the first to last history entry including non-numeric entries, in both.
 - An event without the window field still evaluates the window (sliding/session/tumbling) and
   can alert, in both.
-- Invalid regex: v1 raises inside the rule (swallowed, no alert); v2 returns false.
 - Equal timestamps and missing `status`/`value` fields are covered by the random generator.

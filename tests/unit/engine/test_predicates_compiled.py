@@ -9,8 +9,10 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from patternstudio.engine import Engine
 from patternstudio.engine.predicates import compile_predicate, evaluate
-from patternstudio.ir.models import And, Cmp, Not, Op, Or, Predicate, Ref
+from patternstudio.ir.models import And, Cmp, Not, Op, Or, Predicate, Ref, Rule
+from patternstudio.ir.validate import RuleValidationError
 
 OPS: list[str] = list(get_args(Op))
 FIELDS = ["t", "x", "a.t", "b.t", "a.missing", "nodot."]
@@ -45,12 +47,22 @@ targets = st.one_of(
     st.builds(Ref, ref=st.sampled_from(REFS)),
 )
 
+
+def _compiles(pred: Cmp) -> bool:
+    """False for an invalid regex, which ``compile_predicate`` refuses (tested below)."""
+    try:
+        compile_predicate(pred)
+    except RuleValidationError:
+        return False
+    return True
+
+
 cmps = st.builds(
     Cmp,
     field=st.sampled_from(FIELDS),
     op=st.sampled_from(OPS),
     value=targets,
-)
+).filter(_compiles)
 
 
 def _extend(children: st.SearchStrategy[Predicate]) -> st.SearchStrategy[Predicate]:
@@ -98,6 +110,7 @@ EDGE_PREDS: list[Cmp] = [
     Cmp(field="t", op=op, value=v)
     for op in OPS
     for v in [5, "5", "abc", None, True, float("nan"), HUGE, GIANT, [1, 10], ["5", "abc"], "("]
+    if (op, v) != ("regex", "(")
 ]
 
 
@@ -108,9 +121,45 @@ def test_compiled_equals_evaluate_edge_cases(event: dict[str, Any]) -> None:
             assert compile_predicate(pred)(event, binds) is evaluate(pred, event, binds), pred
 
 
-def test_invalid_regex_is_false() -> None:
-    pred = Cmp(field="t", op="regex", value="(")
-    assert compile_predicate(pred)({"t": "("}, None) is False
+@pytest.mark.parametrize("pattern", ["(", "a{99999999999}", "(" * 5000, 5.0])
+def test_an_invalid_regex_does_not_compile(pattern: Any) -> None:
+    """As a false condition it would hold for every event under ``not``."""
+    pred = Cmp(field="t", op="regex", value=pattern)
+    if pattern == 5.0:  # any literal is read as text
+        assert compile_predicate(pred)({"t": "5.0"}, None) is True
+        return
+    for p in (pred, Not(item=pred)):
+        with pytest.raises(RuleValidationError, match="invalid regex"):
+            compile_predicate(p)
+
+
+@pytest.mark.parametrize("where", ["event", "step", "until", "window", "result", "nested"])
+def test_the_engine_refuses_a_rule_with_an_invalid_regex(where: str) -> None:
+    bad = {"kind": "not", "item": {"kind": "cmp", "field": "t", "op": "regex", "value": "("}}
+    event: dict[str, Any] = {"kind": "event"}
+    window = {
+        "kind": "window",
+        "window": {"type": "tumbling", "size_ms": 1000},
+        "field": "v",
+        "agg": "avg",
+        "op": ">",
+        "value": 1,
+    }
+    pattern = {
+        "event": event | {"where": bad},
+        "step": {"kind": "sequence", "steps": [{"event": event | {"where": bad}}]},
+        "until": {
+            "kind": "sequence",
+            "steps": [{"event": event, "quantifier": {"min": 1, "max": None, "until": bad}}],
+        },
+        "window": window | {"where": bad},
+        "result": window | {"op": "regex", "value": "("},
+        "nested": {"kind": "any_of", "items": [event, event | {"where": bad}]},
+    }[where]
+    engine = Engine()
+    with pytest.raises(RuleValidationError, match="invalid regex"):
+        engine.add_rule(Rule.model_validate({"id": "r", "name": "r", "pattern": pattern}))
+    assert engine.on_event({"t": "x"}, 1) == []
 
 
 def test_ref_with_and_without_bindings() -> None:

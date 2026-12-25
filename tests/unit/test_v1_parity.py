@@ -98,7 +98,6 @@ FIXED: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {
             simple("ends", "status", "ends_with", "ing"),
             simple("eq_str", "status", "==", "ok"),
             simple("ne_str", "status", "!=", "ok"),
-            simple("bad_regex", "status", "regex", "(unclosed"),
         ],
         [
             ev(i, "s1", status=s)

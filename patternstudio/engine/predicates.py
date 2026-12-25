@@ -16,8 +16,10 @@ from typing import Any
 from pydantic import BaseModel
 
 from patternstudio.ir.models import And, Cmp, Not, Or, Predicate, Ref
+from patternstudio.ir.validate import RuleValidationError
 
 _EPS = 1e-9
+_MAX_SHOWN = 80  # characters of a refused pattern in the error
 
 
 @lru_cache(maxsize=512)
@@ -301,6 +303,20 @@ def _compile_cmp(pred: Cmp) -> Compiled:
     return cmp
 
 
+def check_regex(pattern: str) -> re.Pattern[str]:
+    """``pattern`` compiled; :class:`RuleValidationError` if it is not a valid regex.
+
+    An invalid one is refused when the rule is added: as a condition that is always false it
+    would hold for every event under ``not``. (A pattern that a ``ref`` takes from an event is
+    only known later; :func:`compare` treats an invalid one as no match.)
+    """
+    try:
+        return _regex(pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        reason = str(exc) if isinstance(exc, re.error) else "too large"
+        raise RuleValidationError(f"invalid regex {pattern[:_MAX_SHOWN]!r}: {reason}") from None
+
+
 def _generic(op: str, target: Any) -> Test:
     def test(value: Any) -> bool:
         return compare(value, op, target)
@@ -312,7 +328,7 @@ def _compile_test(op: str, target: Any) -> Test:
     """``value -> compare(value, op, target)`` with the target-side work done once.
 
     Any case whose exact semantics would be awkward to specialise (unconvertible targets,
-    invalid regexes, unknown operators) falls back to calling ``compare`` itself.
+    unknown operators) falls back to calling ``compare`` itself. An invalid regex raises.
     """
     if op in _NUMERIC_OPS:
         return _compile_numeric(op, target)
@@ -323,10 +339,7 @@ def _compile_test(op: str, target: Any) -> Test:
     except _CAUGHT:
         return _generic(op, target)
     if op == "regex":
-        try:
-            search = _regex(target_s).search
-        except re.error:
-            return _generic(op, target)
+        search = check_regex(target_s).search
 
         # A sequence evaluates a step once per open run, with the same event each time: the last
         # result is remembered, so that a slow search runs once per event and not once per run.
