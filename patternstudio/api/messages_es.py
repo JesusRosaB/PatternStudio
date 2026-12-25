@@ -200,6 +200,7 @@ ES = {
     "the dry-run failed": "La prueba falló.",
     "dry-run exceeded {s} seconds": "La prueba tardó más de {s} segundos.",
     "the backend could not accept the events": "El servidor no puede recibir eventos ahora.",
+    "the server has no permission to read the alerts in Kafka; its log says which one is missing": "El servidor no tiene permiso para leer las alertas en Kafka. Su registro dice cuál falta.",
     "the body must be one JSON object (the event)": "El contenido debe ser un objeto JSON: el evento.",
     "Last-Event-ID must be the id of an alert event": "Last-Event-ID debe ser el id de una alerta.",
     "too many open alert streams": "Hay demasiadas conexiones de alertas abiertas.",

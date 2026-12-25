@@ -164,7 +164,7 @@ itself.
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
-| 503 | `backend_unavailable`, `rules_busy`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
+| 503 | `backend_unavailable`, `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
 For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
 entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.

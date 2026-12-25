@@ -475,6 +475,32 @@ def test_alert_consumer_fills_buffer_and_survives_poll_error(
     assert conf["session.timeout.ms"] <= 10_000  # an old session delays the alerts by as much
 
 
+@pytest.mark.parametrize("code", [29, 30])  # the topic, the group
+def test_a_missing_permission_for_the_alerts_is_no_empty_list(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture, code: int
+) -> None:
+    b = mk(cluster, refused_retry_s=0.05)
+    app = create_app(Settings(tokens=(TOKEN,)), backend=b)
+    with TestClient(app, headers=H) as c:
+        assert c.get("/v2/alerts").json()["alerts"] == []
+        for _ in range(3):
+            cluster.poll_script.append(Err(code))
+            wait_until(lambda: not cluster.poll_script)
+        wait_until(lambda: b.info()["alerts_refused"])
+        for path in ("/v2/alerts", "/v2/alerts/stream"):
+            answer = c.get(path)
+            assert answer.status_code == 503
+            assert answer.json()["error"]["code"] == "alerts_unavailable"
+            assert "no permission" in answer.json()["error"]["message"]
+        cluster.alert("m1")  # granted: nothing is lost
+        wait_until(lambda: not b.info()["alerts_refused"])
+        wait_until(lambda: ids(b) == ["m1"])
+        assert c.get("/v2/alerts").status_code == 200
+    [error] = [r for r in caplog.records if "no permission to read alerts" in r.getMessage()]
+    assert "Read on topic 'al'" in error.getMessage() and "patternstudio-api-" in error.getMessage()
+    assert "can be read again" in caplog.text
+
+
 def test_an_alert_nested_too_deeply_does_not_break_the_alerts_route(cluster: Cluster) -> None:
     def nested(match_id: str, depth: int) -> bytes:
         """An alert document whose deepest container is at ``depth``."""

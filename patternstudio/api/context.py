@@ -125,6 +125,18 @@ def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
         ) from None
 
 
+def ensure_alerts_readable(ctx: ApiContext) -> None:
+    """503 while Kafka refuses the alerts: an empty list would look like "no alerts"."""
+    if ctx.backend.info().get("alerts_refused"):
+        raise ApiError(
+            503,
+            "alerts_unavailable",
+            "the server has no permission to read the alerts in Kafka; its log says which one "
+            "is missing",
+            headers={"Retry-After": "5"},
+        )
+
+
 def problem_details(problems: list[str]) -> list[dict[str, str]]:
     out = []
     for p in problems:

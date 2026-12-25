@@ -9,7 +9,7 @@ from fastapi import APIRouter, Header, Query
 from fastapi.responses import StreamingResponse
 
 from patternstudio.api.alerts import TooManySubscribers
-from patternstudio.api.context import ApiContext
+from patternstudio.api.context import ApiContext, ensure_alerts_readable
 from patternstudio.api.errors import ApiError
 from patternstudio.api.schemas import RULE_ID_PATTERN
 from patternstudio.api.sse import AlertStreamResponse, StreamsClosed
@@ -45,6 +45,7 @@ def build_alerts_stream_router(ctx: ApiContext) -> APIRouter:
         slowly: reconnect with the last id. The token goes in the ``Authorization`` header.
         """
         last = _header_seq(last_event_id_header) if last_event_id_header else last_event_id
+        ensure_alerts_readable(ctx)
         try:
             return ctx.alert_streams.open(ctx.backend.alerts(), rule_id=rule_id, last_event_id=last)
         except TooManySubscribers:

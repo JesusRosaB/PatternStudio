@@ -81,6 +81,7 @@ from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.decode import MAX_DEPTH
 from patternstudio.runtime.kafka import (
+    AUTHORIZATION_CODES,
     ERR_FATAL,
     ERR_MSG_SIZE_TOO_LARGE,
     ERR_PARTITION_EOF,
@@ -106,6 +107,10 @@ levels; the alerts route cannot serialise much more than this (it fails near 100
 _POLL_S = 0.05
 _ALERT_POLL_S = 0.25
 _WATERMARK_TIMEOUT_S = 5.0
+_GROUP_PREFIX = "patternstudio-api-"
+_REFUSED_RETRY_S = 5.0
+"""Pause before the alerts are asked for again after a refusal, and how long nothing may be refused
+until the permission counts as granted. The client reports a refusal only once per connection."""
 _NO_ANSWER = "not confirmed by the broker in time"
 _TOO_LARGE = "too large for the broker"
 _NOT_DELIVERED = "not delivered to the broker"
@@ -372,6 +377,7 @@ class KafkaBackend:
         cooldown_s: float = 5.0,
         start_timeout_s: float = 10.0,
         retry_s: float = 1.0,
+        refused_retry_s: float = _REFUSED_RETRY_S,
         client_config: Mapping[str, Any] | None = None,
         producer_factory: ClientFactory | None = None,
         consumer_factory: ClientFactory | None = None,
@@ -386,6 +392,7 @@ class KafkaBackend:
         self._max_regex_field_len = max_regex_field_len
         self._start_timeout_s = start_timeout_s
         self._retry_s = retry_s
+        self._refused_retry_s = refused_retry_s
         self._bootstrap = bootstrap
         self._client_config = dict(client_config or {})
         self._alerts_topic = alerts_topic
@@ -421,6 +428,7 @@ class KafkaBackend:
         self._lifecycle = threading.Lock()
         self._reader: tuple[threading.Thread, threading.Event] | None = None
         self._ready = threading.Event()
+        self._refused = False  # no permission to read alerts
         self._stopped = False
 
     # -------------------------------------------------------------- lifecycle
@@ -568,7 +576,7 @@ class KafkaBackend:
         conf = {
             **self._client_config,
             "bootstrap.servers": self._bootstrap,
-            "group.id": f"patternstudio-api-{uuid.uuid4().hex}",  # every instance sees all alerts
+            "group.id": f"{_GROUP_PREFIX}{uuid.uuid4().hex}",  # every instance sees all alerts
             "auto.offset.reset": "latest",
             "enable.auto.commit": False,
             # after a broker outage the group waits for the session of the consumer's old member id
@@ -591,7 +599,7 @@ class KafkaBackend:
                         consumer.close()
                 except Exception as exc:  # noqa: BLE001
                     log.warning("closing the alert consumer failed: %s", type(exc).__name__)
-            stopping.wait(self._retry_s)
+            stopping.wait(self._refused_retry_s if self._refused else self._retry_s)
 
     def _on_assign(
         self,
@@ -635,7 +643,11 @@ class KafkaBackend:
         self, consumer: Any, positions: dict[int, int], stopping: threading.Event
     ) -> None:
         """Read until ``stopping`` is set or the consumer is unusable."""
+        since = time.monotonic()
         while not stopping.is_set():
+            if self._refused and time.monotonic() - since > self._refused_retry_s:
+                self._refused = False
+                log.warning("the alerts can be read again")
             self._serve_producers()
             try:
                 msg = consumer.poll(_ALERT_POLL_S)
@@ -651,8 +663,22 @@ class KafkaBackend:
                 positions[msg.partition()] = msg.offset() + 1
             elif _code(err) != ERR_PARTITION_EOF:
                 self._poll_error(_error_name(err))
+                if _code(err) in AUTHORIZATION_CODES:
+                    self._alerts_refused(err)
+                    return
                 if _is_fatal(err):
                     return
+
+    def _alerts_refused(self, err: Any) -> None:
+        if not self._refused:
+            log.error(
+                "no permission to read alerts (%s): the user of the API needs Read on topic %r and "
+                "on the groups with the prefix %r. No alert is shown until then",
+                _error_name(err),
+                self._alerts_topic,
+                _GROUP_PREFIX,
+            )
+        self._refused = True
 
     def _serve_producers(self) -> None:
         for publisher in (self._rules, self._events):
@@ -704,6 +730,7 @@ class KafkaBackend:
             "regex_fields": sorted(regex_fields),
             "event_key_fields": list(self._key_fields),
             "alert_consumer_ready": self._ready.is_set(),
+            "alerts_refused": self._refused,
             **counters,
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,

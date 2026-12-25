@@ -8,7 +8,7 @@ from fastapi import APIRouter, Body, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.backend import BackendError, Rejection
-from patternstudio.api.context import ApiContext, log
+from patternstudio.api.context import ApiContext, ensure_alerts_readable, log
 from patternstudio.api.errors import ApiError
 from patternstudio.api.ingest import ingest_events
 from patternstudio.api.messages import lang_of, translate_details
@@ -74,6 +74,7 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     ) -> AlertsOut:
         """The newest ``limit`` matching alerts still in memory, oldest first."""
+        ensure_alerts_readable(ctx)
         feed = ctx.backend.alerts()
         # read first: an alert published in between is then repeated to a client that resumes
         # from latest_seq, never skipped
