@@ -106,7 +106,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         ),
         (
             "Events are grouped by `device`; each group is evaluated independently.",
-            "Time is processing time (when each event arrives).",
+            "Time is processing time (when each event is processed).",
             "After a match, overlapping matches are still reported (no matches are omitted).",
         ),
     ),
@@ -121,7 +121,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         ),
         (
             "Los eventos se agrupan por `device`; cada grupo se evalúa de forma independiente.",
-            "El tiempo es el de procesamiento (cuando llega cada evento).",
+            "El tiempo es el de procesamiento (cuando se procesa cada evento).",
             "Tras una coincidencia, también se notifican las coincidencias solapadas (no se omite ninguna).",
         ),
     ),
@@ -133,7 +133,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "The whole sequence must complete within 10 minutes.",
         ),
         (
-            "Time is processing time (when each event arrives).",
+            "Time is processing time (when each event is processed).",
             "After a match, overlapping matches are still reported (no matches are omitted).",
         ),
     ),
@@ -145,7 +145,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "Toda la secuencia debe completarse en un plazo de 10 minutos.",
         ),
         (
-            "El tiempo es el de procesamiento (cuando llega cada evento).",
+            "El tiempo es el de procesamiento (cuando se procesa cada evento).",
             "Tras una coincidencia, también se notifican las coincidencias solapadas (no se omite ninguna).",
         ),
     ),
@@ -158,7 +158,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         (
             "Events are grouped by `customer`; each group is evaluated independently.",
             "The condition is evaluated on every incoming event of the stream, and an alert is raised each time it holds (not only once when the window closes).",
-            "Time is processing time (when each event arrives).",
+            "Time is processing time (when each event is processed).",
         ),
     ),
     ("busy_customer", "es"): (
@@ -170,7 +170,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
         (
             "Los eventos se agrupan por `customer`; cada grupo se evalúa de forma independiente.",
             "La condición se evalúa con cada evento entrante del stream y se genera una alerta cada vez que se cumple (no una sola vez al cerrarse la ventana).",
-            "El tiempo es el de procesamiento (cuando llega cada evento).",
+            "El tiempo es el de procesamiento (cuando se procesa cada evento).",
         ),
     ),
     ("correlation", "en"): (
@@ -186,7 +186,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "- Pattern 2:",
             "  Event: an event from stream `c`.",
         ),
-        ("Time is processing time (when each event arrives).",),
+        ("Time is processing time (when each event is processed).",),
     ),
     ("correlation", "es"): (
         'Genera una alerta informativa cuando ocurre cualquiera de estos: (ocurren todos estos, en cualquier orden, en un plazo de 1 minuto y 30 segundos: (se recibe un evento del stream `a` donde `x` existe); (se recibe un evento del stream `b` donde `y` es uno de ["p", "q"])); (se recibe un evento del stream `c`).',
@@ -201,7 +201,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "- Patrón 2:",
             "  Evento: un evento del stream `c`.",
         ),
-        ("El tiempo es el de procesamiento (cuando llega cada evento).",),
+        ("El tiempo es el de procesamiento (cuando se procesa cada evento).",),
     ),
 }
 
@@ -421,7 +421,7 @@ def test_notes_cover_time_skip_cooldown_partition() -> None:
     )
     notes = explain(r, "en").notes
     assert notes == (
-        "Time is processing time (when each event arrives).",
+        "Time is processing time (when each event is processed).",
         "After a match, overlapping matches are skipped.",
     )
     r2 = rule(

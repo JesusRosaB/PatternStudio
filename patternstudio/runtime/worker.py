@@ -398,8 +398,8 @@ class WorkerConfig:
     The processing-time default is **unsafe for event-time rules** (``time_semantics=
     "event"``: events older than the clock minus the allowed lateness are dropped as late, and
     deadlines fire by wall clock; the worker warns and counts ``metrics["semantics_mismatch"]``
-    once per such rule) and its match **sets are not replay-deterministic** (an event that came
-    after a deadline fired is in time for a replay; only each match's ``match_id`` is stable). Use
+    once per such rule) and its match **sets are not replay-deterministic** (they
+    depend on when the events were read; only each match's ``match_id`` is stable). Use
     ``EventTimeWatermark`` for event-time rules and when replays must give the same matches.
     """
 

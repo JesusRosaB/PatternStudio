@@ -186,7 +186,7 @@ PHRASES: dict[str, dict[str, str]] = {
         "note_numeric": (
             "Only events whose {fs} is a number are counted; text values are ignored."
         ),
-        "note_processing": "Time is processing time (when each event arrives).",
+        "note_processing": "Time is processing time (when each event is processed).",
         "note_event": "Time is event time (the timestamp carried by each event).",
         "note_lateness": "Events up to {t} late are still accepted.",
         "note_no_lateness": "Late events are not accepted.",
@@ -327,7 +327,7 @@ PHRASES: dict[str, dict[str, str]] = {
         "note_numeric": (
             "Solo se cuentan los eventos cuyo {fs} es un número; los valores de texto se ignoran."
         ),
-        "note_processing": "El tiempo es el de procesamiento (cuando llega cada evento).",
+        "note_processing": "El tiempo es el de procesamiento (cuando se procesa cada evento).",
         "note_event": "El tiempo es el del evento (la marca de tiempo que trae cada evento).",
         "note_lateness": "Se aceptan eventos con hasta {t} de retraso.",
         "note_no_lateness": "No se aceptan eventos tardíos.",

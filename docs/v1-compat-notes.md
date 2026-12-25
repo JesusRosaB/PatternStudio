@@ -118,7 +118,7 @@ exact v2 output for D1, D3, D4, D5 and D7.
 - **Tests:** `test_deviation_window_out_of_order_event[sliding|session]`; random timestamps are
   non-decreasing.
 
-### D8. The running services measure rules in processing time by arrival
+### D8. The running services measure rules by the time they process each event
 
 - **v1:** windows and sequences use the event's `timestamp`, also for a backlog.
 - **v2:** the worker (without `--event-time`) and the embedded API give compiled v1 rules the time at which

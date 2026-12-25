@@ -384,7 +384,7 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
 - Counters: `records`, `events`, `matches`, `rule_updates`, `rule_rejected`, `rule_errors`,
   `rules_reconciled`, `dead_lettered`, `future_timestamps`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
   `partitions_assigned`, `partitions_revoked`, `assign_failures`, `assign_existing`,
-  `snapshots_restored`, `snapshot_corrupt`, `partition_resets`, `partition_backoffs`,
+  `snapshots_restored`, `snapshot_corrupt`, `snapshot_rules_skipped`, `partition_resets`, `partition_backoffs`,
   `records_discarded`, `checkpoints`, `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`.
@@ -392,7 +392,8 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*` and `source_*` from the components.
-- **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost),
+- **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`
+  (a rule and its open runs left out),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a

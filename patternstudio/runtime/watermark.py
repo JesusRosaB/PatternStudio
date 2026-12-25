@@ -70,9 +70,8 @@ class ProcessingTimeWatermark:
     so with the clock as watermark such rules drop as late every event older than ``now -
     allowed_lateness_ms`` and their deadlines fire by wall clock (the worker logs a warning and
     counts ``metrics["semantics_mismatch"]`` once per such rule). (2) Not replay-deterministic:
-    an event that arrives after the deadline tick cancels nothing, but a replay processes it
-    before that tick, so after a crash
-    the replayed match **set** may differ; only the ``match_id`` of a given match is stable.
+    results depend on when the worker read each event, and a replay reads them at another time, so
+    after a crash the match **set** may differ; only the ``match_id`` of a given match is stable.
     Use :class:`EventTimeWatermark` for event-time rules and whenever replays must reproduce
     the same matches.
     """

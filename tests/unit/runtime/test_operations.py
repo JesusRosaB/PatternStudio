@@ -3,6 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,6 +28,7 @@ from patternstudio.runtime import (
 )
 from patternstudio.runtime.deadletter import DeadLetterSink, MemoryDeadLetter
 from patternstudio.runtime.metrics import Metrics
+from patternstudio.runtime.worker import METRIC_NAMES
 
 TP = ("t", 0)
 
@@ -947,3 +949,9 @@ def test_lag_covers_partitions_without_runtime() -> None:
     assert worker.partition_lag() == {TP: 4}  # committed offset: none -> 0
     samples = _parse_prometheus(Metrics.from_worker(worker).render_prometheus())
     assert samples['patternstudio_partition_lag{topic="t",partition="0"}'] == 4
+
+
+def test_the_guide_lists_every_worker_counter() -> None:
+    guide = (Path(__file__).parents[3] / "docs" / "runtime.md").read_text(encoding="utf-8")
+    counters = guide.split("- Counters:")[1].split("- Gauges:")[0]
+    assert [name for name in METRIC_NAMES if f"`{name}`" not in counters] == []
