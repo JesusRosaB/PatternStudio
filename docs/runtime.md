@@ -46,10 +46,6 @@ Risks still **not** checked against a real broker (the run above did not exercis
   a long snapshot, a big batch of expensive rules) is evicted from the group. The CLI catches the
   rule feed up before creating the event consumer to avoid the startup case; the steady-state case
   depends on `--poll-max`, snapshot and flush time, and was not exercised.
-- **The first polls after a restart.** The timers of a restored partition start at the first poll that is
-  not full. A real consumer may return empty polls before its first fetch arrives; a run with less time
-  left than that fetch takes can then alert although its event is in the topic. How long it takes on a real
-  broker was not measured.
 - **Eager assignor forced.** The consumer sets `partition.assignment.strategy=range` and refuses
   `cooperative-sticky`, because the worker assumes every revoke happens before any assign and that an
   assignment callback carries the full assignment. This has not been checked against broker behaviour
@@ -202,8 +198,9 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     late, but while the worker was down, still cancels the alert. Windows and cooldowns are not moved.
   - *When the downtime ends.* A restored partition starts its timers when its first record arrives, or
     when a poll returns fewer than `--poll-max` records, so nothing else was waiting. If the
-    worker does not catch up, they start after as long again as the downtime. From then on the events that cancel
-    a run must be read within the rest of its `within_ms`.
+    worker does not catch up, they start after as long again as the downtime. A consumer returns nothing until
+    its first fetch arrives, so a partition whose log holds unread records waits up to 10 s for the first of
+    them. From then on the events that cancel a run must be read within the rest of its `within_ms`.
   - *After a crash* the time since the last snapshot counts as downtime too. A partition with new events
     is saved every 5 s (`snapshot_every_ms`), and one without, but with pending deadlines, every minute. So
     its absence alerts can come up to a minute later.

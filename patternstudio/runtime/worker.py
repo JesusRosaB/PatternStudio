@@ -61,12 +61,15 @@ at, and a partition restored from it sleeps: no watermark. It wakes (:meth:`Part
 start_timers`, which moves the open runs by the time since the snapshot) when its first record
 arrives, or at the end of a step whose poll was not full (nothing else was waiting to be read), or
 when it has slept for as long again as it was down: a worker that never catches up must not hold
-back alerts for ever. After that the clock runs, so a run has the rest of its ``within_ms`` for its
-events to be read. A partition rebuilt after a failure without having processed anything since its
-snapshot continues from the failure instead of from the snapshot, which may be old. After a crash
-nobody knows how long the worker lived on after its last snapshot, so that time counts as downtime
-too and an absence alerts that much later. To keep it short, a quiet partition with pending
-deadlines is saved again every ``QUIET_SAVE_MS``. With an event-time policy nothing sleeps or moves.
+back alerts for ever. A real consumer polls empty until its first fetch arrives, so while the log
+end read at the restore says that records are waiting, the partition sleeps for at least
+``FIRST_FETCH_MS`` unless its first record arrives. After that the clock runs, so a run has the rest
+of its ``within_ms`` for its events to be read. A partition rebuilt after a failure without having
+processed anything since its snapshot continues from the failure instead of from the snapshot, which
+may be old. After a crash nobody knows how long the worker lived on after its last snapshot, so that
+time counts as downtime too and an absence alerts that much later. To keep it short, a quiet
+partition with pending deadlines is saved again every ``QUIET_SAVE_MS``. With an event-time policy
+nothing sleeps or moves.
 
 **Timestamps ahead of the clock.** An event whose time is more than
 ``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
@@ -346,6 +349,10 @@ QUIET_SAVE_MS = 60_000
 """How often a partition without new records is saved again while a deadline is pending."""
 
 
+FIRST_FETCH_MS = 10_000
+"""How long a restored partition with records waiting in the log waits for the first of them."""
+
+
 class _CorruptSnapshot(Exception):
     """A corrupt snapshot with ``fail_on_corrupt_snapshot``: fails the assignment."""
 
@@ -503,6 +510,7 @@ class Worker:
         self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
         # partitions asleep since a restore (module doc, Downtime): clock of the restore
         self._asleep: dict[TopicPartition, int] = {}
+        self._waiting: set[TopicPartition] = set()  # restored before the end of their log
         # of a partition dropped after a failure: its next_offset, and when its timers stopped
         self._stopped: dict[TopicPartition, tuple[int, int]] = {}
         self._no_save_time_logged = False
@@ -689,6 +697,7 @@ class Worker:
 
         Raises what ``store.load`` raises (the assignment then fails)."""
         topic, partition = tp
+        self._waiting.discard(tp)
         if topic not in self.config.topics:
             return self._fresh_runtime(tp)  # never checkpointed: nothing to restore
         corrupt_before = getattr(self.store, "corrupt_count", None)
@@ -723,6 +732,8 @@ class Worker:
             if type(end) is int and end >= 0 and rt.next_offset > end:  # < 0: unknown
                 self._corrupt(tp, f"snapshot next_offset {rt.next_offset} past log end {end}")
                 return self._fresh_runtime(tp)
+            if type(end) is int and rt.next_offset < end:
+                self._waiting.add(tp)
         self.metrics["snapshots_restored"] += 1
         if rt.stopped_ms is None and not self._event_time and not self._no_save_time_logged:
             self._no_save_time_logged = True
@@ -794,6 +805,7 @@ class Worker:
         self._wm_policies.pop(tp, None)
         self._step_max_ts.pop(tp, None)
         self._asleep.pop(tp, None)
+        self._waiting.discard(tp)
         self._wm_errors_logged.pop(tp, None)
         self._rule_errors_seen.pop(tp, None)
         self._since.pop(tp, None)
@@ -1230,7 +1242,10 @@ class Worker:
         for tp, restored in list(self._asleep.items()):
             stopped = self._runtimes[tp].stopped_ms
             assert stopped is not None
-            if not full_poll or not 0 <= now - restored < restored - stopped:
+            patience = restored - stopped if full_poll else 0
+            if tp in self._waiting:  # its first fetch has not arrived yet
+                patience = max(patience, FIRST_FETCH_MS)
+            if not 0 <= now - restored < patience:
                 self._wake(tp, now)
 
     def _advance_watermarks(self) -> None:

@@ -383,6 +383,36 @@ def test_an_unknown_log_end_and_empty_polls_after_a_restart() -> None:
     assert d.alerts == []
 
 
+@pytest.mark.parametrize("fetch_ms, alerts", [(5000, []), (HOUR, [20_000])])
+@pytest.mark.parametrize("downtime", [100, HOUR])
+def test_empty_polls_before_the_first_fetch_do_not_start_the_timers(
+    downtime: int, fetch_ms: int, alerts: list[int]
+) -> None:
+    """A real consumer answers "nothing" until its first fetch arrives. The log end says that
+    records are waiting; if they never come the timers start after a while all the same."""
+    d = _Deployment(ABSENCE)
+    _open_run(d, 9000)  # one second left
+    d.produce(9050, t="B")
+    d.clock.advance(downtime)
+    back = d.clock.now_ms()
+    d.start()
+    poll, fetched = d.source.poll, []
+
+    def slow(max_records: int = 500) -> list[Any]:
+        fetched.extend(poll(max_records))  # the assignment happens in here
+        if d.clock.now_ms() < back + fetch_ms:
+            return []
+        out = fetched[:]
+        fetched.clear()
+        return out
+
+    d.source.poll = slow  # type: ignore[method-assign]
+    for _ in range(30):
+        d.worker.step()
+        d.clock.advance(1000)
+    assert [at - downtime for at in d.alerts] == alerts
+
+
 def test_a_crash_delays_the_alert_of_a_quiet_partition_by_a_minute_at_most() -> None:
     d = _Deployment(_seq(HOUR, _step("A"), _step("B", mode="not")))
     d.start()
