@@ -140,6 +140,8 @@ def test_explain_dry_run_ai_and_alerts(api: Client) -> None:
     out = api.dry_run("r1", [{"t": 5}, {"t": 2}], final_watermark_ms=10)
     assert isinstance(out, dict) and out
     assert api.dry_run(v2("r2"), [{"t": 5}], stream="s")
+    split = api.dry_run(v2("r2"), [{"t": 5}, {"t": 5}], streams=iter(["default", "other"]))
+    assert len(split["matches"]) == 1
     gen = api.ai_generate("alert when t > 80")
     assert gen["valid"] is True and gen["rule"]["id"] == GOOD_RULE["id"]
     assert api.alerts(limit=5) == {"alerts": [], "latest_seq": 0}

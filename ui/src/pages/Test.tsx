@@ -6,10 +6,20 @@ import { toProblems } from "../editor/problems";
 import { errorText, formatNumber, formatTime, useLang, useT } from "../i18n";
 import { syntaxText } from "../i18n/syntax";
 import { describePattern } from "../rule/describe";
-import { exampleEvents, lastTime, type ReadEvents, readEvents, streamsOf, waitOf, writeEvents } from "../rule/events";
+import {
+  exampleEvents,
+  lastTime,
+  type ReadEvents,
+  readEvents,
+  splitStreams,
+  streamsOf,
+  waitOf,
+  wrap,
+  writeEvents,
+} from "../rule/events";
 import { type Num, readRule, type Rule } from "../rule/model";
 import { isBlank, isDirty, useDraft } from "../state/draft";
-import { live, type Refusal, useLive } from "../state/live";
+import { live, type Refusal, type Sending, useLive } from "../state/live";
 import { href } from "../state/route";
 import { trial, useTrial } from "../state/trial";
 import {
@@ -74,7 +84,7 @@ type Outcome = { kind: "result"; result: DryRun } | { kind: "error"; error: ApiE
 
 const FIRST_ALERTS = 20;
 
-function Result({ result, several }: { result: DryRun; several: boolean }) {
+function Result({ result }: { result: DryRun }) {
   const t = useT();
   const lang = useLang();
   const [count, setCount] = useState(FIRST_ALERTS);
@@ -97,9 +107,7 @@ function Result({ result, several }: { result: DryRun; several: boolean }) {
                 ? "test.result.noneRead"
                 : stats.hint
                   ? "test.result.hint"
-                  : several
-                    ? "test.result.none.streams"
-                    : "test.result.none.why",
+                  : "test.result.none.why",
             )}
           </p>
         </Notice>
@@ -156,11 +164,16 @@ function Failure({ outcome, rule }: { outcome: Exclude<Outcome, { kind: "result"
 
 /* --- the live server --- */
 
+/** The events of the box and the stream of each one */
+interface Input {
+  events: unknown[];
+  streams: string[];
+}
+
 /** Older events than this are worth a word before they go to the live server. */
 const OLD_MS = 5 * 60_000;
 
 function Live({
-  stream,
   page,
   unsaved,
   off,
@@ -168,38 +181,41 @@ function Live({
   read,
   refresh,
 }: {
-  stream: string;
   /** What the page has now: the result of a send is for that */
   page: string;
   unsaved: boolean;
   off: boolean;
   limits: Limits;
   /** The events of the box, or `null` after saying what is wrong with them */
-  read(): unknown[] | null;
+  read(): Input | null;
   /** If the box has an example: writes it again with the current time. */
-  refresh: (() => unknown[]) | null;
+  refresh: (() => Input) | null;
 }) {
   const t = useT();
   const lang = useLang();
-  const [asking, setAsking] = useState<{ events: unknown[]; rest: boolean } | null>(null);
+  const [asking, setAsking] = useState<(Input & { rest: boolean }) | null>(null);
   const sending = useLive();
   useEffect(() => live.seen(page), [page, sending]);
   const shown = sending && (sending.seenWith ?? page) === page ? sending : null;
   const running = shown?.state === "running";
 
-  function send(events: unknown[]) {
+  function send(input: Input) {
     setAsking(null);
     live.send({
-      stream,
-      events: refresh?.() ?? events,
+      ...(refresh?.() ?? input),
       limits: { events: limits.max_ingest_batch, bytes: limits.max_body_bytes },
     });
   }
   function ask() {
-    const events = read();
-    if (events) setAsking({ events, rest: false });
+    const input = read();
+    if (input) setAsking({ ...input, rest: false });
   }
 
+  const rest = ({ events, streams, done }: Sending) => ({
+    events: events.slice(done),
+    streams: streams.slice(done),
+    rest: true,
+  });
   const numbers = (values: Record<string, number>) =>
     Object.fromEntries(Object.entries(values).map(([k, v]) => [k, formatNumber(lang, v)]));
   const seeAlerts = <ButtonLink href={href({ name: "alerts" })}>{t("live.see")}</ButtonLink>;
@@ -232,7 +248,7 @@ function Live({
           tone="danger"
           actions={
             <>
-              <Button onClick={() => setAsking({ events: shown.events.slice(shown.done), rest: true })}>
+              <Button onClick={() => setAsking(rest(shown))}>
                 {t("live.rest")}
               </Button>
               {shown.accepted > 0 && seeAlerts}
@@ -250,7 +266,7 @@ function Live({
           title={t("live.confirm.title")}
           confirm={t("live.confirm.send")}
           onConfirm={() => {
-            if (!asking.rest) return send(asking.events);
+            if (!asking.rest) return send(asking);
             setAsking(null);
             live.resume();
           }}
@@ -259,7 +275,7 @@ function Live({
           <p>
             {t("live.confirm.text", {
               n: formatNumber(lang, asking.events.length),
-              stream: asking.rest ? (sending?.stream ?? stream) : stream,
+              stream: [...new Set(asking.streams)].join(", "),
             })}
           </p>
           {example && <p>{t("live.confirm.example")}</p>}
@@ -274,10 +290,15 @@ function Live({
 
 /* --- the page --- */
 
-function EventErrors({ read, empty }: { read: ReadEvents; empty: boolean }) {
+const WRAPPED = '{"stream": "…", "event": {…}}';
+
+function EventErrors({ read, empty, noStream }: { read: ReadEvents; empty: boolean; noStream: number[] }) {
   const t = useT();
   if (empty) return t("test.events.missing");
   const shown = read.errors.slice(0, 5);
+  if (shown.length === 0 && noStream.length > 0) {
+    return t("test.events.noStream", { n: noStream[0]! + 1, example: WRAPPED });
+  }
   return (
     <span>
       {shown.map(({ line, cause }) => (
@@ -304,7 +325,7 @@ function Trial({
 }) {
   const t = useT();
   const lang = useLang();
-  const { text, example: last, stream: chosen } = useTrial();
+  const { text, example: last } = useTrial();
   const example = last?.text === text ? last : null;
   const now = useDraft();
   const { rule } = subject;
@@ -312,7 +333,7 @@ function Trial({
   const limits: Limits = { ...DEFAULTS, ...health.data?.limits };
 
   const streams = useMemo(() => streamsOf(rule), [rule]);
-  const stream = chosen !== null && streams.includes(chosen) ? chosen : streams[0]!;
+  const several = streams.length > 1; // then each event says its own
   const usualWait = useMemo(() => waitOf(rule), [rule]);
   const [wait, setWait] = useState<Num | null>(null); // `null`: what the rule needs
 
@@ -326,10 +347,11 @@ function Trial({
   // by its content: a stored rule is another object each time that the page loads the list
   const ruleText = useMemo(() => toJson(rule), [rule]);
   const exampleRule = useMemo(() => example && toJson(example.rule), [example]);
-  const page = `${subject.id ?? ""}\n${stream}\n${ruleText}\n${text}`;
+  const page = `${subject.id ?? ""}\n${ruleText}\n${text}`;
 
   const later = useDeferredValue(text);
   const read = useMemo(() => readEvents(later), [later]);
+  const noStream = useMemo(() => (several ? splitStreams(read.events).wrong : []), [several, read]);
 
   function forget() {
     abort.current?.abort();
@@ -341,36 +363,40 @@ function Trial({
     return forget;
   }, [rule]);
 
-  function write(next: string, to = chosen) {
-    trial.change({ text: next, stream: to });
+  function write(next: string) {
+    trial.change({ text: next });
     setChecked(false);
     forget();
   }
 
+  function makeExample(its: Rule) {
+    const { events, sure } = exampleEvents(its, Date.now());
+    const input: Input = { events: events.map((e) => e.event), streams: events.map((e) => e.stream) };
+    return { input, sure, text: writeEvents(several ? events.map(wrap) : input.events) };
+  }
+
   function load() {
-    const { events, sure } = exampleEvents(rule, Date.now());
-    // of `any_of` the example has one part, which can be of another stream
-    const from = events.some((e) => e.stream === stream) ? stream : (events[0]?.stream ?? stream);
-    const made = writeEvents(events.filter((e) => e.stream === from).map((e) => e.event));
-    const before = example?.before ?? { text, stream: chosen }; // the user's own, not an example
-    write(made, from);
-    trial.change({ example: { text: made, stream: from, rule, before, sure } });
+    const { sure, text: made } = makeExample(rule);
+    const before = example?.before ?? text; // the user's own, not an example
+    write(made);
+    trial.change({ example: { text: made, rule, before, sure } });
   }
 
   /** The example in the box, with times up to now. */
-  function refresh(): unknown[] {
-    const { stream: from, rule: its } = example!;
-    const { events } = exampleEvents(its, Date.now());
-    const fresh = events.filter((e) => e.stream === from).map((e) => e.event);
-    const made = writeEvents(fresh);
-    write(made, from);
+  function refresh(): Input {
+    const { input, text: made } = makeExample(example!.rule);
+    write(made);
     trial.change({ example: { ...example!, text: made } });
-    return fresh;
+    return input;
   }
 
-  function readBox(): unknown[] | null {
-    const found = readEvents(text);
-    if (found.errors.length === 0 && found.events.length > 0) return found.events;
+  function readBox(): Input | null {
+    const { events: items, errors } = readEvents(text);
+    if (errors.length === 0 && items.length > 0) {
+      if (!several) return { events: items, streams: items.map(() => streams[0]!) };
+      const { wrong, ...input } = splitStreams(items);
+      if (wrong.length === 0) return input;
+    }
     setChecked(true);
     box.current?.focus();
     return null;
@@ -378,8 +404,9 @@ function Trial({
 
   async function run() {
     if (focusUnfinished(waitBox.current)) return;
-    const events = readBox();
-    if (!events) return;
+    const input = readBox();
+    if (!input) return;
+    const { events } = input;
     forget();
     if (events.length > limits.max_dryrun_events) {
       setOutcome({ kind: "tooMany", n: events.length, max: limits.max_dryrun_events });
@@ -389,7 +416,7 @@ function Trial({
       // a new rule can be tried before it has an id
       ...(subject.id === null ? { rule: rule.id === "" ? { ...rule, id: "draft" } : rule } : { rule_id: subject.id }),
       events,
-      stream,
+      ...(several ? { streams: input.streams } : { stream: streams[0]! }),
       ...(usualWait === null
         ? {}
         : { final_watermark_ms: lastTime(events) + Number(String(wait ?? usualWait)) }),
@@ -410,7 +437,7 @@ function Trial({
     if (!signal.aborted) setRunning(false);
   }
 
-  const wrong = checked && later === text && (read.errors.length > 0 || read.events.length === 0);
+  const wrong = checked && later === text && (read.errors.length > 0 || read.events.length === 0 || noStream.length > 0);
   const unsaved = subject.id === null && isDirty(now);
   const editorRoute = subject.id ?? now.base?.id;
   const draftName = draftRule && (draftRule.name.trim() || draftRule.id || t("page.rule-new"));
@@ -460,31 +487,11 @@ function Trial({
               </Button>
             }
           >
-            {streams.length > 1 && (
-              <>
-                <Notice>{t("test.streams")}</Notice>
-                <Field label={t("test.stream")}>
-                  {(control) => (
-                    <select
-                      {...control}
-                      value={stream}
-                      onChange={(e) => {
-                        trial.change({ stream: e.target.value });
-                        forget();
-                      }}
-                    >
-                      {streams.map((name) => (
-                        <option key={name}>{name}</option>
-                      ))}
-                    </select>
-                  )}
-                </Field>
-              </>
-            )}
+            {several && <Notice>{t("test.streams", { example: WRAPPED })}</Notice>}
             <Field
               label={t("test.events.label")}
               hint={t("test.events.hint")}
-              error={wrong && <EventErrors read={read} empty={text.trim() === ""} />}
+              error={wrong && <EventErrors read={read} empty={text.trim() === ""} noStream={noStream} />}
             >
               {(control) => (
                 <textarea
@@ -493,7 +500,7 @@ function Trial({
                   className="code events-box"
                   spellCheck={false}
                   wrap="off"
-                  placeholder={'{"temperature": 72}\n{"temperature": 91}'}
+                  placeholder={several ? WRAPPED : '{"temperature": 72}\n{"temperature": 91}'}
                   value={text}
                   onChange={(e) => write(e.target.value)}
                 />
@@ -503,12 +510,12 @@ function Trial({
               <Notice
                 tone={example.sure ? "info" : "warning"}
                 actions={
-                  example.before.text.trim() !== "" && (
+                  example.before.trim() !== "" && (
                     <Button
                       variant="ghost"
                       icon="undo"
                       onClick={() => {
-                        write(example.before.text, example.before.stream);
+                        write(example.before);
                         trial.change({ example: null });
                       }}
                     >
@@ -517,7 +524,7 @@ function Trial({
                   )
                 }
               >
-                {t(example.sure && streams.length === 1 ? "test.example.loaded" : "test.example.unsure")}
+                {t(example.sure ? "test.example.loaded" : "test.example.unsure")}
               </Notice>
             )}
             {usualWait !== null && (
@@ -545,7 +552,7 @@ function Trial({
         </div>
         <Card title={t("test.result")}>
           {outcome?.kind === "result" ? (
-            <Result result={outcome.result} several={streams.length > 1} />
+            <Result result={outcome.result} />
           ) : outcome ? (
             <Failure outcome={outcome} rule={rule} />
           ) : running ? (
@@ -556,7 +563,6 @@ function Trial({
         </Card>
       </div>
       <Live
-        stream={stream}
         unsaved={unsaved}
         off={!unsaved && rule.enabled === false}
         limits={limits}

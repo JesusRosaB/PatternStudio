@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { parseJson, toJson } from "../api/json";
-import { exampleEvents, readEvents, splitBatches, streamsOf, waitOf } from "./events";
+import { exampleEvents, readEvents, splitBatches, splitStreams, streamsOf, waitOf, wrap } from "./events";
 import type { Json, PatternNode, Predicate, Rule } from "./model";
 import { regexSample } from "./regex";
 import { fixture, fixtures } from "./test-rules";
@@ -161,23 +161,45 @@ describe("events that a user wrote", () => {
   });
 });
 
+describe("events with their stream", () => {
+  test("what the example writes is read again", () => {
+    const { events } = exampleEvents(fixture("tpl_order_payment_join"), NOW);
+    expect(events.map((e) => e.stream)).toEqual(["order", "payment"]);
+    const read = readEvents(events.map((e) => toJson(wrap(e))).join("\n"));
+    expect(splitStreams(read.events)).toEqual({
+      streams: ["order", "payment"],
+      events: events.map((e) => e.event),
+      wrong: [],
+    });
+  });
+
+  test("the positions of those that do not say it", () => {
+    const good = { stream: "a", event: {} };
+    const bad = [{}, 1, null, { stream: "a" }, { stream: "", event: {} }, { stream: 1, event: {} }];
+    const more = [{ stream: "x".repeat(65), event: {} }, { ...good, other: 1 }];
+    expect(splitStreams([good, ...bad, ...more]).wrong).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+});
+
 describe("batches", () => {
+  const all = (stream: string, events: unknown[]) => events.map(() => stream);
+
   const size = (stream: string, events: unknown[]) => new TextEncoder().encode(toJson({ stream, events })).length;
 
   test("by number of events", () => {
-    const { batches } = splitBatches("s", [1, 2, 3, 4, 5], { events: 2, bytes: 1000 });
+    const { batches } = splitBatches(all("s", [1, 2, 3, 4, 5]), [1, 2, 3, 4, 5], { events: 2, bytes: 1000 });
     expect(batches).toEqual([
-      { start: 0, events: [1, 2] },
-      { start: 2, events: [3, 4] },
-      { start: 4, events: [5] },
+      { stream: "s", start: 0, events: [1, 2] },
+      { stream: "s", start: 2, events: [3, 4] },
+      { stream: "s", start: 4, events: [5] },
     ]);
-    expect(splitBatches("s", [], { events: 2, bytes: 1000 })).toEqual({ batches: [], tooLarge: [] });
+    expect(splitBatches([], [], { events: 2, bytes: 1000 })).toEqual({ batches: [], tooLarge: [] });
   });
 
   test("by bytes, not characters, up to the last one", () => {
     const events = Array.from({ length: 20 }, (_, i) => ({ text: "ñ€".repeat(i) }));
     const bytes = 200;
-    const { batches } = splitBatches("señal", events, { events: 1000, bytes });
+    const { batches } = splitBatches(all("señal", events), events, { events: 1000, bytes });
     expect(batches.flatMap((b) => b.events)).toEqual(events);
     for (const [i, b] of batches.entries()) {
       expect(size("señal", b.events)).toBeLessThanOrEqual(bytes);
@@ -188,9 +210,18 @@ describe("batches", () => {
 
   test("an event larger than a whole batch stays out, and the positions of the others are kept", () => {
     const big = { text: "x".repeat(300) };
-    expect(splitBatches("s", [big, 1, big, 2, 3], { events: 10, bytes: 100 })).toEqual({
-      batches: [{ start: 1, events: [1] }, { start: 3, events: [2, 3] }],
+    expect(splitBatches(all("s", [1, 2, 3, 4, 5]), [big, 1, big, 2, 3], { events: 10, bytes: 100 })).toEqual({
+      batches: [{ stream: "s", start: 1, events: [1] }, { stream: "s", start: 3, events: [2, 3] }],
       tooLarge: [0, 2],
     });
+  });
+
+  test("each one is of one stream, and the order of the events stays", () => {
+    const { batches } = splitBatches(["a", "a", "b", "a"], [1, 2, 3, 4], { events: 10, bytes: 1000 });
+    expect(batches).toEqual([
+      { stream: "a", start: 0, events: [1, 2] },
+      { stream: "b", start: 2, events: [3] },
+      { stream: "a", start: 3, events: [4] },
+    ]);
   });
 });

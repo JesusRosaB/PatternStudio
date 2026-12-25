@@ -514,6 +514,11 @@ export interface components {
              * @default default
              */
             stream: string;
+            /**
+             * Streams
+             * @description The stream of each event, in place of `stream` for all of them.
+             */
+            streams?: string[] | null;
         };
         /** ErrorBody */
         ErrorBody: {

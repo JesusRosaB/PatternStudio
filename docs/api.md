@@ -314,6 +314,8 @@ stream and tell them apart by a field instead. The template `order_payment_join`
 `POST /v2/dry-run` replays events through a fresh engine in a child process. It touches neither the
 stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `final_watermark_ms`.
 
+- All events are of the stream `stream` ("default"). For a rule that joins several, give `streams` instead: a list
+  with the stream of each event, in the same order.
 - An event without `timestamp` gets its index as its time, in milliseconds. Every rule runs on these
   times: a dry-run assumes that each event arrives when its `timestamp` says.
 - Time advances once, to `final_watermark_ms`, after the last event. Without it a trailing absence

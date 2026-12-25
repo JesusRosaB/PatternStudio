@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,13 +16,19 @@ from patternstudio.api.schemas import RULE_ID_PATTERN, parse_rule_payload
 _INT64 = 2**63 - 1
 
 
+StreamText = Annotated[str, Field(min_length=1, max_length=64)]
+
+
 class DryRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     rule: Any = None
     rule_id: str | None = Field(default=None, pattern=RULE_ID_PATTERN)
     events: list[Any]
     final_watermark_ms: int | None = Field(default=None, ge=-_INT64 - 1, le=_INT64)
-    stream: str = Field(default="default", min_length=1, max_length=64)
+    stream: StreamText = "default"
+    streams: list[StreamText] | None = Field(
+        default=None, description="The stream of each event, in place of `stream` for all of them."
+    )
 
 
 def build_dryrun_router(ctx: ApiContext) -> APIRouter:
@@ -44,6 +50,11 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
                 "too_many_events",
                 f"at most {ctx.settings.max_dryrun_events} events per dry-run",
             )
+        if body.streams is not None:
+            if "stream" in body.model_fields_set:
+                raise ApiError(422, "validation_error", "provide stream or streams, not both")
+            if len(body.streams) != len(body.events):
+                raise ApiError(422, "validation_error", "streams must have one name per event")
         if body.rule_id is not None:
             with store_errors():
                 rule = ctx.store.get(body.rule_id).rule
@@ -58,6 +69,7 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
             max_event_bytes=ctx.settings.max_event_bytes,
             max_string_len=ctx.settings.max_event_string_len,
             max_run_events=ctx.settings.max_run_events,
+            streams=body.streams,
         )
         lang = lang_of(request)
         out["event_errors"] = translate_details(out.get("event_errors", []), lang)

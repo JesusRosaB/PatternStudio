@@ -281,8 +281,14 @@ class Client:
         final_watermark_ms: int | None = None,
         *,
         stream: str = "default",
+        streams: Iterable[str] | None = None,
     ) -> JsonDict:
-        body: JsonDict = {"events": list(events), "stream": stream}
+        """Try a rule with events of ``stream``, or of ``streams``: the name for each event."""
+        body: JsonDict = {"events": list(events)}
+        if streams is None:
+            body["stream"] = stream
+        else:
+            body["streams"] = list(streams)
         if isinstance(rule_or_id, str):
             body["rule_id"] = rule_or_id
         else:

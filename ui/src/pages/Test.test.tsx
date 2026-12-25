@@ -151,16 +151,31 @@ test("a rule with problems leads back to the editor", async () => {
   expect(screen.getByText(/Solve them in the editor/)).toBeTruthy();
 });
 
-test("a rule of two streams: one is chosen, and the example has the events of that one", async () => {
-  const { user, bodyOf } = await open({ "POST /v2/dry-run": result([]) }, fixture("tpl_order_payment_join"));
+const JOIN = fixture("tpl_order_payment_join");
+
+test("a rule of two streams: each event says its own, and the example has those of both", async () => {
+  const { user, bodyOf } = await open({ "POST /v2/dry-run": result([alert(1)]) }, JOIN);
   expect(screen.getByText(/combines several streams/)).toBeTruthy();
-  await user.selectOptions(screen.getByRole("combobox", { name: "Stream" }), "payment");
   await user.click(button("Load an example"));
+  await screen.findByText(/should raise an alert/);
+  expect(events().value.split("\n").map((line) => (parseJson(line) as { stream: string }).stream)).toEqual(["order", "payment"]);
   await user.click(button("Run the test"));
-  await screen.findByText(/raises no alert/);
-  expect(bodyOf("POST", "/v2/dry-run")).toMatchObject({ stream: "payment", events: [{ order_id: "order-1" }] });
-  expect(screen.getByText(/only the events of one of its streams/)).toBeTruthy();
-  expect(screen.queryByText(/Check the names of the fields/)).toBeNull();
+  await screen.findByText(/raises 1 alert/);
+  expect(bodyOf("POST", "/v2/dry-run")).toMatchObject({
+    streams: ["order", "payment"],
+    events: [{ order_id: "order-1" }, { order_id: "order-1" }],
+  });
+  expect(bodyOf("POST", "/v2/dry-run")).not.toHaveProperty("stream");
+});
+
+test("an event of such a rule without its stream is named, and nothing is sent", async () => {
+  const { user, sent } = await open({}, JOIN);
+  await write(user, '{"stream":"order","event":{}}\n{"order_id":1}');
+  await user.click(button("Run the test"));
+  await screen.findByText(/^Event 2 does not say its stream/);
+  await user.click(button("Send live…"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(sent("POST", "/v2/dry-run")).toHaveLength(0);
 });
 
 test("an example is still an example after a visit to another page, but not for another rule", async () => {
@@ -241,18 +256,18 @@ const visit = async (user: Awaited<ReturnType<typeof open>>["user"]) => {
   await screen.findByRole("textbox", { name: "Events to try" });
 };
 
-test("the stream stays with the events while the user is on another page, and goes back with them", async () => {
-  const { user, bodyOf } = await open(
-    { "POST /v2/events": () => reply({ accepted: 1, rejected: [] }, 202) },
-    fixture("tpl_order_payment_join"),
-  );
-  await user.selectOptions(screen.getByRole("combobox", { name: "Stream" }), "payment");
-  await write(user, '{"mine":1}');
+test("live: the events of each stream go to it, in their order", async () => {
+  const { user, sent } = await open({ "POST /v2/events": () => reply({ accepted: 1, rejected: [] }, 202) }, JOIN);
+  await write(user, '{"stream":"order","event":{"n":1}}\n{"stream":"payment","event":{"n":2}}');
   await visit(user);
-  expect((screen.getByRole("combobox", { name: "Stream" }) as HTMLSelectElement).value).toBe("payment");
-  await sendLive(user);
-  await screen.findByText("Accepted: 1.");
-  expect(bodyOf("POST", "/v2/events")).toMatchObject({ stream: "payment" });
+  await user.click(button("Send live…"));
+  expect(within(screen.getByRole("dialog")).getByText(/Stream: order, payment\./)).toBeTruthy();
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Send live" }));
+  await screen.findByText("Accepted: 2.");
+  expect(sent("POST", "/v2/events").map((c) => parseJson(c.body!))).toEqual([
+    { stream: "order", events: [{ n: 1 }] },
+    { stream: "payment", events: [{ n: 2 }] },
+  ]);
 });
 
 test("live: goes on while the user is on another page, and the result is there afterwards", async () => {

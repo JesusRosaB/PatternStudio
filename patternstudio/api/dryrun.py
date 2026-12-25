@@ -11,7 +11,7 @@ worker. Regex time is bounded by the caller (see :mod:`patternstudio.api.safety`
 
 Time is explicit (event timestamps and ``final_watermark_ms``), so a dry-run is deterministic
 for processing- and event-time rules. The watermark advances ONCE, after the last event, never
-between events. One ``stream`` applies to the whole request (every event is offered to it).
+between events. All events are of ``stream``, unless ``streams`` has the one of each event.
 
 Work bounds: processing stops (``stats.stopped_early``) once the match cap
 (:data:`MAX_MATCHES`) is exceeded (``matches_truncated``) or the cumulative JSON size of the
@@ -77,6 +77,7 @@ def run_dry(
     *,
     final_watermark_ms: int | None = None,
     stream: str = "default",
+    streams: Sequence[str] | None = None,
     max_event_bytes: int = MAX_EVENT_BYTES,
     max_string_len: int = MAX_STRING_LEN,
     max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
@@ -145,7 +146,8 @@ def run_dry(
             reject(index, exc.reason)
             continue
         processed += 1
-        if not collect(engine.on_event(event, ts_ms, stream, f"dry-run:0:{index}")):
+        source = stream if streams is None else streams[index]
+        if not collect(engine.on_event(event, ts_ms, source, f"dry-run:0:{index}")):
             stopped = True
             break
     if final_watermark_ms is not None and not stopped:

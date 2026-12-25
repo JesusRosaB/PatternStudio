@@ -23,6 +23,7 @@ def child_main(conn: Any, data: bytes) -> None:
             json.loads(payload["events_json"]),
             final_watermark_ms=payload["final_watermark_ms"],
             stream=payload["stream"],
+            streams=payload["streams"],
             max_event_bytes=payload["max_event_bytes"],
             max_string_len=payload["max_string_len"],
             max_run_events=payload["max_run_events"],

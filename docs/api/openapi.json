@@ -150,6 +150,23 @@
             "minLength": 1,
             "title": "Stream",
             "type": "string"
+          },
+          "streams": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The stream of each event, in place of `stream` for all of them.",
+            "title": "Streams"
           }
         },
         "required": [

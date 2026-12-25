@@ -41,6 +41,7 @@ def encode_payload(
     max_event_bytes: int,
     max_string_len: int,
     max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
+    streams: list[str] | None = None,
 ) -> bytes:
     """JSON ``bytes`` for the child; events unsuitable for it are rejected by index."""
     parts: list[str] = []
@@ -65,6 +66,7 @@ def encode_payload(
         "rejected": rejected,
         "final_watermark_ms": final_watermark_ms,
         "stream": stream,
+        "streams": streams,
         "max_event_bytes": max_event_bytes,
         "max_string_len": max_string_len,
         "max_run_events": max_run_events,
@@ -113,6 +115,7 @@ class DryRunSandbox:
         max_event_bytes: int,
         max_string_len: int,
         max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
+        streams: list[str] | None = None,
     ) -> dict[str, Any]:
         if not self._sem.acquire(blocking=False):
             raise ApiError(
@@ -132,6 +135,7 @@ class DryRunSandbox:
                     max_event_bytes=max_event_bytes,
                     max_string_len=max_string_len,
                     max_run_events=max_run_events,
+                    streams=streams,
                 )
             except (ValueError, TypeError, RecursionError):
                 raise ApiError(502, "dryrun_failed", "the dry-run could not be executed") from None

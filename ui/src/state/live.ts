@@ -8,8 +8,9 @@ import { createStore, useStore } from "./store";
 export type Refusal = { index: number; reason: string | null };
 
 interface Order {
-  stream: string;
   events: unknown[];
+  /** The stream of each event */
+  streams: string[];
   limits: { events: number; bytes: number };
 }
 
@@ -30,13 +31,13 @@ let abort: AbortController | null = null;
 
 async function run(from: Sending): Promise<void> {
   const { signal } = (abort = new AbortController());
-  const { stream, events, limits } = from;
+  const { streams, events, limits } = from;
   let now: Sending = { ...from, state: "running", error: null, seenWith: null };
   const update = (change: Partial<Sending>) => store.set((now = { ...now, ...change }));
   update({});
 
   const first = from.done;
-  const { batches, tooLarge } = splitBatches(stream, events.slice(first), limits);
+  const { batches, tooLarge } = splitBatches(streams.slice(first), events.slice(first), limits);
   /** Goes on to a position; the events before it that were left out are refused. */
   const advance = (to: number, change: Partial<Sending> = {}) => {
     const out = tooLarge.map((i) => first + i).filter((i) => i >= now.done && i < to);
@@ -47,7 +48,7 @@ async function run(from: Sending): Promise<void> {
     const start = first + batch.start;
     advance(start);
     try {
-      const answer = await api.post<Schema<"IngestOut">>("/v2/events", { stream, events: batch.events }, { signal });
+      const answer = await api.post<Schema<"IngestOut">>("/v2/events", { stream: batch.stream, events: batch.events }, { signal });
       if (signal.aborted) return;
       advance(start + batch.events.length, {
         accepted: now.accepted + answer.accepted,

@@ -391,3 +391,35 @@ def test_settings_validation() -> None:
             Settings.from_env({"PATTERNSTUDIO_API_DRYRUN_TIMEOUT_S": bad_s})
     with pytest.raises(ValueError, match="PATTERNSTUDIO_API_DRYRUN_MAX_CONCURRENT"):
         Settings.from_env({"PATTERNSTUDIO_API_DRYRUN_MAX_CONCURRENT": "0"})
+
+
+def _join() -> dict[str, Any]:
+    rule = seq_rule("join")
+    for step, stream in zip(rule["pattern"]["steps"], ("order", "payment"), strict=True):
+        step["event"]["stream"] = stream
+    return rule
+
+
+def test_each_event_can_have_its_stream(c: TestClient) -> None:
+    events = [{"t": "a", "k": 1}, "x", {"t": "b", "k": 1}, {"t": "b", "k": 1}]
+    body = {"rule": _join(), "events": events}
+    out = c.post("/v2/dry-run", json={**body, "streams": ["order"] * 2 + ["order", "payment"]})
+    assert [m["event_ids"] for m in out.json()["matches"]] == [["dry-run:0:0", "dry-run:0:3"]]
+    assert [e["index"] for e in out.json()["event_errors"]] == [1]
+    assert c.post("/v2/dry-run", json={**body, "stream": "order"}).json()["matches"] == []
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"streams": []},
+        {"streams": ["a", "b"]},
+        {"streams": [""]},
+        {"streams": ["x" * 65]},
+        {"streams": [1]},
+        {"streams": ["a"], "stream": "a"},
+    ],
+)
+def test_streams_that_do_not_fit_the_events(c: TestClient, more: dict[str, Any]) -> None:
+    r = c.post("/v2/dry-run", json={"rule": v2(), "events": [{"t": 5}], **more})
+    assert (r.status_code, r.json()["error"]["code"]) == (422, "validation_error")

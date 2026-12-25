@@ -544,6 +544,25 @@ export function readEvents(text: string): ReadEvents {
 /** One event per line, which is easy to read and to change. */
 export const writeEvents = (events: unknown[]): string => events.map((e) => toJson(e)).join("\n");
 
+/** An event of a rule that reads several streams, as the user writes it: with its stream. */
+export const wrap = ({ stream, event }: { stream: string; event: unknown }): unknown => ({ stream, event });
+
+/** Takes events apart that are written as `wrap` does. `wrong` has the positions of the others. */
+export function splitStreams(items: unknown[]): { events: unknown[]; streams: string[]; wrong: number[] } {
+  const out: ReturnType<typeof splitStreams> = { events: [], streams: [], wrong: [] };
+  items.forEach((item, i) => {
+    const { stream, event, ...rest } = isObject(item) ? item : {};
+    const named = typeof stream === "string" && stream.length > 0 && stream.length <= 64;
+    if (!named || event === undefined || Object.keys(rest).length > 0) {
+      out.wrong.push(i);
+      return;
+    }
+    out.streams.push(stream);
+    out.events.push(event);
+  });
+  return out;
+}
+
 /** The time of the last event as the server reads it, to say how much time passes after it. */
 export function lastTime(events: unknown[]): number {
   return events.reduce<number>((last, event, i) => {
@@ -553,24 +572,27 @@ export function lastTime(events: unknown[]): number {
 }
 
 export interface Batch {
+  stream: string;
   /** The position of its first event */
   start: number;
   events: unknown[];
 }
 
-/** Splits events so that no request has more events or bytes than the server takes. `tooLarge` has the
- * positions of the events that are too large for a request of their own: they are in no batch. */
+/** Splits events so that each request has those of one stream, and no more events or bytes than the
+ * server takes. `streams` has the stream of each event, and `tooLarge` the positions of the events that
+ * are too large for a request of their own: they are in no batch. */
 export function splitBatches(
-  stream: string,
+  streams: string[],
   events: unknown[],
   limits: { events: number; bytes: number },
 ): { batches: Batch[]; tooLarge: number[] } {
   const bytesOf = (value: unknown) => new TextEncoder().encode(toJson(value)).length;
-  const empty = bytesOf({ stream, events: [] });
   const batches: Batch[] = [];
   const tooLarge: number[] = [];
   let size = 0;
   events.forEach((event, i) => {
+    const stream = streams[i]!;
+    const empty = bytesOf({ stream, events: [] });
     const bytes = bytesOf(event) + 1; // and a comma
     if (empty + bytes - 1 > limits.bytes) {
       tooLarge.push(i);
@@ -578,12 +600,12 @@ export function splitBatches(
     }
     const batch = batches.at(-1);
     // the events of a batch follow each other, as the server counts them from its first one
-    const next = batch && batch.start + batch.events.length === i;
+    const next = batch?.stream === stream && batch.start + batch.events.length === i;
     if (next && batch.events.length < limits.events && size + bytes <= limits.bytes) {
       batch.events.push(event);
       size += bytes;
     } else {
-      batches.push({ start: i, events: [event] });
+      batches.push({ stream, start: i, events: [event] });
       size = empty + bytes - 1; // no comma after the first one
     }
   });
