@@ -104,3 +104,26 @@ def test_the_kafka_client_excludes_the_versions_that_hang_after_a_broker_restart
     assert project["optional-dependencies"]["kafka"] == ["confluent-kafka>=2.4,<2.16"]
     for name in ("Dockerfile.runtime", "Dockerfile.api"):
         assert '"confluent-kafka==2.15.1"' in (ROOT / name).read_text(encoding="utf-8")
+
+
+def _services(name: str) -> dict[str, str]:
+    """The text of each service, and of the block that the workers share."""
+    text = (ROOT / name).read_text(encoding="utf-8")
+    body = text.partition("\nservices:\n")[2].partition("\nvolumes:\n")[0]
+    found = re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n)+)", body + "\n", re.MULTILINE)
+    shared = re.search(r"^x-worker: &worker\n((?:  .*\n)+)", text, re.MULTILINE)
+    return {k: v + (shared[1] if shared and "*worker" in v else "") for k, v in found}
+
+
+def test_every_worker_of_the_compose_files_has_a_health_check() -> None:
+    services = _services("docker-compose.runtime.yml") | _services("docker-compose.worker.yml")
+    workers = {k: v for k, v in services.items() if "- worker\n" in v}
+    assert set(workers) == {"worker-1", "worker-2", "worker"}
+    assert all("healthcheck:" in v and ":9100/healthz" in v for v in workers.values())
+
+
+def test_the_logs_of_the_services_that_stay_up_have_a_size_limit() -> None:
+    services = _services("docker-compose.runtime.yml") | _services("docker-compose.worker.yml")
+    stay = {k: v for k, v in services.items() if 'restart: "no"' not in v}
+    assert set(stay) == {"kafka", "worker-1", "worker-2", "api", "worker"}
+    assert all("logging: *logging" in v for v in stay.values())

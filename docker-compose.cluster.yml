@@ -13,6 +13,7 @@
 # listeners without authentication stay where they were: inside the network of this stack and on
 # 127.0.0.1:29092. Whoever has the password can read and write every topic, rules included: let
 # only the machines of the cluster reach the port, and use an ACL authorizer if they must not trust each other.
+# Whoever may use Docker on these machines can read the password (docker inspect).
 #
 # The certificate is made at the first start, for PATTERNSTUDIO_ADVERTISED_HOST, and kept in the volume
 # kafka-certs. It signs itself, so ca.pem is all that the other machines need. It is no secret, the

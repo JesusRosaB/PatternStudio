@@ -10,10 +10,17 @@
 # The workers need nothing else: rules, events and state come from Kafka, and they connect to it, never
 # the other way round. They are in the same group as the workers of the first machine, so Kafka divides
 # the partitions among all of them. More workers than partitions of the events topic leave some idle:
-# it has 3, or PATTERNSTUDIO_EVENT_PARTITIONS at the first start of the first machine. Stop a machine whenever you want: its partitions move, with their state, to the others.
+# it has 3, or PATTERNSTUDIO_EVENT_PARTITIONS at the first start of the first machine. "--scale" takes up to
+# 10 on one machine, because of the ports at the end of this file; give a wider range for more. Stop a machine
+# whenever you want: its partitions move, with their state, to the others.
 #
 # The clocks of the machines should be synchronised (NTP). Use the same version of PatternStudio, and
 # the same options below as the first machine: a partition can move to any worker.
+
+# Docker keeps the logs of a container for ever unless a size is given
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
 
 services:
   worker:
@@ -29,6 +36,15 @@ services:
     read_only: true  # only /tmp can be written
     tmpfs: [/tmp]
     mem_limit: 512m  # raise it if many partitions hold many open runs
+    logging: *logging
+    # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
+    # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
     environment:
       PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL: SASL_SSL
       PATTERNSTUDIO_KAFKA_SASL_MECHANISM: PLAIN
@@ -52,4 +68,4 @@ services:
         target: /certs/ca.pem
         read_only: true
     ports:
-      - "127.0.0.1:9111-9120:9100"  # one port for each worker: http://127.0.0.1:9111/metrics
+      - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics

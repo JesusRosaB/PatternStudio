@@ -20,7 +20,8 @@
 #     listener with TLS and a password, and start docker-compose.worker.yml on each of those machines
 #     (docs/runtime.md, "Workers on several machines");
 #   * the API: put a reverse proxy with TLS in front of it.
-# Ports that Docker publishes usually bypass the firewall of the host.
+# Ports that Docker publishes usually bypass the firewall of the host. Use Docker 28 or newer: before, other
+# computers in the same network segment could reach ports published on 127.0.0.1.
 #
 # The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
 # environment. There is no default: when it is unset the API answers 401 to everything but
@@ -39,6 +40,11 @@
 # another one, continues with its open sequences and windows. Everything Kafka holds (events, rules,
 # alerts, state) is in the volume kafka-data: "docker compose down" keeps it, "down -v" deletes it.
 
+# Docker keeps the logs of a container for ever unless a size is given
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
 x-worker: &worker
   build:
     context: .
@@ -55,6 +61,15 @@ x-worker: &worker
   read_only: true  # only /tmp can be written
   tmpfs: [/tmp]
   mem_limit: 512m  # raise it if many partitions hold many open runs
+  logging: *logging
+  # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
+  # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+    interval: 15s
+    timeout: 10s
+    retries: 2
+    start_period: 30s
 
 services:
   kafka:
@@ -62,6 +77,7 @@ services:
     hostname: kafka
     restart: unless-stopped
     mem_limit: 2g  # its Java heap takes up to 1 GB
+    logging: *logging
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -107,7 +123,7 @@ services:
         $$T $$B --create --if-not-exists --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
         $$T $$B --create --if-not-exists --topic patternstudio.alerts --partitions 3 --replication-factor 1
         $$T $$B --create --if-not-exists --topic patternstudio.dead-letter --partitions 1 --replication-factor 1
-        # the state of the workers; never add partitions to it while it is in use
+        # the state of the workers; do not add partitions to it later: they would stay empty
         $$T $$B --create --if-not-exists --topic patternstudio.state --partitions 6 --replication-factor 1 \
           --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 \
           --config min.cleanable.dirty.ratio=0.1
@@ -163,6 +179,7 @@ services:
     read_only: true  # only the data volume and /tmp can be written
     tmpfs: [/tmp]
     mem_limit: 1g  # dry-runs, in processes of their own, count too
+    logging: *logging
     environment:
       PATTERNSTUDIO_API_TOKENS:  # passed through from the environment, no default on purpose
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}
