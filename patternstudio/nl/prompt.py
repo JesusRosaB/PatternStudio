@@ -291,7 +291,9 @@ For "no X for some time" use a sequence with a trailing "not" step, not a window
 PREDICATE kinds: {preds}. "cmp": field, op, value (a literal or {{"ref": "alias.field"}}); \
 "and"/"or": items; "not": item. If the event lacks the field, every cmp is false, even "!="; \
 its "not" is true.
-ops: {ops} ("between" takes [low, high], "in" a list, "exists" no value).
+ops: {ops} ("between" takes [low, high], "in" a list, "exists" no value). \
+"==" and "!=" compare two strings exactly, so write a number as a JSON number (100, not "100") \
+unless the field holds text such as an id.
 aggregators: {aggs}.
 
 Examples:

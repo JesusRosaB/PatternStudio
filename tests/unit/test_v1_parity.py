@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 
 from patternstudio.engine.engine import Engine
 from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
+from patternstudio.ir.validate import RuleValidationError
 from tests.legacy import v1_oracle
 
 T0 = 1_700_000_000.0  # realistic epoch seconds; v1 treats ts 0 as "unset" (see notes, D5)
@@ -337,6 +338,36 @@ def test_deviation_between_text_bounds() -> None:
     rules = [combined("in", "AND", [cond("value", "between", ["1", "5"])])]
     events = [ev(0, value=3)]
     assert v1_oracle.run(rules, events) == []
+    assert run_v2(rules, events) == v1_oracle.run(rules, events)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=RuleValidationError,
+    reason="docs/v1-compat-notes.md D10: an invalid regex is refused",
+)
+def test_deviation_invalid_regex() -> None:
+    rules = [simple("bad", "status", "regex", "(unclosed")]
+    events = [ev(0, status="ok")]
+    assert v1_oracle.run(rules, events) == []
+    assert run_v2(rules, events) == []
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="docs/v1-compat-notes.md D11: exact equality"
+)
+@pytest.mark.parametrize(
+    ("value", "target"),
+    [
+        ("1e5", "100000"),
+        ("1234567890123456789", "1234567890123456790"),
+        (1234567890123456789, 1234567890123456790),
+    ],
+)
+def test_deviation_equality_of_two_texts_or_two_integers(value: Any, target: Any) -> None:
+    rules = [simple("same", "id", "==", target)]
+    events = [ev(0, id=value)]
+    assert len(v1_oracle.run(rules, events)) == 1
     assert run_v2(rules, events) == v1_oracle.run(rules, events)
 
 

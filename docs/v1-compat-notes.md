@@ -148,8 +148,24 @@ exact v2 output for D1, D3, D4, D5 and D7.
   rejects the rule.
 - **Why:** the author learns of the mistake. As a condition that is always false, it would also alert on
   every event under `NOT`.
-- **Tests:** `test_the_engine_refuses_a_rule_with_an_invalid_regex` in
-  `tests/unit/engine/test_predicates_compiled.py`.
+- **Tests:** `test_deviation_invalid_regex`, and `test_the_engine_refuses_a_rule_with_an_invalid_regex`
+  in `tests/unit/engine/test_predicates_compiled.py`.
+
+### D11. `==` and `!=` compare two texts, or two integers, exactly
+
+- **v1:** converts both sides to a floating-point number when it can, also two texts.
+- **v2:** two texts are equal if they are the same text, and two integers if they are the same number.
+  This also holds for a comparison with an earlier event (`ref`). Values of different types are still
+  compared as numbers when both can be read as one, so the number 100 equals the text `"100.0"`.
+- **Why:** a floating-point number holds about 16 digits. With v1, the ids `1234567890123456789` and
+  `1234567890123456790` are equal, and so are the texts `"1e5"` and `"100000"`, while the text `"nan"`
+  is not equal to itself. A sequence could join the events of two customers.
+- **What to check:** a rule that compares a text field with a number written as text (`"value": "100"`)
+  no longer matches the text `"100.0"`. Write the number as a number.
+- **Limit:** an id that is a text on one side and an integer on the other is still compared as a number.
+  `in` compares the text of both sides, as in v1, so it has none of these problems.
+- **Tests:** `test_deviation_equality_of_two_texts_or_two_integers`, and
+  `tests/unit/engine/test_predicates.py`.
 
 ## Not deviations (checked)
 

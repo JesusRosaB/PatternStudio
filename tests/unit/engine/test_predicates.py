@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from patternstudio.engine.predicates import compare, evaluate
+from patternstudio.engine.predicates import compare, compile_predicate, evaluate
 from patternstudio.ir.models import And, Cmp, Not, Or, Ref
 
 
@@ -18,6 +18,23 @@ from patternstudio.ir.models import And, Cmp, Not, Or, Ref
         (0.1 + 0.2, "==", 0.3, True),
         (1, "!=", 1.0, False),
         (1, "!=", 2, True),
+        ("1234567890123456789", "==", "1234567890123456790", False),
+        ("1234567890123456789", "!=", "1234567890123456790", True),
+        (1234567890123456789, "==", 1234567890123456790, False),
+        (1234567890123456789, "==", 1234567890123456789, True),
+        (10**400, "==", 10**400, True),
+        (10**400, "!=", 1, True),
+        ("1e5", "==", "100000", False),
+        ("1_00000", "!=", "100000", True),
+        ("100.0", "==", "100", False),
+        ("nan", "==", "nan", True),
+        ("inf", "!=", "inf", False),
+        (True, "==", 1, True),
+        ("100.0", "==", 100, True),  # different types: compared as numbers
+        (100, "==", "100", True),
+        (True, "==", "true", False),
+        (1234567890123456789, "in", [1234567890123456790], False),
+        ("1e5", "in", ["100000"], False),
         ("abc", "==", "abc", True),
         ("abc", "!=", "abc", False),
         ("abc", ">", 1, False),
@@ -46,11 +63,23 @@ from patternstudio.ir.models import And, Cmp, Not, Or, Ref
 )
 def test_compare(value: Any, op: str, target: Any, expected: bool) -> None:
     assert compare(value, op, target) is expected
+    if op not in ("exists", "bogus") and target != "(":
+        event = {"t": value}
+        assert compile_predicate(Cmp(field="t", op=op, value=target))(event, None) is expected
 
 
 @pytest.mark.parametrize("event", [{}, {"t": None}, {"t": "abc"}])
 def test_missing_none_or_nonnumeric_is_false(event: dict[str, Any]) -> None:
     assert evaluate(Cmp(field="t", op=">", value=5), event) is False
+
+
+@pytest.mark.parametrize("make", [int, str])
+def test_a_join_compares_long_ids_exactly(make: Any) -> None:
+    same_id = Cmp(field="id", op="==", value=Ref(ref="a.id"))
+    first = {"a": [{"id": make(1234567890123456789)}]}
+    for run in (evaluate, lambda p, e, b: compile_predicate(p)(e, b)):
+        assert run(same_id, {"id": make(1234567890123456789)}, first) is True
+        assert run(same_id, {"id": make(1234567890123456790)}, first) is False
 
 
 def test_exists_requires_presence() -> None:

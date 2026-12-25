@@ -3,6 +3,11 @@
 Numeric operators convert both sides with ``float()``, so booleans compare as numbers
 (``True == 1``, ``False < 0.5``), consistent with partition keys, where ``True``, ``1`` and
 ``1.0`` share one partition (``patternstudio.engine.engine.normalize_key_part``).
+
+``==`` and ``!=`` compare two texts, or two integers, exactly: through ``float()`` ids above
+2**53 would lose their last digits, and ``"1e5"`` would equal ``"100000"``. Values of different
+types are compared as numbers if both are, with a tolerance of 1e-9, else as text. ``in`` always
+compares the text of both sides. This differs from v1 (``docs/v1-compat-notes.md``, D11).
 """
 
 from __future__ import annotations
@@ -40,9 +45,18 @@ def compare(value: Any, op: str, target: Any) -> bool:
         return False
 
 
+def _same_kind(value: Any, target: Any) -> bool:
+    """Both texts or both integers: ``==`` and ``!=`` are exact."""
+    return (isinstance(value, str) and isinstance(target, str)) or (
+        isinstance(value, int) and isinstance(target, int)
+    )
+
+
 def _compare(value: Any, op: str, target: Any) -> bool:
     if op == "exists":
         return value is not None
+    if op in ("==", "!=") and _same_kind(value, target):
+        return (value == target) is (op == "==")
     try:
         if op in (">", "<", ">=", "<=", "==", "!="):
             a = float(value)
@@ -453,8 +467,11 @@ def _compile_numeric(op: str, target: Any) -> Test:
     test = _FLOAT_TESTS[op]
     if equality:
         equal = op == "=="
+        exact = str if isinstance(target, str) else int if isinstance(target, int) else ()
 
         def numeric_eq(value: Any) -> bool:
+            if isinstance(value, exact):  # as ``_same_kind``
+                return (value == target) is equal
             try:
                 a = float(value)
             except (ValueError, TypeError):  # non-numeric value: string (in)equality
