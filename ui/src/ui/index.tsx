@@ -1,6 +1,13 @@
 /** The shared components. Their look is in `styles/components.css`. */
 import { useEffect, useId, useLayoutEffect, useRef } from "react";
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, Ref, RefObject } from "react";
+import type {
+  ButtonHTMLAttributes,
+  InputHTMLAttributes,
+  MouseEventHandler,
+  ReactNode,
+  Ref,
+  RefObject,
+} from "react";
 import { useT } from "../i18n";
 import { Icon, type IconName } from "./Icon";
 
@@ -57,10 +64,14 @@ export function ButtonLink({
   href,
   variant = "secondary",
   icon,
+  onClick,
   children,
-}: Pick<ButtonProps, "variant" | "icon" | "children"> & { href: string }) {
+}: Pick<ButtonProps, "variant" | "icon" | "children"> & {
+  href: string;
+  onClick?: MouseEventHandler<HTMLAnchorElement>;
+}) {
   return (
-    <a className={`button ${variant}`} href={href}>
+    <a className={`button ${variant}`} href={href} onClick={onClick}>
       {icon && <Icon name={icon} />}
       {children}
     </a>

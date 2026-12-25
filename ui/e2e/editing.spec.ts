@@ -110,3 +110,16 @@ test("a token that stops working keeps the changes", async ({ page, demo }) => {
   await page.getByRole("button", { name: "Save and activate" }).click();
   await expect(page.getByText("Saved as version 1.")).toBeVisible();
 });
+
+test("Test in the editor takes the rule as it is there, not one tried before", async ({ page, demo }) => {
+  await open(page, demo);
+  await page.getByRole("button", { name: "Test Order without payment" }).click();
+  await expect(page.getByLabel("Rule", { exact: true })).toHaveValue("order-without-payment");
+  await page.locator("nav").getByRole("link", { name: "Rules" }).click();
+  await page.getByRole("link", { name: "Oven too hot" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Oven EDITED");
+  await page.locator("main").getByRole("link", { name: "Test" }).click();
+  await expect(page.getByLabel("Rule", { exact: true }).locator("option:checked")).toHaveText(
+    "In the editor, not saved: Oven EDITED",
+  );
+});

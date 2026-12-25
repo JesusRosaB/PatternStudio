@@ -6,6 +6,7 @@ import type { Predicate } from "../rule/model";
 import { fixtures } from "../rule/test-rules";
 import { loadDraft } from "../state/draft";
 import { session } from "../state/session";
+import { trial } from "../state/trial";
 import { json, refused } from "../test-server";
 import {
   button,
@@ -41,6 +42,13 @@ describe("the sentence box", () => {
     expect(loadDraft()).toBeNull();
     await user.click(button("Redo"));
     expect(loadDraft()).toEqual(RULE);
+  });
+
+  test("says what to do with a rule that is too large for the assistant", async () => {
+    const { user } = await openApp("#/rules/hot", { [AI]: () => fail(413, "rule_too_large") });
+    await screen.findByDisplayValue("Too hot");
+    await user.type(promptBox(), "make it critical{Enter}");
+    expect(await screen.findByText(/too large for the assistant/)).toBeTruthy();
   });
 
   test("changes the current rule, with every digit of it", async () => {
@@ -437,7 +445,7 @@ describe("the draft", () => {
     await user.type(await screen.findByDisplayValue("Too hot"), "!");
     updated = 2000;
     act(() => session.accept("other"));
-    await screen.findByText(/has changed on the server/);
+    await screen.findByText(/has changed on the server since you opened it: it was switched off,/);
     expect(loadDraft()?.name).toBe("Too hot!");
     await user.click(button("Load the newer one"));
     await user.click(await screen.findByRole("button", { name: "Keep editing" }));
@@ -483,6 +491,20 @@ describe("the draft", () => {
     expect(server().rule).toMatchObject({ name: "Too hot theirs!" });
   });
 
+  test("a save that finds the rule switched off says so, and not the version that the user has", async () => {
+    let now = storedOut(RULE);
+    const { user } = await openApp("#/rules/hot", {
+      "GET /v2/rules/hot": () => reply(now),
+      "PUT /v2/rules/hot": () => fail(409, "version_conflict", { version: 1, updated_at_ms: 2000 }),
+    });
+    await user.type(await screen.findByDisplayValue("Too hot"), "!");
+    now = storedOut({ ...RULE, enabled: false }, 1, 2000);
+    await user.click(button("Save and activate"));
+    const notice = await screen.findByText(/^Not saved: the rule has changed on the server/);
+    expect(notice.textContent).toMatch(/it was switched off,/);
+    expect(notice.textContent).not.toMatch(/version 1/);
+  });
+
   test("or overwrite it, but not one that it has not seen", async () => {
     const { user, change, server } = await conflicting();
     change("Too hot again");
@@ -507,6 +529,61 @@ describe("the draft", () => {
     await user.click(await screen.findByRole("button", { name: "Discard the changes" }));
     await screen.findByRole("heading", { level: 1, name: "Alerts" });
     expect(loadDraft()).toBeNull();
+  });
+
+  test.each([1, 0])("Test takes the rule in the editor, not the one chosen before (link %i)", async (link) => {
+    const { user, sent, bodyOf } = await openApp("#/rules/hot", {
+      "GET /v2/rules": () => json(toJson({ rules: [storedOut(RULE), storedOut({ ...RULE, id: "b", name: "B" })] })),
+      "POST /v2/dry-run": () => json({ matches: [], rejected: [], truncated: false, warnings: [] }),
+    });
+    await screen.findByDisplayValue("Too hot");
+    act(() => trial.change({ ruleId: "b" }));
+    await user.click(screen.getByRole("link", { name: "Rules" }));
+    await user.click(await screen.findByRole("link", { name: "Too hot" }));
+    await user.type(await screen.findByDisplayValue("Too hot"), "!");
+    await user.click(screen.getAllByRole("link", { name: "Test" })[link]!);
+    const chosen = (await screen.findByRole("combobox", { name: "Rule" })) as HTMLSelectElement;
+    expect(chosen.selectedOptions[0]!.textContent).toBe("In the editor, not saved: Too hot!");
+    await user.click(button("Load an example"));
+    await user.click(button("Run the test"));
+    await waitFor(() => expect(sent("POST", "/v2/dry-run")).toHaveLength(1));
+    expect(bodyOf("POST", "/v2/dry-run")).toMatchObject({ rule: { name: "Too hot!" } });
+  });
+
+  test("Test leads to a number that is not finished", async () => {
+    const { user } = await openApp("#/rules/hot");
+    const value = await screen.findByDisplayValue("80");
+    await user.clear(value);
+    await user.type(value, "12x");
+    await user.click(screen.getAllByRole("link", { name: "Test" })[1]!);
+    expect(window.location.hash).toBe("#/rules/hot");
+    expect(document.activeElement).toBe(screen.getByDisplayValue("12x"));
+  });
+
+  test("a sentence that is not sent stays during a visit to another page", async () => {
+    const { user } = await openApp("#/rules/hot");
+    await screen.findByDisplayValue("Too hot");
+    await user.type(promptBox(), "make it critical");
+    await user.click(screen.getAllByRole("link", { name: "Test" })[1]!);
+    await screen.findByRole("heading", { level: 1, name: "Test" });
+    act(() => {
+      window.location.hash = "#/rules/hot";
+    });
+    await screen.findByDisplayValue("Too hot");
+    expect((promptBox() as HTMLTextAreaElement).value).toBe("make it critical");
+    act(() => {
+      window.location.hash = "#/rules/new"; // it was for the other rule
+    });
+    await screen.findByRole("heading", { level: 1, name: "New rule" });
+    expect((promptBox() as HTMLTextAreaElement).value).toBe("");
+  });
+
+  test("starting over empties the sentence box too", async () => {
+    const { user } = await openApp("#/rules/hot");
+    await user.type(await screen.findByDisplayValue("Too hot"), "!");
+    await user.type(promptBox(), "make it critical");
+    await user.click(button("Back to the saved rule"));
+    expect((promptBox() as HTMLTextAreaElement).value).toBe("");
   });
 
   test("goes to the test page and comes back without a question", async () => {

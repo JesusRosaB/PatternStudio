@@ -25,6 +25,8 @@ export interface Draft {
   readonly rule: Rule | null;
   /** JSON the user wrote that is not in `rule`, because it has an error. */
   readonly text: string | null;
+  /** What the user has in the sentence box and has not sent; not kept with the draft. */
+  readonly sentence: string;
   /** Changes when another rule takes the place of this one; not kept with the draft. */
   readonly session: number;
   /**
@@ -41,7 +43,7 @@ export interface StoredRule {
   updated_at_ms: number;
 }
 
-const EMPTY: Draft = { base: null, rule: null, text: null, session: 0, work: 0 };
+const EMPTY: Draft = { base: null, rule: null, text: null, sentence: "", session: 0, work: 0 };
 
 let works = 0;
 export const newWork = () => ++works;
@@ -96,10 +98,10 @@ export function contentOf(stored: unknown): Pick<Draft, "rule" | "text"> {
 export const draft = {
   get: store.get,
   /** Changes the rule, or the text that is not a rule yet. */
-  change: (change: Partial<Pick<Draft, "rule" | "text" | "work">>) => set({ ...store.get(), ...change }),
+  change: (change: Partial<Pick<Draft, "rule" | "text" | "work" | "sentence">>) => set({ ...store.get(), ...change }),
   /** Starts with a stored rule. */
   open(id: string, stored: StoredRule): void {
-    set({ base: baseOf(id, stored), ...contentOf(stored.rule), session: nextSession(), work: newWork() });
+    set({ ...EMPTY, base: baseOf(id, stored), ...contentOf(stored.rule), session: nextSession(), work: newWork() });
   },
   /**
    * The server stored `sent`, which was the draft with the number `work`. Changes made since then

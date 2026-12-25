@@ -7,6 +7,7 @@ import { setLang } from "../i18n";
 import type { Rule } from "../rule/model";
 import { draft } from "../state/draft";
 import { session } from "../state/session";
+import { trial } from "../state/trial";
 import { type Call, json, type Reply, stubServer } from "../test-server";
 
 export const fail = (status: number, code: string, details: unknown = null) =>
@@ -85,6 +86,7 @@ export function freshTab() {
   sessionStorage.clear();
   session.reset();
   draft.reset();
+  trial.reset();
   setLang("en");
 }
 

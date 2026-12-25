@@ -46,10 +46,11 @@ function Failure({ outcome, changing }: { outcome: Exclude<Outcome, { kind: "don
   const key = {
     invalid_rule: "prompt.fixFirst",
     unsafe_regex: "prompt.fixFirst",
+    rule_too_large: "prompt.tooLarge",
     ai_provider_error: "prompt.providerFailed",
   }[error.code] as MessageKey | undefined;
   return (
-    <Notice tone={key === "prompt.fixFirst" ? "warning" : "danger"}>
+    <Notice tone={key === "prompt.fixFirst" || key === "prompt.tooLarge" ? "warning" : "danger"}>
       <p>{key ? t(key) : errorText(t, error)}</p>
       {changing && <p>{t("prompt.kept")}</p>}
     </Notice>
@@ -63,16 +64,20 @@ function Failure({ outcome, changing }: { outcome: Exclude<Outcome, { kind: "don
 export function Prompt({
   rule,
   id,
+  text,
   disabled,
   actions,
+  onText,
   onBusy,
   onRule,
 }: {
   rule: Rule | null;
   /** The id that has to stay, for a stored rule */
   id: string | undefined;
+  text: string;
   disabled: boolean;
   actions?: ReactNode;
+  onText(text: string): void;
   onBusy(busy: boolean): void;
   onRule(rule: Rule): void;
 }) {
@@ -80,7 +85,6 @@ export function Prompt({
   const lang = useLang();
   const box = useId();
   const input = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState("");
   const [empty, setEmpty] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [abort, setAbort] = useState<AbortController | null>(null);
@@ -117,7 +121,7 @@ export function Prompt({
       // the assistant is told to keep the id, but nothing makes it do so
       const idKept = id !== undefined && made.id !== id;
       finish({ kind: "done", changed: changing, idKept });
-      setText("");
+      onText("");
       onRule(idKept ? { ...made, id } : made);
     } catch (cause) {
       if (controller.signal.aborted) return;
@@ -149,7 +153,7 @@ export function Prompt({
         aria-invalid={empty || undefined}
         aria-describedby={empty ? `${box}-error` : undefined}
         onChange={(e) => {
-          setText(e.target.value);
+          onText(e.target.value);
           setEmpty(false);
         }}
         onKeyDown={onKeyDown}
@@ -170,7 +174,7 @@ export function Prompt({
               className="example"
               disabled={busy || disabled}
               onClick={() => {
-                setText(t(`prompt.${mode}.example${n}`));
+                onText(t(`prompt.${mode}.example${n}`));
                 setEmpty(false);
                 input.current?.focus();
               }}

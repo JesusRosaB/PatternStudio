@@ -14,6 +14,7 @@ import { useCheck } from "../editor/useCheck";
 import { errorText, formatTime, useLang, useT } from "../i18n";
 import { isObject, type Path, readRule, type Rule } from "../rule/model";
 import { contentOf, type Draft, draft, isBlank, isDirty, newWork, type StoredRule, useDraft } from "../state/draft";
+import { trial } from "../state/trial";
 import { href, navigate, type Route, useLeaveGuard } from "../state/route";
 import { Badge, Button, ButtonLink, Card, Dialog, EmptyState, Loading, Notice, PageHeader, Segmented } from "../ui";
 
@@ -259,6 +260,11 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     return made && (!base || made.id === base.id) ? made : null;
   }, [check.current, check.result, base]);
 
+  // the Test page goes on with this rule, also if another one was chosen there before
+  useEffect(() => {
+    if (!blank) trial.change({ ruleId: null });
+  }, [blank]);
+
   // after an edit that moves, adds or removes blocks, the focus follows
   useEffect(() => {
     const wanted = focus.current;
@@ -315,6 +321,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
   }
 
   function restart() {
+    draft.change({ sentence: "" });
     setRestarts((n) => n + 1);
     replace(base ? contentOf(parseJson(base.text)) : { rule: null, text: null }, "restarted");
   }
@@ -411,7 +418,13 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
           actions={
             started && (
               <>
-                <ButtonLink icon="test" href={href({ name: "test" })}>
+                <ButtonLink
+                  icon="test"
+                  href={href({ name: "test" })}
+                  onClick={(e) => {
+                    if (focusUnfinished(root.current)) e.preventDefault(); // as `save` does
+                  }}
+                >
                   {t("editor.test")}
                 </ButtonLink>
                 <Button
@@ -455,10 +468,15 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
               </>
             }
           >
-            {t(conflict ? "editor.newer.notSaved" : "editor.newer", {
-              version: theirs.version,
-              time: formatTime(lang, theirs.updated_at_ms),
-            })}
+            {theirs.version === base.version
+              ? t(conflict ? "editor.switched.notSaved" : "editor.switched", {
+                  state: t(isObject(theirs.rule) && theirs.rule.enabled === false ? "editor.switched.off" : "editor.switched.on"),
+                  time: formatTime(lang, theirs.updated_at_ms),
+                })
+              : t(conflict ? "editor.newer.notSaved" : "editor.newer", {
+                  version: theirs.version,
+                  time: formatTime(lang, theirs.updated_at_ms),
+                })}
             {loadNewer && (
               <LeaveDialog
                 title={t("editor.newer.title")}
@@ -473,6 +491,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
           key={restarts}
           rule={blank ? null : rule}
           id={base?.id}
+          text={doc.sentence}
           disabled={broken || saving}
           actions={
             <>
@@ -484,6 +503,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
               )}
             </>
           }
+          onText={(sentence) => draft.change({ sentence })}
           onBusy={setGenerating}
           onRule={(made) => replace({ rule: made, text: null }, "generated")}
         />
