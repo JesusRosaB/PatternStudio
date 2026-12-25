@@ -197,10 +197,12 @@ class PartitionRuntime:
 
     def start_timers(self, now_ms: int) -> None:
         """Wake up at ``now_ms``: the time since :attr:`stopped_ms` is left out of the limits of
-        the open runs. No-op when the timers run; a clock that went back counts as no downtime."""
+        the open runs. The difference may be negative: the clock of this host is behind the one
+        that wrote the snapshot, or was set back. The runs then move back with it, or the next
+        event would be older than theirs. No-op when the timers run."""
         if self.stopped_ms is None:
             return
-        self.shift_ms = max(0, now_ms - self.stopped_ms)
+        self.shift_ms = now_ms - self.stopped_ms
         self.stopped_ms = None
         self.engine.shift_time(self.shift_ms)
 

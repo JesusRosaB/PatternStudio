@@ -267,15 +267,51 @@ def test_windows_do_not_stretch_over_downtime() -> None:
     assert d.alerts == []
 
 
-def test_a_restart_with_the_clock_set_back_does_not_shift() -> None:
+@pytest.mark.parametrize("behind", [0, 500, 1000, 3000, 5000, HOUR])
+@pytest.mark.parametrize("pattern", [ABSENCE, PAIR])
+def test_a_partition_that_moves_to_a_host_whose_clock_is_behind(
+    pattern: dict[str, Any], behind: int
+) -> None:
+    """The move takes 1 s, and ``B`` comes 2 s after ``A``."""
+    d = _Deployment(pattern)
+    _open_run(d, 0)
+    d.clock.set(T0 + 1000 - behind)
+    d.start()
+    d.run()
+    d.clock.advance(1000)
+    d.produce(0, t="B")
+    d.run()
+    assert d.alerts == ([] if pattern is ABSENCE else [2000 - behind])
+    for _ in range(3):  # past every deadline and every earlier watermark
+        d.clock.advance(HOUR)
+        d.run()
+    assert len(d.alerts) == (pattern is PAIR)
+
+
+def test_the_parts_of_an_all_of_follow_a_clock_that_is_behind() -> None:
+    items = [_step(t)["event"] | {"alias": t} for t in "AB"]
+    d = _Deployment({"kind": "all_of", "within_ms": 10_000, "items": items})
+    _open_run(d)
+    d.clock.set(T0 - HOUR)
+    d.start()
+    d.produce(0, t="B")
+    d.run()
+    assert d.alerts == [-HOUR]
+    assert d.sink.matches[0].details["duration_ms"] == 4000
+
+
+def test_an_absence_after_a_restart_with_the_clock_set_back_waits_for_the_rest() -> None:
     d = _Deployment(ABSENCE)
     _open_run(d)
     d.clock.set(T0 + 1000)
     d.start()
     d.run()
-    d.clock.set(T0 + 10_000)
+    d.clock.set(T0 + 6999)  # 4 s had passed at the stop
     d.run()
-    assert d.alerts == [10_000]
+    assert d.alerts == []
+    d.clock.set(T0 + 8000)
+    d.run()
+    assert d.alerts == [7000]
 
 
 def test_event_time_state_is_not_shifted() -> None:

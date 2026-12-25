@@ -628,9 +628,10 @@ class Engine:
 
         Open sequence runs and the remembered parts of an ``all_of`` move ``ms`` later, and so do
         their deadlines (absence, ``within_ms``) and the idle time of every state (TTL). Windows
-        and cooldowns do not: they are about the clock. Event-time rules are not touched."""
-        if type(ms) is not int or ms < 0:
-            raise ValueError(f"shift_time needs an int >= 0, got {ms!r}")
+        and cooldowns do not: they are about the clock. Event-time rules are not touched.
+        A negative ``ms`` moves them back: the state continues on a clock that is behind."""
+        if type(ms) is not int:
+            raise ValueError(f"shift_time needs an int, got {ms!r}")
         if ms == 0:
             return
         for rule_id, parts in list(self._partitions.items()):

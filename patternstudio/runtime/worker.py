@@ -57,19 +57,21 @@ policy (``EventTimeWatermark``) the event timestamps are the only time there is,
 
 **Downtime.** Time without a worker must not count against ``within_ms``, or an absence would alert
 although the event that cancels it waits in the log. So a snapshot holds the wall time it was taken
-at, and a partition restored from it sleeps: no watermark. It wakes (:meth:`PartitionRuntime.
-start_timers`, which moves the open runs by the time since the snapshot) when its first record
-arrives, or at the end of a step whose poll was not full (nothing else was waiting to be read), or
-when it has slept for as long again as it was down: a worker that never catches up must not hold
-back alerts for ever. A real consumer polls empty until its first fetch arrives, so while the log
-end read at the restore says that records are waiting, the partition sleeps for at least
-``FIRST_FETCH_MS`` unless its first record arrives. After that the clock runs, so a run has the rest
-of its ``within_ms`` for its events to be read. A partition rebuilt after a failure without having
-processed anything since its snapshot continues from the failure instead of from the snapshot, which
-may be old. After a crash nobody knows how long the worker lived on after its last snapshot, so that
-time counts as downtime too and an absence alerts that much later. To keep it short, a quiet
-partition with pending deadlines is saved again every ``QUIET_SAVE_MS``. With an event-time policy
-nothing sleeps or moves.
+at, and a partition restored from it sleeps: no watermark. It wakes
+(:meth:`PartitionRuntime.start_timers`, which moves the open runs by the time since the snapshot)
+when its first record arrives, or at the end of a step whose poll was not full (nothing else was
+waiting to be read), or when it has slept for as long again as it was down: a worker that never
+catches up must not hold back alerts for ever. If the clock is behind the snapshot's (another host,
+or set back) the runs move back by the difference, so they keep the time they had left; the
+watermark does not go back, so an absence alerts once the clock has also passed it. A real consumer
+polls empty until its first fetch arrives, so while the log end read at the restore says that
+records are waiting, the partition sleeps for at least ``FIRST_FETCH_MS`` unless its first record
+arrives. After that the clock runs, so a run has the rest of its ``within_ms`` for its events to be
+read. A partition rebuilt after a failure without having processed anything since its snapshot
+continues from the failure instead of from the snapshot, which may be old. After a crash nobody
+knows how long the worker lived on after its last snapshot, so that time counts as downtime too and
+an absence alerts that much later. To keep it short, a quiet partition with pending deadlines is
+saved again every ``QUIET_SAVE_MS``. With an event-time policy nothing sleeps or moves.
 
 **Timestamps ahead of the clock.** An event whose time is more than
 ``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's

@@ -199,6 +199,10 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     does not alert if the payment waits in the topic. An absence that nothing cancels alerts when the
     rest of its time has passed after the restart, so later by the downtime. A payment that came too
     late, but while the worker was down, still cancels the alert. Windows and cooldowns are not moved.
+  - *Hosts whose clocks disagree.* If a partition moves to a host whose clock is behind, or the clock is set
+    back while the worker is down, the open sequences move back by the difference and keep the time they had
+    left. Alerts are not lost, but absence alerts wait until the clock passes the time that the
+    partition had already reached. If the clock is ahead, the difference counts as downtime.
   - *When the downtime ends.* A restored partition starts its timers when its first record arrives, or
     when a poll returns fewer than `--poll-max` records, so nothing else was waiting. If the
     worker does not catch up, they start after as long again as the downtime. A consumer returns nothing until
@@ -207,7 +211,7 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   - *After a crash* the time since the last snapshot counts as downtime too. A partition with new events
     is saved every 5 s (`snapshot_every_ms`), and one without, but with pending deadlines, every minute. So
     its absence alerts can come up to a minute later.
-  - *When the clock steps back* (a correction), windows, `all_of` and cooldowns continue with the new
+  - *When the clock steps back* in a running worker (a correction), windows, `all_of` and cooldowns continue with the new
     time: a window starts to fill again and a cooldown lasts at most its own length from there. A sequence
     ignores an event that is older than the last one it bound, so an `A` from before a correction is not
     completed or cancelled by a `B` after it, and the watermark never goes back, so absence alerts wait

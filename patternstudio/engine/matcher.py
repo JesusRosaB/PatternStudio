@@ -131,7 +131,8 @@ class Matcher(Protocol[S]):
 
     def shift_state(self, state: S, ms: int) -> None:
         """Move what a time limit is counted from ``ms`` later: the limits (``within_ms``) then
-        leave out a pause of ``ms`` (``Engine.shift_time``). The reported event times stay."""
+        leave out a pause of ``ms`` (``Engine.shift_time``; negative: earlier). The reported
+        event times stay."""
         ...
 
 
