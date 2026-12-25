@@ -376,6 +376,15 @@ def test_the_consumer_gives_up_on_a_hung_broker_early() -> None:
     assert _kafka(FakeCluster(), **config)[1].conf["socket.timeout.ms"] == "30000"
 
 
+def test_the_consumer_asks_often_who_the_leader_is() -> None:
+    """A leader that is cut off from the other brokers goes on answering that there is nothing new.
+    The consumer learns of the new leader from the other brokers that it is connected to, but asks
+    only every five minutes by default."""
+    name = "topic.metadata.refresh.interval.ms"
+    assert _kafka(FakeCluster())[1].conf[name] == 10_000
+    assert _kafka(FakeCluster(), **{name: "30000"})[1].conf[name] == "30000"
+
+
 # ------------------------------------------------------------ the alert producer
 def test_the_alert_producer_gives_up_on_a_hung_broker_early() -> None:
     def sink(**config: Any) -> KafkaSink:

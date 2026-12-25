@@ -526,6 +526,9 @@ class KafkaSource:
                 # a fetch from a broker that hangs: until it ends, the partition reads nothing
                 # from the new leader while its timers go on
                 "socket.timeout.ms": 10_000,
+                # a leader that is cut off from the other brokers answers that there is nothing
+                # new; the others, asked every five minutes by default, know the new leader
+                "topic.metadata.refresh.interval.ms": 10_000,
             },
             config,
         )
