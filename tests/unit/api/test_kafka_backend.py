@@ -138,6 +138,20 @@ def test_the_position_in_the_rules_topic_is_reported_for_comparison_with_the_wor
     assert sample({"rules_position": None}) == sample({}) == []
 
 
+@pytest.mark.parametrize("end", [7, None])
+def test_the_position_is_known_after_a_restart_without_any_change(
+    cluster: Cluster, end: int | None
+) -> None:
+    cluster.rules_end = end  # None: the broker does not say
+    b = mk(cluster)
+    b.start()
+    try:
+        assert b.info()["rules_position"] == end
+        assert b.info()["alert_consumer_ready"]
+    finally:
+        b.stop()
+
+
 @pytest.mark.parametrize("how", ["report", "raise", "stuck", "queue-full"])
 def test_produce_failure_raises_backend_error(
     cluster: Cluster, how: str, caplog: pytest.LogCaptureFixture

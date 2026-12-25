@@ -112,6 +112,10 @@ class Consumer:
     def get_watermark_offsets(
         self, part: Part, timeout: float, cached: bool = False
     ) -> tuple[int, int]:
+        if part.topic == "ru":
+            if self.cluster.rules_end is None:
+                raise RuntimeError("unknown topic")
+            return 0, self.cluster.rules_end
         return 0, len(self.cluster.alerts)
 
     def assign(self, parts: list[Part]) -> None:
@@ -154,6 +158,7 @@ class Cluster:
         self.stuck = False
         self.assignable = True
         self.capacity = 1000
+        self.rules_end: int | None = 0  # None: the topic does not exist
 
     def fail(self, topic: str, key: bytes, value: bytes | None) -> int | None:
         return self.fail_all if self.fail_all is not None else self.codes.get(key)

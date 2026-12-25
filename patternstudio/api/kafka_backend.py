@@ -8,7 +8,8 @@ injected client factories, never when this module is imported.
 Rule changes and removals wait for the broker's delivery report for at most
 ``delivery_timeout_s``; no report or a failed one raises :class:`BackendError`. "Deployed" means
 the broker has the rule: each worker applies it a moment later, and reports its own rejections.
-``info()["rules_position"]`` is the offset after the last confirmed change; a worker whose metric
+``info()["rules_position"]`` is the offset after the last confirmed change, or after what the topic
+held when the backend started; a worker whose metric
 ``rule_feed_position`` is as high has read it (with one partition in the rules topic).
 After a timeout the outcome is unknown: the producer gives a message up before the call does, but
 the broker may have stored it and lost the reply. The API then records ``deploy_status=failed``;
@@ -328,6 +329,10 @@ class _Publisher:
                 batch.fail(index, code, type(exc).__name__)
                 return True
 
+    def saw_end(self, end: int) -> None:
+        with self._lock:
+            self.end = max(self.end or 0, end)
+
     def serve(self) -> None:
         """Handle what the client has to report; never waits. Any thread may call it."""
         with self._lock:
@@ -375,7 +380,7 @@ class KafkaBackend:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
         new_producer, _ = _clients(producer_factory, None, "Producer")
-        self._new_consumer, _ = _clients(consumer_factory, None, "Consumer")
+        self._new_consumer, self._tp = _clients(consumer_factory, None, "Consumer")
         self._stream = stream
         self._key_fields = tuple(event_key_fields)
         self._max_regex_field_len = max_regex_field_len
@@ -611,7 +616,20 @@ class KafkaBackend:
                     self._poll_error(type(exc).__name__)
             part.offset = positions.get(part.partition, OFFSET_END)
         consumer.assign(partitions)
+        self._find_rules_end(consumer)
         ready.set()
+
+    def _find_rules_end(self, consumer: Any) -> None:
+        """After a restart, what the workers should have read although nothing changed since."""
+        try:
+            _, end = consumer.get_watermark_offsets(
+                self._tp(self._rules.topic, 0), timeout=_WATERMARK_TIMEOUT_S, cached=False
+            )
+        except Exception as exc:  # noqa: BLE001 - only a metric is missing then
+            log.warning("the end of the rules topic is unknown: %s", type(exc).__name__)
+            return
+        if end >= 0:
+            self._rules.saw_end(end)
 
     def _poll_alerts(
         self, consumer: Any, positions: dict[int, int], stopping: threading.Event
