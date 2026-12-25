@@ -159,3 +159,19 @@ export function describeNode(t: T, node: PatternNode): string {
     }
   }
 }
+
+/** A whole pattern in one line, with what is inside its groups. */
+export function describePattern(t: T, node: PatternNode): string {
+  switch (node.kind) {
+    case "sequence": {
+      const limit = node.within_ms;
+      const steps = node.steps.map((s) => describeStep(t, s)).join(" → ");
+      return limit === null || limit === undefined ? steps : `${steps} (${t("rule.within", { time: duration(limit) })})`;
+    }
+    case "all_of":
+    case "any_of":
+      return `${describeNode(t, node)}: ${node.items.map((n) => describePattern(t, n)).join(" | ")}`;
+    default:
+      return describeNode(t, node);
+  }
+}

@@ -2,9 +2,9 @@ import { isNumeric } from "../../api/json";
 import { useT } from "../../i18n";
 import { describeValue } from "../../rule/describe";
 import { type Cmp, isRef, type Json, type Op } from "../../rule/model";
-import { Button } from "../../ui";
+import { Button, IconButton } from "../../ui";
 import { useEditing } from "../context";
-import { IconButton, NumberInput, parseNumber, Select, Text } from "./inputs";
+import { NumberInput, parseNumber, Select, Text } from "./inputs";
 
 type Value = Cmp["value"];
 type Type = "text" | "number" | "boolean" | "ref" | "other";

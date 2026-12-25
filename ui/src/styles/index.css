@@ -1,6 +1,7 @@
-@layer tokens, base, components, editor, shell;
+@layer tokens, base, components, editor, pages, shell;
 @import "./tokens.css" layer(tokens);
 @import "./base.css" layer(base);
 @import "./components.css" layer(components);
 @import "./editor.css" layer(editor);
+@import "./pages.css" layer(pages);
 @import "./shell.css" layer(shell);

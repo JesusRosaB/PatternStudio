@@ -1,10 +1,14 @@
+import { Fragment } from "react";
 import type { Schema } from "../api/client";
 import { useLoad } from "../api/useLoad";
-import { errorText, setLang, useLang, useT, type Lang, type MessageKey } from "../i18n";
+import { formatNumber, setLang, useLang, useT, type Lang, type MessageKey } from "../i18n";
 import { connectionState } from "../state/connection";
 import { session, useSession, type Session } from "../state/session";
 import { setTheme, useTheme, type Theme } from "../state/theme";
-import { Badge, Button, Card, Loading, Notice, PageHeader, Segmented } from "../ui";
+import { Badge, Button, Card, Loading, PageHeader, Segmented } from "../ui";
+import { LoadError } from "./LoadError";
+import { Streams } from "./Streams";
+import { Webhooks } from "./Webhooks";
 
 const LANGUAGES: readonly { value: Lang; label: string; lang: string }[] = [
   { value: "en", label: "English", lang: "en" },
@@ -68,21 +72,52 @@ function Appearance() {
   );
 }
 
+/** 1048576 is "1 MB". */
+function bytes(lang: Lang, n: number): string {
+  const [size, unit] = n >= 1024 ** 2 ? [n / 1024 ** 2, "MB"] : [n / 1024, "KB"];
+  return `${formatNumber(lang, Math.round(size * 10) / 10)} ${unit}`;
+}
+
 function Server() {
   const t = useT();
-  const health = useLoad<Schema<"HealthOut">>("/v2/health");
+  const lang = useLang();
+  const { data, error, loading, reload } = useLoad<Schema<"HealthOut">>("/v2/health");
+  const limits: Partial<Schema<"HealthOut">["limits"]> = data?.limits ?? {};
+  const facts: [MessageKey, string | undefined][] = [
+    ["settings.server.batch", limits.max_ingest_batch && formatNumber(lang, limits.max_ingest_batch)],
+    ["settings.server.dryrun", limits.max_dryrun_events && formatNumber(lang, limits.max_dryrun_events)],
+    ["settings.server.event", limits.max_event_bytes && bytes(lang, limits.max_event_bytes)],
+    ["settings.server.body", limits.max_body_bytes && bytes(lang, limits.max_body_bytes)],
+  ].map(([key, value]) => [key as MessageKey, value ? String(value) : undefined]);
   return (
-    <Card title={t("settings.server")}>
-      {health.error && <Notice tone="danger">{errorText(t, health.error)}</Notice>}
-      {health.data ? (
+    <Card
+      title={t("settings.server")}
+      actions={
+        <Button variant="ghost" busy={loading} onClick={reload}>
+          {t("settings.server.refresh")}
+        </Button>
+      }
+    >
+      <LoadError error={error} retry={reload} />
+      {!data && loading && <Loading />}
+      {data && !error && (
         <dl className="facts">
           <dt>{t("settings.server.status")}</dt>
-          <dd>{health.data.status}</dd>
+          <dd>
+            {data.status === "ok" ? <Badge tone="success">{t("settings.server.ok")}</Badge> : data.status}
+          </dd>
           <dt>{t("settings.server.version")}</dt>
-          <dd>{health.data.version}</dd>
+          <dd>{data.version}</dd>
+          {facts.map(
+            ([key, value]) =>
+              value !== undefined && (
+                <Fragment key={key}>
+                  <dt>{t(key)}</dt>
+                  <dd>{value}</dd>
+                </Fragment>
+              ),
+          )}
         </dl>
-      ) : (
-        health.loading && <Loading />
       )}
     </Card>
   );
@@ -94,9 +129,13 @@ export function Settings() {
     <>
       <PageHeader title={t("settings.title")} intro={t("settings.intro")} />
       <div className="stack">
-        <Connection />
-        <Appearance />
+        <div className="settings-grid">
+          <Connection />
+          <Appearance />
+        </div>
         <Server />
+        <Streams />
+        <Webhooks />
       </div>
     </>
   );

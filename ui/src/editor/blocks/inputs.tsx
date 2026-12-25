@@ -3,7 +3,7 @@ import { useId, useState, type InputHTMLAttributes, type ReactNode } from "react
 import { parseJson } from "../../api/json";
 import { useT } from "../../i18n";
 import type { Num } from "../../rule/model";
-import { Icon } from "../../ui";
+import { Icon, IconButton } from "../../ui";
 
 function Mini({ label, error, children }: { label: string; error?: string | undefined; children: ReactNode }) {
   return (
@@ -320,36 +320,5 @@ export function Menu({
         </div>
       )}
     </div>
-  );
-}
-
-export function IconButton({
-  icon,
-  label,
-  expanded,
-  disabled = false,
-  control,
-  onClick,
-}: {
-  icon: "up" | "down" | "trash" | "more";
-  label: string;
-  expanded?: boolean;
-  disabled?: boolean;
-  control?: "up" | "down";
-  onClick(): void;
-}) {
-  return (
-    <button
-      type="button"
-      className="icon-button"
-      aria-label={label}
-      title={label}
-      aria-expanded={expanded}
-      disabled={disabled}
-      data-control={control}
-      onClick={onClick}
-    >
-      <Icon name={icon} />
-    </button>
   );
 }

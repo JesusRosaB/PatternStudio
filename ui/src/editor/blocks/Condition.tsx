@@ -1,10 +1,10 @@
 import { useT } from "../../i18n";
 import { addChild, getAt, move, setAt, wrap } from "../../rule/edit";
 import { type Cmp, OPS, type Path, type Predicate } from "../../rule/model";
-import { Button } from "../../ui";
+import { Button, IconButton } from "../../ui";
 import { useEditing } from "../context";
 import { aliasesAt, removeCondition, valueFor } from "./edits";
-import { IconButton, Menu, Select, Text } from "./inputs";
+import { Menu, Select, Text } from "./inputs";
 import { ValueInput } from "./Value";
 
 function Actions({ path }: { path: Path }) {

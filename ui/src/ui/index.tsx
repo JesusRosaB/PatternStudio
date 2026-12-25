@@ -258,10 +258,12 @@ export function Dialog({
   title,
   onClose,
   initialFocus,
+  wide = false,
   children,
 }: {
   title: string;
   onClose(): void;
+  wide?: boolean;
   initialFocus?: RefObject<HTMLElement | null>;
   children: ReactNode;
 }) {
@@ -285,9 +287,75 @@ export function Dialog({
     };
   }, []);
   return (
-    <dialog ref={ref} aria-labelledby={id}>
+    <dialog ref={ref} aria-labelledby={id} className={wide ? "wide" : undefined}>
       <h1 id={id}>{title}</h1>
       {children}
     </dialog>
+  );
+}
+
+/** A question before something that cannot be undone. The safe answer has the focus. */
+export function ConfirmDialog({
+  title,
+  confirm,
+  onConfirm,
+  onCancel,
+  children,
+}: {
+  title: string;
+  confirm: string;
+  onConfirm(): void;
+  onCancel(): void;
+  children: ReactNode;
+}) {
+  const t = useT();
+  const cancel = useRef<HTMLButtonElement>(null);
+  return (
+    <Dialog title={title} onClose={onCancel} initialFocus={cancel}>
+      <div className="stack">
+        {children}
+        <div className="row end">
+          <Button variant="danger" onClick={onConfirm}>
+            {confirm}
+          </Button>
+          <Button ref={cancel} onClick={onCancel}>
+            {t("action.cancel")}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+/** A button with only an icon; its label is also its tooltip. */
+export function IconButton({
+  icon,
+  label,
+  expanded,
+  disabled = false,
+  control,
+  onClick,
+}: {
+  icon: IconName;
+  label: string;
+  expanded?: boolean;
+  disabled?: boolean;
+  /** For the editor, which moves the focus after an edit */
+  control?: "up" | "down";
+  onClick(): void;
+}) {
+  return (
+    <button
+      type="button"
+      className="icon-button"
+      aria-label={label}
+      title={label}
+      aria-expanded={expanded}
+      disabled={disabled}
+      data-control={control}
+      onClick={onClick}
+    >
+      <Icon name={icon} />
+    </button>
   );
 }

@@ -18,11 +18,11 @@ import {
   WINDOW_TYPES,
   type WindowNode,
 } from "../../rule/model";
-import { Button, Icon } from "../../ui";
+import { Button, Icon, IconButton } from "../../ui";
 import { useEditing } from "../context";
 import { Where } from "./Condition";
 import { convert, forbid, type Times as TimesKind, timesOf, valueFor, withTimes } from "./edits";
-import { Duration, IconButton, NumberInput, Select, Text } from "./inputs";
+import { Duration, NumberInput, Select, Text } from "./inputs";
 import { ValueInput } from "./Value";
 
 function EventFields({ node, path, named = true }: { node: EventNode; path: Path; named?: boolean }) {

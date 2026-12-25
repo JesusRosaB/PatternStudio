@@ -1,13 +1,16 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { api, probe } from "./api/client";
 import { setLang, useLang, useT, type T } from "./i18n";
+import { Alerts } from "./pages/Alerts";
 import { Editor } from "./pages/Editor";
+import { Rules } from "./pages/Rules";
 import { Settings } from "./pages/Settings";
+import { Test } from "./pages/Test";
 import { connectionState } from "./state/connection";
 import { href, useRoute, type Route } from "./state/route";
 import { session, useSession } from "./state/session";
 import { TokenDialog } from "./TokenDialog";
-import { Badge, Button, EmptyState, Icon, Notice, PageHeader } from "./ui";
+import { Badge, Button, Icon, Notice } from "./ui";
 
 const NAV = ["rules", "test", "alerts", "settings"] as const;
 const CHECK_MS = 10_000;
@@ -24,21 +27,20 @@ function title(t: T, route: Route): string {
 }
 
 function Page({ route }: { route: Route }): ReactNode {
-  const t = useT();
-  if (route.name === "settings") return <Settings />;
-  if (route.name === "rule-new") return <Editor />;
-  if (route.name === "rule") return <Editor ruleId={route.id} />;
-  return (
-    <>
-      <PageHeader title={title(t, route)} />
-      <EmptyState
-        icon={route.name === "test" || route.name === "alerts" ? route.name : "rules"}
-        title={t("page.soon")}
-      >
-        {t("page.soon.text")}
-      </EmptyState>
-    </>
-  );
+  switch (route.name) {
+    case "rules":
+      return <Rules />;
+    case "rule-new":
+      return <Editor />;
+    case "rule":
+      return <Editor ruleId={route.id} />;
+    case "test":
+      return <Test />;
+    case "alerts":
+      return <Alerts />;
+    case "settings":
+      return <Settings />;
+  }
 }
 
 // the session keeps what the answer means
