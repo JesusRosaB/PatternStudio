@@ -157,8 +157,12 @@ def _worker(
         *extra,
     ]  # fmt: skip
     env = {**os.environ, "PYTHONPATH": str(REPO)}
-    out = (logs / f"{name}.log").open("wb")
-    return subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=REPO)
+    # on Windows a clean stop is Ctrl+Break, which goes to a process group
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    with (logs / f"{name}.log").open("wb") as out:
+        return subprocess.Popen(
+            cmd, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=REPO, creationflags=flags
+        )
 
 
 def _expected(delivered: list[tuple[str, int, int, bytes | None, bytes | None]], events: str,
