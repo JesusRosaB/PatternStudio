@@ -6,8 +6,10 @@ installed, like ``test_kafka_worker.py``::
     docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
     PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
 
-Every test has its own topics, group and state directory, and real worker processes that are
-killed (no clean stop, no last checkpoint) once the group has committed what they read.
+Every test has its own topics, group and state, and real worker processes that are killed (no clean
+stop, no last checkpoint) once the group has committed what they read. The state is in a Kafka
+topic, so the workers share nothing but the broker; the tests in which a partition moves also run
+with a shared directory.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ if not BOOTSTRAP:
     pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
 ck: Any = pytest.importorskip("confluent_kafka")
 
-from test_kafka_worker import _create_topics, _delete_topics, _worker
+from test_kafka_worker import STATE_TOPIC, _create_topics, _delete_topics, _worker
 
 DEADLINE_S = 60.0
 T0 = 1_700_000_000_000
@@ -78,8 +80,9 @@ def _wait(cond: Callable[[], bool], what: str, timeout: float = DEADLINE_S) -> N
 class _Run:
     """The topics, the producer and the workers of one test."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, in_topic: bool = True) -> None:
         self.tmp = tmp_path
+        self.in_topic = in_topic
         self.id = uuid.uuid4().hex[:8]
         self.made: list[str] = []
         self.procs: list[subprocess.Popen[bytes]] = []
@@ -102,6 +105,7 @@ class _Run:
             "rules": shared.get("rules") or self.topic(f"rules-{name}", **COMPACT_NOW),
             "alerts": self.topic(f"alerts-{name}"),
             "group": f"ps-time-{name}-{self.id}",
+            "state": self.topic(f"state-{name}", 3, **STATE_TOPIC) if self.in_topic else "",
         }
 
     def close(self) -> None:
@@ -122,7 +126,7 @@ class _Run:
             *extra,
         )
         name = f"w{len(self.procs)}"
-        proc = _worker(name, topics, self.tmp / topics["group"], self.tmp, *args)
+        proc = _worker(name, topics, topics["state"] or self.tmp / "state", self.tmp, *args)
         self.procs.append(proc)
         self.ports[proc.pid] = port
         self.logs = self.tmp / f"{name}.log"
@@ -227,14 +231,18 @@ class _Run:
 
 
 @pytest.fixture
-def run(tmp_path: Path) -> Iterator[_Run]:
-    r = _Run(tmp_path)
+def run(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[_Run]:
+    r = _Run(tmp_path, getattr(request, "param", "topic") == "topic")
     try:
         yield r
     finally:
         r.close()
 
 
+both_stores = pytest.mark.parametrize("run", ["topic", "directory"], indirect=True)
+
+
+@both_stores
 def test_a_killed_worker_neither_invents_nor_loses_alerts(run: _Run) -> None:
     """``B`` arrives while no worker runs, behind other events, and is read one poll at a time
     after ``within_ms`` has long passed."""
@@ -406,11 +414,13 @@ def test_an_event_from_the_far_future_is_set_aside(run: _Run) -> None:
     assert "ms ahead of the clock" in run.logs.read_text(encoding="utf-8", errors="replace")
 
 
+@both_stores
 def test_a_worker_evicted_while_it_stood_still_does_not_alert(run: _Run) -> None:
     """The worker of this process blocks for longer than ``max.poll.interval.ms`` and ``within_ms``.
     Another one takes the partition over, reads the cancelling events and reports the real absence."""
     from patternstudio.runtime import FileSnapshotStore, SystemClock, Worker, WorkerConfig
     from patternstudio.runtime.kafka import KafkaRuleFeed, KafkaSink, KafkaSource
+    from patternstudio.runtime.kafka_state import KafkaSnapshotStore
 
     within = 10_000
     run.rule(_rule("absent", _pair(within, "not")))
@@ -422,11 +432,15 @@ def test_a_worker_evicted_while_it_stood_still_does_not_alert(run: _Run) -> None
     }
     source = KafkaSource(BOOTSTRAP, run.topics["group"], [run.topics["events"]], config=limits)
     sink = KafkaSink(BOOTSTRAP, own_alerts)
+    store: Any = FileSnapshotStore(run.tmp / "state")
+    if run.in_topic:
+        store = KafkaSnapshotStore(BOOTSTRAP, run.topics["state"], run.topics["group"])
+        store.attach(source)
     frozen = Worker(
         source,
         KafkaRuleFeed(BOOTSTRAP, run.topics["rules"]),
         sink,
-        FileSnapshotStore(run.tmp / run.topics["group"]),
+        store,
         SystemClock(),
         WorkerConfig(topics={run.topics["events"]: "default"}, snapshot_every_events=1),
     )

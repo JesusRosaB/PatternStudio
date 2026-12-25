@@ -43,6 +43,13 @@ admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 REPO = Path(__file__).resolve().parents[2]
 KEYS = [f"k{i}" for i in range(12)]
 DEADLINE_S = 180.0
+STATE_TOPIC = {
+    "cleanup.policy": "compact",
+    "segment.ms": "600000",
+    "segment.bytes": "67108864",
+    "min.cleanable.dirty.ratio": "0.1",
+}
+"""The settings of the state topic in ``docker-compose.runtime.yml``."""
 
 
 def _rule(rule_id: str, t: str) -> bytes:
@@ -130,9 +137,10 @@ class _Alerts:
 
 
 def _worker(
-    name: str, topics: dict[str, str], state: Path, logs: Path, *extra: str
+    name: str, topics: dict[str, str], state: Path | str, logs: Path, *extra: str
 ) -> subprocess.Popen[bytes]:
-    """Starts a worker process; ``extra`` arguments come last, so they win."""
+    """Starts a worker process that keeps its state in a directory (``Path``) or a topic (``str``);
+    ``extra`` arguments come last, so they win."""
     cmd = [
         sys.executable, "-m", "patternstudio.runtime", "worker",
         "--bootstrap", BOOTSTRAP,
@@ -140,7 +148,7 @@ def _worker(
         "--rules-topic", topics["rules"],
         "--alerts-topic", topics["alerts"],
         "--group", topics["group"],
-        "--state-dir", str(state),
+        "--state-dir" if isinstance(state, Path) else "--state-topic", str(state),
         "--snapshot-every-events", "5",
         "--snapshot-every-ms", "500",
         "--consumer-config", "session.timeout.ms=6000",
