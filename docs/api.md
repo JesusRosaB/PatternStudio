@@ -359,25 +359,27 @@ predicates, or loosen it: `^[\d.]{7,15}$`.
   a `not` and would raise false alerts.
 - **A slower machine.** The amount of work is bounded, the seconds are those of the machine below.
 
-**How it was measured** (2026-12-24, Intel i7-13620H, Windows 11, Python 3.12.0, texts of 256
+**How it was measured** (2026-12-25, Intel i7-13620H, Windows 11, Python 3.12.0, texts of 256
 characters). `python scripts/regex_worst_case.py` generates patterns from the whole regex syntax,
 mutates them towards the highest measured time relative to the estimate, and sends one event through
 the engine with rules filled up to the limit.
 
-| Run with `--seconds 900 --seed 3 --rules 60` | |
+| Run with `--seconds 900 --seed 7 --rules 150` | |
 |---|---|
-| Patterns tried, accepted and timed | 29 741, 10 132 |
-| Accepted searches above their estimate | none; the closest took 0.85 of it |
-| Slowest single search | 0.49 s |
-| **Slowest full rule, one event** | **0.63 s** |
-| Rules with large character classes tried, accepted | 3 276, 794 |
-| Slowest check of such a rule, compilation included | 0.027 s |
+| Patterns tried, accepted and timed | 27 656, 9 530 (1 215 of them with more than 12 groups) |
+| Accepted searches above their estimate | none; the closest took 0.66 of it |
+| Slowest single search | 0.50 s |
+| **Slowest full rule, one event** | **0.64 s** |
+| Rules with large character classes tried, accepted | 3 455, 889 |
+| Slowest check of such a rule, compilation included | 0.043 s |
 
-Other programs ran on the machine during part of the search, which can only make the times longer.
+Times vary with the load and the temperature of the machine: the same rule was seen to take 30 % longer
+in one run than in another.
 
 Before this check, `a*a*a*(?:aa){30}$b` was accepted and took 22.8 s for one search. A short version of
 the search runs in the test suite. It is a search, not a proof: a shape that nobody has tried could
-exceed its estimate, although none came close.
+exceed its estimate. An earlier version of the estimate was too low for nested groups, where searches
+took up to 0.93 of it; the weights were raised after that.
 
 ## AI generation
 

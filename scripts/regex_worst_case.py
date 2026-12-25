@@ -67,7 +67,11 @@ KNOWN = [
 # A shape that came close to its estimate, in parts to mutate: every third climb starts here.
 CLOSEST = ["a*", "(?:a){3}+", r"\B", "((?:)", "(?!b)", "(a*(?!b))", "){1}", "[^(?(1)a|b)a]"]
 # Whole rules whose classes take long to check: characters without case are the slowest with (?i).
-KNOWN_CHECKS = [["(?i)[\uac00-\ud7a3][\uac00-\ud7a3]"] * 20, ["(?i)" + "[\x01-\uffff]" * 7]]
+# All different, because ``re`` compiles equal patterns once.
+KNOWN_CHECKS = [
+    [f"(?i)[\uac00-\ud7a3]{{{k}}}[\uac00-\ud7a3]" for k in range(1, 21)],
+    ["(?i)" + "[\x01-\uffff]" * 7],
+]
 
 # Characters whose tests are slow (numeric only, special case folding, outside the first plane).
 CHARS = ["a", "a", "a", "\u00bd", "\u0130", "\U0001d7d8", " "]
@@ -246,8 +250,8 @@ def search_checks(seconds: float, seed: int) -> tuple[int, int, float, list[str]
                     break
                 pattern += part
             patterns.append(pattern)
-        if rng.random() < 0.3 and len(patterns) > 1:  # the same one many times fills the limit
-            patterns = patterns[:1] * len(patterns)
+        if rng.random() < 0.3 and len(patterns[0]) < safety.MAX_PATTERN_LEN:  # one of them 20 times
+            patterns = [patterns[0] + chr(0x61 + k) for k in range(20)]
         rule = rule_of(patterns)
         took = float("inf")
         for _ in range(2):
