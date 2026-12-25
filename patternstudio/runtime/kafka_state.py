@@ -1,0 +1,523 @@
+"""Snapshots in a compacted Kafka topic, for workers that share no file system.
+
+:class:`KafkaSnapshotStore` is a :class:`~patternstudio.runtime.snapshot.SnapshotStore` whose
+only shared storage is the broker that the workers use anyway.
+
+**Records.** A snapshot is the strict JSON envelope of ``FileSnapshotStore`` plus the consumer
+group, compressed with zlib and cut into parts of ``chunk_bytes`` (500 000, below the 1 MB that a
+broker accepts by default). Part ``i`` has the key ``[group, topic, partition, i]`` (JSON) and the
+headers ``snapshot`` (an id, the same for all parts) and ``parts`` (how many there are). Each save
+writes the same keys again, so compaction keeps one snapshot; parts that a smaller snapshot no
+longer has are deleted with tombstones. All parts of one snapshot go to one partition of the
+topic: ``(crc32(group, topic) + partition) % partitions``. **Do not add partitions to the topic
+while it holds state**: the snapshots would be looked for in the wrong place.
+
+**All or nothing, and only from the owner.** Each save is one Kafka transaction that holds the
+parts, their tombstones and the group's offset (the snapshot's ``next_offset``), with ``acks=all``.
+
+* Readers use ``read_committed``: a snapshot whose transaction did not commit is never seen, and
+  the log cleaner does not count its records, so the previous snapshot stays readable.
+* The offset carries the member id and the generation that the worker had when its partitions were
+  assigned (:meth:`KafkaSource.group_metadata`). The broker refuses it, and with it the whole
+  transaction, if the group has moved on. So a worker that stalled or was cut off cannot replace
+  the snapshot of the new owner. It is asked for after every part is stored, so whatever a stale
+  owner still gets committed lies before the new owner's first record.
+* ``save`` returns after the commit. The worker then commits the same offset once more; that
+  changes nothing.
+
+**Load.** The newest record with part 0 tells the snapshot; its other parts follow it. The
+topic partition is therefore read backwards from its end, in windows that grow, until part 0 is
+found or the start is reached: a recent snapshot is found at once, however long the log is, and an
+old one is never missed. If a transaction is still open somewhere in that topic partition (a worker
+died while it was saving), later snapshots are hidden until the broker ends it. ``load`` then
+raises instead of returning an older snapshot, and the worker tries again: at most
+``transaction.timeout.ms`` (15 s) plus the broker's check interval (10 s by default).
+
+**Failures.** ``load`` returns ``None`` when there is no snapshot. Damaged data (a missing part,
+bad zlib or JSON, another envelope) gives ``None`` too and counts in :attr:`corrupt_count`, like
+``FileSnapshotStore``. A broker that does not answer raises: that is no evidence that the snapshot
+is gone. ``save`` raises :class:`SnapshotNotSavedError`; the worker counts a failed checkpoint and
+commits nothing. After a timeout the outcome is unknown, which is safe: the producer is replaced by
+one with the same ``transactional.id``, which ends the old transaction, and if that one did commit,
+its snapshot and offset are both in place. For ``COOLDOWN_S`` after a timeout further saves fail at
+once, so that a dead broker does not cost one timeout per partition.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+import zlib
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
+from typing import Any, Protocol
+
+from patternstudio.runtime.contracts import SourceError, TopicPartition
+from patternstudio.runtime.kafka import (
+    ERR_PARTITION_EOF,
+    ClientFactory,
+    TopicPartitionFactory,
+    _clients,
+    _code,
+    _error_text,
+    _is_fatal,
+    _merge_config,
+)
+from patternstudio.runtime.kafka_logs import LogLimit, left_out
+from patternstudio.runtime.snapshot import FORMAT, _check_tp, _dumps, _loads
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["KafkaSnapshotStore", "SnapshotNotSavedError", "SnapshotUnavailableError"]
+
+CHUNK_BYTES = 500_000
+FIRST_WINDOW = 64
+"""Offsets read first, counted from the end of the log; each further window is 8 times larger."""
+COOLDOWN_S = 5.0
+
+_Part = tuple[bytes, int, bytes]  # snapshot id, number of parts, data
+
+
+class SnapshotNotSavedError(RuntimeError):
+    """The snapshot was not saved, or nobody knows (a timeout)."""
+
+
+class SnapshotUnavailableError(RuntimeError):
+    """The topic could not be read completely: try again."""
+
+
+class Owner(Protocol):
+    """What the store needs from the event source (:class:`KafkaSource`)."""
+
+    def assign(self) -> set[TopicPartition]: ...
+
+    def group_metadata(self) -> Any | None: ...
+
+
+def _kafka_error(exc: BaseException) -> Any | None:
+    """The ``KafkaError`` in a ``KafkaException``."""
+    arg = exc.args[0] if exc.args else None
+    return arg if callable(getattr(arg, "code", None)) else None
+
+
+def _yes(err: Any, method: str) -> bool:
+    fn = getattr(err, method, None)
+    return bool(fn()) if callable(fn) else False
+
+
+class KafkaSnapshotStore:
+    """See the module doc. ``group`` is the consumer group of the workers: several groups can share
+    the topic. Call :meth:`attach` with the event source before the first :meth:`save`. ``config``
+    holds connection options; the factories replace the ``confluent_kafka`` clients in tests."""
+
+    def __init__(
+        self,
+        bootstrap: str,
+        topic: str,
+        group: str,
+        *,
+        config: Mapping[str, Any] | None = None,
+        chunk_bytes: int = CHUNK_BYTES,
+        timeout_s: float = 10.0,
+        settle_s: float = 1.0,
+        retry_s: float = 5.0,
+        fail_after_s: float = 60.0,
+        consumer_factory: ClientFactory | None = None,
+        producer_factory: ClientFactory | None = None,
+        topic_partition: TopicPartitionFactory | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if chunk_bytes <= 0:
+            raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes}")
+        self.topic = topic
+        self.group = group
+        self.chunk_bytes = chunk_bytes
+        self.timeout_s = timeout_s
+        self.settle_s = settle_s
+        self.retry_s = retry_s
+        self.fail_after_s = fail_after_s
+        self.corrupt_count = 0
+        self._counts = dict.fromkeys(("saves", "save_failures", "saved_bytes", "loads"), 0)
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._owner: Owner | None = None
+        self._partitions: int | None = None
+        self._parts: dict[TopicPartition, int] = {}  # parts that may exist, for the tombstones
+        self._down_until = float("-inf")
+        self._failing_since: float | None = None
+        self._next_try = float("-inf")
+        self._error_logs = LogLimit()
+        new_consumer, self._tp = _clients(consumer_factory, topic_partition, "Consumer")
+        self._new_producer, _ = _clients(producer_factory, None, "Producer")
+        reader = _merge_config(
+            {
+                "socket.timeout.ms": 10_000,
+                # the end of the log is always asked for; do not wait there for more
+                "fetch.wait.max.ms": 10,
+            },
+            config,
+        ) | {
+            "bootstrap.servers": bootstrap,
+            "group.id": f"{group}-state-reader-{uuid.uuid4().hex}",  # never joins nor commits
+            "enable.auto.commit": False,
+            "auto.offset.reset": "earliest",
+            "enable.partition.eof": True,
+        }
+        self._producer_conf: dict[str, Any] = _merge_config(
+            {
+                "socket.timeout.ms": 10_000,
+                "message.timeout.ms": 10_000,
+                "transaction.timeout.ms": 15_000,
+            },
+            config,
+        ) | {
+            "bootstrap.servers": bootstrap,
+            "acks": "all",
+            "enable.idempotence": True,
+            "transactional.id": f"{group}-state-{uuid.uuid4().hex}",
+            "error_cb": self._on_error,
+        }
+        # the client refuses a request that may outlive the transaction
+        socket_ms = min(int(self._producer_conf["socket.timeout.ms"]), 10_000)
+        self._producer_conf["socket.timeout.ms"] = socket_ms
+        self._reader = new_consumer({**reader, "isolation.level": "read_committed"})
+        self._ends = new_consumer({**reader, "isolation.level": "read_uncommitted"})
+        self._producer: Any = None
+
+    def attach(self, owner: Owner) -> None:
+        """The event source whose group membership entitles this worker to save."""
+        self._owner = owner
+
+    # -- topic ------------------------------------------------------------------------------
+
+    def ready(self) -> bool:
+        """Whether the topic exists. Asks the broker every ``retry_s``; raises
+        :class:`SourceError` when there was no good answer for ``fail_after_s``."""
+        if self._partitions is not None:
+            return True
+        now = self._monotonic()
+        if now < self._next_try:
+            return False
+        self._next_try = now + self.retry_s
+        try:
+            self._topic_partitions()
+        except SnapshotUnavailableError as exc:
+            since = self._failing_since = (
+                now if self._failing_since is None else self._failing_since
+            )
+            if now - since >= self.fail_after_s:
+                raise SourceError(f"{exc} (for {now - since:.0f} s)") from exc
+            logger.warning("%s; retrying", exc)
+            return False
+        return True
+
+    def _topic_partitions(self) -> int:
+        if self._partitions is None:
+            try:
+                meta = self._reader.list_topics(self.topic, timeout=self.timeout_s)
+            except Exception as exc:
+                raise SnapshotUnavailableError(
+                    f"state topic {self.topic!r}: metadata request failed: {exc}"
+                ) from exc
+            found = meta.topics.get(self.topic)
+            err = None if found is None else getattr(found, "error", None)
+            if found is None or err is not None or not found.partitions:
+                why = "does not exist" if err is None else _error_text(err)
+                raise SnapshotUnavailableError(f"state topic {self.topic!r}: {why}")
+            self._partitions = len(found.partitions)
+        return self._partitions
+
+    def _partition_of(self, topic: str, partition: int) -> int:
+        base = zlib.crc32(json.dumps([self.group, topic]).encode())
+        return (base + partition) % self._topic_partitions()
+
+    def _key(self, topic: str, partition: int, part: int) -> bytes:
+        return json.dumps([self.group, topic, partition, part]).encode()
+
+    def _part_of(self, key: bytes | None, topic: str, partition: int) -> int | None:
+        """The number of the part if ``key`` belongs to this snapshot."""
+        try:
+            group, key_topic, key_partition, part = json.loads(key or b"")
+        except (ValueError, TypeError, RecursionError):
+            return None
+        mine = [group, key_topic, key_partition] == [self.group, topic, partition]
+        return part if mine and type(part) is int else None
+
+    # -- save -------------------------------------------------------------------------------
+
+    def save(self, topic: str, partition: int, data: Mapping[str, Any]) -> None:
+        _check_tp(topic, partition)
+        envelope = {
+            "format": FORMAT,
+            "group": self.group,
+            "topic": topic,
+            "partition": partition,
+            "data": dict(data),
+        }
+        payload = zlib.compress(_dumps(envelope).encode("utf-8"), 1)
+        next_offset = data["next_offset"]
+        tp = (topic, partition)
+        try:
+            owner = self._owner
+            member = None if owner is None or tp not in owner.assign() else owner.group_metadata()
+            if member is None:
+                raise SnapshotNotSavedError(f"partition {tp} is not owned")
+            size = self.chunk_bytes
+            chunks = [payload[i : i + size] for i in range(0, len(payload), size)]
+            headers = [("snapshot", uuid.uuid4().bytes), ("parts", str(len(chunks)).encode())]
+            before = self._parts.get(tp, 0)
+            self._parts[tp] = max(before, len(chunks))  # until it is known which ones are left
+            self._write(
+                tp,
+                [(chunk, headers) for chunk in chunks] + [(None, [])] * (before - len(chunks)),
+                self._tp(topic, partition, next_offset),
+                member,
+            )
+        except Exception:
+            self._counts["save_failures"] += 1
+            raise
+        self._parts[tp] = len(chunks)
+        self._counts["saves"] += 1
+        self._counts["saved_bytes"] += len(payload)
+
+    def delete(self, topic: str, partition: int) -> None:
+        """Forget the snapshot. For tools: it is not bound to the ownership of the partition."""
+        _check_tp(topic, partition)
+        tp = (topic, partition)
+        self._parts.pop(tp, None)
+        self.load(topic, partition)  # how many parts there are
+        n = self._parts.get(tp, 0)
+        if n:
+            self._write(tp, [(None, [])] * n, None, None)
+            self._parts.pop(tp, None)
+
+    def _write(
+        self,
+        tp: TopicPartition,
+        parts: Sequence[tuple[bytes | None, list[tuple[str, bytes]]]],
+        offset: Any | None,
+        member: Any | None,
+    ) -> None:
+        """One transaction: ``parts`` in order, and the group's ``offset``."""
+        if self._monotonic() < self._down_until:
+            raise SnapshotNotSavedError("the broker did not answer a moment ago")
+        where = self._partition_of(*tp)
+        deadline = self._monotonic() + self.timeout_s
+        failed: list[Any] = []
+
+        def delivered(err: Any, msg: Any) -> None:
+            if err is not None:
+                failed.append(err)
+
+        producer = None
+        try:
+            producer = self._connected()
+            producer.begin_transaction()
+            for i, (value, headers) in enumerate(parts):
+                producer.produce(
+                    self.topic,
+                    key=self._key(*tp, i),
+                    value=value,
+                    partition=where,
+                    headers=headers,
+                    on_delivery=delivered,
+                )
+            waiting = producer.flush(self._left(deadline))
+            if failed:
+                raise SnapshotNotSavedError(f"not stored: {_error_text(failed[0])}")
+            if waiting:
+                raise TimeoutError(f"{waiting} parts not stored in {self.timeout_s} s")
+            if offset is not None:
+                self._retry(
+                    partial(producer.send_offsets_to_transaction, [offset], member), deadline
+                )
+            self._retry(producer.commit_transaction, deadline)
+        except Exception as exc:
+            self._abandon(producer, exc)
+            raise SnapshotNotSavedError(f"snapshot of {tp} not saved: {exc}") from exc
+
+    def _left(self, deadline: float) -> float:
+        return max(0.0, deadline - self._monotonic())
+
+    def _retry(self, call: Callable[[float], Any], deadline: float) -> None:
+        """Repeat ``call`` while the client says that it may, until ``deadline``."""
+        while True:
+            try:
+                call(self._left(deadline))
+                return
+            except Exception as exc:
+                err = _kafka_error(exc)
+                if not _yes(err, "retriable") or self._monotonic() >= deadline:
+                    raise
+            self._sleep(0.05)
+
+    def _connected(self) -> Any:
+        if self._producer is None:
+            producer = self._new_producer(dict(self._producer_conf))
+            producer.init_transactions(self.timeout_s)  # also ends what a former one left open
+            self._producer = producer
+        return self._producer
+
+    def _abandon(self, producer: Any, exc: Exception) -> None:
+        """End the failed transaction, or replace the producer if that is not possible."""
+        err = _kafka_error(exc)
+        if producer is not None and (
+            isinstance(exc, SnapshotNotSavedError) or _yes(err, "txn_requires_abort")
+        ):
+            try:
+                producer.abort_transaction(self.timeout_s)
+                return
+            except Exception as abort_exc:  # noqa: BLE001 - replaced below
+                logger.warning("a transaction could not be aborted: %s", abort_exc)
+        self._producer = None
+        self._down_until = self._monotonic() + COOLDOWN_S
+        if producer is not None:
+            try:
+                producer.purge()  # or its destructor waits for what is queued
+            except Exception:
+                logger.debug("purge failed", exc_info=True)
+
+    def _on_error(self, err: Any) -> None:
+        more = self._error_logs.check(_code(err))
+        if more is not None:
+            logger.warning("state producer error: %s%s", _error_text(err), left_out(more))
+
+    # -- load -------------------------------------------------------------------------------
+
+    def load(self, topic: str, partition: int) -> dict[str, Any] | None:
+        _check_tp(topic, partition)
+        self._counts["loads"] += 1
+        try:
+            where = self._partition_of(topic, partition)
+            found: dict[int, _Part | None] = {}
+            for _ in range(2):  # compaction may remove a part of an old snapshot while it is read
+                found = self._newest(where, topic, partition)
+                payload = _join(found)
+                if payload is not None:
+                    break
+        except SnapshotUnavailableError:
+            raise
+        except Exception as exc:
+            raise SnapshotUnavailableError(
+                f"snapshot of {(topic, partition)} could not be read: {exc}"
+            ) from exc
+        self._parts[(topic, partition)] = max((i + 1 for i, p in found.items() if p), default=0)
+        if found.get(0) is None:
+            return None
+        data = None if payload is None else self._open(payload, topic, partition)
+        if data is None:
+            self.corrupt_count += 1
+        return data
+
+    def _open(self, payload: bytes, topic: str, partition: int) -> dict[str, Any] | None:
+        try:
+            envelope = _loads(zlib.decompress(payload).decode("utf-8"))
+        except (ValueError, RecursionError, zlib.error):
+            return None
+        expected = {"format": FORMAT, "group": self.group, "topic": topic, "partition": partition}
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
+            return None
+        data: dict[str, Any] = envelope.pop("data")
+        return data if envelope == expected else None
+
+    def _newest(self, where: int, topic: str, partition: int) -> dict[int, _Part | None]:
+        """The newest record of each part (``None``: a tombstone), read backwards from the end of
+        the log until part 0 is among them."""
+        start, end = self._committed_range(where)
+        found: dict[int, _Part | None] = {}
+        window = FIRST_WINDOW
+        while end > start and 0 not in found:
+            begin = max(start, end - window)
+            found = self._read(where, begin, end, topic, partition) | found
+            end, window = begin, window * 8
+        return found
+
+    def _committed_range(self, where: int) -> tuple[int, int]:
+        """The start and the end of the log; raises while an open transaction hides its end."""
+        part = self._tp(self.topic, where)
+        deadline = self._monotonic() + self.settle_s
+        _, end = self._ends.get_watermark_offsets(part, timeout=self.timeout_s, cached=False)
+        while True:
+            start, stable = self._reader.get_watermark_offsets(
+                part, timeout=self.timeout_s, cached=False
+            )
+            if start < 0 or end < 0:
+                raise SnapshotUnavailableError(f"the end of {self.topic}[{where}] is unknown")
+            if stable >= end:
+                return start, stable
+            if self._monotonic() >= deadline:
+                raise SnapshotUnavailableError(
+                    f"{self.topic}[{where}] has an unfinished save; the broker ends it within "
+                    "transaction.timeout.ms"
+                )
+            self._sleep(0.02)
+
+    def _read(
+        self, where: int, begin: int, end: int, topic: str, partition: int
+    ) -> dict[int, _Part | None]:
+        found: dict[int, _Part | None] = {}
+        self._reader.assign([self._tp(self.topic, where, begin)])
+        try:
+            deadline = self._monotonic() + self.timeout_s
+            while True:
+                msg = self._reader.poll(0.2)
+                if msg is None:
+                    if self._monotonic() >= deadline:
+                        raise SnapshotUnavailableError(f"{self.topic}[{where}]: no answer in time")
+                    continue
+                err = msg.error()
+                if err is not None:
+                    if _code(err) == ERR_PARTITION_EOF:
+                        return found
+                    if _is_fatal(err) or self._monotonic() >= deadline:
+                        raise SnapshotUnavailableError(_error_text(err))
+                    continue
+                if msg.offset() >= end:
+                    return found
+                deadline = self._monotonic() + self.timeout_s
+                part = self._part_of(msg.key(), topic, partition)
+                if part is not None:
+                    found[part] = _parse(msg)
+        finally:
+            self._reader.unassign()
+
+    # -- the rest ---------------------------------------------------------------------------
+
+    def serve(self) -> None:
+        """Handle what the clients have to report; never waits."""
+        for client in (self._producer, self._reader, self._ends):
+            if client is not None:
+                client.poll(0)
+
+    def metrics(self) -> dict[str, int]:
+        return dict(self._counts)
+
+    def close(self) -> None:
+        self._producer = None
+        self._reader.close()
+        self._ends.close()
+
+
+def _parse(msg: Any) -> _Part | None:
+    value = msg.value()
+    if value is None:
+        return None
+    headers = dict(msg.headers() or ())
+    try:
+        return bytes(headers["snapshot"]), int(headers["parts"]), bytes(value)
+    except (KeyError, TypeError, ValueError):
+        return b"", 0, b""  # never complete: corrupt
+
+
+def _join(found: Mapping[int, _Part | None]) -> bytes | None:
+    """The data of the snapshot that part 0 belongs to; ``None`` if a part is missing."""
+    head = found.get(0)
+    if head is None:
+        return b""  # there is no snapshot
+    snapshot, n, _ = head
+    parts = [found.get(i) for i in range(n)]
+    data = [p[2] for p in parts if p is not None and p[:2] == (snapshot, n)]
+    return b"".join(data) if n > 0 and len(data) == n else None

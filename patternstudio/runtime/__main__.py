@@ -9,8 +9,9 @@ Example::
 It builds a :class:`~patternstudio.runtime.kafka.KafkaSource` (group ``--group``, every
 ``--events`` topic), a :class:`~patternstudio.runtime.kafka.KafkaRuleFeed`, a
 :class:`~patternstudio.runtime.kafka.KafkaSink` wrapped in a
-:class:`~patternstudio.runtime.sinks.DedupSink` and a
-:class:`~patternstudio.runtime.snapshot.FileSnapshotStore` in ``--state-dir``, then runs a
+:class:`~patternstudio.runtime.sinks.DedupSink` and a snapshot store
+(:class:`~patternstudio.runtime.kafka_state.KafkaSnapshotStore` in ``--state-topic`` or
+:class:`~patternstudio.runtime.snapshot.FileSnapshotStore` in ``--state-dir``), then runs a
 :class:`~patternstudio.runtime.worker.Worker` until SIGINT, SIGTERM (or SIGBREAK on Windows),
 after which it checkpoints every owned partition (flush, save, commit) and leaves the group.
 
@@ -56,10 +57,12 @@ a new ``--group`` replays the whole event history and re-alerts it. To start at 
 the offsets of the group before its first start; ``auto.offset.reset=latest`` has no effect.
 
 **Rules topic.** Rule versions are rules-topic offsets: after recreating the rules topic, stop
-every worker and clear ``--state-dir`` before restarting (see :mod:`patternstudio.runtime.kafka`).
+every worker and clear the state before restarting (see :mod:`patternstudio.runtime.kafka`).
 
-Snapshots are local files: give every worker the **same** (shared) state directory so a
-partition's new owner finds the previous owner's snapshot (see ``docker-compose.runtime.yml``).
+**State.** A partition's new owner needs the snapshot of the previous one. ``--state-topic`` keeps
+the snapshots in a compacted Kafka topic and suits workers on several machines; it must exist.
+``--state-dir`` keeps them in files: then all workers of the group need the **same** directory. All
+workers of a group must use the same option.
 
 Engine strict mode (``WorkerConfig.strict``) is a test aid and is not exposed here.
 
@@ -89,7 +92,7 @@ from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
 from patternstudio.runtime.kafka_config import connection_config, refused_config
 from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
-from patternstudio.runtime.snapshot import FileSnapshotStore
+from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
 from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 from patternstudio.runtime.worker import Worker, WorkerConfig
 
@@ -166,7 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="event topic and the engine stream its events belong to (repeatable; rules "
         "cannot correlate events of different topics)",
     )
-    w.add_argument("--state-dir", required=True, help="snapshot directory (shared by workers)")
+    state = w.add_mutually_exclusive_group(required=True)
+    state.add_argument(
+        "--state-topic",
+        help="compacted Kafka topic for the snapshots; the workers may run on several machines",
+    )
+    state.add_argument("--state-dir", help="snapshot directory, the same for all workers")
     w.add_argument("--group", default="patternstudio-worker", help="consumer group id")
     w.add_argument("--rules-topic", default="patternstudio.rules")
     w.add_argument("--alerts-topic", default="patternstudio.alerts")
@@ -294,6 +302,17 @@ def _dead_letter_topic(args: argparse.Namespace, config: WorkerConfig) -> str | 
     return str(topic)
 
 
+def _check_state_topic(args: argparse.Namespace, config: WorkerConfig) -> None:
+    topic = args.state_topic
+    if topic is None:
+        return
+    if not topic.strip():
+        raise ValueError("--state-topic must not be empty")
+    others = {*config.topics, args.rules_topic, args.alerts_topic, args.dead_letter_topic}
+    if topic in others:
+        raise ValueError("--state-topic must be a topic of its own")
+
+
 class _PrefetchedFeed:
     """Returns the updates read while catching up first, then delegates to ``feed``."""
 
@@ -328,6 +347,7 @@ def run(
     try:
         config = build_config(args)
         dead_letter_topic = _dead_letter_topic(args, config)
+        _check_state_topic(args, config)
         shared = connection_config(args.kafka_config_file)
         consumer_config, rules_config, producer_config = (
             {**shared, **parse_key_values(values, option)}
@@ -347,6 +367,7 @@ def run(
         KafkaSource,
         KafkaUnavailableError,
     )
+    from patternstudio.runtime.kafka_state import KafkaSnapshotStore
 
     sleep = time.sleep if idle_sleep is None else idle_sleep
     try:
@@ -372,6 +393,18 @@ def run(
                 producer_factory=producer_factory,
             )
         )
+        state = (
+            None
+            if args.state_topic is None
+            else KafkaSnapshotStore(
+                args.bootstrap,
+                args.state_topic,
+                args.group,
+                config=shared,
+                consumer_factory=consumer_factory,
+                producer_factory=producer_factory,
+            )
+        )
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_KAFKA
@@ -379,12 +412,12 @@ def run(
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except Exception as exc:  # the client library refused an option
-        why = refused_config(exc, rules_config, producer_config)
+        why = refused_config(exc, rules_config, producer_config, shared)
         if why is None:
             raise
         print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE
-    store = FileSnapshotStore(args.state_dir)
+    store: SnapshotStore = FileSnapshotStore(args.state_dir) if state is None else state
     source: Any = None
     server: MetricsServer | None = None
     # what the endpoint serves: swapped (atomic reference) once the worker exists
@@ -414,11 +447,11 @@ def run(
                 return EXIT_OK
             prefetched.extend(feed.poll())
             kafka_sink.serve()
-            if feed.caught_up():
+            if feed.caught_up() and (state is None or state.ready()):
                 break
             if deadline is not None and monotonic() >= deadline:
                 logger.error(
-                    "rule feed (topic %r) not caught up after %.0f s: giving up",
+                    "rule feed (topic %r) or state topic not ready after %.0f s: giving up",
                     args.rules_topic,
                     args.rules_catchup_timeout_s,
                 )
@@ -442,6 +475,8 @@ def run(
             print(f"error: {why}", file=sys.stderr)
             code = EXIT_USAGE
             return code
+        if state is not None:
+            state.attach(source)
         worker = Worker(
             source,
             _PrefetchedFeed(feed, prefetched),
@@ -476,6 +511,7 @@ def run(
             kafka_sink.close,
             getattr(dead_letter, "close", None),
             feed.close,
+            getattr(state, "close", None),
         ):
             if close is None:
                 continue

@@ -77,6 +77,10 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       partition again (or the offset it was started at). It changes nothing, but the broker
       refuses it from a member that is no longer in the group. A poll cannot replace it: after a
       pause of the process it returns records fetched before, and learns of the loss later.
+    * :meth:`KafkaSource.group_metadata` is the membership (member id, generation) that came with
+      the current assignment, for :mod:`patternstudio.runtime.kafka_state`. It is read once, in the
+      assignment callback: read later, it may belong to another generation, or to none, and the
+      broker checks no transaction that names no member.
     * ``pause`` / ``resume`` map to ``Consumer.pause`` / ``resume``.
 
 :class:`KafkaRuleFeed` (``RuleFeed``), compacted rules topic
@@ -421,6 +425,7 @@ class KafkaSource:
         self._revoked_cb: RebalanceCallback | None = None
         self._assigned_cb: RebalanceCallback | None = None
         self._closed = False
+        self._member: Any | None = None
         self._consumer = factory(conf)
         self._consumer.subscribe(
             self.topics,
@@ -444,6 +449,7 @@ class KafkaSource:
     def _on_assign(self, consumer: Any, partitions: list[Any]) -> None:
         tps = [(p.topic, p.partition) for p in partitions]
         new = set(tps)
+        self._member = self._consumer.consumer_group_metadata()
         self._owned |= new
         self._paused -= new  # a new assignment starts unpaused
         for tp in new:
@@ -473,11 +479,13 @@ class KafkaSource:
                 self._revoked_cb(set(tps))  # still owned here: the worker may commit
         finally:
             self._release(tps)
+            self._member = None
 
     def _on_lost(self, consumer: Any, partitions: list[Any]) -> None:
         tps = {(p.topic, p.partition) for p in partitions}
         self.lost_partitions += len(tps)
         logger.warning("partitions lost (no commit possible): %s", sorted(tps))
+        self._member = None
         self._release(tps)  # before the callback: the worker must not save nor commit them
         if self._revoked_cb is not None:
             self._revoked_cb(set(tps))
@@ -614,6 +622,10 @@ class KafkaSource:
             logger.warning("ownership not confirmed: %s", exc)
             return False
         return True
+
+    def group_metadata(self) -> Any | None:
+        """The membership of the current assignment (see the module doc); ``None`` without one."""
+        return self._member
 
     def committed(self, topic: str, partition: int) -> int | None:
         parts = self._consumer.committed(

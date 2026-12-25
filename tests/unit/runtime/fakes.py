@@ -135,6 +135,7 @@ class FakeConsumer:
         self.resumed: list[list[tuple[str, int]]] = []
         self.closed = False
         self.rr = 0
+        self.generation = 1
 
     # -- group ------------------------------------------------------------------------------
     def subscribe(self, topics: list[str], on_assign: Any, on_revoke: Any, on_lost: Any) -> None:
@@ -157,6 +158,9 @@ class FakeConsumer:
             (p.topic, p.partition): self._start((p.topic, p.partition), p.offset)
             for p in partitions
         }
+
+    def consumer_group_metadata(self) -> int:
+        return self.generation
 
     def assignment(self) -> list[Any]:
         return [_TopicPartition(t, p) for t, p in sorted(self.assignment_)]

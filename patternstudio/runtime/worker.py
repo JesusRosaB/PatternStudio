@@ -220,8 +220,9 @@ logged once per worker) and the record is still consumed: dead-letter loss is ac
 than blocking the partition. Without a dead-letter sink bad records are only counted. Its optional
 ``flush()`` is called at each checkpoint, before the offset is committed.
 
-**Serving.** The optional ``serve()`` of the sink and of the dead-letter sink is called once per
-step, so that a client library can report errors and deliveries while there is nothing to send.
+**Serving.** The optional ``serve()`` of the sink, of the dead-letter sink and of the snapshot store
+is called once per step, so that a client library can report errors and deliveries while there is
+nothing to send.
 
 **Rule rejections.** The reason of the last rejected update of each rule id is kept
 (:meth:`Worker.rejected_rules`, bounded) and logged; an accepted update of the id clears it.
@@ -1290,7 +1291,7 @@ class Worker:
             self._maybe_publish_metrics()
             return 0
         self._recover_pending()
-        for component in (self.sink, self.dead_letter):
+        for component in (self.sink, self.dead_letter, self.store):
             serve = getattr(component, "serve", None)
             if callable(serve):
                 serve()

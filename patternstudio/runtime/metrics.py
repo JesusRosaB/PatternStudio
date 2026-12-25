@@ -24,8 +24,8 @@ job of the deployment layer (Plan 3 Task 7).
   ``engine_runs_capped`` (sequence runs dropped by the caps on runs per partition and on
   events per run), ``engine_state_size``; and ``engine_rule_runs_capped`` with the label ``rule``
   for each rule that lost runs to the second cap since its partition was assigned;
-* ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` gauges from the optional
-  ``metrics()`` method of the worker's source / sink / rule feed (e.g.
+* ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` / ``state_<name>`` gauges from the
+  optional ``metrics()`` method of the worker's source / sink / rule feed / snapshot store (e.g.
   ``source_consumer_errors``, ``source_consumer_errors_transport``,
   ``source_lost_partitions``, ``sink_permanent_errors``, ``sink_fatal``,
   ``sink_dedup_suppressed``, ``rule_feed_topic_missing``);
@@ -226,6 +226,7 @@ class Metrics:
             ("sink", "sink_"),
             ("rule_feed", "rule_feed_"),
             ("dead_letter", "dead_letter_"),
+            ("store", "state_"),
         ):
             component_metrics = getattr(getattr(worker, attr), "metrics", None)
             if not callable(component_metrics):
