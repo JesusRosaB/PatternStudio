@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { api, probe } from "./api/client";
 import { setLang, useLang, useT, type T } from "./i18n";
+import { Editor } from "./pages/Editor";
 import { Settings } from "./pages/Settings";
 import { connectionState } from "./state/connection";
 import { href, useRoute, type Route } from "./state/route";
@@ -25,6 +26,8 @@ function title(t: T, route: Route): string {
 function Page({ route }: { route: Route }): ReactNode {
   const t = useT();
   if (route.name === "settings") return <Settings />;
+  if (route.name === "rule-new") return <Editor />;
+  if (route.name === "rule") return <Editor ruleId={route.id} />;
   return (
     <>
       <PageHeader title={title(t, route)} />
