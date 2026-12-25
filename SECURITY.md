@@ -23,6 +23,11 @@ that show the problem. There is no guaranteed response time.
 [docs/api.md](docs/api.md) describes what is protected and what is not. In short:
 
 - The API has no TLS, and every token can do everything. Put a reverse proxy in front of it.
+- The files of the web console under `/ui/` are public and hold no data; its calls to the API need a token
+  as any other. The token stays in the `sessionStorage` of the browser tab until the tab is closed, never in
+  an address. The console loads nothing from other hosts, and its content security policy blocks them.
+  `PATTERNSTUDIO_API_CONSOLE=false` turns it off.
+- `scripts/console_demo.py` has a public token: it is for looking and for tests, on `127.0.0.1` only.
 - The metrics of the workers, the Kafka broker of the compose file and the whole v1 stack have no
   authentication. A worker serves its metrics on `127.0.0.1` unless `--metrics-host` says otherwise, and the
   compose files publish ports on `127.0.0.1` where they can. Keep all of it on a private network.

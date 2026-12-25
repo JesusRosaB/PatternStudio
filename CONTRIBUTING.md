@@ -54,7 +54,13 @@ CI runs these checks. Commit the result of the build together with the change:
 npm run typecheck
 npm test
 npm run build
+npx playwright install chromium   # once
+npm run e2e
 ```
+
+`npm run e2e` opens the built console in Chromium. Each test starts its own `scripts/console_demo.py`, a server
+in memory with example rules and a stand-in for the AI provider; `PYTHON` can name the Python to use. Start that
+script by hand to look at the console without Kafka, a key or a database.
 
 - After a change of `docs/api/openapi.json`, run `npm run types`.
 - After a change of `patternstudio/ir/models.py`, the templates or the examples of the prompt, run
