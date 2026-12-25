@@ -24,6 +24,7 @@ export default defineConfig({
     },
   },
   test: {
+    include: ["src/**/*.test.{ts,tsx}"], // e2e has the browser tests
     environment: "jsdom",
     setupFiles: "src/test-setup.ts",
     restoreMocks: true,

@@ -18,3 +18,5 @@ node_modules/
 *.log
 tests/benchmarks/env.single
 tests/benchmarks/env.distributed
+ui/test-results/
+ui/playwright-report/
