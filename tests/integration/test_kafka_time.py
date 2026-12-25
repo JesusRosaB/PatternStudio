@@ -404,3 +404,61 @@ def test_an_event_from_the_far_future_is_set_aside(run: _Run) -> None:
     assert found["future_timestamps_total"] == found["dead_lettered_total"] == 1
     assert found["engine_late_dropped"] == 0
     assert "ms ahead of the clock" in run.logs.read_text(encoding="utf-8", errors="replace")
+
+
+def test_a_worker_evicted_while_it_stood_still_does_not_alert(run: _Run) -> None:
+    """The worker of this process blocks for longer than ``max.poll.interval.ms`` and ``within_ms``.
+    Another one takes the partition over, reads the cancelling events and reports the real absence."""
+    from patternstudio.runtime import FileSnapshotStore, SystemClock, Worker, WorkerConfig
+    from patternstudio.runtime.kafka import KafkaRuleFeed, KafkaSink, KafkaSource
+
+    within = 10_000
+    run.rule(_rule("absent", _pair(within, "not")))
+    own_alerts = run.topic("alerts-frozen")
+    limits = {
+        "session.timeout.ms": 6000,
+        "heartbeat.interval.ms": 1000,
+        "max.poll.interval.ms": 6000,
+    }
+    source = KafkaSource(BOOTSTRAP, run.topics["group"], [run.topics["events"]], config=limits)
+    sink = KafkaSink(BOOTSTRAP, own_alerts)
+    frozen = Worker(
+        source,
+        KafkaRuleFeed(BOOTSTRAP, run.topics["rules"]),
+        sink,
+        FileSnapshotStore(run.tmp / run.topics["group"]),
+        SystemClock(),
+        WorkerConfig(topics={run.topics["events"]: "default"}, snapshot_every_events=1),
+    )
+    try:
+        for order in range(5):
+            run.event("A", order)
+        run.flush()
+        _wait(lambda: frozen.step() >= 0 and frozen.metrics["events"] == 5, "the first events")
+        frozen.step()
+        poll = source.poll
+
+        def blocking(max_records: int = 500) -> Any:
+            """Returns what it read, but only after another worker did the work."""
+            records = poll(max_records)
+            source.poll = poll  # type: ignore[method-assign]
+            blocked = time.monotonic()
+            other = run.start()
+            run.wait_metric(other, "partitions_owned", 1)
+            for order in range(4):
+                run.event("B", order)
+            run.flush()
+            run.wait_metric(other, "events", 4)
+            _wait(lambda: run.orders("absent") == [4], "the real absence")
+            _wait(lambda: time.monotonic() - blocked > 2 * within / 1000, "the freeze")
+            return records
+
+        source.poll = blocking  # type: ignore[method-assign]
+        end = time.monotonic() + 5
+        while time.monotonic() < end:  # it learns of the loss and joins again
+            frozen.step()
+        assert frozen.metrics["stalls"] >= 1
+        assert sink.flush() is None and run.alerts({**run.topics, "alerts": own_alerts}) == {}
+    finally:
+        source.close()
+    assert run.orders("absent") == [4]
