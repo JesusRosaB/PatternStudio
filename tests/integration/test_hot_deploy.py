@@ -218,12 +218,12 @@ class _Hot(_Run):
             out.setdefault(rule, Counter())[order] += 1
         return out
 
-    def finish(self) -> dict[str, Counter[int]]:
+    def finish(self, patience: float = 90) -> dict[str, Counter[int]]:
         """Stop the load, wait for the last absence, and check the rules that nobody touched."""
         self.load.finish()
         n = self.load.orders
         unpaid = set(range(0, n, 5))
-        _wait(lambda: unpaid <= set(self.found().get("absent", ())), "the last absence", 90)
+        _wait(lambda: unpaid <= set(self.found().get("absent", ())), "the last absence", patience)
         time.sleep(3)  # nothing unexpected arrives late
         found = self.found()
         everyone = set(range(n))

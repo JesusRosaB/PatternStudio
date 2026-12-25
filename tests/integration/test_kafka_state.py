@@ -25,7 +25,8 @@ ck: Any = pytest.importorskip("confluent_kafka")
 
 from test_kafka_worker import STATE_TOPIC, _create_topics, _delete_topics
 
-from patternstudio.runtime.kafka import KafkaSource
+from patternstudio.runtime import SourceError
+from patternstudio.runtime.kafka import KafkaRuleFeed, KafkaSource
 from patternstudio.runtime.kafka_state import (
     KafkaSnapshotStore,
     SnapshotNotSavedError,
@@ -239,3 +240,60 @@ def test_the_save_of_a_moving_partition_is_there_for_the_next_owner(env: _Env) -
             steady.poll()
         closing.join()
     assert len(seen) >= 14 and all(expected == found for expected, found in seen), seen
+
+
+def test_topics_that_forget_are_refused(env: _Env) -> None:
+    """``cleanup.policy=delete`` is what a topic gets if nobody says otherwise."""
+    forgets = f"{env.state}-delete"
+    _create_topics({forgets: (1, {})})
+    try:
+        store = KafkaSnapshotStore(BOOTSTRAP, forgets, env.group)
+        env.stores.append(store)
+        with pytest.raises(SourceError, match="cleanup.policy=delete with retention.ms="):
+            store.ready()
+        feed = KafkaRuleFeed(BOOTSTRAP, forgets)
+        try:
+            with pytest.raises(SourceError, match="cleanup.policy=delete with retention.ms="):
+                feed.poll()
+        finally:
+            feed.close()
+    finally:
+        _delete_topics([forgets])
+
+
+def _add_partitions(topic: str, total: int) -> None:
+    from confluent_kafka import admin
+
+    client = admin.AdminClient({"bootstrap.servers": BOOTSTRAP})
+    client.create_partitions([admin.NewPartitions(topic, total)])[topic].result(30)
+    end = time.monotonic() + 30
+    while len(client.list_topics(topic, timeout=10).topics[topic].partitions) != total:
+        assert time.monotonic() < end
+        time.sleep(0.2)
+
+
+def test_partitions_added_to_the_state_topic_hide_nothing(env: _Env) -> None:
+    owner = env.member()
+    _owning(owner, 2)
+    store = env.store(owner)
+    for p in range(2):
+        store.save(env.events, p, _doc(p + 1))
+    _add_partitions(env.state, 5)
+    fresh = env.store(owner)
+    assert fresh.ready()
+    assert [fresh.load(env.events, p) for p in range(2)] == [_doc(1), _doc(2)]
+    fresh.save(env.events, 1, _doc(3))
+    assert store.load(env.events, 1) == _doc(3)
+
+
+def test_partitions_added_to_the_rules_topic_stop_the_worker(env: _Env) -> None:
+    now = [0.0]
+    feed = KafkaRuleFeed(BOOTSTRAP, env.state, monotonic=lambda: now[0])
+    try:
+        assert feed.poll() == [] and feed.caught_up()
+        _add_partitions(env.state, 2)
+        now[0] += 61
+        with pytest.raises(SourceError, match="from 1 to 2 partitions"):
+            feed.poll()
+    finally:
+        feed.close()

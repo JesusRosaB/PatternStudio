@@ -156,7 +156,8 @@ def _worker(
         "--log-level", "INFO",
         *extra,
     ]  # fmt: skip
-    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    path = [str(REPO), *filter(None, [os.environ.get("PYTHONPATH")])]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(path)}
     # on Windows a clean stop is Ctrl+Break, which goes to a process group
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     with (logs / f"{name}.log").open("wb") as out:
