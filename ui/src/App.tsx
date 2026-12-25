@@ -98,7 +98,7 @@ export function App() {
       <button type="button" className="skip" onClick={() => main.current?.focus()}>
         {t("app.skip")}
       </button>
-      <aside className="sidebar">
+      <aside className="sidebar" aria-label={t("app.sidebar")}>
         <a className="brand" href="#/rules" aria-label="PatternStudio">
           <img src="/ui/logo.svg" alt="" width="34" height="34" />
           <span>PatternStudio</span>

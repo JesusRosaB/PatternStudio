@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
+import { openApp } from "./editor/test-app";
 import { setLang } from "./i18n";
 import { session } from "./state/session";
 import { setTheme } from "./state/theme";
@@ -107,6 +108,15 @@ test("a check that fails is shown as such and repeated", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("the side columns have names, to tell them apart", async () => {
+  await openApp("#/rules/hot");
+  expect(await screen.findByRole("complementary", { name: "What it does" })).toBeTruthy();
+  expect(screen.getByRole("complementary", { name: "Sidebar" })).toBeTruthy();
+  act(() => setLang("es"));
+  expect(screen.getByRole("complementary", { name: "Qué hace" })).toBeTruthy();
+  expect(screen.getByRole("complementary", { name: "Barra lateral" })).toBeTruthy();
 });
 
 test("switches language and theme", async () => {

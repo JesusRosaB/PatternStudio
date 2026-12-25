@@ -3,6 +3,7 @@ import type { Messages } from "./en";
 export const es: Messages = {
   "app.skip": "Ir al contenido",
   "app.nav": "Principal",
+  "app.sidebar": "Barra lateral",
 
   "nav.rules": "Reglas",
   "nav.test": "Probar",

@@ -571,7 +571,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
                 )
               )}
             </div>
-            <aside className="editor-side">
+            <aside className="editor-side" aria-label={t("explain.title")}>
               <Explain check={check} paused={read !== null && read.value === null} problems={problems} unfinished={toComplete} onOpen={open} />
             </aside>
           </div>

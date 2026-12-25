@@ -2,6 +2,7 @@
 export const en = {
   "app.skip": "Skip to the content",
   "app.nav": "Main",
+  "app.sidebar": "Sidebar",
 
   "nav.rules": "Rules",
   "nav.test": "Test",
