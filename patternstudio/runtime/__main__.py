@@ -79,7 +79,7 @@ from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
-from patternstudio.runtime.metrics_http import MetricsServer
+from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore
 from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
@@ -208,7 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
     w.add_argument("--poll-max", type=_positive, default=500)
     w.add_argument("--metrics-port", type=_non_negative, default=None)
-    w.add_argument("--metrics-host", default="0.0.0.0")
+    w.add_argument(
+        "--metrics-host",
+        default=DEFAULT_METRICS_HOST,
+        help="address of the metrics endpoint, which has no authentication (default "
+        "%(default)s; a container needs 0.0.0.0)",
+    )
     w.add_argument("--metrics-interval-ms", type=_positive, default=5000)
     for flag, what in (
         ("--consumer-config", "the event consumer"),

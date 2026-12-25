@@ -106,6 +106,7 @@ services:
       - --state-dir=/state
       - --group=patternstudio-worker
       - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000
     ports:
       - "127.0.0.1:9101:9100"
@@ -119,6 +120,7 @@ services:
       - --state-dir=/state
       - --group=patternstudio-worker
       - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000
     ports:
       - "127.0.0.1:9102:9100"

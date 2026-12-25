@@ -366,7 +366,7 @@ Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), `--state-dir`. A 
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
-`--metrics-port`/`--metrics-host`/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
+`--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
 (0 = wait forever), `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties), `--log-level`. `--lateness-ms` is a deprecated alias of
 `--max-out-of-orderness-ms`.
@@ -392,6 +392,11 @@ SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the
 `GET /metrics` (Prometheus text 0.0.4) and `/healthz` on `--metrics-port`, refreshed every
 `--metrics-interval-ms`. Counters are named `patternstudio_<name>_total`, gauges
 `patternstudio_<name>`.
+
+The endpoint has no authentication and listens on `127.0.0.1` unless `--metrics-host` says otherwise. In a
+container that would hide it from everything outside: pass `--metrics-host 0.0.0.0` there, as the compose
+file does, and restrict who can reach the port. It serves 16 connections at once, for about 15 s each at
+most, and closes any further one.
 
 - Counters: `records`, `events`, `matches`, `rule_updates`, `rule_rejected`, `rule_errors`,
   `rules_reconciled`, `dead_lettered`, `future_timestamps`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,

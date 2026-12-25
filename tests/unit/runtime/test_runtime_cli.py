@@ -8,8 +8,10 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -258,6 +260,62 @@ def test_metrics_endpoint_closes_silent_connections(monkeypatch: pytest.MonkeyPa
     try:
         with socket.create_connection(("127.0.0.1", server.port), timeout=10) as silent:
             assert silent.recv(1) == b""  # closed by the server, not by our timeout
+    finally:
+        server.stop()
+
+
+def _eventually(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_metrics_endpoint_listens_on_loopback_by_default() -> None:
+    assert _args("--events", "t=s").metrics_host == "127.0.0.1"
+    server = MetricsServer(lambda: "x\n")
+    server.start()
+    try:
+        assert server._server is not None and server._server.server_address[0] == "127.0.0.1"
+    finally:
+        server.stop()
+
+
+def test_metrics_endpoint_caps_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("patternstudio.runtime.metrics_http.MAX_CONNECTIONS", 2)
+    server = MetricsServer(lambda: "x\n", port=0)
+    server.start()
+    address = ("127.0.0.1", server.port)
+    try:
+        silent = [socket.create_connection(address, timeout=10) for _ in range(2)]
+        _eventually(lambda: len(server._server._open) == 2)  # type: ignore[union-attr]
+        with socket.create_connection(address, timeout=3) as extra:
+            assert extra.recv(1) == b""  # closed at once, before the 5 s of a silent one
+        for conn in silent:
+            conn.close()
+        _eventually(lambda: not server._server._open)  # type: ignore[union-attr]
+        assert _get(f"http://127.0.0.1:{server.port}/metrics")[0] == 200
+    finally:
+        server.stop()
+
+
+def test_metrics_endpoint_cuts_a_client_that_trickles(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("patternstudio.runtime.metrics_http.CONNECTION_LIFETIME_S", 0.3)
+    server = MetricsServer(lambda: "x\n", port=0)
+    server.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=0.1) as slow:
+
+            def cut() -> bool:
+                try:
+                    slow.sendall(b"G")  # never silent for long
+                    return slow.recv(1) == b""
+                except TimeoutError:
+                    return False
+                except OSError:
+                    return True
+
+            _eventually(cut)
     finally:
         server.stop()
 
