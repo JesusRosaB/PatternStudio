@@ -12,6 +12,7 @@ dist/
 .superpowers/
 .venv/
 venv/
+node_modules/
 .idea/
 .vscode/
 *.log

@@ -1,0 +1,118 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, expect, test } from "vitest";
+import { App } from "./App";
+import { setLang } from "./i18n";
+import { session } from "./state/session";
+import { setTheme } from "./state/theme";
+import { json, refused, stubServer } from "./test-server";
+
+const HEALTH = { status: "ok", version: "2.0.0", limits: {} };
+const server = (good: string) =>
+  stubServer((c) => {
+    if (c.path === "/v2/health") return json(HEALTH);
+    return c.headers.get("Authorization") === `Bearer ${good}` ? json({ rules: [] }) : refused();
+  });
+
+beforeEach(() => {
+  sessionStorage.clear();
+  session.reset();
+  setLang("en");
+  setTheme("system");
+  window.location.hash = "#/settings";
+});
+
+test("asks for the token, refuses a wrong one and connects with a good one", async () => {
+  const user = userEvent.setup();
+  const calls = server("good");
+  render(<App />);
+  const dialog = within(await screen.findByRole("dialog", { name: "Connect to PatternStudio" }));
+  const input = dialog.getByLabelText("API token");
+  expect(input).toHaveProperty("type", "password");
+
+  await user.click(dialog.getByRole("button", { name: "Connect" }));
+  expect(dialog.getByRole("alert").textContent).toBe("Enter a token.");
+  const before = calls.length;
+  await user.type(input, "two words{Enter}");
+  expect(dialog.getByRole("alert").textContent).toContain("no spaces");
+  expect(calls).toHaveLength(before);
+
+  await user.clear(input);
+  await user.type(input, "bad{Enter}");
+  expect((await dialog.findByRole("alert")).textContent).toBe(
+    "The server does not accept this token.",
+  );
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+
+  await user.clear(input);
+  await user.type(input, "  good {Enter}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement?.tagName).toBe("MAIN");
+  expect(screen.getAllByText("Connected").length).toBeGreaterThan(0);
+  expect(calls.every((c) => !c.path.includes("good"))).toBe(true);
+});
+
+test("a closed dialog stays closed and the page offers it again", async () => {
+  const user = userEvent.setup();
+  const calls = server("good");
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const count = calls.length;
+  await act(() => new Promise((r) => setTimeout(r, 50)));
+  expect(calls).toHaveLength(count); // no request loop
+  await user.click(screen.getAllByRole("button", { name: "Enter token" })[0]!);
+  expect(screen.getByRole("dialog")).toBeTruthy();
+});
+
+test("a server without tokens needs no dialog", async () => {
+  stubServer((c) => json(c.path === "/v2/health" ? HEALTH : { rules: [] }));
+  render(<App />);
+  expect(await screen.findByText("This server needs no token.")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(document.body); // so Tab starts at the top
+});
+
+test("says that the server is gone and recovers", async () => {
+  const user = userEvent.setup();
+  let up = false;
+  stubServer(() => (up ? json(HEALTH) : new TypeError("failed")));
+  render(<App />);
+  expect(await screen.findByText(/What you wrote stays in this page/)).toBeTruthy();
+  up = true;
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(screen.queryByText(/What you wrote stays/)).toBeNull());
+  expect(await screen.findByText("2.0.0")).toBeTruthy(); // the page loaded its data again
+  expect(await screen.findAllByText("Connected")).not.toHaveLength(0);
+});
+
+test("switches language and theme", async () => {
+  const user = userEvent.setup();
+  document.head.innerHTML = '<meta name="color-scheme" content="light dark">';
+  stubServer(() => json(HEALTH));
+  render(<App />);
+  await user.click(screen.getByRole("radio", { name: "Español" }));
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Ajustes");
+  expect(document.documentElement.lang).toBe("es");
+  await user.click(screen.getByRole("radio", { name: "Oscuro" }));
+  const meta = document.querySelector<HTMLMetaElement>("meta[name=color-scheme]")!;
+  expect(meta.content).toBe("dark");
+  await user.click(screen.getByRole("radio", { name: "Sistema" }));
+  expect(meta.content).toBe("light dark");
+  expect(localStorage.getItem("ps.theme")).toBeNull();
+});
+
+test("shows the page of the address, with its text as text", async () => {
+  stubServer(() => json(HEALTH));
+  window.location.hash = "#/rules/%3Cimg%20src%3Dx%3E";
+  const { container } = render(<App />);
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Rule <img src=x>");
+  expect(container.querySelectorAll("img")).toHaveLength(1); // the logo
+  expect(screen.getByRole("link", { name: "Rules" }).getAttribute("aria-current")).toBe("true");
+  act(() => {
+    window.location.hash = "#/alerts";
+  });
+  await screen.findByRole("heading", { level: 1, name: "Alerts" });
+  expect(document.activeElement?.tagName).toBe("MAIN");
+  expect(document.title).toBe("Alerts · PatternStudio");
+});

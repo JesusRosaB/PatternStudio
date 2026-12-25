@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,17 @@ def test_console_served_without_token(client: TestClient) -> None:
     assert client.get("/v2/rules").status_code == 401
     assert client.get("/uix").status_code == 401
     assert client.post("/ui/").status_code == 401
+
+
+def test_console_page_uses_only_its_own_files(client: TestClient) -> None:
+    page = client.get("/ui/").text
+    urls = re.findall(r'(?:src|href)="([^"]*)"', page)
+    assert any(u.endswith(".js") for u in urls) and any(u.endswith(".css") for u in urls)
+    for url in urls:
+        assert url.startswith("/ui/"), url
+        assert client.get(url).status_code == 200, url
+    # the content security policy blocks inline scripts
+    assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", page))
 
 
 def test_console_is_read_only(client: TestClient, auth: AuthFn) -> None:

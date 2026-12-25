@@ -1,0 +1,55 @@
+import { useCallback, useEffect, useState } from "react";
+import { useSession } from "../state/session";
+import { api, ApiError } from "./client";
+
+export interface Loaded<T> {
+  /** The last data for this path, also while it loads again and after an error. */
+  data: T | undefined;
+  error: ApiError | null;
+  loading: boolean;
+  reload(): void;
+}
+
+/** GET a path (`null`: nothing yet). It loads again with a new token, and when a server that did not
+ * answer is back. */
+export function useLoad<T>(path: string | null): Loaded<T> {
+  const { version, online } = useSession();
+  const [round, setRound] = useState(0);
+  const [state, setState] = useState<{
+    path: string | null;
+    data?: T;
+    error: ApiError | null;
+    loading: boolean;
+  }>({ path, error: null, loading: path !== null });
+
+  useEffect(() => {
+    if (path === null) return;
+    const abort = new AbortController();
+    setState((s) => (s.path === path ? { ...s, loading: true } : { path, error: null, loading: true }));
+    api.get<T>(path, { signal: abort.signal }).then(
+      (data) => {
+        if (!abort.signal.aborted) setState({ path, data, error: null, loading: false });
+      },
+      (cause: unknown) => {
+        if (abort.signal.aborted) return;
+        const error = cause instanceof ApiError ? cause : new ApiError(0, "unknown", String(cause));
+        setState((s) => ({ ...s, error, loading: false }));
+      },
+    );
+    return () => abort.abort();
+  }, [path, version, round]);
+
+  const reload = useCallback(() => setRound((n) => n + 1), []);
+  const offline = state.error?.code === "network";
+  useEffect(() => {
+    if (online && offline) reload();
+  }, [online]); // only when it comes back, not for each new error
+
+  const current = state.path === path;
+  return {
+    data: current ? state.data : undefined,
+    error: current ? state.error : null,
+    loading: current ? state.loading : path !== null,
+    reload,
+  };
+}

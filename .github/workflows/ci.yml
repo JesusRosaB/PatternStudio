@@ -25,6 +25,27 @@ jobs:
       - run: mypy patternstudio
       - run: pytest tests/unit
 
+  # the web console; its built files are committed, so that users need no Node.js
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run types
+      - run: npm run build
+      # "add -N" makes the diff show new files too
+      - run: git add -N . ../patternstudio/api/ui && git diff --exit-code . ../patternstudio/api/ui
+
   # the versions that pyproject.toml promises to support
   lower-bounds:
     runs-on: ubuntu-latest

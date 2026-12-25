@@ -1,0 +1,66 @@
+import type { Messages } from "./en";
+
+export const es: Messages = {
+  "app.skip": "Ir al contenido",
+  "app.nav": "Principal",
+
+  "nav.rules": "Reglas",
+  "nav.test": "Probar",
+  "nav.alerts": "Alertas",
+  "nav.settings": "Ajustes",
+
+  "page.rule-new": "Regla nueva",
+  "page.rule": "Regla {id}",
+  "page.soon": "Esta página aún no está hecha",
+  "page.soon.text": "Hasta entonces, todo lo que hará está disponible en la API, en /v2.",
+
+  "action.cancel": "Cancelar",
+  "action.close": "Cerrar",
+  "action.retry": "Reintentar",
+  "action.enterToken": "Introducir token",
+  "action.changeToken": "Cambiar token",
+  "action.forgetToken": "Olvidar token",
+  "action.connect": "Conectar",
+
+  "state.loading": "Cargando",
+  "state.connected": "Conectado",
+  "state.connecting": "Conectando",
+  "state.denied": "Falta el token",
+  "state.offline": "Sin respuesta",
+
+  "banner.denied": "El servidor no acepta el token de esta pestaña, o no hay ninguno. No se pierde nada de lo que has escrito.",
+  "banner.offline": "El servidor no responde. Lo que has escrito sigue en esta página.",
+
+  "token.title": "Conectar con PatternStudio",
+  "token.intro": "Introduce uno de los tokens de la API con los que se inició el servidor.",
+  "token.label": "Token de la API",
+  "token.hint": "Se guarda solo en esta pestaña del navegador, hasta que la cierres.",
+  "token.where": "Los tokens están en el ajuste PATTERNSTUDIO_API_TOKENS del servidor.",
+  "token.empty": "Introduce un token.",
+  "token.characters": "Un token no lleva espacios ni símbolos especiales. Comprueba que has copiado solo el token.",
+  "token.refused": "El servidor no acepta este token.",
+  "token.show": "Mostrar el token",
+
+  "settings.title": "Ajustes",
+  "settings.intro": "Cómo se conecta este navegador con el servidor y qué aspecto tiene la consola.",
+  "settings.connection": "Conexión",
+  "settings.connection.token": "El token de esta pestaña funciona.",
+  "settings.connection.open": "Este servidor no necesita token.",
+  "settings.connection.unknown": "Aún sin comprobar.",
+  "settings.connection.denied": "El servidor no acepta el token, o no hay ninguno.",
+  "settings.connection.offline": "El servidor no responde.",
+  "settings.appearance": "Aspecto",
+  "settings.language": "Idioma",
+  "settings.theme": "Tema",
+  "settings.theme.system": "Sistema",
+  "settings.theme.light": "Claro",
+  "settings.theme.dark": "Oscuro",
+  "settings.server": "Servidor",
+  "settings.server.status": "Estado",
+  "settings.server.version": "Versión",
+
+  "error.network": "El servidor no responde.",
+  "error.unauthorized": "El servidor no acepta el token.",
+  "error.rate_limited": "Demasiadas peticiones. Espera un momento y vuelve a intentarlo.",
+  "error.bad_response": "No se ha podido leer la respuesta del servidor.",
+};

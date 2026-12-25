@@ -37,6 +37,29 @@ pytest tests/unit
   PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
   ```
 
+## Web console
+
+The source is in `ui/` (React, TypeScript, Vite) and needs Node.js 24. The built files in
+`patternstudio/api/ui/` are committed, so that users need no Node.js. Do not edit them by hand.
+
+```bash
+cd ui
+npm ci
+npm run dev          # http://localhost:5173/ui/, with the API expected on 127.0.0.1:8000
+```
+
+CI runs these checks. Commit the result of the build together with the change:
+
+```bash
+npm run typecheck
+npm test
+npm run build
+```
+
+- After a change of `docs/api/openapi.json`, run `npm run types`.
+- Every text is in `ui/src/i18n/en.ts` and `es.ts`. Colours are in `ui/src/styles/tokens.css`.
+- The console loads nothing from other hosts, and its content security policy blocks inline scripts.
+
 ## Changes
 
 - A fix comes with a test that fails without it.
