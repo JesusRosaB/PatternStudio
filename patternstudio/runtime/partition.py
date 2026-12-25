@@ -52,9 +52,10 @@ from pydantic import ValidationError
 
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
+from patternstudio.engine.matcher import build_matcher
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.ir.models import Rule
-from patternstudio.ir.validate import refusal
+from patternstudio.ir.validate import RuleValidationError, refusal
 from patternstudio.runtime.contracts import RuleUpdate
 
 SNAPSHOT_VERSION = 1
@@ -101,13 +102,18 @@ def _invalid(msg: str) -> ValueError:
 
 
 def _refused_rules(engine_snap: dict[str, Any]) -> dict[str, str]:
-    """``rule_id -> reason`` of the rules that :func:`validate_rule` refuses. Anything else wrong
-    with the snapshot is left for ``Engine.restore`` to report."""
+    """``rule_id -> reason`` of the rules that this release refuses, when they are validated or when
+    their matcher is built (an invalid regex). Anything else wrong with the snapshot is left for
+    ``Engine.restore`` to report."""
     refused: dict[str, str] = {}
     rules = engine_snap.get("rules")
     for data in rules if isinstance(rules, list) else ():
         try:
-            Rule.model_validate(data)
+            rule = Rule.model_validate(data)
+            try:
+                build_matcher(rule)
+            except RuleValidationError as exc:
+                refused[rule.id] = str(exc)
         except ValidationError as exc:
             reason = refusal(exc)
             if reason is not None and isinstance(data, dict) and isinstance(data.get("id"), str):

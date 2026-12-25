@@ -624,28 +624,35 @@ def test_all_of_goes_on_after_a_clock_correction() -> None:
 
 
 # ------------------------------------------------------- refused rules and records are reported
-def _with_refused_rule(d: _Deployment) -> None:
+def _with_refused_rule(d: _Deployment, where: dict[str, Any]) -> None:
     """Edit the stored snapshot: add a rule that validation refuses now, with open state."""
     [(key, doc)] = d.store._docs.items()
     snap = json.loads(doc)
     bad = json.loads(json.dumps(snap["engine"]["rules"][0]))
     bad["id"] = "old"
-    bad["pattern"]["steps"][0]["event"]["where"] = {"kind": "or", "items": []}
+    bad["pattern"]["steps"][0]["event"]["where"] = where
     snap["engine"]["rules"].insert(0, bad)
     snap["engine"]["partitions"]["old"] = snap["engine"]["partitions"]["r"]
     snap["rules_version"]["old"] = 1
     d.store._docs[key] = json.dumps(snap)
 
 
+@pytest.mark.parametrize(
+    ("where", "reason"),
+    [
+        ({"kind": "or", "items": []}, "at least one condition"),
+        ({"kind": "cmp", "field": "t", "op": "regex", "value": "("}, "invalid regex"),
+    ],
+)
 def test_a_refused_rule_does_not_cost_the_other_rules_their_runs(
-    caplog: pytest.LogCaptureFixture,
+    where: dict[str, Any], reason: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     d = _Deployment(PAIR)
     d.start()
     d.produce(0, t="A")
     d.worker.step()
     d.stop()
-    _with_refused_rule(d)
+    _with_refused_rule(d, where)
     d.produce(2000, t="B")
     d.clock.advance(2000)
     d.start()
@@ -654,7 +661,7 @@ def test_a_refused_rule_does_not_cost_the_other_rules_their_runs(
     assert d.worker.metrics["snapshot_corrupt"] == 0
     assert d.worker.metrics["snapshot_rules_skipped"] == 1
     [text] = [r.getMessage() for r in caplog.records if "'old'" in r.getMessage()]
-    assert "at least one condition" in text
+    assert reason in text
     [rt] = d.worker.partition_runtimes.values()
     assert set(rt.rules_version) == {"r"}
 
