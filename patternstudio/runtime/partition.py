@@ -166,7 +166,7 @@ class PartitionRuntime:
         self.skipped_rules: dict[str, str] = {}  # rule_id -> why ``restore`` left it out
         self.watermark: int | None = None  # last value passed to ``engine.on_watermark``
         self.stopped_ms: int | None = None  # asleep since (wall time); ``None``: timers running
-        self.shift_ms = 0  # how far ``start_timers`` moved the runs (0 again once saved)
+        self.shift_ms = 0  # how far ``start_timers`` moved the runs since the last save
         self.engine = Engine(
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
         )
@@ -208,9 +208,15 @@ class PartitionRuntime:
         event would be older than theirs. No-op when the timers run."""
         if self.stopped_ms is None:
             return
-        self.shift_ms = now_ms - self.stopped_ms
+        pause = now_ms - self.stopped_ms
+        self.shift_ms += pause
         self.stopped_ms = None
-        self.engine.shift_time(self.shift_ms)
+        self.engine.shift_time(pause)
+
+    def stop_timers(self, since_ms: int) -> None:
+        """Fall asleep again, as of ``since_ms`` (wall time). No-op when already asleep."""
+        if self.stopped_ms is None:
+            self.stopped_ms = since_ms
 
     def stopped_since(self, now_ms: int) -> int:
         """The wall time from which to count downtime if this runtime is dropped at ``now_ms`` and

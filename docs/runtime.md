@@ -446,7 +446,8 @@ most, and closes any further one.
   `snapshots_restored`, `snapshot_corrupt`, `snapshot_rules_skipped`, `partition_resets`, `partition_backoffs`,
   `records_discarded`, `checkpoints`, `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
-  `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`.
+  `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
+  `stalls`.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per

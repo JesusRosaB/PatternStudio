@@ -70,6 +70,10 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       the end of the log, where a stale cached value could wrongly reject a valid snapshot.
       :meth:`KafkaSource.cached_end_offset` (``cached=True``, no network) is what the worker
       uses for lag metrics. Unknown or negative -> ``None``.
+    * :meth:`KafkaSource.confirm_ownership` commits the last committed offset of every owned
+      partition again (or the offset it was started at). It changes nothing, but the broker
+      refuses it from a member that is no longer in the group. A poll cannot replace it: after a
+      pause of the process it returns records fetched before, and learns of the loss later.
     * ``pause`` / ``resume`` map to ``Consumer.pause`` / ``resume``.
 
 :class:`KafkaRuleFeed` (``RuleFeed``), compacted rules topic
@@ -397,7 +401,11 @@ class KafkaSource:
         self.request_timeout_s = request_timeout_s
         self.error_counts: dict[int, int] = {}  # tolerated consumer errors by code
         self.lost_partitions = 0
+        # half of what it takes to lose a partition: no broker gives one away in a shorter pause
+        limits = (("session.timeout.ms", 45_000), ("max.poll.interval.ms", 300_000))
+        self.stall_ms = min(5000, *(int(conf.get(name, ms)) // 2 for name, ms in limits))
         self._owned: set[TopicPartition] = set()
+        self._restore_points: dict[TopicPartition, int] = {}  # last commit, else last seek
         self._paused: set[TopicPartition] = set()
         self._in_assign = False
         self._assign_seeks: dict[TopicPartition, int] = {}
@@ -471,6 +479,7 @@ class KafkaSource:
         self._paused -= tps
         for tp in tps:
             self._deferred_seeks.pop(tp, None)
+            self._restore_points.pop(tp, None)
 
     # -- Source -----------------------------------------------------------------------------
 
@@ -540,6 +549,7 @@ class KafkaSource:
         tp = self._owned_tp(topic, partition)
         if offset < 0:
             raise ValueError(f"offset must be non-negative, got {offset}")
+        self._restore_points.setdefault(tp, offset)
         if self._in_assign:
             self._assign_seeks[tp] = offset
             return
@@ -585,6 +595,17 @@ class KafkaSource:
                 raise CommitFailedError(
                     f"commit of {(part.topic, part.partition)} failed: {part.error}"
                 )
+        self._restore_points.update(offsets)
+
+    def confirm_ownership(self) -> bool:
+        """Whether the group still counts this member as the owner of its partitions (see the
+        module doc); false if the broker says no or does not answer."""
+        try:
+            self.commit(dict(self._restore_points))
+        except CommitFailedError as exc:
+            logger.warning("ownership not confirmed: %s", exc)
+            return False
+        return True
 
     def committed(self, topic: str, partition: int) -> int | None:
         parts = self._consumer.committed(
@@ -917,7 +938,12 @@ class KafkaSink:
         producer_factory: ClientFactory | None = None,
     ) -> None:
         conf = _merge_config(
-            {"bootstrap.servers": bootstrap, "acks": "all", "enable.idempotence": True},
+            {
+                "bootstrap.servers": bootstrap,
+                "acks": "all",
+                "enable.idempotence": True,
+                "socket.timeout.ms": 10_000,
+            },
             config,
         )
         conf["error_cb"] = self._on_error

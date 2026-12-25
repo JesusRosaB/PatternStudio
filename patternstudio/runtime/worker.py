@@ -76,6 +76,23 @@ long each time, up to every ``QUIET_SAVE_MS``. So a worker that keeps crashing s
 alerts, later, if it lives longer than ``snapshot_every_ms`` each time. With an event-time policy
 nothing sleeps or moves.
 
+**Stalls.** A worker can stand still for a while: its container is paused, its host sleeps, a sink
+flush blocks. The broker may give its partitions to another worker meanwhile, and the clock has
+jumped when it goes on, but the next poll need not report the loss. So the worker looks at the clock
+between any two operations. If one took ``source.stall_ms`` or longer (optional attribute; a source
+without it, such as ``MemorySource``, never stalls), then
+
+* no event is processed, no deadline fires and nothing is saved until ``source.confirm_ownership()``
+  returns true. Meanwhile the source is still polled, which delivers the loss, and the records it
+  returns are put back with a seek (``metrics["records_discarded"]``);
+* the stall is left out of the time limits like downtime: the partitions sleep since the moment the
+  worker was last seen running, and wake by the rules above. The events of the stall are
+  still to be fetched, so each partition waits for its first record, up to ``FIRST_FETCH_MS``.
+
+``metrics["stalls"]`` counts them. Many slow events are no stall, however long the step takes.
+Whatever the source, the watermark is never ahead of the clock before the last poll: later time says
+nothing about events that arrived in it.
+
 **Timestamps ahead of the clock.** An event whose time is more than
 ``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
 clock goes to the dead-letter path instead of the engine (``metrics["future_timestamps"]``, also in
@@ -253,6 +270,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -322,6 +340,7 @@ METRIC_NAMES = (
     "seek_pending_discards",
     "metrics_publish_failures",
     "metrics_publish_timeouts",
+    "stalls",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
 
@@ -544,6 +563,10 @@ class Worker:
         self._metrics_text = ""
         self._monotonic: Callable[[], float] = time.monotonic  # lag time budget (wall time)
         self._metrics_published_ms: int | None = None
+        # stalls (module doc); without a limit the clock is never found to have jumped
+        self._stall_ms: float = getattr(source, "stall_ms", None) or math.inf
+        self._seen_ms: int | None = None  # the clock when the worker was last seen running
+        self._unconfirmed = False  # stalled, and the source has not confirmed the ownership since
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -1014,6 +1037,9 @@ class Worker:
                 self._flush_failed()
                 return False
         self._flush_dead_letter()
+        if not self._still_owner():  # the snapshot may be the new owner's by now
+            self.metrics["checkpoint_skipped"] += 1
+            return False
         try:
             self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
         except Exception:
@@ -1204,6 +1230,53 @@ class Worker:
                 removed,
             )
 
+    # -- stalls -----------------------------------------------------------------------------
+
+    def _tick(self) -> int:
+        """Read the clock; if it jumped since the last call, the worker stalled (module doc)."""
+        now = self.clock.now_ms()
+        seen, self._seen_ms = self._seen_ms, now
+        if seen is not None and now - seen >= self._stall_ms:
+            self._stalled(seen, now)
+        return now
+
+    def _stalled(self, since: int, now: int) -> None:
+        self.metrics["stalls"] += 1
+        self._unconfirmed = True
+        logger.warning(
+            "the worker stood still for %d ms; checking that it still owns its partitions",
+            now - since,
+        )
+        if self._event_time:
+            return
+        for tp, rt in self._runtimes.items():
+            rt.stop_timers(since)
+            self._asleep[tp] = now
+            self._waiting.add(tp)  # what came meanwhile is still to be fetched
+
+    def _still_owner(self) -> bool:
+        """False while a stall may have cost the worker its partitions."""
+        self._tick()
+        if self._unconfirmed and self.source.confirm_ownership():  # type: ignore[attr-defined]
+            self._unconfirmed = False
+            self._tick()  # it may have stalled again while it waited for the answer
+        return not self._unconfirmed
+
+    def _put_back(self, records: list[Record]) -> None:
+        """Let the source deliver these records again."""
+        self.metrics["records_discarded"] += len(records)
+        for tp in sorted({(r.topic, r.partition) for r in records}):
+            rt = self._runtimes.get(tp)
+            if rt is None:
+                continue
+            try:
+                self.source.seek(rt.topic, rt.partition, rt.next_offset)
+            except Exception as exc:
+                logger.exception("seek of partition %s failed; resetting", tp)
+                self._failed(tp, None, exc, poisonable=False)
+                continue
+            self._seek_check[tp] = False
+
     # -- processing -------------------------------------------------------------------------
 
     def step(self) -> int:
@@ -1212,6 +1285,7 @@ class Worker:
         Returns the number of records polled, minus those discarded because their partition is
         backing off (so 0 while the rule feed has not caught up, and when only backing-off
         partitions delivered records: :meth:`run` then sleeps)."""
+        self._tick()
         if not self._poll_rules():
             self._maybe_publish_metrics()
             return 0
@@ -1220,11 +1294,23 @@ class Worker:
             serve = getattr(component, "serve", None)
             if callable(serve):
                 serve()
+        confirmed = self._still_owner()
+        polled = self._tick()
         records = self.source.poll(self.config.poll_max)
+        self._tick()
+        if self._unconfirmed or not confirmed:
+            self._put_back(records)
+            self._maybe_publish_metrics()
+            return 0
         backing_off = self._process(records) if records else 0
+        self._tick()
+        if self._unconfirmed:  # the next step asks
+            self._step_max_ts.clear()
+            self._maybe_publish_metrics()
+            return 0
         if self._asleep:
             self._wake_partitions(full_poll=len(records) >= self.config.poll_max)
-        self._advance_watermarks()
+        self._advance_watermarks(polled)
         self._checkpoint_due()
         self._maybe_publish_metrics()
         return len(records) - backing_off
@@ -1280,13 +1366,14 @@ class Worker:
             if not 0 <= now - restored < patience:
                 self._wake(tp, now)
 
-    def _advance_watermarks(self) -> None:
-        """Ask every partition's policy for a watermark and apply the newer ones."""
+    def _advance_watermarks(self, now: int) -> None:
+        """Ask every partition's policy for a watermark and apply the newer ones.
+
+        ``now`` is the clock before the poll of this step (module doc, Stalls)."""
         max_ts = self._step_max_ts
         if not self._wm_policies:
             max_ts.clear()
             return
-        now = self.clock.now_ms()
         topics = self.config.topics
         touched: set[TopicPartition] = set()
         try:
@@ -1390,8 +1477,17 @@ class Worker:
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
         seek_check = self._seek_check
+        stall_ms = self._stall_ms
         try:
-            for rec in records:
+            for i, rec in enumerate(records):
+                arrival = clock_ms()
+                seen_ms = self._seen_ms
+                if self._unconfirmed or (seen_ms is not None and arrival - seen_ms >= stall_ms):
+                    if not self._still_owner():
+                        self._put_back(records[i:])
+                        break
+                    arrival = clock_ms()
+                self._seen_ms = arrival
                 tp = (rec.topic, rec.partition)
                 if tp in skip:
                     n_discarded += 1
@@ -1418,7 +1514,7 @@ class Worker:
                     skip.add(tp)
                     continue
                 if asleep and tp in asleep:
-                    self._wake(tp, clock_ms())
+                    self._wake(tp, arrival)
                 stream = topics.get(rec.topic)
                 if stream is None:
                     n_unknown += 1
@@ -1433,7 +1529,6 @@ class Worker:
                     try:
                         event, ts_ms = decode_record(rec)
                         decoded = True
-                        arrival = clock_ms()
                         check_future_skew(ts_ms, arrival, max_skew)
                     except DecodeError as exc:
                         if decoded:

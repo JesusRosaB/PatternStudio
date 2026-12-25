@@ -94,6 +94,11 @@ class Source(Protocol):
     * ``seek_pending(topic, partition) -> bool``: a seek of that partition was accepted but
       not applied yet (it is retried later). The worker never accepts an offset gap of a
       partition while its seek is pending; such records are discarded.
+    * ``stall_ms: int`` and ``confirm_ownership() -> bool`` (both or none), for a source whose
+      partitions can move to another member before a poll reports it. After any pause of
+      ``stall_ms`` or longer the worker processes and saves nothing until ``confirm_ownership``
+      returns true, which must mean that the group still counts this member as the owner of
+      everything :meth:`assign` returns. False: not, or not known; the worker polls and asks again.
     * ``metrics() -> Mapping[str, float]``: source counters, exported with a ``source_``
       prefix by :meth:`patternstudio.runtime.metrics.Metrics.from_worker`.
     """
