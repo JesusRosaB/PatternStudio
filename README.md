@@ -7,7 +7,7 @@ high, an average over five minutes, "three failed logins and then a successful o
 nobody paid". You write the pattern as a rule, in a web console or as JSON, and change it while events
 flow. It is written in Python and needs no Java, Flink or Spark.
 
-![The rule editor: a rule made from a sentence, its diagram and what it does in words](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/editor.png)
+![The rule editor: a rule made from a sentence, its diagram and what it does in words](docs/images/editor.png)
 
 There are three ways to use it, with the same rules and the same engine:
 
@@ -87,21 +87,21 @@ from other sites. The browser keeps the token until you close the tab.
 
 **Rules.** Search them, switch them on and off, delete them, or go back to an earlier version.
 
-![The list of rules, each with its severity, tags and a switch](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/rules.png)
+![The list of rules, each with its severity, tags and a switch](docs/images/rules.png)
 
 **Editor.** Start from a sentence, a template or an empty rule. Edit it with blocks or as JSON; the diagram
 and the explanation in words follow each change. The sentence box needs an
 [AI service](#rules-from-natural-language); everything else works without one.
 
-![The same rule as blocks: two steps, each with its conditions](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/editor-blocks.png)
+![The same rule as blocks: two steps, each with its conditions](docs/images/editor-blocks.png)
 
 **Test.** Try a rule on events that you paste, or on an example that the console writes.
 
-![The test page: four events on the left, the alert they raise on the right](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/test.png)
+![The test page: four events on the left, the alert they raise on the right](docs/images/test.png)
 
 **Alerts.** They appear as they happen, with the events that caused them. Filter them by rule or severity.
 
-![The alerts page, connected live, with one alert open](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/alerts.png)
+![The alerts page, connected live, with one alert open](docs/images/alerts.png)
 
 **Settings** has the limits of the server, the descriptions of your streams, and webhooks that send each alert
 to another program.

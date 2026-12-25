@@ -40,17 +40,17 @@ def test_the_images_are_pinned_by_digest() -> None:
 
 
 def test_the_links_of_the_readmes_work_outside_the_repository() -> None:
-    """PyPI shows README.md as it is: relative links lead nowhere there."""
+    """PyPI shows README.md as it is: relative links lead nowhere there (pictures excepted)."""
     blob = "https://github.com/JesusRosaB/PatternStudio/blob/master/"
-    raw = "https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/"  # pictures
     targets = []
     for name in ("README.md", "README.es.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
         links = re.findall(r"\]\(([^)]+)\)", text)
-        assert [link for link in links if not link.startswith(("https://", "#"))] == []
+        pictures = {link for link in links if link.startswith("docs/images/")}
+        others = [link for link in links if link not in pictures]
+        assert [link for link in others if not link.startswith(("https://", "#"))] == []
         local = {link.removeprefix(blob) for link in links if link.startswith(blob)}
         assert [p for p in local if not (ROOT / p.partition("#")[0]).exists()] == []
-        pictures = {link.removeprefix(raw) for link in links if link.startswith(raw)}
         assert [p for p in pictures if not (ROOT / p).is_file()] == []
         assert pictures == {f"docs/images/{p.name}" for p in (ROOT / "docs/images").iterdir()}
         targets.append(local - {"README.md", "README.es.md"})

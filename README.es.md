@@ -7,7 +7,7 @@ de cinco minutos, «tres inicios de sesión fallidos y después uno correcto», 
 El patrón se escribe como una regla, en una consola web o en JSON, y se puede cambiar mientras llegan los
 eventos. Está escrito en Python y no necesita Java, Flink ni Spark.
 
-![El editor de reglas: una regla creada a partir de una frase, su diagrama y lo que hace explicado con palabras](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/editor.png)
+![El editor de reglas: una regla creada a partir de una frase, su diagrama y lo que hace explicado con palabras](docs/images/editor.png)
 
 Se puede usar de tres formas, con las mismas reglas y el mismo motor:
 
@@ -90,21 +90,21 @@ versión en inglés.
 
 **Reglas.** Búscalas, actívalas o desactívalas, bórralas o vuelve a una versión anterior.
 
-![La lista de reglas, cada una con su gravedad, sus etiquetas y un interruptor](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/rules.png)
+![La lista de reglas, cada una con su gravedad, sus etiquetas y un interruptor](docs/images/rules.png)
 
 **Editor.** Empieza con una frase, una plantilla o una regla vacía. Modifícala con bloques o en JSON; el diagrama y
 la explicación con palabras siguen cada cambio. El cuadro para la frase necesita un
 [servicio de IA](#reglas-a-partir-de-lenguaje-natural); todo lo demás funciona sin él.
 
-![La misma regla en bloques: dos pasos, cada uno con sus condiciones](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/editor-blocks.png)
+![La misma regla en bloques: dos pasos, cada uno con sus condiciones](docs/images/editor-blocks.png)
 
 **Probar.** Prueba una regla con eventos que pegas tú, o con un ejemplo que escribe la consola.
 
-![La página de prueba: cuatro eventos a la izquierda y la alerta que provocan a la derecha](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/test.png)
+![La página de prueba: cuatro eventos a la izquierda y la alerta que provocan a la derecha](docs/images/test.png)
 
 **Alertas.** Aparecen en el momento, con los eventos que las causaron. Se filtran por regla o por gravedad.
 
-![La página de alertas, conectada en directo, con una alerta abierta](https://raw.githubusercontent.com/JesusRosaB/PatternStudio/master/docs/images/alerts.png)
+![La página de alertas, conectada en directo, con una alerta abierta](docs/images/alerts.png)
 
 En **Ajustes** están los límites del servidor, la descripción de tus streams (flujos de eventos) y los webhooks, que
 envían cada alerta a otro programa.
