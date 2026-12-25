@@ -87,8 +87,12 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     It uses ``Consumer.assign`` (no group membership, a unique ``group.id`` that never
     commits), so it never rebalances and ``max.poll.interval.ms`` does not apply to it. At its
     first successful assignment it reads the topic's partitions and their high watermarks,
-    then reads every partition from the beginning. **Partitions added to the rules topic later
-    are not read** (restart the workers). Message key = ``rule_id`` (UTF-8), empty or
+    then reads every partition from the beginning. The topic must keep its rules: with a
+    ``cleanup.policy`` that deletes, the feed raises :class:`SourceError`; if the settings cannot
+    be read it warns (:func:`check_topic_keeps_everything`). **Do not add partitions**: rules
+    would move to a new one, where versions start at 0 again. The feed raises
+    :class:`SourceError` when it sees more partitions than at its start (asked once a minute),
+    or one rule id in two partitions. Message key = ``rule_id`` (UTF-8), empty or
     ``None`` value = delete tombstone, otherwise the rule JSON: a document with
     ``ir_version`` 2 (or without ``ir_version`` but with a ``pattern``) is an IR v2 rule,
     ``ir_version`` 1 or anything else a v1 rule compiled by
@@ -122,6 +126,9 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
 
     ``metrics()["position"]`` is the next offset to read (of all partitions together): two workers
     that show the same number have read the same rule changes.
+
+    ``read_up_to()`` (optional ``RuleFeed`` method): the worker keeps a restored rule with a
+    version at or above it, because this feed has not read that far yet.
 
     ``authoritative()`` (optional ``RuleFeed`` method) is false while the topic is missing:
     a worker never removes restored rules on the word of a feed that could not read the
@@ -198,6 +205,7 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
     TransientSinkError,
 )
+from patternstudio.runtime.kafka_config import connection_options
 from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
 from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
 
@@ -212,6 +220,7 @@ __all__ = [
     "KafkaSink",
     "KafkaSource",
     "KafkaUnavailableError",
+    "check_topic_keeps_everything",
     "parse_rule_document",
 ]
 
@@ -222,7 +231,7 @@ OFFSET_STORED = -1000
 OFFSET_INVALID = -1001
 
 KAFKA_ERROR_CODES: dict[str, int] = {
-    # verified against confluent_kafka.KafkaError (2.16.2 here; 2.6.1 by the reviewer)
+    # verified against confluent_kafka.KafkaError (2.15.1 and 2.16.2; 2.6.1 by a reviewer)
     "_FATAL": -150,
     "_MAX_POLL_EXCEEDED": -147,
     "_TRANSPORT": -195,
@@ -308,15 +317,6 @@ class _TopicPartition:
     error: Any = None
 
 
-def _clients(
-    factory: ClientFactory | None, tp_factory: TopicPartitionFactory | None, kind: str
-) -> tuple[ClientFactory, TopicPartitionFactory]:
-    if factory is None:
-        ck = _confluent()
-        client = _forgiving(getattr(ck, kind), None if kind == "Consumer" else 0)
-
-        def build(conf: dict[str, Any]) -> Any:
-            return client({**conf, "logger": client_logger()})
 def _forgiving(client: Any, idle: Any) -> Any:
     """The client class, for a Windows that is not in English: the text of a system error reaches
     the client in the code page of the computer, and confluent-kafka raises ``UnicodeDecodeError``
@@ -342,9 +342,74 @@ def _forgiving(client: Any, idle: Any) -> Any:
     return _Client
 
 
+def _clients(
+    factory: ClientFactory | None, tp_factory: TopicPartitionFactory | None, kind: str
+) -> tuple[ClientFactory, TopicPartitionFactory]:
+    if factory is None:
+        ck = _confluent()
+        client = _forgiving(getattr(ck, kind), None if kind == "Consumer" else 0)
+
+        def build(conf: dict[str, Any]) -> Any:
+            return client({**conf, "logger": client_logger()})
 
         return build, ck.TopicPartition
     return factory, _TopicPartition if tp_factory is None else tp_factory
+
+
+ConfigReader = Callable[[str], Mapping[str, str]]
+"""Topic name -> its settings (``cleanup.policy``, ``retention.ms``, ...)."""
+
+
+def _config_reader(bootstrap: str, config: Mapping[str, Any], timeout_s: float) -> ConfigReader:
+    """Asks the broker; ``config`` may hold the options of another client."""
+
+    def read(topic: str) -> Mapping[str, str]:
+        _confluent()
+        from confluent_kafka import admin as module
+
+        ck: Any = module
+        conf = {**connection_options(config), "bootstrap.servers": bootstrap}
+        admin = ck.AdminClient({**conf, "logger": client_logger()})
+        resource = ck.ConfigResource(ck.ResourceType.TOPIC, topic)
+        [answer] = admin.describe_configs([resource], request_timeout=timeout_s).values()
+        return {name: str(entry.value) for name, entry in answer.result(timeout_s + 1).items()}
+
+    return read
+
+
+def check_topic_keeps_everything(what: str, topic: str, read: ConfigReader | None) -> None:
+    """Raise :class:`SourceError` if Kafka may delete the last message of a key of ``topic``.
+
+    Settings that cannot be read (the ACL is missing) are only warned about. ``read=None``: no
+    check (injected clients)."""
+    if read is None:
+        return
+    try:
+        config = read(topic)
+    except Exception as exc:  # noqa: BLE001 - any client error
+        logger.warning(
+            "%s topic %r: its settings could not be read (%s); make sure that it has "
+            "cleanup.policy=compact, or Kafka deletes what it holds after the retention time",
+            what,
+            topic,
+            exc,
+        )
+        return
+    policies = {p.strip() for p in config.get("cleanup.policy", "").split(",")}
+    limits = [
+        f"{name}={config[name]}"
+        for name in ("retention.ms", "retention.bytes")
+        if config.get(name, "-1") != "-1"
+    ]
+    if "delete" in policies and limits:
+        raise SourceError(
+            f"{what} topic {topic!r} has cleanup.policy={config['cleanup.policy']} with "
+            f"{' and '.join(limits)}: Kafka would delete what is still needed. Set "
+            "cleanup.policy=compact (kafka-configs.sh --alter --entity-type topics --entity-name "
+            f"{topic} --add-config cleanup.policy=compact)"
+        )
+    if "compact" not in policies:
+        logger.warning("%s topic %r is not compacted: it only grows", what, topic)
 
 
 def _merge_config(base: dict[str, Any], extra: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -651,6 +716,10 @@ class KafkaSource:
             return False
         return True
 
+    def note_commit(self, offsets: Mapping[TopicPartition, int]) -> None:
+        """These offsets were committed for this member by a transaction of the state store."""
+        self._restore_points.update(offsets)
+
     def group_metadata(self) -> Any | None:
         """The membership of the current assignment (see the module doc); ``None`` without one."""
         return self._member
@@ -750,6 +819,9 @@ def parse_rule_document(doc: Mapping[str, Any], v1_key_field: str = "sensor_id")
     return compile_v1(dict(doc), key_field=v1_key_field)
 
 
+COUNT_CHECK_S = 60.0
+
+
 class KafkaRuleFeed:
     """Reader of the compacted rules topic implementing ``RuleFeed`` (see the module doc)."""
 
@@ -765,6 +837,7 @@ class KafkaRuleFeed:
         retry_s: float = 5.0,
         fail_after_s: float = 60.0,
         v1_key_field: str = "sensor_id",
+        read_config: ConfigReader | None = None,
         consumer_factory: ClientFactory | None = None,
         topic_partition: TopicPartitionFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -799,6 +872,11 @@ class KafkaRuleFeed:
         self._next_try = 0.0
         self._failing_since: float | None = None
         self._error_logs = LogLimit()
+        self._partition_of: dict[str, int] = {}  # rule id -> partition of the topic
+        self._next_count_check = 0.0
+        if read_config is None and consumer_factory is None:
+            read_config = _config_reader(bootstrap, conf, request_timeout_s)
+        self._read_config = read_config
         self._consumer = factory(conf)
 
     def _assign(self) -> bool:
@@ -841,7 +919,9 @@ class KafkaRuleFeed:
             )
         except Exception as exc:  # noqa: BLE001  (counted, retried, raised after fail_after_s)
             return self._assign_failed(now, f"assignment failed: {exc}")
+        check_topic_keeps_everything("rules", self.topic, self._read_config)
         self._failing_since = None
+        self._next_count_check = self._monotonic() + COUNT_CHECK_S
         if self.topic_missing:
             logger.warning("rules topic %r now exists: reading it", self.topic)
         self.topic_missing = False
@@ -866,10 +946,12 @@ class KafkaRuleFeed:
         return False
 
     def poll(self) -> list[RuleUpdate]:
-        """Updates read since the last poll. Bad messages and consumer errors never raise;
-        only a rules topic unavailable for ``fail_after_s`` raises :class:`SourceError`."""
+        """Updates read since the last poll. Bad messages and consumer errors never raise; a
+        topic that is unavailable for ``fail_after_s``, or that loses or mixes up rules (see the
+        module doc), raises :class:`SourceError`."""
         if self._targets is None and not self._assign():
             return []
+        self._check_partition_count()
         updates: list[RuleUpdate] = []
         timeout = self.poll_timeout_s
         for _ in range(self.max_messages):
@@ -899,9 +981,37 @@ class KafkaRuleFeed:
             self._pos[p] = max(self._pos.get(p, 0), msg.offset() + 1)
             update = self._parse(msg)
             if update is not None:
+                first = self._partition_of.setdefault(update.rule_id, p)
+                if first != p:
+                    raise SourceError(
+                        f"rules topic {self.topic!r}: rule {update.rule_id!r} is in partitions "
+                        f"{min(first, p)} and {max(first, p)}, so nobody can tell which version is "
+                        "newer. Were partitions added? Make a new topic with one partition and "
+                        "publish the rules again (docs/runtime.md, Rule hot deploy)"
+                    )
                 updates.append(update)
         self._check_caught_up()
         return updates
+
+    def _check_partition_count(self) -> None:
+        """Partitions added later are not read, and rules move to them with versions from 0."""
+        now = self._monotonic()
+        if now < self._next_count_check:
+            return
+        self._next_count_check = now + COUNT_CHECK_S
+        try:
+            meta = self._consumer.list_topics(self.topic, timeout=1.0).topics.get(self.topic)
+        except Exception:
+            logger.debug("partition count of the rules topic unknown", exc_info=True)
+            return
+        before = len(self._targets or ())
+        if meta is None or getattr(meta, "error", None) is not None:
+            return
+        if len(meta.partitions) > before:
+            raise SourceError(
+                f"rules topic {self.topic!r} went from {before} to {len(meta.partitions)} "
+                "partitions: rules that move to a new one are missed or taken for old ones"
+            )
 
     def _check_caught_up(self) -> None:
         if self._caught_up or self._targets is None:
@@ -916,6 +1026,13 @@ class KafkaRuleFeed:
     def authoritative(self) -> bool:
         """False while the rules topic is missing (see the module doc)."""
         return not self.topic_missing
+
+    def read_up_to(self) -> int | None:
+        """Every version below this has been read; ``None`` before the first read. With several
+        partitions, the least of those that hold something."""
+        if self._targets is None:
+            return None
+        return min((pos for pos in self._pos.values() if pos), default=0)
 
     def metrics(self) -> dict[str, int]:
         return {

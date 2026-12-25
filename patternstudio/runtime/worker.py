@@ -504,7 +504,8 @@ class Worker:
     cadence (and the timers of Task 5). Rebalance callbacks are registered on ``source`` here;
     partitions already assigned get a runtime now (restored before the rule feed is polled,
     they are reconciled once it has caught up). See the module doc for checkpoints, recovery
-    and partition resets.
+    and partition resets. ``beat`` is called between any two calls that may wait: a sign of life
+    for :class:`~patternstudio.runtime.watchdog.Watchdog`.
     """
 
     def __init__(
@@ -516,6 +517,8 @@ class Worker:
         clock: Clock,
         config: WorkerConfig,
         dead_letter: DeadLetterSink | None = None,
+        *,
+        beat: Callable[[], None] | None = None,
     ) -> None:
         self.source = source
         self.rule_feed = rule_feed
@@ -528,6 +531,9 @@ class Worker:
         self._rules: dict[str, Rule] = {}
         self._versions: dict[str, int] = {}
         self._rules_ready = False
+        # partitions with rules that the feed has not reached yet, and how far it was then
+        self._ahead: dict[TopicPartition, int] = {}
+        self._beat: Callable[[], None] = beat or (lambda: None)
         self._runtimes: dict[TopicPartition, PartitionRuntime] = {}
         self._rule_errors_seen: dict[TopicPartition, int] = {}
         self._pending: set[TopicPartition] = set()  # owned, runtime missing: retried each step
@@ -681,8 +687,10 @@ class Worker:
         """Build the runtime of ``tp`` (snapshot or committed offset), seek, register it.
 
         On failure (store or source error) the partition stays without runtime and is
-        retried at the next step; ``None`` is returned.
+        retried at the next step; ``None`` is returned. An error with a ``retry_ms`` says itself
+        when to try again.
         """
+        self._beat()
         try:
             # fresh policy state for every (re)assignment, copied before anything is
             # registered: a failing copy fails the assignment, never leaves a runtime
@@ -693,9 +701,9 @@ class Worker:
             rt = self._load_runtime(tp)
             self._resume(tp)  # before the seek: a paused partition must fetch from there
             self.source.seek(rt.topic, rt.partition, rt.next_offset)
-        except Exception:
+        except Exception as exc:
             n = self._note_failure(tp, "load").count
-            delay = self._backoff_ms(n)
+            delay = getattr(exc, "retry_ms", None) or self._backoff_ms(n)
             logger.exception(
                 "assignment of partition %s failed (%d in a row); retrying in %d ms", tp, n, delay
             )
@@ -1007,6 +1015,7 @@ class Worker:
         """Flush the sink, save the snapshot of ``tp``, commit its ``next_offset``.
 
         Returns whether the snapshot was saved (see the module doc for failures)."""
+        self._beat()
         rt = self._runtimes.get(tp)
         if rt is None:
             return False
@@ -1037,10 +1046,13 @@ class Worker:
                 logger.exception("sink flush failed; replaying every dirty partition")
                 self._flush_failed()
                 return False
+        self._beat()
         self._flush_dead_letter()
+        self._beat()
         if not self._still_owner():  # the snapshot may be the new owner's by now
             self.metrics["checkpoint_skipped"] += 1
             return False
+        self._beat()
         try:
             self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
         except Exception:
@@ -1057,6 +1069,10 @@ class Worker:
             poison.difference_update([o for o in poison if o < rt.next_offset])
             if not poison:
                 del self._poison[tp]
+        self._beat()
+        if getattr(self.store, "commits_offsets", False):  # in the transaction of the snapshot
+            self.source.note_commit({tp: rt.next_offset})  # type: ignore[attr-defined]
+            return True
         try:
             self.source.commit({tp: rt.next_offset})
         except Exception:  # CommitFailedError after a revoke/fencing included
@@ -1191,6 +1207,10 @@ class Worker:
         if self._rules_ready:
             for update in feed.poll():
                 self._apply_rule_update(update)
+            for tp in [tp for tp, read in self._ahead.items() if read != self._read_up_to()]:
+                del self._ahead[tp]
+                if tp in self._runtimes:
+                    self._reconcile(self._runtimes[tp])
             return True
         caught_up = getattr(feed, "caught_up", None)
         if callable(caught_up):
@@ -1212,6 +1232,11 @@ class Worker:
             self._reconcile(self._runtimes[tp])
         return True
 
+    def _read_up_to(self) -> int | None:
+        read_up_to = getattr(self.rule_feed, "read_up_to", None)
+        read = read_up_to() if callable(read_up_to) else None
+        return read if type(read) is int else None
+
     def _reconcile(self, rt: PartitionRuntime) -> None:
         authoritative = getattr(self.rule_feed, "authoritative", None)
         if callable(authoritative) and not authoritative():
@@ -1222,7 +1247,17 @@ class Worker:
             )
             rt.reconcile(self._rules, self._versions, authoritative=False)
             return
-        removed = rt.reconcile(self._rules, self._versions, authoritative=True)
+        read = self._read_up_to()
+        removed = rt.reconcile(self._rules, self._versions, authoritative=True, read_up_to=read)
+        ahead = sorted(set(rt.rules_version) - set(self._versions))
+        if ahead and read is not None:
+            self._ahead[rt.topic, rt.partition] = read
+            logger.info(
+                "partition %s: rules of its former owner that the rule feed has not reached yet "
+                "are kept: %s",
+                (rt.topic, rt.partition),
+                ahead,
+            )
         if removed:
             self.metrics["rules_reconciled"] += len(removed)
             logger.warning(
@@ -1286,16 +1321,20 @@ class Worker:
         Returns the number of records polled, minus those discarded because their partition is
         backing off (so 0 while the rule feed has not caught up, and when only backing-off
         partitions delivered records: :meth:`run` then sleeps)."""
+        self._beat()
         self._tick()
         if not self._poll_rules():
             self._maybe_publish_metrics()
             return 0
+        self._beat()
         self._recover_pending()
         for component in (self.sink, self.dead_letter, self.store):
             serve = getattr(component, "serve", None)
             if callable(serve):
                 serve()
+        self._beat()
         confirmed = self._still_owner()
+        self._beat()
         polled = self._tick()
         records = self.source.poll(self.config.poll_max)
         self._tick()
@@ -1303,6 +1342,7 @@ class Worker:
             self._put_back(records)
             self._maybe_publish_metrics()
             return 0
+        self._beat()
         backing_off = self._process(records) if records else 0
         self._tick()
         if self._unconfirmed:  # the next step asks
@@ -1385,6 +1425,7 @@ class Worker:
                     continue  # dropped by a reset earlier in this loop / unconfigured topic
                 wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), now)
                 if wm is not None:
+                    self._beat()
                     touched.add(tp)
                     self._apply_watermark(tp, rt, wm)
         finally:
@@ -1473,6 +1514,7 @@ class Worker:
         now = self.clock.now_ms()
         max_skew = self.config.max_future_skew_ms
         clock_ms = self.clock.now_ms
+        beat = self._beat
         asleep = self._asleep
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
@@ -1481,6 +1523,7 @@ class Worker:
         stall_ms = self._stall_ms
         try:
             for i, rec in enumerate(records):
+                beat()
                 arrival = clock_ms()
                 seen_ms = self._seen_ms
                 if self._unconfirmed or (seen_ms is not None and arrival - seen_ms >= stall_ms):

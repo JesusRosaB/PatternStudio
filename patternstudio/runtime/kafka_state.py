@@ -9,8 +9,11 @@ broker accepts by default). Part ``i`` has the key ``[group, topic, partition, i
 headers ``snapshot`` (an id, the same for all parts) and ``parts`` (how many there are). Each save
 writes the same keys again, so compaction keeps one snapshot; parts that a smaller snapshot no
 longer has are deleted with tombstones. All parts of one snapshot go to one partition of the
-topic: ``(crc32(group, topic) + partition) % partitions``. **Do not add partitions to the topic
-while it holds state**: the snapshots would be looked for in the wrong place.
+topic: ``(crc32(group, topic) + partition) % n``. ``n`` is the number of partitions that the topic
+had when it got its first snapshot. Every record says it (header ``of``) and a new store reads it
+from the last record of each partition, so partitions added later stay empty and hide nothing. If
+workers started before and after such a change while the topic was still empty, the records
+disagree and :meth:`KafkaSnapshotStore.ready` raises.
 
 **All or nothing, and only from the owner.** Each save is one Kafka transaction that holds the
 parts, their tombstones and the group's offset (the snapshot's ``next_offset``), with ``acks=all``.
@@ -22,16 +25,22 @@ parts, their tombstones and the group's offset (the snapshot's ``next_offset``),
   transaction, if the group has moved on. So a worker that stalled or was cut off cannot replace
   the snapshot of the new owner. It is asked for after every part is stored, so whatever a stale
   owner still gets committed lies before the new owner's first record.
-* ``save`` returns after the commit. The worker then commits the same offset once more; that
-  changes nothing.
+* ``save`` returns after the commit, so the worker does not commit the offset itself
+  (``commits_offsets``): the broker would log a warning for a group that uses both ways.
 
 **Load.** The newest record with part 0 tells the snapshot; its other parts follow it. The
 topic partition is therefore read backwards from its end, in windows that grow, until part 0 is
 found or the start is reached: a recent snapshot is found at once, however long the log is, and an
 old one is never missed. If a transaction is still open somewhere in that topic partition (a worker
 died while it was saving), later snapshots are hidden until the broker ends it. ``load`` then
-raises instead of returning an older snapshot, and the worker tries again: at most
-``transaction.timeout.ms`` (15 s) plus the broker's check interval (10 s by default).
+raises instead of returning an older snapshot, and the worker tries again every second: at most
+for ``transaction.timeout.ms`` (15 s) plus the broker's check interval (10 s by default). Only the
+first load waits a moment (``settle_s``) for a save that is about to end; the others fail at once,
+so that the partitions that are not affected go on.
+
+**At the start** :meth:`KafkaSnapshotStore.ready` checks what would otherwise go wrong in silence:
+that the topic exists, that its ``cleanup.policy`` does not delete snapshots, and that the broker
+can do transactions.
 
 **Failures.** ``load`` returns ``None`` when there is no snapshot. Damaged data (a missing part,
 bad zlib or JSON, another envelope) gives ``None`` too and counts in :attr:`corrupt_count`, like
@@ -41,34 +50,47 @@ commits nothing. After a timeout the outcome is unknown, which is safe: the prod
 one with the same ``transactional.id``, which ends the old transaction, and if that one did commit,
 its snapshot and offset are both in place. For ``COOLDOWN_S`` after a timeout further saves fail at
 once, so that a dead broker does not cost one timeout per partition.
+
+**Calls that never return.** ``send_offsets_to_transaction`` can ignore its timeout when a broker
+went away: always after a restart with confluent-kafka 2.16, now and then with 2.15.1 and three
+brokers. So the calls of a transaction run in a thread of their own, and the store waits
+``grace_s`` longer than the client should. Then it leaves the client and the thread behind
+(``hung_calls``) and goes on as after a timeout. The broker refuses whatever the old client may
+still send.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import queue
+import threading
 import time
 import uuid
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from patternstudio.runtime.contracts import SourceError, TopicPartition
 from patternstudio.runtime.kafka import (
     ERR_PARTITION_EOF,
     ClientFactory,
+    ConfigReader,
     TopicPartitionFactory,
     _clients,
     _code,
+    _config_reader,
     _error_text,
     _is_fatal,
     _merge_config,
+    check_topic_keeps_everything,
 )
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.snapshot import FORMAT, _check_tp, _dumps, _loads
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 __all__ = ["KafkaSnapshotStore", "SnapshotNotSavedError", "SnapshotUnavailableError"]
 
@@ -85,7 +107,13 @@ class SnapshotNotSavedError(RuntimeError):
 
 
 class SnapshotUnavailableError(RuntimeError):
-    """The topic could not be read completely: try again."""
+    """The topic could not be read completely: try again (after ``retry_ms``, if that is known)."""
+
+    retry_ms: int | None = None
+
+
+class _ClientHungError(RuntimeError):
+    """The client did not come back; it must not be called again."""
 
 
 class Owner(Protocol):
@@ -110,7 +138,11 @@ def _yes(err: Any, method: str) -> bool:
 class KafkaSnapshotStore:
     """See the module doc. ``group`` is the consumer group of the workers: several groups can share
     the topic. Call :meth:`attach` with the event source before the first :meth:`save`. ``config``
-    holds connection options; the factories replace the ``confluent_kafka`` clients in tests."""
+    holds connection options; the factories replace the ``confluent_kafka`` clients in tests, and
+    ``read_config`` the request for the settings of the topic. ``beat`` is called before every call
+    that may wait (:mod:`patternstudio.runtime.watchdog`)."""
+
+    commits_offsets = True
 
     def __init__(
         self,
@@ -121,9 +153,12 @@ class KafkaSnapshotStore:
         config: Mapping[str, Any] | None = None,
         chunk_bytes: int = CHUNK_BYTES,
         timeout_s: float = 10.0,
+        grace_s: float = 5.0,
         settle_s: float = 1.0,
         retry_s: float = 5.0,
         fail_after_s: float = 60.0,
+        beat: Callable[[], None] = lambda: None,
+        read_config: ConfigReader | None = None,
         consumer_factory: ClientFactory | None = None,
         producer_factory: ClientFactory | None = None,
         topic_partition: TopicPartitionFactory | None = None,
@@ -136,20 +171,29 @@ class KafkaSnapshotStore:
         self.group = group
         self.chunk_bytes = chunk_bytes
         self.timeout_s = timeout_s
+        self.grace_s = grace_s
         self.settle_s = settle_s
         self.retry_s = retry_s
         self.fail_after_s = fail_after_s
         self.corrupt_count = 0
-        self._counts = dict.fromkeys(("saves", "save_failures", "saved_bytes", "loads"), 0)
+        self._counts = dict.fromkeys(
+            ("saves", "save_failures", "saved_bytes", "loads", "hung_calls"), 0
+        )
         self._monotonic = monotonic
         self._sleep = sleep
         self._owner: Owner | None = None
-        self._partitions: int | None = None
+        self._partitions: int | None = None  # n of the module doc
+        self._ready = False
+        self._beat = beat
+        self._unsettled: set[int] = set()  # state partitions with an unfinished save
         self._parts: dict[TopicPartition, int] = {}  # parts that may exist, for the tombstones
         self._down_until = float("-inf")
         self._failing_since: float | None = None
         self._next_try = float("-inf")
         self._error_logs = LogLimit()
+        if read_config is None and consumer_factory is None:
+            read_config = _config_reader(bootstrap, config or {}, timeout_s)
+        self._read_config = read_config
         new_consumer, self._tp = _clients(consumer_factory, topic_partition, "Consumer")
         self._new_producer, _ = _clients(producer_factory, None, "Producer")
         reader = _merge_config(
@@ -183,9 +227,26 @@ class KafkaSnapshotStore:
         # the client refuses a request that may outlive the transaction
         socket_ms = min(int(self._producer_conf["socket.timeout.ms"]), 10_000)
         self._producer_conf["socket.timeout.ms"] = socket_ms
-        self._reader = new_consumer({**reader, "isolation.level": "read_committed"})
-        self._ends = new_consumer({**reader, "isolation.level": "read_uncommitted"})
+        self._new_consumer = new_consumer
+        self._reader_conf = reader
+        self._connect_readers()
         self._producer: Any = None
+
+    def _connect_readers(self) -> None:
+        conf = self._reader_conf
+        self._reader = self._new_consumer({**conf, "isolation.level": "read_committed"})
+        self._ends = self._new_consumer({**conf, "isolation.level": "read_uncommitted"})
+
+    def _replace_readers(self) -> None:
+        """After an error. A client that asked while a partition had no leader can go on saying that
+        the partition does not exist, long after it has one again."""
+        for client in (self._reader, self._ends):
+            self._beat()
+            try:
+                client.close()
+            except Exception:
+                logger.debug("a reader could not be closed", exc_info=True)
+        self._connect_readers()
 
     def attach(self, owner: Owner) -> None:
         """The event source whose group membership entitles this worker to save."""
@@ -194,9 +255,10 @@ class KafkaSnapshotStore:
     # -- topic ------------------------------------------------------------------------------
 
     def ready(self) -> bool:
-        """Whether the topic exists. Asks the broker every ``retry_s``; raises
-        :class:`SourceError` when there was no good answer for ``fail_after_s``."""
-        if self._partitions is not None:
+        """Whether the topic and transactions can be used. Asks the broker every ``retry_s``;
+        raises :class:`SourceError` when there was no good answer for ``fail_after_s``, or at once
+        if the settings of the topic lose snapshots."""
+        if self._ready:
             return True
         now = self._monotonic()
         if now < self._next_try:
@@ -204,6 +266,8 @@ class KafkaSnapshotStore:
         self._next_try = now + self.retry_s
         try:
             self._topic_partitions()
+            check_topic_keeps_everything("state", self.topic, self._read_config)
+            self._check_transactions()
         except SnapshotUnavailableError as exc:
             since = self._failing_since = (
                 now if self._failing_since is None else self._failing_since
@@ -211,8 +275,22 @@ class KafkaSnapshotStore:
             if now - since >= self.fail_after_s:
                 raise SourceError(f"{exc} (for {now - since:.0f} s)") from exc
             logger.warning("%s; retrying", exc)
+            self._replace_readers()
             return False
+        self._ready = True
         return True
+
+    def _check_transactions(self) -> None:
+        self._beat()
+        try:
+            self._connected()
+        except Exception as exc:
+            raise SnapshotUnavailableError(
+                f"state topic {self.topic!r}: the broker does not do transactions: {exc}. With "
+                "fewer than 3 brokers it needs transaction.state.log.replication.factor=1 and "
+                "transaction.state.log.min.isr=1; with ACLs, write and describe on the "
+                f"transactional ids that start with {self.group + '-state-'!r}"
+            ) from exc
 
     def _topic_partitions(self) -> int:
         if self._partitions is None:
@@ -227,8 +305,50 @@ class KafkaSnapshotStore:
             if found is None or err is not None or not found.partitions:
                 why = "does not exist" if err is None else _error_text(err)
                 raise SnapshotUnavailableError(f"state topic {self.topic!r}: {why}")
-            self._partitions = len(found.partitions)
+            self._partitions = self._count_in_use(len(found.partitions))
         return self._partitions
+
+    def _count_in_use(self, count: int) -> int:
+        """The number of partitions that the snapshots in the topic were placed with."""
+        used = set()
+        for where in range(count):
+            self._beat()
+            start, end = self._watermarks(self._reader, where)
+            window = 8
+            while end > start:
+                begin = max(start, end - window)
+                found = [n for msg in self._scan(where, begin, end) if (n := _placed_with(msg))]
+                if found:
+                    used.add(found[-1])
+                    break
+                end, window = begin, window * 8
+        if len(used) > 1:
+            counts = " and ".join(map(str, sorted(used)))
+            raise SourceError(
+                f"state topic {self.topic!r} holds snapshots written when it had {counts} "
+                "partitions, so each worker looks for them somewhere else. Stop every worker and "
+                "use a new state topic"
+            )
+        if used and used != {count}:
+            [old] = used
+            logger.warning(
+                "state topic %r went from %d to %d partitions; only the first %d are used",
+                *(self.topic, old, count, old),
+            )
+            return old
+        return count
+
+    def _watermarks(self, reader: Any, where: int) -> tuple[int, int]:
+        part = self._tp(self.topic, where)
+        try:
+            start, end = reader.get_watermark_offsets(part, timeout=self.timeout_s, cached=False)
+        except Exception as exc:
+            raise SnapshotUnavailableError(
+                f"the end of {self.topic}[{where}] is unknown: {exc}"
+            ) from exc
+        if start < 0 or end < 0:
+            raise SnapshotUnavailableError(f"the end of {self.topic}[{where}] is unknown")
+        return start, end
 
     def _partition_of(self, topic: str, partition: int) -> int:
         base = zlib.crc32(json.dumps([self.group, topic]).encode())
@@ -268,11 +388,13 @@ class KafkaSnapshotStore:
             size = self.chunk_bytes
             chunks = [payload[i : i + size] for i in range(0, len(payload), size)]
             headers = [("snapshot", uuid.uuid4().bytes), ("parts", str(len(chunks)).encode())]
+            headers.append(("of", str(self._topic_partitions()).encode()))
             before = self._parts.get(tp, 0)
             self._parts[tp] = max(before, len(chunks))  # until it is known which ones are left
             self._write(
                 tp,
-                [(chunk, headers) for chunk in chunks] + [(None, [])] * (before - len(chunks)),
+                [(chunk, headers) for chunk in chunks]
+                + [(None, headers[-1:])] * (before - len(chunks)),
                 self._tp(topic, partition, next_offset),
                 member,
             )
@@ -284,15 +406,21 @@ class KafkaSnapshotStore:
         self._counts["saved_bytes"] += len(payload)
 
     def delete(self, topic: str, partition: int) -> None:
-        """Forget the snapshot. For tools: it is not bound to the ownership of the partition."""
+        self.forget(topic, partition)
+
+    def forget(self, topic: str, partition: int) -> bool:
+        """Delete the snapshot; whether there was one. For tools: it is not bound to the ownership
+        of the partition."""
         _check_tp(topic, partition)
         tp = (topic, partition)
         self._parts.pop(tp, None)
         self.load(topic, partition)  # how many parts there are
         n = self._parts.get(tp, 0)
         if n:
-            self._write(tp, [(None, [])] * n, None, None)
+            of = ("of", str(self._topic_partitions()).encode())
+            self._write(tp, [(None, [of])] * n, None, None)
             self._parts.pop(tp, None)
+        return n > 0
 
     def _write(
         self,
@@ -314,7 +442,9 @@ class KafkaSnapshotStore:
 
         producer = None
         try:
+            self._beat()
             producer = self._connected()
+            self._beat()
             producer.begin_transaction()
             for i, (value, headers) in enumerate(parts):
                 producer.produce(
@@ -345,8 +475,9 @@ class KafkaSnapshotStore:
     def _retry(self, call: Callable[[float], Any], deadline: float) -> None:
         """Repeat ``call`` while the client says that it may, until ``deadline``."""
         while True:
+            self._beat()
             try:
-                call(self._left(deadline))
+                self._bounded(call, self._left(deadline))
                 return
             except Exception as exc:
                 err = _kafka_error(exc)
@@ -354,27 +485,53 @@ class KafkaSnapshotStore:
                     raise
             self._sleep(0.05)
 
+    def _bounded(self, call: Callable[[float], _T], timeout_s: float) -> _T:
+        """``call(timeout_s)``, also if the client does not keep to the timeout (module doc)."""
+        answer: queue.SimpleQueue[tuple[_T | None, BaseException | None]] = queue.SimpleQueue()
+
+        def run() -> None:
+            try:
+                answer.put((call(timeout_s), None))
+            except BaseException as exc:  # noqa: BLE001 - raised below
+                answer.put((None, exc))
+
+        threading.Thread(target=run, name="state-transaction", daemon=True).start()
+        try:
+            result, error = answer.get(timeout=timeout_s + self.grace_s)
+        except queue.Empty:
+            self._counts["hung_calls"] += 1
+            raise _ClientHungError(
+                f"the Kafka client did not return in {timeout_s + self.grace_s:.0f} s; "
+                "it is replaced by a new one"
+            ) from None
+        if error is not None:
+            raise error
+        return result  # type: ignore[return-value]
+
     def _connected(self) -> Any:
         if self._producer is None:
             producer = self._new_producer(dict(self._producer_conf))
-            producer.init_transactions(self.timeout_s)  # also ends what a former one left open
+            # also ends what a former one left open
+            self._bounded(producer.init_transactions, self.timeout_s)
             self._producer = producer
         return self._producer
 
     def _abandon(self, producer: Any, exc: Exception) -> None:
         """End the failed transaction, or replace the producer if that is not possible."""
+        self._beat()
         err = _kafka_error(exc)
         if producer is not None and (
             isinstance(exc, SnapshotNotSavedError) or _yes(err, "txn_requires_abort")
         ):
             try:
-                producer.abort_transaction(self.timeout_s)
+                self._bounded(producer.abort_transaction, self.timeout_s)
                 return
             except Exception as abort_exc:  # noqa: BLE001 - replaced below
                 logger.warning("a transaction could not be aborted: %s", abort_exc)
+                exc = abort_exc
         self._producer = None
         self._down_until = self._monotonic() + COOLDOWN_S
-        if producer is not None:
+        if producer is not None and not isinstance(exc, _ClientHungError):
             try:
                 producer.purge()  # or its destructor waits for what is queued
             except Exception:
@@ -398,9 +555,12 @@ class KafkaSnapshotStore:
                 payload = _join(found)
                 if payload is not None:
                     break
-        except SnapshotUnavailableError:
+        except SnapshotUnavailableError as exc:
+            if exc.retry_ms is None:  # not an unfinished save: that is no fault of the client
+                self._replace_readers()
             raise
         except Exception as exc:
+            self._replace_readers()
             raise SnapshotUnavailableError(
                 f"snapshot of {(topic, partition)} could not be read: {exc}"
             ) from exc
@@ -429,6 +589,7 @@ class KafkaSnapshotStore:
         start, end = self._committed_range(where)
         found: dict[int, _Part | None] = {}
         window = FIRST_WINDOW
+        self._unsettled.discard(where)
         while end > start and 0 not in found:
             begin = max(start, end - window)
             found = self._read(where, begin, end, topic, partition) | found
@@ -437,32 +598,41 @@ class KafkaSnapshotStore:
 
     def _committed_range(self, where: int) -> tuple[int, int]:
         """The start and the end of the log; raises while an open transaction hides its end."""
-        part = self._tp(self.topic, where)
-        deadline = self._monotonic() + self.settle_s
-        _, end = self._ends.get_watermark_offsets(part, timeout=self.timeout_s, cached=False)
+        deadline = self._monotonic() + (0.0 if where in self._unsettled else self.settle_s)
+        self._beat()
+        _, end = self._watermarks(self._ends, where)
         while True:
-            start, stable = self._reader.get_watermark_offsets(
-                part, timeout=self.timeout_s, cached=False
-            )
-            if start < 0 or end < 0:
-                raise SnapshotUnavailableError(f"the end of {self.topic}[{where}] is unknown")
+            self._beat()
+            start, stable = self._watermarks(self._reader, where)
             if stable >= end:
                 return start, stable
             if self._monotonic() >= deadline:
-                raise SnapshotUnavailableError(
+                self._unsettled.add(where)
+                error = SnapshotUnavailableError(
                     f"{self.topic}[{where}] has an unfinished save; the broker ends it within "
                     "transaction.timeout.ms"
                 )
+                error.retry_ms = 1000
+                raise error
             self._sleep(0.02)
 
     def _read(
         self, where: int, begin: int, end: int, topic: str, partition: int
     ) -> dict[int, _Part | None]:
         found: dict[int, _Part | None] = {}
+        for msg in self._scan(where, begin, end):
+            part = self._part_of(msg.key(), topic, partition)
+            if part is not None:
+                found[part] = _parse(msg)
+        return found
+
+    def _scan(self, where: int, begin: int, end: int) -> Iterator[Any]:
+        """The committed records from ``begin`` to before ``end``."""
         self._reader.assign([self._tp(self.topic, where, begin)])
         try:
             deadline = self._monotonic() + self.timeout_s
             while True:
+                self._beat()
                 msg = self._reader.poll(0.2)
                 if msg is None:
                     if self._monotonic() >= deadline:
@@ -471,16 +641,14 @@ class KafkaSnapshotStore:
                 err = msg.error()
                 if err is not None:
                     if _code(err) == ERR_PARTITION_EOF:
-                        return found
+                        return
                     if _is_fatal(err) or self._monotonic() >= deadline:
                         raise SnapshotUnavailableError(_error_text(err))
                     continue
                 if msg.offset() >= end:
-                    return found
+                    return
                 deadline = self._monotonic() + self.timeout_s
-                part = self._part_of(msg.key(), topic, partition)
-                if part is not None:
-                    found[part] = _parse(msg)
+                yield msg
         finally:
             self._reader.unassign()
 
@@ -499,6 +667,14 @@ class KafkaSnapshotStore:
         self._producer = None
         self._reader.close()
         self._ends.close()
+
+
+def _placed_with(msg: Any) -> int | None:
+    """How many partitions the state topic had for the writer of this record."""
+    try:
+        return int(dict(msg.headers() or ())["of"]) or None
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _parse(msg: Any) -> _Part | None:

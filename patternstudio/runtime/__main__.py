@@ -67,17 +67,27 @@ workers of a group must use the same option.
 Engine strict mode (``WorkerConfig.strict``) is a test aid and is not exposed here.
 
 Exit codes: ``0`` clean stop (signal), ``1`` runtime failure (e.g. a fatal or unknown consumer
-error; the rules topic missing (misspelt ``--rules-topic``) or unreadable for 60 s; see the
-log), ``2`` invalid arguments, ``3`` the
+error; the rules or the state topic missing, unreadable for 60 s, or with settings that lose what
+it holds; transactions that do not work; see the log), ``2`` invalid arguments, ``3`` the
 ``kafka`` extra is missing (``pip install patternstudio[kafka]``), ``4`` fatal alerts
 producer error (:class:`~patternstudio.runtime.contracts.FatalSinkError`), ``5`` rule feed
-catch-up timeout.
+catch-up timeout, ``6`` ended by the watchdog. All but ``2`` and ``3`` can go away by themselves:
+let a supervisor start the worker again.
+
+**Watchdog.** If one call hangs for ``--watchdog-s`` (120 s, or twice the ``session.timeout.ms`` if
+that is more; 0 switches it off), the process ends with exit code 6
+(:mod:`patternstudio.runtime.watchdog`). ``/healthz`` answers ``503 no progress for N s`` from half
+that time on.
+
+``python -m patternstudio.runtime delete-state`` removes the snapshot of one partition from a state
+topic.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
@@ -89,10 +99,15 @@ from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
-from patternstudio.runtime.kafka_config import connection_config, refused_config
+from patternstudio.runtime.kafka_config import (
+    connection_config,
+    connection_options,
+    refused_config,
+)
 from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
+from patternstudio.runtime.watchdog import DEFAULT_LIMIT_S, EXIT_STUCK, Watchdog
 from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 from patternstudio.runtime.worker import Worker, WorkerConfig
 
@@ -104,6 +119,7 @@ EXIT_USAGE = 2
 EXIT_NO_KAFKA = 3
 EXIT_SINK_FATAL = 4
 EXIT_RULES_TIMEOUT = 5
+__all__ = ["EXIT_STUCK", "build_config", "build_parser", "delete_state", "main", "run"]
 
 STARTING_TEXT = "# patternstudio worker starting (rule feed catch-up)\n"
 
@@ -254,8 +270,71 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="KEY=VALUE",
             help=f"extra librdkafka property of {what} (repeatable)",
         )
+    w.add_argument(
+        "--watchdog-s",
+        type=_non_negative_float,
+        default=None,
+        help="end the process (exit 6) if one call hangs for this long, so that a supervisor "
+        "starts it again; 0 = never (default: 120, or twice session.timeout.ms if that is more)",
+    )
     w.add_argument("--log-level", default="INFO")
+    d = sub.add_parser(
+        "delete-state",
+        help="remove the snapshot of one partition from a state topic (stop its workers first): "
+        "its open sequences and windows are lost, and it goes on from the committed offset",
+    )
+    d.add_argument("--bootstrap", required=True, help="Kafka bootstrap servers HOST:PORT[,...]")
+    d.add_argument("--state-topic", required=True)
+    d.add_argument("--group", default="patternstudio-worker", help="consumer group id")
+    d.add_argument("--topic", required=True, help="events topic")
+    d.add_argument("--partition", required=True, type=_non_negative)
+    d.add_argument("--kafka-config-file", default=None, metavar="FILE")
+    d.add_argument("--log-level", default="INFO")
     return parser
+
+
+def _watchdog_limit(args: argparse.Namespace, consumer_config: dict[str, str]) -> float | None:
+    if args.watchdog_s is not None:
+        return args.watchdog_s or None
+    session_s = int(consumer_config.get("session.timeout.ms", "0")) / 1000
+    return max(DEFAULT_LIMIT_S, 2 * session_s)
+
+
+def delete_state(
+    args: argparse.Namespace, *, consumer_factory: Any = None, producer_factory: Any = None
+) -> int:
+    """The ``delete-state`` command; returns the exit code."""
+    from patternstudio.runtime.kafka import KafkaUnavailableError
+    from patternstudio.runtime.kafka_state import KafkaSnapshotStore
+
+    try:
+        store = KafkaSnapshotStore(
+            args.bootstrap,
+            args.state_topic,
+            args.group,
+            config=connection_config(args.kafka_config_file),
+            consumer_factory=consumer_factory,
+            producer_factory=producer_factory,
+        )
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_KAFKA
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    what = f"snapshot of {args.topic}[{args.partition}], group {args.group!r}"
+    try:
+        found = store.forget(args.topic, args.partition)
+    except Exception as exc:  # noqa: BLE001 - any client error
+        print(f"error: the {what} was not deleted: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
+    finally:
+        store.close()
+    if not found:
+        print(f"error: there is no {what}", file=sys.stderr)
+        return EXIT_FAILURE
+    print(f"deleted the {what}")
+    return EXIT_OK
 
 
 def build_config(args: argparse.Namespace) -> WorkerConfig:
@@ -327,6 +406,13 @@ class _PrefetchedFeed:
     def caught_up(self) -> bool:
         return not self._buffer and bool(self._feed.caught_up())
 
+    def authoritative(self) -> bool:
+        return bool(self._feed.authoritative())
+
+    def read_up_to(self) -> int | None:
+        read: int | None = self._feed.read_up_to()
+        return read
+
     def metrics(self) -> dict[str, int]:
         metrics = getattr(self._feed, "metrics", None)
         return dict(metrics()) if callable(metrics) else {}
@@ -341,9 +427,11 @@ def run(
     clock: Clock | None = None,
     idle_sleep: Callable[[float], None] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
+    end_process: Callable[[int], object] = os._exit,
 ) -> int:
     """Run the ``worker`` command until ``stop()``; returns the exit code (see module doc).
-    The factories replace the confluent-kafka clients (tests)."""
+    The factories replace the confluent-kafka clients (tests), ``end_process`` what the watchdog
+    calls."""
     try:
         config = build_config(args)
         dead_letter_topic = _dead_letter_topic(args, config)
@@ -357,6 +445,7 @@ def run(
                 (args.producer_config, "--producer-config"),
             )
         )
+        limit_s = _watchdog_limit(args, consumer_config)
     except (ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -370,6 +459,13 @@ def run(
     from patternstudio.runtime.kafka_state import KafkaSnapshotStore
 
     sleep = time.sleep if idle_sleep is None else idle_sleep
+    watchdog = Watchdog(limit_s, end=end_process, tick_s=min(1.0, (limit_s or 1.0) / 10))
+    unhealthy_s = (limit_s or DEFAULT_LIMIT_S) / 2
+
+    def health() -> str:
+        stuck_s = watchdog.stuck_s
+        return "ok" if stuck_s < unhealthy_s else f"no progress for {stuck_s:.0f} s"
+
     try:
         feed = KafkaRuleFeed(
             args.bootstrap,
@@ -400,7 +496,13 @@ def run(
                 args.bootstrap,
                 args.state_topic,
                 args.group,
-                config=shared,
+                # it reads and writes, so what either client needs to connect
+                config={
+                    **shared,
+                    **connection_options(consumer_config),
+                    **connection_options(producer_config),
+                },
+                beat=watchdog.beat,
                 consumer_factory=consumer_factory,
                 producer_factory=producer_factory,
             )
@@ -426,6 +528,7 @@ def run(
         "health": lambda: "starting",
     }
     code = EXIT_OK
+    watchdog.start()
     try:
         if args.metrics_port is not None:
             server = MetricsServer(
@@ -445,7 +548,9 @@ def run(
         while True:
             if stop():
                 return EXIT_OK
+            watchdog.beat()
             prefetched.extend(feed.poll())
+            watchdog.beat()
             kafka_sink.serve()
             if feed.caught_up() and (state is None or state.ready()):
                 break
@@ -485,11 +590,12 @@ def run(
             SystemClock() if clock is None else clock,
             config,
             dead_letter,
+            beat=watchdog.beat,
         )
         if server is not None:
             worker.publish_metrics()
             endpoint["text"] = lambda: worker.metrics_text
-            endpoint["health"] = lambda: "ok"
+            endpoint["health"] = health
         worker.run(stop, idle_sleep=idle_sleep)  # checkpoints every partition at the end
     except FatalSinkError:
         logger.exception(
@@ -515,11 +621,13 @@ def run(
         ):
             if close is None:
                 continue
+            watchdog.beat()
             try:
                 close()
             except Exception:
                 logger.warning("close failed", exc_info=True)
                 code = code or EXIT_FAILURE
+        watchdog.stop()
     return code
 
 
@@ -530,6 +638,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if args.command == "delete-state":
+        return delete_state(args)
     stopping = threading.Event()
 
     def _on_signal(signum: int, frame: object) -> None:

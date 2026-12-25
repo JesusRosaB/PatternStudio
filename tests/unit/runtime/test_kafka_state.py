@@ -8,6 +8,7 @@ against a real broker."""
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,8 +16,23 @@ from typing import Any
 
 import pytest
 
-from patternstudio.runtime import SourceError
-from patternstudio.runtime.__main__ import EXIT_FAILURE, EXIT_OK, EXIT_USAGE, build_parser, run
+from patternstudio.runtime import (
+    ManualClock,
+    MemoryBroker,
+    MemoryRuleFeed,
+    MemorySink,
+    SourceError,
+    Worker,
+    WorkerConfig,
+)
+from patternstudio.runtime.__main__ import (
+    EXIT_FAILURE,
+    EXIT_OK,
+    EXIT_USAGE,
+    build_parser,
+    delete_state,
+    run,
+)
 from patternstudio.runtime.kafka import KafkaSource
 from patternstudio.runtime.kafka_state import (
     COOLDOWN_S,
@@ -67,9 +83,13 @@ class _State:
     fail: dict[str, list[BaseException]] = field(default_factory=dict)
     log: list[str] = field(default_factory=list)
     reads: list[int] = field(default_factory=list)
+    hang: dict[str, threading.Event] = field(default_factory=dict)
 
     def hit(self, name: str) -> None:
         self.log.append(name)
+        if name in self.hang:
+            self.hang[name].wait(30)
+            raise RuntimeError("the test is over")
         if self.fail.get(name):
             raise self.fail[name].pop(0)
 
@@ -362,6 +382,27 @@ def test_a_timeout_replaces_the_producer_and_does_not_cost_one_wait_per_partitio
     assert _store(state).load("t", 0) == _doc(1)
 
 
+@pytest.mark.parametrize("call", ["init", "offsets", "commit", "abort"])
+def test_a_call_that_never_returns_costs_one_save_and_not_the_worker(call: str) -> None:
+    state, never = _State(), threading.Event()
+    store = _store(state, timeout_s=0.05, grace_s=0.05)
+    if call == "abort":  # it follows a refused save
+        state.fail["offsets"] = [FakeKafkaException(STALE)]
+    state.hang[call] = never
+    try:
+        with pytest.raises(SnapshotNotSavedError):
+            store.save("t", 0, {"next_offset": 7})
+        assert state.offsets == {}
+        assert store.metrics()["hung_calls"] == 1
+        state.hang.clear()
+        store._down_until = 0.0
+        store.save("t", 0, {"next_offset": 8})  # with a new client: the other one is still inside
+        assert state.log.count("init") == 2 and "purge" not in state.log
+        assert state.offsets == {("t", 0): 8}
+    finally:
+        never.set()
+
+
 def test_a_retriable_error_is_tried_again() -> None:
     state = _State()
     again = _TxnError(-185, "_TIMED_OUT", _retriable=True)
@@ -447,6 +488,64 @@ def test_a_broker_that_does_not_answer_raises_instead_of_forgetting_the_state() 
     assert store.load("t", 0) == _doc(1)
 
 
+class _Lost(_Reader):
+    """A client that, after a change of leader, says for ever that the partition does not exist."""
+
+    lost = False
+
+    def get_watermark_offsets(self, tp: Any, timeout: float, cached: bool) -> tuple[int, int]:
+        if self.lost:
+            raise FakeKafkaException(FakeError(-190, "_UNKNOWN_PARTITION"))
+        return super().get_watermark_offsets(tp, timeout, cached)
+
+
+def test_a_reader_that_no_longer_knows_the_topic_is_replaced() -> None:
+    state = _State()
+    made: list[_Lost] = []
+
+    def reader(conf: dict[str, Any]) -> _Reader:
+        made.append(_Lost(conf, state))
+        return made[-1]
+
+    store = KafkaSnapshotStore(
+        *("b:1", "state", "g"),
+        consumer_factory=reader,
+        producer_factory=lambda conf: _Producer(conf, state),
+    )
+    store.attach(_Owner())
+    store.save("t", 0, {"next_offset": 7})
+    for old in made:
+        old.lost = True
+    with pytest.raises(SnapshotUnavailableError):
+        store.load("t", 0)
+    found = store.load("t", 0)
+    assert found is not None and found["next_offset"] == 7
+    assert len(made) == 4 and state.log.count("closed") == 2
+
+
+def test_an_error_while_the_partitions_are_counted_is_waited_for() -> None:
+    state, clock = _State(), _Clock()
+    broken: list[bool] = [True]
+
+    class _Flaky(_Reader):
+        def get_watermark_offsets(self, tp: Any, timeout: float, cached: bool) -> tuple[int, int]:
+            if broken[0]:
+                raise FakeKafkaException(FakeError(-185, "_TIMED_OUT"))
+            return super().get_watermark_offsets(tp, timeout, cached)
+
+    store = KafkaSnapshotStore(
+        *("b:1", "state", "g"),
+        consumer_factory=lambda conf: _Flaky(conf, state),
+        producer_factory=lambda conf: _Producer(conf, state),
+        monotonic=clock,
+        sleep=clock.sleep,
+    )
+    assert store.ready() is False
+    broken[0] = False
+    clock.now += 6
+    assert store.ready() is True
+
+
 def test_a_missing_topic_is_waited_for_and_then_fatal() -> None:
     state, clock = _State(missing=True), _Clock()
     store = _store(state, clock=clock)
@@ -460,6 +559,103 @@ def test_a_missing_topic_is_waited_for_and_then_fatal() -> None:
     state.missing = False
     clock.now = 70
     assert store.ready() is True
+
+
+# ------------------------------------------------------------------ settings that lose the state
+KEPT = {"cleanup.policy": "compact", "retention.ms": "604800000", "retention.bytes": "-1"}
+
+
+@pytest.mark.parametrize(
+    ("change", "ok"),
+    [
+        ({}, True),
+        ({"cleanup.policy": "delete"}, False),
+        ({"cleanup.policy": "compact,delete"}, False),
+        ({"cleanup.policy": "delete", "retention.ms": "-1"}, True),
+        ({"cleanup.policy": "delete", "retention.ms": "-1", "retention.bytes": "1000"}, False),
+    ],
+)
+def test_a_state_topic_that_forgets_is_refused(change: dict[str, str], ok: bool) -> None:
+    store = _store(_State(), read_config=lambda topic: {**KEPT, **change})
+    if ok:
+        assert store.ready() is True
+    else:
+        with pytest.raises(SourceError, match="'state'.*cleanup.policy=compact"):
+            store.ready()
+
+
+def test_settings_that_cannot_be_read_are_only_warned_about(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def denied(topic: str) -> dict[str, str]:
+        raise FakeKafkaException(FakeError(29, "TOPIC_AUTHORIZATION_FAILED"))
+
+    assert _store(_State(), read_config=denied).ready() is True
+    assert "settings could not be read" in caplog.text and "compact" in caplog.text
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_partitions_added_to_the_state_topic_do_not_hide_the_snapshots(compacted: bool) -> None:
+    state = _State(partitions=3)
+    old = _store(state)
+    for p in range(3):
+        old.save("t", p, _doc(p + 1))
+    if compacted:
+        state.compact()
+    state.partitions = 12
+    new = _store(state)
+    assert new.ready()
+    assert [new.load("t", p) for p in range(3)] == [_doc(1), _doc(2), _doc(3)]
+    new.save("t", 0, _doc(50))  # workers from before and after the change find each other's
+    assert old.load("t", 0) == _doc(50) and set(state.logs) <= {0, 1, 2}
+
+
+def test_workers_that_disagree_about_the_partitions_are_stopped() -> None:
+    state = _State(partitions=1)
+    early = _store(state)
+    assert early.ready()  # it saves nothing yet
+    state.partitions = 2
+    late = _store(state)
+    late.save("t", 0, _doc(1))
+    late.save("t", 1, _doc(1))
+    early.save("t", 0, _doc(2))
+    with pytest.raises(SourceError, match="1 and 2 partitions"):
+        _store(state).ready()
+
+
+def test_transactions_that_do_not_work_are_noticed_before_the_first_event() -> None:
+    state, clock = _State(), _Clock()
+    broken = FakeKafkaException(_TxnError(15, "COORDINATOR_NOT_AVAILABLE"))
+    state.fail["init"] = [broken] * 100
+    store = _store(state, clock=clock)
+    with pytest.raises(SourceError, match="transaction.state.log.replication.factor") as info:
+        while not store.ready():
+            clock.now += 5
+            assert clock.now < 100
+    assert "COORDINATOR_NOT_AVAILABLE" in str(info.value) and clock.now >= 60
+    state.fail["init"] = [broken]
+    store = _store(state, clock=clock)
+    assert store.ready() is False
+    clock.now += 5
+    assert store.ready() is True
+    store.save("t", 0, _doc(1))
+    assert _store(state).load("t", 0) == _doc(1)
+
+
+def test_an_open_transaction_is_waited_for_once_and_only_where_it_is() -> None:
+    state, clock = _State(partitions=1), _Clock()
+    store = _store(state, clock=clock, settle_s=1.0)
+    for p in range(3):
+        store.save("t", p, _doc(p))
+    state.hidden = 1
+    for _ in range(4):  # each partition, again and again: the worker waits one time only
+        for p in range(3):
+            with pytest.raises(SnapshotUnavailableError) as info:
+                store.load("t", p)
+            assert info.value.retry_ms == 1000
+    assert clock.now < 1.1
+    state.hidden = 0
+    assert store.load("t", 1) == _doc(1)
 
 
 # ------------------------------------------------------------------------- source and worker
@@ -493,8 +689,16 @@ def test_the_source_keeps_the_membership_of_the_assignment() -> None:
     assert seen == [("assigned", 1), ("revoked", 1), ("assigned", 2), ("revoked", None)]
 
 
-def _cli(state: _State, cluster: FakeCluster, *extra: str, steps: int = 12) -> int:
+def _cli(
+    state: _State,
+    cluster: FakeCluster,
+    *extra: str,
+    steps: int = 12,
+    confs: list[dict[str, Any]] | None = None,
+) -> int:
     def consumer(conf: dict[str, Any]) -> Any:
+        if confs is not None:
+            confs.append(conf)
         if "isolation.level" in conf:
             return _Reader(conf, state)
         c = FakeConsumer(conf, cluster)
@@ -503,6 +707,8 @@ def _cli(state: _State, cluster: FakeCluster, *extra: str, steps: int = 12) -> i
         return c
 
     def producer(conf: dict[str, Any]) -> Any:
+        if confs is not None:
+            confs.append(conf)
         return _Producer(conf, state) if "transactional.id" in conf else FakeProducer(conf)
 
     left = iter(range(1000))
@@ -554,3 +760,76 @@ def test_cli_exits_when_the_state_topic_does_not_exist(monkeypatch: pytest.Monke
 
 def _raise(self: Any) -> bool:
     raise SourceError("state topic 'state': does not exist")
+
+
+def test_the_offset_is_committed_once_and_a_stall_does_not_move_it_back(tmp_path: Path) -> None:
+    """The transaction commits it; a second, plain commit makes the broker log a warning."""
+    cluster = FakeCluster()
+    for i in range(4):
+        cluster.produce("t", 0, b"k", _ev(t="A", n=i))
+    consumer = FakeConsumer({"group.id": "g"}, cluster)
+    source = KafkaSource("b:1", "g", ["t"], consumer_factory=lambda conf: consumer)
+    state = _State()
+    store = _store(state, source)  # type: ignore[arg-type]
+    worker = Worker(
+        source,
+        MemoryRuleFeed(MemoryBroker()),
+        MemorySink(),
+        store,
+        ManualClock(),
+        WorkerConfig(topics={"t": "default"}, snapshot_every_events=1),
+    )
+    consumer.rebalance("assign", [("t", 0)])
+    for _ in range(4):
+        worker.step()
+    assert state.offsets == {("t", 0): 4} and consumer.commits == []
+    assert source.confirm_ownership()
+    assert consumer.commits == [[("t", 0, 4)]]
+
+
+def test_connection_options_of_one_client_reach_the_state_store() -> None:
+    state, cluster = _State(), FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    confs: list[dict[str, Any]] = []
+    assert (
+        _cli(
+            state,
+            cluster,
+            *("--state-topic", "state"),
+            *("--consumer-config", "security.protocol=SSL"),
+            *("--consumer-config", "session.timeout.ms=6000"),
+            *("--producer-config", "sasl.username=me", "--producer-config", "linger.ms=5"),
+            confs=confs,
+        )
+        == EXIT_OK
+    )
+    readers = [c for c in confs if "isolation.level" in c]
+    [producer] = [c for c in confs if "transactional.id" in c]
+    assert len(readers) == 2
+    for conf in (*readers, producer):
+        assert conf["security.protocol"] == "SSL" and conf["sasl.username"] == "me"
+        assert not {"session.timeout.ms", "linger.ms"} & set(conf)
+
+
+def test_the_cli_removes_one_snapshot(capsys: pytest.CaptureFixture[str]) -> None:
+    state = _State()
+    store = _store(state)
+    store.save("t", 0, _doc(1))
+    store.save("t", 1, _doc(2))
+
+    def forget(topic: str) -> int:
+        args = build_parser().parse_args(
+            ["delete-state", "--bootstrap", "b:1", "--state-topic", "state", "--group", "g",
+             "--topic", topic, "--partition", "0"]
+        )  # fmt: skip
+        return delete_state(
+            args,
+            consumer_factory=lambda conf: _Reader(conf, state),
+            producer_factory=lambda conf: _Producer(conf, state),
+        )
+
+    assert forget("t") == EXIT_OK
+    assert "deleted" in capsys.readouterr().out
+    assert _store(state).load("t", 0) is None and _store(state).load("t", 1) == _doc(2)
+    assert forget("other") == EXIT_FAILURE
+    assert "no snapshot" in capsys.readouterr().err

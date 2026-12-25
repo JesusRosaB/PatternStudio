@@ -56,6 +56,11 @@ def _allowed(name: str) -> bool:
     return name.startswith(ALLOWED_PREFIXES)
 
 
+def connection_options(config: Mapping[str, Any]) -> dict[str, Any]:
+    """The options of one client that are about the connection, for another client."""
+    return {name: value for name, value in config.items() if _allowed(name)}
+
+
 def _read_file(path: str) -> dict[str, str]:
     try:
         with open(path, encoding="utf-8-sig") as file:

@@ -80,7 +80,13 @@ def _check_tp(topic: str, partition: int) -> None:
 
 @runtime_checkable
 class SnapshotStore(Protocol):
-    """Durable home of the latest snapshot of each ``(topic, partition)``."""
+    """Durable home of the latest snapshot of each ``(topic, partition)``.
+
+    Optional, looked up with ``getattr``: a true ``commits_offsets`` says that :meth:`save` also
+    commits the ``next_offset`` of the snapshot for the consumer group. The worker then does not
+    commit it, and tells the source instead (``note_commit(offsets)``). An error of :meth:`load`
+    can have ``retry_ms``: when to try again.
+    """
 
     def save(self, topic: str, partition: int, data: Mapping[str, Any]) -> None:
         """Replace the snapshot of ``(topic, partition)`` by ``data`` (all or nothing)."""

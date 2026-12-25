@@ -871,6 +871,62 @@ def test_rule_feed_with_several_partitions_versions_are_per_partition_offsets() 
     assert feed.caught_up()
 
 
+def test_rule_feed_says_how_far_it_has_read() -> None:
+    cluster = FakeCluster()
+    feed, _ = _feed(cluster)
+    assert feed.read_up_to() is None  # it has read nothing yet
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    cluster.produce("rules", 0, b"a", None)
+    feed, _ = _feed(cluster)
+    feed.poll()
+    assert feed.read_up_to() == 2
+    cluster.produce("rules", 1, b"b", _rule_json("b"))
+    cluster.logs[("rules", 2)] = []
+    feed, _ = _feed(cluster)
+    feed.poll()
+    assert feed.read_up_to() == 1  # the least of the partitions that hold something
+
+
+def test_rule_feed_refuses_a_topic_that_forgets_rules() -> None:
+    cluster = FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    settings = {"cleanup.policy": "delete", "retention.ms": "604800000"}
+    feed, _ = _feed(cluster, read_config=lambda topic: settings)
+    with pytest.raises(SourceError, match="'rules'.*cleanup.policy=compact"):
+        feed.poll()
+    settings["cleanup.policy"] = "compact"
+    feed, _ = _feed(cluster, read_config=lambda topic: settings)
+    assert len(feed.poll()) == 1
+
+
+def test_rule_feed_stops_when_partitions_are_added_to_its_topic() -> None:
+    """A new partition would not be read, and the versions of a rule that moves there start at 0."""
+    now = [0.0]
+    cluster = FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    feed, consumer = _feed(cluster, monotonic=lambda: now[0])
+    feed.poll()
+    cluster.produce("rules", 1, b"b", _rule_json("b"))
+    consumer.metadata_error = FakeError(5, "LEADER_NOT_AVAILABLE")
+    now[0] += 61
+    assert feed.poll() == []  # no answer is no change
+    consumer.metadata_error = None
+    assert feed.poll() == []  # asked once a minute
+    now[0] += 61
+    with pytest.raises(SourceError, match="from 1 to 2 partitions"):
+        feed.poll()
+
+
+def test_rule_feed_refuses_a_rule_in_two_partitions() -> None:
+    cluster = FakeCluster()
+    for _ in range(3):
+        cluster.produce("rules", 0, b"a", _rule_json("a"))
+    cluster.produce("rules", 1, b"a", _rule_json("a", "B"))  # version 0: older than 2?
+    feed, _ = _feed(cluster)
+    with pytest.raises(SourceError, match="'a' is in partitions 0 and 1"):
+        feed.poll()
+
+
 # ------------------------------------------------------------------------------ sink
 def test_match_to_dict_schema() -> None:
     m = _match(avg=float("nan"), hi=float("inf"), tags={"b", "a"}, pair=(1, 2), obj=object)

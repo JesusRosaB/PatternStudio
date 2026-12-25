@@ -136,6 +136,11 @@ class RuleFeed(Protocol):
     that the feed does not know (the worker's reconcile). A feed that could not read its
     source (e.g. a missing Kafka rules topic) returns false; the worker then keeps restored
     rules and counts ``metrics["rules_reconcile_skipped"]``.
+
+    Optional method ``read_up_to() -> int | None``: the feed has read every update with a version
+    below this. A restored rule with this version or a newer one is one that the feed has not
+    reached yet, so the worker keeps it. ``None`` or no method: whatever the feed does not know
+    is taken for deleted.
     """
 
     def poll(self) -> list[RuleUpdate]: ...

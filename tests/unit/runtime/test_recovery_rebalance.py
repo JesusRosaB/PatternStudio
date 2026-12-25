@@ -845,6 +845,49 @@ def test_zombie_rule_from_snapshot_removed_once_feed_caught_up(
     assert w.metrics["rules_reconciled"] == 1
 
 
+class _BehindFeed(MemoryRuleFeed):
+    """Caught up at its start, but it has read less than the worker that wrote the snapshot."""
+
+    position = 5
+
+    def read_up_to(self) -> int:
+        return self.position
+
+
+def test_a_rule_newer_than_what_the_feed_has_read_moves_with_its_open_sequences() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("seq", _seq_rule(), 7))
+    broker.produce("t", None, _val(t="A", k="x", timestamp=1))
+    store = MemorySnapshotStore()
+    _first_life(broker, store)
+    rules = MemoryBroker()
+    feed, sink = _BehindFeed(rules), MemorySink()
+    w = _worker(broker, "w2", store=store, sink=sink, feed=feed)
+    _drain(w)
+    rt = w.partition_runtimes[("t", 0)]
+    assert rt.rules_version == {"seq": 7} and w.metrics["rules_reconciled"] == 0
+    rules.publish_rule(RuleUpdate("seq", _seq_rule(), 7))  # now the feed gets there
+    feed.position = 8
+    broker.produce("t", None, _val(t="B", k="x", timestamp=2))
+    _drain(w)
+    assert [m.rule_id for m in sink.matches] == ["seq"]
+
+
+def test_a_newer_rule_that_the_feed_passes_without_seeing_is_removed_after_all() -> None:
+    broker = MemoryBroker({"t": 1})
+    broker.publish_rule(RuleUpdate("gone", _event_rule("gone", "A"), 7))
+    store = MemorySnapshotStore()
+    _first_life(broker, store)
+    feed = _BehindFeed(MemoryBroker())
+    w = _worker(broker, "w2", store=store, sink=MemorySink(), feed=feed)
+    _drain(w)
+    assert w.partition_runtimes[("t", 0)].rules_version == {"gone": 7}
+    feed.position = 9  # both the rule and its deletion were compacted away meanwhile
+    _drain(w)
+    assert w.partition_runtimes[("t", 0)].rules_version == {}
+    assert w.metrics["rules_reconciled"] == 1
+
+
 class _NonAuthoritativeFeed(MemoryRuleFeed):
     """Caught up but not authoritative (e.g. its rules topic is missing)."""
 

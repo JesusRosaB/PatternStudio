@@ -578,6 +578,33 @@ def test_failed_snapshot_load_retries_back_off() -> None:
     assert worker.metrics["assign_failures"] == 3
 
 
+def test_a_store_that_says_when_to_try_again_is_asked_then() -> None:
+    """The backoff would double up to half a minute while the broker needs a known time."""
+
+    class _Soon(OSError):
+        retry_ms = 1000
+
+    class _Busy(MemorySnapshotStore):
+        loads = 0
+
+        def load(self, topic: str, partition: int) -> dict[str, Any] | None:
+            self.loads += 1
+            raise _Soon("not yet")
+
+    broker = MemoryBroker({"t": 1})
+    broker.produce("t", None, _val(t="A"))
+    store, clock = _Busy(), ManualClock(1000)
+    worker = _worker(broker, store=store, clock=clock)
+    worker.step()
+    for n in range(1, 20):
+        assert store.loads == n
+        clock.advance(900)
+        worker.step()
+        assert store.loads == n
+        clock.advance(100)
+        worker.step()
+
+
 # ------------------------------------------------------------------ engine errors, strict
 def test_engine_rule_errors_exported_as_metric_and_not_fatal(raising_rule: Rule) -> None:
     broker = MemoryBroker({"t": 1})
