@@ -8,8 +8,8 @@
 #   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
 #   # events: topic patternstudio.events (3 partitions), stream "default"
 #   # alerts: topic patternstudio.alerts, key = match_id, value = alert JSON
-#   # metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
-#   # API:     http://localhost:8000/v2/health
+#   # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
+#   # API:     http://127.0.0.1:8000/v2/health
 #
 # Every port is published on 127.0.0.1 only, because the broker and the worker metrics have no
 # authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
@@ -73,7 +73,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     ports:
-      - "127.0.0.1:29092:29092"
+      - "127.0.0.1:29092:29092" # IPv4 only: connect to 127.0.0.1, not to localhost
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
       interval: 5s

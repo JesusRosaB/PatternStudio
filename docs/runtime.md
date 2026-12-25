@@ -8,6 +8,10 @@ commits offsets after the snapshot and emits matches to a sink. Design backgroun
 `docs/superpowers/specs/2026-12-13-patternstudio-v2-design.md` section 5.4. Throughput numbers:
 `docs/decisions/2026-runtime-throughput.md`.
 
+**Broker address.** With the compose files of this repository, use `127.0.0.1:29092` from the host, not
+`localhost:29092`. The ports are published on IPv4 only, and some systems try `localhost` as `::1`
+first, where nothing listens: connections then time out, not every time.
+
 ## What is NOT verified
 
 **Verified against one real broker (2026-12-25), not soaked.** On a Windows host with Docker Desktop
@@ -409,7 +413,7 @@ docker compose -f docker-compose.runtime.yml up -d --build
 # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
 # events: topic patternstudio.events, stream "default"; key events by the rules' partition_by
 # alerts: topic patternstudio.alerts, key = match_id
-# metrics: http://localhost:9101/metrics and http://localhost:9102/metrics
+# metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
 ```
 
 **This stack ran end to end** (see "What is NOT verified" for the scope). The

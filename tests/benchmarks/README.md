@@ -34,7 +34,7 @@ Quantify the delay between creating a rule and observing its first matching aler
 Run:
 
 ```powershell
-python tests/benchmarks/rule_update_latency.py --api-url http://localhost:8000 --broker localhost:9092
+python tests/benchmarks/rule_update_latency.py --api-url http://localhost:8000 --broker 127.0.0.1:9092
 ```
 
 Output:

@@ -28,6 +28,9 @@ see `examples/embedded_library.py`.
 | Extra | `api` | `api`, `kafka` |
 | Use for | tests, one node, trying things out | several workers, isolation from slow rules |
 
+For the compose stack `HOST:PORT` is `127.0.0.1:29092` from the host. Do not use `localhost`: it can
+resolve to `::1` first, where the broker does not listen.
+
 `serve` options: `--host` (127.0.0.1), `--port` (8000), `--db`, and for Kafka `--events-topic
 TOPIC[=STREAM]` (`patternstudio.events=default`), `--rules-topic` (`patternstudio.rules`),
 `--alerts-topic` (`patternstudio.alerts`). Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in

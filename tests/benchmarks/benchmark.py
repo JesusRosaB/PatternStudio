@@ -15,7 +15,7 @@ import numpy as np
 
 # ================= CONFIGURACIÓN =================
 API_URL = "http://localhost:8000"
-KAFKA_BROKER = "localhost:9092"
+KAFKA_BROKER = "127.0.0.1:9092"
 INPUT_TOPIC = "sensor-data"
 OUTPUT_TOPIC = "detected-alerts"
 FLINK_CONTAINER_NAME = "patternstudio-taskmanager-1"

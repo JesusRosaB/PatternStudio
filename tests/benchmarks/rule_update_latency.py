@@ -51,7 +51,7 @@ def consume_first_matching_alert(broker, topic, rule_name, start_event, result):
 def main():
     parser = argparse.ArgumentParser(description="Mide la latencia entre un UPSERT de regla y la primera alerta observada.")
     parser.add_argument("--api-url", default="http://localhost:8000")
-    parser.add_argument("--broker", default="localhost:9092")
+    parser.add_argument("--broker", default="127.0.0.1:9092")
     parser.add_argument("--input-topic", default="sensor-data")
     parser.add_argument("--output-topic", default="detected-alerts")
     parser.add_argument("--threshold", type=float, default=10.0)

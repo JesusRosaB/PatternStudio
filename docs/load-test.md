@@ -7,7 +7,7 @@ the load generator, the API, the workers and the broker all shared one machine.
 |---|---|
 | Machine | Windows 11 Pro, Intel (family 6 model 186, 10 physical cores), 16 logical cores, 15.7 GiB RAM |
 | Software | Python 3.12 (venv), uvicorn via `python -m patternstudio.api serve`, confluent-kafka 2, psutil 7.2.2 |
-| Broker | one `apache/kafka:3.8.0` (KRaft) in Docker Desktop 29.10.2, `localhost:29092`, not restarted |
+| Broker | one `apache/kafka:3.8.0` (KRaft) in Docker Desktop 29.10.2, port 29092 of the same host, not restarted |
 | Client | the script, 8 threads, batches of 100 events, `httpx` keep-alive connections |
 | Network | loopback, no TLS |
 
