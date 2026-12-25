@@ -136,7 +136,9 @@ export const es: Messages = {
   "editor.openJson": "Abrir el JSON",
   "editor.brokenJson": "El JSON tiene un error, así que lo que escribiste ahí aún no está en la regla.",
   "editor.onlyJson": "Esta regla tiene partes que los bloques no pueden mostrar. Puedes corregirla en el JSON.",
-  "editor.newer": "La regla del servidor ya es la versión {version}. Tú partiste de la versión {yours}, y al guardar sustituirías la más nueva.",
+  "editor.newer": "La regla ha cambiado en el servidor desde que la abriste: ahora es la versión {version}, del {time}.",
+  "editor.newer.notSaved": "No se ha guardado: la regla ha cambiado en el servidor desde que la abriste, y ahora es la versión {version}, del {time}. Carga esa o guarda la tuya en su lugar.",
+  "editor.newer.overwrite": "Guardar la mía en su lugar",
   "editor.newer.title": "¿Cargar la versión más nueva?",
   "editor.newer.load": "Cargar la más nueva",
 

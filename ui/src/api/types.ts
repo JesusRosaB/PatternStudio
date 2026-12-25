@@ -234,7 +234,11 @@ export interface paths {
         };
         /** Get Rule */
         get: operations["get_rule_v2_rules__rule_id__get"];
-        /** Replace Rule */
+        /**
+         * Replace Rule
+         * @description Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from
+         *     the stored rule, only if it has not changed since: else 409 ``version_conflict``.
+         */
         put: operations["replace_rule_v2_rules__rule_id__put"];
         post?: never;
         /**
@@ -1637,7 +1641,10 @@ export interface operations {
     };
     replace_rule_v2_rules__rule_id__put: {
         parameters: {
-            query?: never;
+            query?: {
+                expected_version?: number | null;
+                expected_updated_at_ms?: number | null;
+            };
             header?: never;
             path: {
                 rule_id: string;

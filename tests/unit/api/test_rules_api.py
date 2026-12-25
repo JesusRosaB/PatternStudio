@@ -660,3 +660,65 @@ def test_a_good_old_version_can_replace_an_invalid_current_rule(
     assert c.put("/v2/rules/b", json=v2("b")).status_code == 200
     assert c.post("/v2/rules/b/versions/99/restore").status_code == 404
     assert c.post("/v2/rules/nope/versions/1/restore").status_code == 404
+
+
+# --------------------------------------------------------------- the version a change starts from
+def _put(c: Any, rule: dict[str, Any], **expected: int) -> Any:
+    return c.put(f"/v2/rules/{rule['id']}", json=rule, params=expected)
+
+
+def _changed(name: str) -> dict[str, Any]:
+    return v2("a", name)
+
+
+def test_a_replacement_can_name_the_version_it_starts_from() -> None:
+    c, d = mk()
+    first = c.post("/v2/rules", json=v2("a")).json()
+    assert _put(c, _changed("other"), expected_version=1).json()["version"] == 2
+    d.applied.clear()
+    r = _put(c, _changed("mine"), expected_version=1)
+    assert r.status_code == 409
+    error = r.json()["error"]
+    now = c.get("/v2/rules/a").json()
+    assert error["code"] == "version_conflict"
+    assert error["details"] == {"version": 2, "updated_at_ms": now["updated_at_ms"]}
+    assert now["rule"]["name"] == "other" and d.applied == [] and first["version"] == 1
+    # without a version the last one wins, as before
+    assert _put(c, _changed("mine")).json()["version"] == 3
+
+
+def test_switching_a_rule_off_is_a_change_too() -> None:
+    times = iter(range(1000, 2000, 10))
+    c, _ = mk(store=MemoryRuleStore(clock=lambda: next(times)))
+    first = c.post("/v2/rules", json=v2("a")).json()
+    base = {"expected_version": 1, "expected_updated_at_ms": first["updated_at_ms"]}
+    c.post("/v2/rules/a/disable")
+    r = _put(c, _changed("mine"), **base)
+    assert (r.status_code, r.json()["error"]["code"]) == (409, "version_conflict")
+    assert c.get("/v2/rules/a").json()["rule"]["enabled"] is False
+    details = r.json()["error"]["details"]
+    again = {f"expected_{k}": v for k, v in details.items()}
+    assert _put(c, _changed("mine"), **again).status_code == 200
+
+
+def test_the_same_rule_is_no_conflict() -> None:
+    """The answer to the first try was lost, and the client tries again."""
+    c, _ = mk()
+    c.post("/v2/rules", json=v2("a"))
+    assert _put(c, _changed("mine"), expected_version=1).json()["version"] == 2
+    r = _put(c, _changed("mine"), expected_version=1)
+    assert (r.status_code, r.json()["version"]) == (200, 2)
+
+
+def test_expected_version_of_a_missing_rule_and_bad_values() -> None:
+    c, _ = mk()
+    assert _put(c, v2("a"), expected_version=1).status_code == 404
+    assert _put(c, v2("a"), expected_version=0).status_code == 422
+
+
+def test_expected_version_of_a_refused_rule() -> None:
+    c, _, _ = _with_refused_rule()
+    now = next(r for r in c.get("/v2/rules").json()["rules"] if r["invalid"] is not None)
+    rule = v2(now["rule"]["id"], now["rule"]["name"])
+    assert _code(_put(c, rule, expected_version=now["version"] + 1)) == "version_conflict"
+    assert _put(c, rule, expected_version=now["version"]).status_code == 200

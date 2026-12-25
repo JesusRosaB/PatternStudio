@@ -45,13 +45,15 @@ export const storedOut = (rule: unknown, version = 1, updated = 1000) => ({
 });
 export const reply = (value: unknown, status = 200) => json(toJson(value), status);
 
-/** Answers by "METHOD path"; what is not there gets an answer that suits an empty server. */
+const bare = (path: string) => path.split("?")[0]!;
+
+/** Answers by "METHOD path", with its query or without it; what is not there gets an answer that suits an empty server. */
 export type Routes = Record<string, (call: Call) => Reply>;
 
 export async function openApp(hash: string, routes: Routes = {}) {
   window.location.hash = hash;
   const calls = stubServer((call) => {
-    const own = routes[`${call.method} ${call.path}`];
+    const own = routes[`${call.method} ${call.path}`] ?? routes[`${call.method} ${bare(call.path)}`];
     if (own) return own(call);
     switch (call.path) {
       case "/v2/health":
@@ -73,7 +75,7 @@ export async function openApp(hash: string, routes: Routes = {}) {
   const user = userEvent.setup();
   const view = render(<App />);
   const sent = (method: string, path: string) =>
-    calls.filter((c) => c.method === method && c.path === path);
+    calls.filter((c) => c.method === method && (c.path === path || bare(c.path) === path));
   const bodyOf = (method: string, path: string) => parseJson(sent(method, path).at(-1)!.body!);
   return { user, calls, sent, bodyOf, ...view };
 }

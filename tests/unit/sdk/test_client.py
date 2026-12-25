@@ -463,6 +463,19 @@ def test_replace_needs_an_id(rule: dict[str, Any], sleeps: Sleeps) -> None:
     assert sent == ["/v2/rules/a"]
 
 
+def test_replace_can_name_the_version_it_starts_from(sleeps: Sleeps) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.query.decode())
+        return json_response(200, {})
+
+    with mock_client(handler, sleeps) as c:
+        c.rules.replace({"id": "a"})
+        c.rules.replace({"id": "a"}, expected_version=3, expected_updated_at_ms=1000)
+    assert sent == ["", "expected_version=3&expected_updated_at_ms=1000"]
+
+
 def test_undecodable_response_is_an_error_and_never_retried(sleeps: Sleeps) -> None:
     calls = 0
 

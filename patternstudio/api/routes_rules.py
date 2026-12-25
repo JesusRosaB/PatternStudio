@@ -27,8 +27,9 @@ from patternstudio.api.schemas import (
     parse_rule_payload,
     stored_out,
 )
-from patternstudio.api.store import InvalidVersion, RuleNotFound, RuleVersion
+from patternstudio.api.store import InvalidVersion, RuleNotFound, RuleVersion, UnreadableRule
 from patternstudio.explain import Explanation, Lang, explain
+from patternstudio.ir.models import Rule
 
 
 class RuleListOut(TypedDict):
@@ -60,6 +61,7 @@ def _explain_out(e: Explanation) -> ExplainOut:
 Payload = Annotated[Any, Body()]
 MAX_VERSION_NO = 2_147_483_647
 MAX_VERSION_PAGE = 100
+_INT64 = 2**63 - 1
 VersionNo = Annotated[int, PathParam(ge=1, le=MAX_VERSION_NO)]
 
 
@@ -131,8 +133,32 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         with store_errors():
             return stored_out(ctx.store.get(rule_id))
 
+    def _ensure_unchanged(rule: Rule, version: int | None, updated_at_ms: int | None) -> None:
+        """409 when the stored rule is not the one that the client started from."""
+        now = ctx.store.stamp(rule.id)
+        if version in (None, now[0]) and updated_at_ms in (None, now[1]):
+            return
+        try:
+            if ctx.store.get(rule.id).rule == rule:
+                return  # the change is there already: the answer to an earlier try was lost
+        except UnreadableRule:
+            pass
+        raise ApiError(
+            409,
+            "version_conflict",
+            "the stored rule has changed since the given version",
+            {"version": now[0], "updated_at_ms": now[1]},
+        )
+
     @router.put("/rules/{rule_id}", response_model=StoredRuleOut)
-    def replace_rule(rule_id: RuleId, payload: Payload) -> StoredRuleOut:
+    def replace_rule(
+        rule_id: RuleId,
+        payload: Payload,
+        expected_version: Annotated[int | None, Query(ge=1, le=MAX_VERSION_NO)] = None,
+        expected_updated_at_ms: Annotated[int | None, Query(ge=0, le=_INT64)] = None,
+    ) -> StoredRuleOut:
+        """Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from
+        the stored rule, only if it has not changed since: else 409 ``version_conflict``."""
         rule = parse_rule_payload(payload, ctx.settings)
         if rule.id != rule_id:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
@@ -141,6 +167,8 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             ensure_runnable(ctx, rule)
         with ctx.exclusive():
             with store_errors():
+                if expected_version is not None or expected_updated_at_ms is not None:
+                    _ensure_unchanged(rule, expected_version, expected_updated_at_ms)
                 stored = ctx.store.replace(rule)
             return stored_out(deploy(ctx, stored))
 

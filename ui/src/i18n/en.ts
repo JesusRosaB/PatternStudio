@@ -135,7 +135,9 @@ export const en = {
   "editor.openJson": "Open the JSON",
   "editor.brokenJson": "The JSON has an error, so what you wrote there is not in the rule yet.",
   "editor.onlyJson": "This rule has parts that the blocks cannot show. You can correct it in the JSON.",
-  "editor.newer": "The rule on the server is now version {version}. You started from version {yours}, and saving would replace the newer one.",
+  "editor.newer": "The rule has changed on the server since you opened it: it is version {version} now, from {time}.",
+  "editor.newer.notSaved": "Not saved: the rule has changed on the server since you opened it, and it is version {version} now, from {time}. Load that one, or save yours in its place.",
+  "editor.newer.overwrite": "Save mine in its place",
   "editor.newer.title": "Load the newer version?",
   "editor.newer.load": "Load the newer one",
 

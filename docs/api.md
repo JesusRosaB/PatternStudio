@@ -158,7 +158,7 @@ itself.
 | 401 | `unauthorized` |
 | 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
 | 405 | `method_not_allowed` |
-| 409 | `rule_exists` (id **or** name taken), `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_limit`, `webhook_limit` |
+| 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
 | 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
@@ -186,6 +186,13 @@ URL.
 
 The field `output` is reserved for alert templates. Nothing uses it yet, so a rule with a non-empty `output`
 is refused.
+
+**Two people, one rule.** A `PUT` wins over a change that somebody else made in the meantime. To avoid that,
+send back what you read of the stored rule, as `?expected_version=3&expected_updated_at_ms=1766660000000`: if it
+has changed, the answer is 409 `version_conflict`, with the current `version` and `updated_at_ms` in
+`details`, and nothing is stored. Either parameter works alone, but switching a rule on or off changes only
+`updated_at_ms`, and a rule that was deleted and created again starts at version 1. If the stored rule is already
+equal to the new one there is no conflict, so a request whose answer was lost can be repeated.
 
 A replacement or restore adds a version if it changes the stored rule. If nothing changes, the rule is only
 deployed again: `version` and `updated_at_ms` stay the same, and its open windows, sequences and cooldowns go

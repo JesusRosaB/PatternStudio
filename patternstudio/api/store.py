@@ -113,6 +113,11 @@ class RuleStore(Protocol):
         ...
 
     def get(self, rule_id: str) -> StoredRule: ...
+    def stamp(self, rule_id: str) -> tuple[int, int]:
+        """``version`` and ``updated_at_ms``, to see if the rule has changed: switching it on or off
+        changes only the second. Works for unreadable rules too."""
+        ...
+
     def list(
         self,
         *,
@@ -314,6 +319,10 @@ class MemoryRuleStore:
             if v.version == version:
                 return v
         raise VersionNotFound(f"{rule_id} v{version}")
+
+    def stamp(self, rule_id: str) -> tuple[int, int]:
+        stored = self.get(rule_id)
+        return stored.version, stored.updated_at_ms
 
     def is_enabled(self, rule_id: str) -> bool:
         return self.get(rule_id).rule.enabled
@@ -670,6 +679,15 @@ class SqliteRuleStore:
         if r is None:
             raise VersionNotFound(f"{rule_id} v{version}")
         return RuleVersion(r[0], _parse_rule(r[1], rule_id), r[2], r[3])
+
+    def stamp(self, rule_id: str) -> tuple[int, int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT version, updated_at_ms FROM rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+        if row is None:
+            raise RuleNotFound(rule_id)
+        return int(row[0]), int(row[1])
 
     def is_enabled(self, rule_id: str) -> bool:
         with self._lock:

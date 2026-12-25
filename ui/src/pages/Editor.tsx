@@ -11,7 +11,7 @@ import { toProblems, unfinished } from "../editor/problems";
 import { Prompt } from "../editor/Prompt";
 import { Start } from "../editor/Start";
 import { useCheck } from "../editor/useCheck";
-import { errorText, useLang, useT } from "../i18n";
+import { errorText, formatTime, useLang, useT } from "../i18n";
 import { isObject, type Path, readRule, type Rule } from "../rule/model";
 import { contentOf, type Draft, draft, isBlank, isDirty, newWork, type StoredRule, useDraft } from "../state/draft";
 import { href, navigate, type Route, useLeaveGuard } from "../state/route";
@@ -223,10 +223,13 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
   const [generating, setGenerating] = useState(false);
   const [missing, setMissing] = useState({ name: false, id: false });
   const [loadNewer, setLoadNewer] = useState(false);
+  const [conflict, setConflict] = useState<StoredRule | null>(null); // what a save found in its way
   const [restarts, setRestarts] = useState(0);
   const [, redraw] = useReducer((n: number) => n + 1, 0);
   const root = useRef<HTMLDivElement>(null);
   const focus = useRef<Focus | null>(null);
+
+  const theirs = conflict && (!newer || conflict.updated_at_ms >= newer.updated_at_ms) ? conflict : newer;
 
   const blank = isBlank(doc);
   const dirty = isDirty(doc);
@@ -316,7 +319,8 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     replace(base ? contentOf(parseJson(base.text)) : { rule: null, text: null }, "restarted");
   }
 
-  async function save() {
+  /** `over`: the version on the server that the user wants to replace, instead of the one opened. */
+  async function save(over?: StoredRule) {
     if (!rule || broken || saving || generating || focusUnfinished(root.current)) return;
     if (!base) {
       const lacks = { name: rule.name.trim() === "", id: rule.id === "" };
@@ -335,6 +339,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     const accept = (stored: StoredRule): boolean => {
       const unchanged = draft.get().rule === rule;
       if (!draft.saved(doc.work, rule, id, stored)) return false;
+      setConflict(null);
       // what can be undone since then is of a rule that has its id now
       setUndo((last) => (unchanged || !last?.rule ? null : { ...last, rule: { ...last.rule, id } }));
       // also if the user has been on another page in between
@@ -343,13 +348,25 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
     };
     try {
       const stored = await (base
-        ? api.put<Schema<"StoredRuleOut">>(pathOf(id), rule)
+        ? api.put<Schema<"StoredRuleOut">>(
+            `${pathOf(id)}?expected_version=${over?.version ?? base.version}` +
+              `&expected_updated_at_ms=${over?.updated_at_ms ?? base.updated}`,
+            rule,
+          )
         : api.post<Schema<"StoredRuleOut">>("/v2/rules", rule));
       const { version } = stored;
       const kind = base?.version === version ? "unchanged" : "saved";
       if (accept(stored)) setSaved({ kind, version, enabled: rule.enabled ?? true });
     } catch (cause) {
-      const error = cause instanceof ApiError ? cause : new ApiError(0, "unknown", String(cause));
+      let error = cause instanceof ApiError ? cause : new ApiError(0, "unknown", String(cause));
+      if (error.code === "version_conflict") {
+        try {
+          setConflict(await api.get<Schema<"StoredRuleOut">>(pathOf(id)));
+          return;
+        } catch (reason) {
+          error = reason as ApiError;
+        }
+      }
       if (error.code === "deploy_failed") {
         // it is stored all the same
         const version = isObject(error.details) ? Number(error.details.version) : 1;
@@ -422,24 +439,32 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
         )}
       </div>
       <div className="stack">
-        {newer && base && (
+        {theirs && base && (
           <Notice
-            tone="warning"
+            tone={conflict ? "danger" : "warning"}
             actions={
-              <Button
-                onClick={() => setLoadNewer(true)}
-              >
-                {t("editor.newer.load")}
-              </Button>
+              <>
+                <Button disabled={saving} onClick={() => setLoadNewer(true)}>
+                  {t("editor.newer.load")}
+                </Button>
+                {conflict && (
+                  <Button disabled={saving || broken || generating} onClick={() => void save(theirs)}>
+                    {t("editor.newer.overwrite")}
+                  </Button>
+                )}
+              </>
             }
           >
-            {t("editor.newer", { version: newer.version, yours: base.version })}
+            {t(conflict ? "editor.newer.notSaved" : "editor.newer", {
+              version: theirs.version,
+              time: formatTime(lang, theirs.updated_at_ms),
+            })}
             {loadNewer && (
               <LeaveDialog
                 title={t("editor.newer.title")}
                 name={nameOf(doc, base.id)}
                 onStay={() => setLoadNewer(false)}
-                onLeave={() => draft.open(base.id, newer)}
+                onLeave={() => draft.open(base.id, theirs)}
               />
             )}
           </Notice>

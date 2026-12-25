@@ -437,7 +437,7 @@ describe("the draft", () => {
     await user.type(await screen.findByDisplayValue("Too hot"), "!");
     updated = 2000;
     act(() => session.accept("other"));
-    await screen.findByText(/saving would replace the newer one/);
+    await screen.findByText(/has changed on the server/);
     expect(loadDraft()?.name).toBe("Too hot!");
     await user.click(button("Load the newer one"));
     await user.click(await screen.findByRole("button", { name: "Keep editing" }));
@@ -445,6 +445,54 @@ describe("the draft", () => {
     await user.click(button("Load the newer one"));
     await user.click(await screen.findByRole("button", { name: "Discard the changes" }));
     expect(loadDraft()).toEqual({ ...RULE, enabled: false });
+  });
+
+  /** Someone else changes the rule while it is open; the first save finds out. */
+  async function conflicting() {
+    let theirs = storedOut(RULE);
+    const app = await openApp("#/rules/hot", {
+      "GET /v2/rules/hot": () => reply(theirs),
+      "PUT /v2/rules/hot": ({ path, body }) => {
+        const { version, updated_at_ms } = theirs;
+        if (!path.endsWith(`?expected_version=${version}&expected_updated_at_ms=${updated_at_ms}`)) {
+          return fail(409, "version_conflict", { version, updated_at_ms });
+        }
+        theirs = storedOut(parseJson(body!), version + 1, updated_at_ms + 1000);
+        return reply(theirs);
+      },
+    });
+    await app.user.type(await screen.findByDisplayValue("Too hot"), " mine");
+    const change = (name: string) => {
+      theirs = storedOut({ ...RULE, name }, theirs.version + 1, theirs.updated_at_ms + 1000);
+    };
+    change("Too hot theirs");
+    await app.user.click(button("Save and activate"));
+    await screen.findByText(/^Not saved: the rule has changed on the server/);
+    expect(loadDraft()?.name).toBe("Too hot mine");
+    return { ...app, change, server: () => theirs };
+  }
+
+  test("a save does not win over a change made meanwhile, and the user can load that", async () => {
+    const { user, server } = await conflicting();
+    await user.click(button("Load the newer one"));
+    await user.click(await screen.findByRole("button", { name: "Discard the changes" }));
+    expect(loadDraft()?.name).toBe("Too hot theirs");
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "!");
+    await user.click(button("Save and activate"));
+    await screen.findByText(/Saved as version 3/);
+    expect(server().rule).toMatchObject({ name: "Too hot theirs!" });
+  });
+
+  test("or overwrite it, but not one that it has not seen", async () => {
+    const { user, change, server } = await conflicting();
+    change("Too hot again");
+    await user.click(button("Save mine in its place"));
+    await screen.findByText(/it is version 3 now/);
+    expect(server().rule).toMatchObject({ name: "Too hot again" });
+    await user.click(button("Save mine in its place"));
+    await screen.findByText(/Saved as version 4/);
+    expect(screen.queryByText(/has changed on the server/)).toBeNull();
+    expect(server().rule).toMatchObject({ name: "Too hot mine" });
   });
 
   test("leaving with changes asks first", async () => {

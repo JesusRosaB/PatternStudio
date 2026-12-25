@@ -166,6 +166,21 @@ class TestRuleStoreContract:
         assert [v.version for v in store.versions("r1", before=3)] == [1, 2]
         assert store.versions("r1", before=1) == []
 
+    def test_stamp_changes_with_every_change(self, store: RuleStore) -> None:
+        def stamp() -> tuple[int, int]:
+            stored = store.get("r1")
+            assert store.stamp("r1") == (stored.version, stored.updated_at_ms)
+            return store.stamp("r1")
+
+        store.create(make_rule("r1"))
+        assert stamp()[0] == 1
+        store.set_enabled("r1", False)
+        assert stamp()[0] == 1
+        store.replace(make_rule("r1", "other"))
+        assert stamp()[0] == 2
+        with pytest.raises(RuleNotFound):
+            store.stamp("nope")
+
     def test_replace_resets_deploy_status_to_pending(self, store: RuleStore) -> None:
         store.create(make_rule("r1"))
         store.mark_deploy("r1", "failed", "boom")

@@ -171,6 +171,7 @@ ES = {
     # --- what a request cannot do
     "rule not found": "No existe esa regla.",
     "rule version not found": "No existe esa versión de la regla.",
+    "the stored rule has changed since the given version": "La regla guardada ha cambiado desde esa versión.",
     "rule id or name already exists": "Ya hay una regla con ese id o ese nombre.",
     "rule id in the body must equal the path id": "El id de la regla debe ser el mismo que el de la dirección.",
     "this release refuses the stored rule: replace, restore or delete it": "Esta versión del servidor rechaza la regla guardada: cámbiala, recupera otra versión o elimínala.",

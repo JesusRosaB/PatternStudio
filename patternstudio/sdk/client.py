@@ -539,13 +539,31 @@ class Rules:
             seen.add(after)
         raise ApiClientError(200, "pagination_loop", "too many pages")
 
-    def replace(self, rule: Any, rule_id: str | None = None) -> JsonDict:
-        """Replace a stored rule: ``rule_id``, or the ``id`` of the rule when not given."""
+    def replace(
+        self,
+        rule: Any,
+        rule_id: str | None = None,
+        *,
+        expected_version: int | None = None,
+        expected_updated_at_ms: int | None = None,
+    ) -> JsonDict:
+        """Replace a stored rule: ``rule_id``, or the ``id`` of the rule when not given.
+
+        With ``expected_version`` or ``expected_updated_at_ms``, as read from the stored rule, a
+        rule that has changed since stays as it is, and the error is ``version_conflict``."""
         payload = _rule_payload(rule)
         rid = rule_id if rule_id is not None else payload.get("id")
         if not isinstance(rid, str) or not rid:
             raise ValueError("replace needs a rule_id, or a rule with an id")
-        out: JsonDict = self._c._request("PUT", f"/v2/rules/{_id(rid)}", body=payload)
+        out: JsonDict = self._c._request(
+            "PUT",
+            f"/v2/rules/{_id(rid)}",
+            params={
+                "expected_version": expected_version,
+                "expected_updated_at_ms": expected_updated_at_ms,
+            },
+            body=payload,
+        )
         return out
 
     def delete(self, rule_id: str) -> None:
