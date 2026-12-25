@@ -294,8 +294,9 @@ class KafkaSnapshotStore:
             raise SnapshotUnavailableError(
                 f"state topic {self.topic!r}: the broker does not do transactions: {exc}. With "
                 "fewer than 3 brokers it needs transaction.state.log.replication.factor=1 and "
-                "transaction.state.log.min.isr=1; with ACLs, write and describe on the "
-                f"transactional ids that start with {self.group + '-state-'!r}"
+                "transaction.state.log.min.isr=1; each broker must reach its own advertised "
+                "address; with ACLs, the user needs Write on the transactional ids that start with "
+                f"{self.group + '-state-'!r}"
             ) from exc
 
     def _check_round_trip(self) -> None:
