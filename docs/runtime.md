@@ -17,10 +17,11 @@ first, where nothing listens: connections then time out, not every time.
 **Verified against one real broker (2026-12-25), not soaked.** On a Windows host with Docker Desktop
 29.10.2, `apache/kafka:3.8.0` single node (KRaft) and `confluent-kafka` 2.16.2:
 
-- `tests/integration` (8 tests, about 2 minutes) passed in several runs in a row, always with worker processes:
+- `tests/integration` (9 tests, about 2 minutes) passed in several runs in a row, always with worker processes:
   - rules deployed while events flow, one of two workers killed: exactly the expected alerts;
   - a worker killed with open absences and pairs, the cancelling events waiting in the topic for longer
     than `within_ms`: no false absence and no lost pair;
+  - a worker that blocks for longer than `within_ms` while another one takes its partition: no false absence;
   - a producer whose clock is 9 s behind: no false absence;
   - event-time rules: the same alerts, with the same times, with and without a kill;
   - a rule over two topics is rejected, an event two hours ahead goes to the dead-letter path;
@@ -38,7 +39,34 @@ first, where nothing listens: connections then time out, not every time.
   refusal without the password. TLS and SCRAM were not tried.
 - `scripts/load_test.py` at 5 000 events/s for 60 and 90 s with a killed worker: no alert lost.
 
-Not covered: several brokers, a change of leader, a long run of this version, a full disk. Everything
+**Verified against three brokers (2026-12-25).** One laptop, replication factor 3, `min.insync.replicas` 2,
+two workers and the API, about 300 events/s through the API. At the end the events and alerts topics were
+read completely and compared with what the API had accepted. The runs with a frozen worker (60 s) and with a
+hung broker were repeated with the current worker; the others ran shortly before it got the check described in "A
+worker that stood still":
+
+- **Changes of leader.** Eight kills of a broker and two freezes, in two runs, each broker away for 23 to 132 s, among them
+  leaders and the coordinator of the group. No accepted event, pair or absence was lost, no absence was false, and
+  nothing needed a restart. Absence alerts came up to 72 s late.
+- **Workers killed** 14 times in 12 rounds, twice both at once: the same result, absences up to 54 s late.
+- **Workers evicted** by `max.poll.interval.ms` (a blocked main thread) and by `session.timeout.ms` (a
+  paused container), for 25 s and for 60 s: they join again by themselves. The broker **refuses the commit** of
+  a worker that lost its partitions (`UNKNOWN_MEMBER_ID`). See "A worker that stood still" below.
+- **35 minutes without a fault:** 626 359 events, 387 760 alerts, none missing, false or repeated.
+
+What these runs showed as limits:
+
+- **`rate` is too high after every stall and every takeover.** The events that waited are read in a burst ("Backlog" below).
+  In the runs with a frozen worker and with a hung broker, 30 to 40 of the 40 devices that send one event a second got
+  alerts of a rule for 5 a second, many of them with values of 150 and more.
+- **A broker that hangs** without dying holds up alerts longer than one that dies (see [A broker that hangs](#a-broker-that-hangs)).
+- **One dead leader blocks the ingestion through the API for every partition.** After each broker kill nearly
+  all requests got 503 for 5 to 27 s, mostly 13 to 15 s, although the other partitions had a leader: a batch
+  in which nothing was confirmed stops the whole topic for 5 s. Nothing is lost if clients send again, but an event can
+  then be stored twice (19 and 26 of them in two runs). Producers that write to Kafka directly are not affected.
+
+Not covered: two brokers down at once, a network partition between brokers, a full disk, TLS and SCRAM, event-time rules and
+rule changes during such faults, a run of hours, and separate machines. Everything
 else described below is verified against the in-memory broker (`MemoryBroker`) and fake clients, which
 model the parts of Kafka the worker relies on, not Kafka itself.
 
@@ -53,11 +81,12 @@ Risks **not** checked on purpose against a real broker:
   unverified.
 - **`on_lost`.** A lost partition (session timeout, fencing) is removed from the owned set before
   the worker's revoke callback so it is never saved or committed (`checkpoint_skipped`). This was seen
-  after a broker outage. That a real broker refuses a `commit` after a loss is unverified.
+  after a broker outage and after evictions.
 - **`max.poll.interval.ms`.** A worker that spends longer than this between polls (a slow sink flush,
   a long snapshot, a big batch of expensive rules) is evicted from the group. The CLI catches the
   rule feed up before creating the event consumer to avoid the startup case; the steady-state case
-  depends on `--poll-max`, snapshot and flush time, and was not exercised.
+  depends on `--poll-max`, snapshot and flush time. The eviction itself was tested with a blocked worker, not
+  with work that is really that slow.
 - **Eager assignor forced.** The consumer sets `partition.assignment.strategy=range` and refuses
   `cooperative-sticky`, because the worker assumes every revoke happens before any assign and that an
   assignment callback carries the full assignment. This has not been checked against broker behaviour
@@ -140,8 +169,9 @@ failed commit is counted (`commit_failures`); the saved snapshot remains the res
 assignment the store is the authority: the partition resumes from the snapshot's `next_offset` even
 if the committed offset is ahead.
 
-A worker that lost a partition without noticing (a "zombie" owner, for example after a long GC pause
-or a network partition) may still save that partition's snapshot once before it learns of the loss;
+A worker that stood still checks that it still owns its partitions before it saves (see
+[A worker that stood still](#a-worker-that-stood-still)). One that lost a partition without standing still (a
+network partition) may save that partition's snapshot once before it learns of the loss;
 the new owner then restores a slightly older or newer state and replays from its `next_offset`, which
 stays within at-least-once (duplicates, no loss).
 
@@ -233,11 +263,8 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
       lost and absences alert later: up to about three times `within_ms`, plus the downtime. If no life
       lasts longer than `--snapshot-every-ms` (5 s), or than the first fetch above, the timers never advance
       and absences **never alert** until the crashes stop. A clean stop saves, so it does not count.
-    - *A worker that is frozen but not restarted* (the host sleeps, a container is paused, a sink flush
-      blocks). Only a restore leaves time out. For the worker the pause is lag: after 60 s
-      frozen, an absence within 60 s alerts although its cancelling event waits in the topic, while a restart of
-      60 s would not alert. If the pause exceeds the session timeout the broker may move the partition, and
-      the new owner restores it as after a crash.
+    - *A pause of less than 5 s* counts against `within_ms`; a longer one does not (see
+      [A worker that stood still](#a-worker-that-stood-still)).
   - *Snapshots of older releases* do not hold their time. The downtime then counts against `within_ms`
     once, and the worker logs it. An older release refuses a snapshot with the new field as corrupt.
 
@@ -270,6 +297,50 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     `A@0, A@11, B@12`, then a late `B@5`, gives one match, and two with `skip_to_next` or `no_skip`.
   - *`all_of`* remembers the latest match of each branch, so a late event may find that its partner was
     replaced.
+
+### A worker that stood still
+
+A container can be paused, a host can sleep and a flush can block. The broker may give the partitions to
+another worker meanwhile, and the clock has jumped when the first worker goes on. Without a check it would then report
+absences that the other worker has already seen cancelled. So when any single operation takes 5 s or more
+(half of `session.timeout.ms` or `max.poll.interval.ms`, if that is less), the worker logs it, counts it in
+`stalls`, and
+
+- processes nothing, alerts nothing and saves nothing until the broker has confirmed that it still owns its partitions. It asks
+  by committing the last committed offsets again, which the broker refuses if the worker is no longer in
+  the group;
+- if it still owns them, leaves the pause out of the time limits of open sequences and `all_of`, as after a
+  restart. The timers start with the first record, or after 10 s without one. So a real absence alerts later by the
+  pause and up to those 10 s.
+
+Windows, `rate` and cooldowns are not moved: they are about the clock. If the broker does not answer, the partitions wait.
+This applies to processing time; in event time there are no timers to stop, but the check of the ownership is the same.
+
+Tested on the three brokers with `within_ms` 40 s: one worker blocked for 60 s, then the other paused for 60 s. Before
+this check, 65 of 3 606 paid orders got an absence alert. With it, in two runs, none of 3 605 did, and all
+911 unpaid orders were reported, at most 22 s late. The clock is only read between operations: a pause that
+begins after the check and ends before the alert is sent is not noticed.
+
+### State TTL
+
+Without `--state-ttl-ms` a partition remembers every key for which a rule still holds something, for ever: a counting window
+keeps the last events of a device that never comes back. In the 35 minute run above, a
+worker grew by about 2 MB a minute, and one with a TTL of two minutes by 0.3 MB.
+
+`--state-ttl-ms` removes the state of a rule for a key that had **no event for that long** (checked each second, by the
+clock; in event time by the watermark). What it does to a rule:
+
+- **Sequences and `all_of` with `within_ms`**, absences included, are not affected: open ones stay until their
+  limit, however short the TTL is. A running cooldown stays too.
+- **Windows** lose nothing if the TTL is **at least as long as the longest window** (or session gap). With a
+  shorter one a count can start again from zero while its window is still open.
+- **Sequences and `all_of` without `within_ms`** get the TTL as their limit: an `A` is forgotten when its key is quiet
+  for that long, and a later `B` gives no alert. Give the rule a `within_ms` if it matters.
+
+The compose file sets **one day** (86 400 000), because it cannot know your rules. That bounds the memory
+only if a day of new keys fits: a small window took about 0.6 KB per key in Python objects, and a snapshot holds the same
+keys. With many new keys a minute, lower it to a little more than your longest window. If no rule has windows longer
+than an hour, or sequences without `within_ms`, an hour is right.
 
 ## Failure handling
 
@@ -330,6 +401,36 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   partition key at 200, and 108 ms and 16 MB at 1000.
 - **Memory bounds.** `MemoryDeadLetter` keeps at most 10 000 records by default (oldest dropped);
   pass `capacity=None` for an unbounded list.
+
+### A broker that hangs
+
+A broker that hangs without closing its connections (a paused machine, a full disk that blocks) keeps a request until
+`socket.timeout.ms`, although its partitions soon have a new leader. The default of librdkafka is 60 s. The
+worker sets 10 s, because it waits in two places:
+
+- **The producer of the alerts.** Each flush gives up after 10 s and repeats the partitions, so the alerts of all partitions wait.
+- **The consumer of the events.** The partition reads nothing while its timers go on. If this takes longer than the
+  rest of a `within_ms`, an absence alerts although the event that cancels it is stored ("Backlog" above).
+
+Tested by pausing one of three brokers for 120 s, one run each unless noted, `within_ms` 40 s. The broker led a partition of the
+events and one of the alerts, and did not coordinate the group:
+
+| `socket.timeout.ms` of producer / consumer | 60 s / 60 s | 10 s / 60 s (two runs) | 10 s / 10 s (two runs) |
+|---|---:|---:|---:|
+| Latest absence alert after its deadline | 65 s | 48 and 54 s | 11 and 17 s |
+| Paid orders with a false absence alert, and none for the pair | 0 of 3 508 | 20 of 3 511, 21 of 3 551 | 0 of 3 510, twice |
+| Failed flushes | 9 | 0 and 1 | 0 and 2 |
+| Alerts sent more than once | 4 363 | 0 and 19 | 0 and 323 |
+
+No event and no real absence was lost in any run. The first column has no false absences probably because the
+blocked flushes also stopped the timers. **An absence with a `within_ms` under about 15 s can still alert
+falsely** while a broker hangs: in the last column the events of a partition waited for up to 12.5 s.
+If the broker that hangs also coordinates the group, the workers lose their partitions and get them back: in one run with
+10 s / 10 s, 0 of 3 548 false absences and the latest one after 22 s.
+
+`--producer-config` and `--consumer-config socket.timeout.ms=...` change the values;
+`PATTERNSTUDIO_KAFKA_SOCKET_TIMEOUT_MS` and the configuration file change both. Raise the one of the consumer if a fetch needs
+longer than 10 s on a slow connection.
 
 ## Co-partitioning limit
 
@@ -417,8 +518,10 @@ Startup: the metrics endpoint comes up first (`/healthz` is `503 starting` until
 the rule feed is caught up **before** the event consumer joins its group, then the worker runs until
 SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the group. A new
 `--group` or a group without committed offsets reads the topic from the **earliest** offset
-(`auto.offset.reset=earliest`) and replays the whole history, re-alerting it; pass
-`--consumer-config auto.offset.reset=latest` to start at the end.
+(`auto.offset.reset=earliest`) and replays the whole history, re-alerting it. `auto.offset.reset=latest` does
+**not** change that: the worker starts a partition without a committed offset at 0. To start at the end, commit the
+offsets of the group before its first start, with
+`kafka-consumer-groups.sh --bootstrap-server HOST:PORT --group NAME --topic TOPIC --reset-offsets --to-latest --execute`.
 
 | Exit code | Meaning |
 |---:|---|
@@ -453,7 +556,7 @@ most, and closes any further one.
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*` and `dead_letter_*` from the components.
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`
-  (a rule and its open runs left out),
+  (a rule and its open runs left out), `stalls` (the worker stood still for seconds),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
@@ -470,7 +573,7 @@ workers sharing one state volume, and the [`/v2` API](api.md) on port 8000. All 
 says what to add before opening them. Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
 refuses everything but its health check. Each service has a memory limit (`mem_limit`), and the workers and
 the API can write only to their volume and `/tmp`. The images are pinned by digest: update the digests to get
-security fixes of the base images.
+security fixes of the base images. The workers forget keys without events for a day ([State TTL](#state-ttl)).
 
 ```
 docker compose -f docker-compose.runtime.yml up -d --build

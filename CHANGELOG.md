@@ -41,6 +41,12 @@ inside a program, as one server, or as several workers over Kafka.
 - Workers and API read the options to connect to Kafka (TLS, SASL) from `PATTERNSTUDIO_KAFKA_*` variables or a
   file. The worker command has `--dead-letter-topic`. The messages of the Kafka library go to the log, at most
   one per minute of each kind.
+- A worker that stood still for 5 s or more (a paused container, a sleeping host, a blocked flush) checks that
+  it still owns its partitions before it alerts or saves. Before, it could report absences that were already
+  cancelled. The pause no longer counts against `within_ms`. The new counter `stalls` shows it.
+- A worker gives up on a broker that hangs after 10 s instead of 60 s, for reading events and for sending alerts.
+  Before, alerts waited for a minute, and absences could alert although the cancelling event was stored.
+- The workers of the Compose stack forget keys without events for a day (`--state-ttl-ms`).
 - A worker that keeps crashing still raises the alerts of quiet partitions.
 - Replacing a rule with an equal one adds no version and keeps its open windows and sequences.
 - A rule change waits at most 5 s for another one, then answers 503 `rules_busy`.
