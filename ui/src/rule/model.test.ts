@@ -1,0 +1,131 @@
+import { expect, test } from "vitest";
+import { parseJson, toJson } from "../api/json";
+import { translator } from "../i18n";
+import { diagram } from "./diagram";
+import { setAt } from "./edit";
+import { fixture, fixtures, places, rulesText } from "./test-rules";
+import model from "./fixtures/model.json";
+import {
+  AGGREGATORS,
+  type AllOf,
+  type And,
+  type AnyOf,
+  type Cmp,
+  CONTIGUITIES,
+  type EventNode,
+  isRef,
+  isRule,
+  type Not,
+  OPS,
+  type Or,
+  PATTERN_KINDS,
+  PREDICATE_KINDS,
+  type Quantifier,
+  type Ref,
+  type Rule,
+  type SequenceNode,
+  SEVERITIES,
+  SKIPS,
+  type Step,
+  STEP_MODES,
+  TIME_SEMANTICS,
+  WINDOW_TYPES,
+  type WindowNode,
+  type WindowSpec,
+} from "./model";
+
+interface Types {
+  Ref: Ref;
+  Cmp: Cmp;
+  And: And;
+  Or: Or;
+  Not: Not;
+  EventNode: EventNode;
+  Quantifier: Quantifier;
+  Step: Step;
+  SequenceNode: SequenceNode;
+  WindowSpec: WindowSpec;
+  WindowNode: WindowNode;
+  AllOf: AllOf;
+  AnyOf: AnyOf;
+  Rule: Rule;
+}
+type Fields = typeof model.fields;
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type Compared = { [K in keyof Fields]: Same<keyof Fields[K], keyof Types[K & keyof Types]> };
+
+// `npm run typecheck` fails here when a type and the Python model do not have the same fields
+const sameModels: Same<keyof Fields, keyof Types> = true;
+const sameFields: Compared = {
+  Ref: true,
+  Cmp: true,
+  And: true,
+  Or: true,
+  Not: true,
+  EventNode: true,
+  Quantifier: true,
+  Step: true,
+  SequenceNode: true,
+  WindowSpec: true,
+  WindowNode: true,
+  AllOf: true,
+  AnyOf: true,
+  Rule: true,
+};
+
+test("the types and the choices are those of the Python model", () => {
+  expect(sameModels && Object.values(sameFields).every(Boolean)).toBe(true);
+  const kinds = Object.values(model.fields).flatMap((f) => ("kind" in f ? [f.kind.default] : []));
+  expect(kinds.sort()).toEqual([...PATTERN_KINDS, ...PREDICATE_KINDS].sort());
+  expect(model.choices).toEqual({
+    "Cmp.op": OPS,
+    "WindowNode.op": OPS,
+    "WindowNode.agg": AGGREGATORS,
+    "Step.mode": STEP_MODES,
+    "Step.contiguity": CONTIGUITIES,
+    "WindowSpec.type": WINDOW_TYPES,
+    "Rule.severity": SEVERITIES,
+    "Rule.time_semantics": TIME_SEMANTICS,
+    "Rule.skip": SKIPS,
+  });
+});
+
+test("a rule that is not edited keeps its text", () => {
+  expect(`${toJson(parseJson(rulesText), 2)}\n`).toBe(rulesText);
+});
+
+test("a reference has only the key ref, with a text", () => {
+  expect(isRef({ ref: "a.b" })).toBe(true);
+  for (const value of [{ ref: 1 }, { ref: "a.b", x: 1 }, "a.b", null, ["ref"], undefined]) {
+    expect(isRef(value), toJson(value)).toBe(false);
+  }
+});
+
+test("every fixture is a rule, also with only the fields that have no default", () => {
+  for (const [id, rule] of Object.entries(fixtures())) expect(isRule(rule), id).toBe(true);
+  const small = '{"ir_version":2,"id":"a","name":"","pattern":{"kind":"event"}}';
+  expect(isRule(parseJson(small))).toBe(true);
+  for (const text of ["null", "[]", "1.0", "{}", small.replace("event", "x"), small.replace("2", "3")]) {
+    expect(isRule(parseJson(text)), text).toBe(false);
+  }
+});
+
+test("whatever isRule accepts can be drawn", () => {
+  const t = translator("en");
+  let refused = 0;
+  let drawn = 0;
+  for (const id of ["conditions", "numbers", "sequence", "groups"]) {
+    const rule = fixture(id);
+    for (const [path] of places(rule)) {
+      for (const junk of [undefined, null, 5, "x", true, [], [null], {}, { kind: "cmp" }]) {
+        if (junk === undefined && typeof path.at(-1) === "number") continue;
+        const changed: unknown = setAt(rule, path, junk);
+        if (isRule(changed)) {
+          expect(() => diagram(changed, t), `${id} ${path.join(".")} ${toJson(junk)}`).not.toThrow();
+          drawn++;
+        } else refused++;
+      }
+    }
+  }
+  expect(Math.min(refused, drawn)).toBeGreaterThan(100);
+});

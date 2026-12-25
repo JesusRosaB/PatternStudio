@@ -57,6 +57,8 @@ npm run build
 ```
 
 - After a change of `docs/api/openapi.json`, run `npm run types`.
+- After a change of `patternstudio/ir/models.py`, the templates or the examples of the prompt, run
+  `python scripts/export_ui_fixtures.py`, and bring `ui/src/rule/model.ts` in line with the model.
 - Every text is in `ui/src/i18n/en.ts` and `es.ts`. Colours are in `ui/src/styles/tokens.css`.
 - The console loads nothing from other hosts, and its content security policy blocks inline scripts.
 

@@ -1,0 +1,1592 @@
+{
+  "conditions": {
+    "ir_version": 2,
+    "id": "conditions",
+    "name": "Every operator",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "event",
+      "stream": "orders",
+      "alias": "order",
+      "where": {
+        "kind": "or",
+        "items": [
+          {
+            "kind": "and",
+            "items": [
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": ">",
+                "value": 1
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "<",
+                "value": 1
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": ">=",
+                "value": 1
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "<=",
+                "value": 1
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "==",
+                "value": 1
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "!=",
+                "value": 1
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "between",
+                "value": [
+                  -1.5,
+                  30.0
+                ]
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "in",
+                "value": [
+                  "a",
+                  2,
+                  null,
+                  true
+                ]
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "contains",
+                "value": "quote \" \\ <b>"
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "starts_with",
+                "value": "ñ"
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "ends_with",
+                "value": ""
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "regex",
+                "value": "^a+$"
+              },
+              {
+                "kind": "cmp",
+                "field": "f",
+                "op": "exists",
+                "value": null
+              }
+            ]
+          },
+          {
+            "kind": "not",
+            "item": {
+              "kind": "not",
+              "item": {
+                "kind": "cmp",
+                "field": "ok",
+                "op": "==",
+                "value": true
+              }
+            }
+          },
+          {
+            "kind": "and",
+            "items": [
+              {
+                "kind": "cmp",
+                "field": "only",
+                "op": "==",
+                "value": "one"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "partition_by": [],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "numbers": {
+    "ir_version": 2,
+    "id": "numbers",
+    "name": "Numbers that JavaScript would write differently",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "event",
+      "stream": "default",
+      "alias": null,
+      "where": {
+        "kind": "and",
+        "items": [
+          {
+            "kind": "cmp",
+            "field": "id",
+            "op": "==",
+            "value": 12345678901234567890
+          },
+          {
+            "kind": "cmp",
+            "field": "id",
+            "op": "in",
+            "value": [
+              9007199254740993,
+              30.0,
+              1e-07,
+              -0.0
+            ]
+          },
+          {
+            "kind": "cmp",
+            "field": "payload",
+            "op": "==",
+            "value": {
+              "id": 9007199254740993,
+              "kind": "cmp",
+              "items": [
+                1.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "partition_by": [],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 9007199254740993,
+    "output": null
+  },
+  "sequence": {
+    "ir_version": 2,
+    "id": "sequence",
+    "name": "Every kind of step",
+    "description": "Repeated, optional and forbidden steps,\nwith references",
+    "severity": "critical",
+    "enabled": false,
+    "tags": [
+      "fraud",
+      "demo"
+    ],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": "first",
+            "where": {
+              "kind": "cmp",
+              "field": "status",
+              "op": "==",
+              "value": "failure"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": "more",
+            "where": {
+              "kind": "cmp",
+              "field": "ip",
+              "op": "!=",
+              "value": {
+                "ref": "first.ip"
+              }
+            }
+          },
+          "mode": "match",
+          "contiguity": "strict",
+          "quantifier": {
+            "min": 3,
+            "max": null,
+            "greedy": false,
+            "until": {
+              "kind": "not",
+              "item": {
+                "kind": "cmp",
+                "field": "ip",
+                "op": "==",
+                "value": {
+                  "ref": "first.ip"
+                }
+              }
+            }
+          }
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "status",
+              "op": "==",
+              "value": "mfa"
+            }
+          },
+          "mode": "not",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": null,
+            "where": null
+          },
+          "mode": "match",
+          "contiguity": "any",
+          "quantifier": {
+            "min": 0,
+            "max": 1,
+            "greedy": true,
+            "until": null
+          }
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": null,
+            "where": null
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": {
+            "min": 2,
+            "max": 2,
+            "greedy": true,
+            "until": null
+          }
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": null,
+            "where": null
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": {
+            "min": 2,
+            "max": 5,
+            "greedy": true,
+            "until": null
+          }
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "auth",
+            "alias": null,
+            "where": null
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": {
+            "min": 1,
+            "max": 1,
+            "greedy": true,
+            "until": null
+          }
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "audit",
+            "alias": null,
+            "where": null
+          },
+          "mode": "not",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 300000
+    },
+    "partition_by": [
+      "user",
+      "device.id"
+    ],
+    "time_semantics": "event",
+    "allowed_lateness_ms": 5000,
+    "skip": "no_skip",
+    "cooldown_ms": 60000,
+    "output": {}
+  },
+  "groups": {
+    "ir_version": 2,
+    "id": "groups",
+    "name": "Groups in groups",
+    "description": "",
+    "severity": "warning",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "any_of",
+      "items": [
+        {
+          "kind": "all_of",
+          "items": [
+            {
+              "kind": "event",
+              "stream": "a",
+              "alias": null,
+              "where": null
+            },
+            {
+              "kind": "sequence",
+              "steps": [
+                {
+                  "event": {
+                    "kind": "event",
+                    "stream": "b",
+                    "alias": null,
+                    "where": null
+                  },
+                  "mode": "match",
+                  "contiguity": "relaxed",
+                  "quantifier": null
+                },
+                {
+                  "event": {
+                    "kind": "event",
+                    "stream": "c",
+                    "alias": null,
+                    "where": null
+                  },
+                  "mode": "match",
+                  "contiguity": "relaxed",
+                  "quantifier": null
+                }
+              ],
+              "within_ms": null
+            },
+            {
+              "kind": "window",
+              "stream": "d",
+              "where": {
+                "kind": "cmp",
+                "field": "x",
+                "op": "exists",
+                "value": null
+              },
+              "window": {
+                "type": "session",
+                "size_ms": null,
+                "gap_ms": 60000
+              },
+              "field": "amount",
+              "agg": "count",
+              "op": ">",
+              "value": 10
+            }
+          ],
+          "within_ms": 90000
+        },
+        {
+          "kind": "all_of",
+          "items": [
+            {
+              "kind": "any_of",
+              "items": [
+                {
+                  "kind": "event",
+                  "stream": "e",
+                  "alias": null,
+                  "where": null
+                }
+              ]
+            }
+          ],
+          "within_ms": null
+        }
+      ]
+    },
+    "partition_by": [],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_to_next",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "windows": {
+    "ir_version": 2,
+    "id": "windows",
+    "name": "Every aggregate",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "any_of",
+      "items": [
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 1500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 3000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "sum",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 4500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "max",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 6000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "min",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 7500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "count",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 9000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "stddev",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 10500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "variance",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 12000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "p50",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 13500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "p90",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 15000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "p95",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 16500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "p99",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 18000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "rate",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 19500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "delta",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 21000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "first",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "tumbling",
+            "size_ms": 22500,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "last",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 24000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "distinct_count",
+          "op": ">",
+          "value": 10
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": ">",
+          "value": 30.0
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "<",
+          "value": 30.0
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": ">=",
+          "value": 30.0
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "<=",
+          "value": 30.0
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "==",
+          "value": 30.0
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "!=",
+          "value": 30.0
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "between",
+          "value": [
+            -1.5,
+            30.0
+          ]
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "in",
+          "value": [
+            "a",
+            2,
+            null,
+            true
+          ]
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "contains",
+          "value": "quote \" \\ <b>"
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "starts_with",
+          "value": "ñ"
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "ends_with",
+          "value": ""
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "regex",
+          "value": "^a+$"
+        },
+        {
+          "kind": "window",
+          "stream": "default",
+          "where": null,
+          "window": {
+            "type": "sliding",
+            "size_ms": 1000,
+            "gap_ms": null
+          },
+          "field": "amount",
+          "agg": "avg",
+          "op": "exists",
+          "value": null
+        }
+      ]
+    },
+    "partition_by": [],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "hot": {
+    "ir_version": 2,
+    "id": "hot",
+    "name": "High temperature",
+    "description": "",
+    "severity": "warning",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "event",
+      "stream": "default",
+      "alias": null,
+      "where": {
+        "kind": "cmp",
+        "field": "temperature",
+        "op": ">",
+        "value": 80
+      }
+    },
+    "partition_by": [
+      "sensor_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "avg-temp": {
+    "ir_version": 2,
+    "id": "avg-temp",
+    "name": "Temperatura media alta",
+    "description": "",
+    "severity": "warning",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "window",
+      "stream": "default",
+      "where": null,
+      "window": {
+        "type": "tumbling",
+        "size_ms": 60000,
+        "gap_ms": null
+      },
+      "field": "temperature",
+      "agg": "avg",
+      "op": ">",
+      "value": 75
+    },
+    "partition_by": [
+      "device_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "brute-force": {
+    "ir_version": 2,
+    "id": "brute-force",
+    "name": "Brute force login",
+    "description": "",
+    "severity": "critical",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "login_failed"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": {
+            "min": 3,
+            "max": null,
+            "greedy": true,
+            "until": null
+          }
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "login_ok"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 120000
+    },
+    "partition_by": [
+      "user"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "unpaid": {
+    "ir_version": 2,
+    "id": "unpaid",
+    "name": "Pedido sin pago",
+    "description": "",
+    "severity": "warning",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "order"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "payment"
+            }
+          },
+          "mode": "not",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 600000
+    },
+    "partition_by": [
+      "customer_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "big-pay": {
+    "ir_version": 2,
+    "id": "big-pay",
+    "name": "Payment above order",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": "o",
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "order"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "and",
+              "items": [
+                {
+                  "kind": "cmp",
+                  "field": "type",
+                  "op": "==",
+                  "value": "payment"
+                },
+                {
+                  "kind": "cmp",
+                  "field": "amount",
+                  "op": ">",
+                  "value": {
+                    "ref": "o.amount"
+                  }
+                }
+              ]
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 3600000
+    },
+    "partition_by": [
+      "order_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "session-burst": {
+    "ir_version": 2,
+    "id": "session-burst",
+    "name": "Sesión con muchos eventos",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "window",
+      "stream": "default",
+      "where": null,
+      "window": {
+        "type": "session",
+        "size_ms": null,
+        "gap_ms": 30000
+      },
+      "field": "reading",
+      "agg": "count",
+      "op": ">",
+      "value": 100
+    },
+    "partition_by": [
+      "sensor_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "errors": {
+    "ir_version": 2,
+    "id": "errors",
+    "name": "Server errors",
+    "description": "",
+    "severity": "warning",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "event",
+      "stream": "default",
+      "alias": null,
+      "where": {
+        "kind": "and",
+        "items": [
+          {
+            "kind": "or",
+            "items": [
+              {
+                "kind": "cmp",
+                "field": "status",
+                "op": "==",
+                "value": "error"
+              },
+              {
+                "kind": "cmp",
+                "field": "code",
+                "op": "between",
+                "value": [
+                  500,
+                  599
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "not",
+            "item": {
+              "kind": "cmp",
+              "field": "host",
+              "op": "starts_with",
+              "value": "test-"
+            }
+          }
+        ]
+      }
+    },
+    "partition_by": [],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "door-motion": {
+    "ir_version": 2,
+    "id": "door-motion",
+    "name": "Door and motion",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "all_of",
+      "items": [
+        {
+          "kind": "event",
+          "stream": "default",
+          "alias": "door",
+          "where": {
+            "kind": "cmp",
+            "field": "type",
+            "op": "==",
+            "value": "door_open"
+          }
+        },
+        {
+          "kind": "event",
+          "stream": "default",
+          "alias": "motion",
+          "where": {
+            "kind": "cmp",
+            "field": "type",
+            "op": "==",
+            "value": "motion"
+          }
+        }
+      ],
+      "within_ms": 30000
+    },
+    "partition_by": [
+      "room"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "three-high": {
+    "ir_version": 2,
+    "id": "three-high",
+    "name": "Three high readings in a row",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "temperature",
+              "op": ">",
+              "value": 100
+            }
+          },
+          "mode": "match",
+          "contiguity": "strict",
+          "quantifier": {
+            "min": 3,
+            "max": 3,
+            "greedy": true,
+            "until": null
+          }
+        }
+      ],
+      "within_ms": null
+    },
+    "partition_by": [
+      "sensor_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "silent-device": {
+    "ir_version": 2,
+    "id": "silent-device",
+    "name": "Device stopped sending heartbeats",
+    "description": "",
+    "severity": "critical",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "heartbeat"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "type",
+              "op": "==",
+              "value": "heartbeat"
+            }
+          },
+          "mode": "not",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 30000
+    },
+    "partition_by": [
+      "device_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "resources": {
+    "ir_version": 2,
+    "id": "resources",
+    "name": "CPU or memory",
+    "description": "",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "any_of",
+      "items": [
+        {
+          "kind": "event",
+          "stream": "default",
+          "alias": "cpu",
+          "where": {
+            "kind": "cmp",
+            "field": "cpu",
+            "op": ">",
+            "value": 90
+          }
+        },
+        {
+          "kind": "event",
+          "stream": "default",
+          "alias": "mem",
+          "where": {
+            "kind": "cmp",
+            "field": "memory",
+            "op": ">",
+            "value": 95
+          }
+        }
+      ]
+    },
+    "partition_by": [
+      "host"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "tpl_high_temperature": {
+    "ir_version": 2,
+    "id": "tpl_high_temperature",
+    "name": "Alta Temperatura",
+    "description": "Detecta temperatura sostenida alta",
+    "severity": "warning",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "window",
+      "stream": "default",
+      "where": null,
+      "window": {
+        "type": "sliding",
+        "size_ms": 60000,
+        "gap_ms": null
+      },
+      "field": "temperature",
+      "agg": "avg",
+      "op": ">",
+      "value": 75
+    },
+    "partition_by": [
+      "sensor_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "tpl_rapid_spike": {
+    "ir_version": 2,
+    "id": "tpl_rapid_spike",
+    "name": "Pico Rápido",
+    "description": "Detecta incremento brusco",
+    "severity": "critical",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "window",
+      "stream": "default",
+      "where": null,
+      "window": {
+        "type": "tumbling",
+        "size_ms": 30000,
+        "gap_ms": null
+      },
+      "field": "value",
+      "agg": "delta",
+      "op": ">",
+      "value": 50
+    },
+    "partition_by": [
+      "sensor_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "tpl_order_payment_join": {
+    "ir_version": 2,
+    "id": "tpl_order_payment_join",
+    "name": "Unión Pedido-Pago",
+    "description": "Une pedidos con pagos. Solo con el motor embebido: los workers no unen streams",
+    "severity": "info",
+    "enabled": true,
+    "tags": [
+      "embedded-only"
+    ],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "order",
+            "alias": "order",
+            "where": null
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "payment",
+            "alias": "payment",
+            "where": {
+              "kind": "cmp",
+              "field": "order_id",
+              "op": "==",
+              "value": {
+                "ref": "order.order_id"
+              }
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 60000
+    },
+    "partition_by": [],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  },
+  "tpl_user_journey": {
+    "ir_version": 2,
+    "id": "tpl_user_journey",
+    "name": "Viaje del Usuario",
+    "description": "Secuencia de acciones",
+    "severity": "info",
+    "enabled": true,
+    "tags": [],
+    "pattern": {
+      "kind": "sequence",
+      "steps": [
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "action",
+              "op": "==",
+              "value": "page_view"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "action",
+              "op": "==",
+              "value": "add_to_cart"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        },
+        {
+          "event": {
+            "kind": "event",
+            "stream": "default",
+            "alias": null,
+            "where": {
+              "kind": "cmp",
+              "field": "action",
+              "op": "==",
+              "value": "checkout"
+            }
+          },
+          "mode": "match",
+          "contiguity": "relaxed",
+          "quantifier": null
+        }
+      ],
+      "within_ms": 300000
+    },
+    "partition_by": [
+      "sensor_id"
+    ],
+    "time_semantics": "processing",
+    "allowed_lateness_ms": 0,
+    "skip": "skip_past_last",
+    "cooldown_ms": 0,
+    "output": null
+  }
+}

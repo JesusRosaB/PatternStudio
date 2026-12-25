@@ -25,7 +25,8 @@ export function setLang(lang: Lang): void {
 
 export const useLang = (): Lang => useStore(store);
 
-function translator(lang: Lang): T {
+/** For code outside a component; components call `useT`. */
+export function translator(lang: Lang): T {
   return (key, params = {}) =>
     messages[lang][key].replace(/\{(\w+)\}/g, (whole, name: string) =>
       String(params[name] ?? whole),
