@@ -134,6 +134,19 @@ def test_bad_rule_id_rejected() -> None:
     assert parse_rule_payload(V2 | {"id": "A-b_c.d:e"}, S).id == "A-b_c.d:e"
 
 
+@pytest.mark.parametrize("payload", [V2, V1], ids=["v2", "v1"])
+@pytest.mark.parametrize("rule_id", [".", ".."])
+def test_rule_id_that_a_url_cannot_hold_is_refused(payload: dict[str, Any], rule_id: str) -> None:
+    e = _err(payload | {"id": rule_id})
+    assert e.status == 422 and e.code == "invalid_rule"
+    assert e.details == [{"path": "id", "message": "id must not be '.' or '..'"}]
+
+
+def test_rule_id_of_other_dots_is_accepted() -> None:
+    for rule_id in ("...", ".a", "a."):
+        assert parse_rule_payload(V2 | {"id": rule_id}, S).id == rule_id
+
+
 def test_deeply_nested_payload_is_422_not_crash() -> None:
     deep: Any = {"kind": "cmp", "field": "f", "op": "==", "value": 1}
     for _ in range(3000):

@@ -122,6 +122,8 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
         raise _invalid([{"path": "$", "message": "rule could not be processed"}]) from None
     if _RULE_ID_RE.fullmatch(rule.id) is None:
         raise _invalid([{"path": "id", "message": "id must match [A-Za-z0-9_.:-]{1,128}"}])
+    if rule.id in (".", ".."):  # a browser resolves them in a URL: /v2/rules/.. is /v2
+        raise _invalid([{"path": "id", "message": "id must not be '.' or '..'"}])
     return rule
 
 

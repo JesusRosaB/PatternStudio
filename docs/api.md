@@ -169,6 +169,8 @@ entries. A `validation_error` about the body or a parameter lists at most 20 `{"
 
 A rule is an IR v2 document (`"ir_version": 2`) or a v1 rule (`window_type`), which is compiled to
 v2. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an existing rule and does not create one.
+An `id` has 1 to 128 characters of `A-Za-z0-9_.:-`. `.` and `..` are refused, because browsers resolve them in a
+URL.
 
 **`kind` is required** on every pattern node and every predicate:
 
