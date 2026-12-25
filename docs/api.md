@@ -479,12 +479,12 @@ Known limitations:
 
 ## What is NOT verified
 
-**What ran for this guide** (2026-12-24, Windows 11, Python 3.12, no broker):
+**What ran for this guide** (2026-12-25, Windows 11, Python 3.12, no broker):
 
 | Command | Result |
 |---|---|
-| `pytest tests/unit` | `1832 passed, 14 xfailed in 149.07s` |
-| the same with Python 3.14.6 | `1832 passed, 14 xfailed in 154.19s` |
+| `pytest tests/unit` | `1918 passed, 19 xfailed in 157.98s` |
+| the same with Python 3.14.6, on 2026-12-24 at commit `9b7d311` | `1832 passed, 14 xfailed in 154.19s` |
 | `mypy patternstudio` | `Success: no issues found in 86 source files` |
 | `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
 | `ruff format --check patternstudio scripts tests/unit examples` | `184 files already formatted` |
@@ -492,8 +492,8 @@ Known limitations:
 The Kafka integration tests are not in this run, because they need a broker. The suite includes
 `tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real
 embedded server process. The quickstart of the README (curl, PowerShell and the Python client) also ran
-in a new environment with Python 3.14.6, installed with the command given there. The ruff commands leave out other directories: v1 code and some tests have
-older errors (92 with `ruff check .`).
+in a new environment with Python 3.14.6, installed with the command given there. The ruff commands
+leave out other directories: v1 code and some tests have older errors (92 with `ruff check .`).
 
 **Not verified:**
 
