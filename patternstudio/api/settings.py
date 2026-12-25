@@ -99,8 +99,8 @@ class Settings:
                 raise ValueError(f"{name} must be >= 1")
         if not math.isfinite(self.dryrun_timeout_s) or self.dryrun_timeout_s <= 0:
             raise ValueError("dryrun_timeout_s must be a finite number > 0")
-        if not math.isfinite(self.rule_lock_timeout_s) or self.rule_lock_timeout_s <= 0:
-            raise ValueError("rule_lock_timeout_s must be a finite number > 0")
+        if not 0 < self.rule_lock_timeout_s <= 3600:  # a lock refuses very long waits
+            raise ValueError("rule_lock_timeout_s must be > 0 and at most 3600")
         if self.dryrun_max_concurrent < 1:
             raise ValueError("dryrun_max_concurrent must be >= 1")
         if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:

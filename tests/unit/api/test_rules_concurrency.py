@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
@@ -131,3 +132,9 @@ def test_put_blocked_vs_restore_and_enable() -> None:
     c, d, store = setup()
     race(c, d, ("PUT", "/v2/rules/a", body("A")), ("POST", "/v2/rules/a/versions/1/restore", None))
     assert d.state["a"] == store.get("a").rule.description == "base"
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1e10, float("inf"), float("nan")])
+def test_the_wait_for_the_lock_has_limits(bad: float) -> None:
+    with pytest.raises(ValueError, match="rule_lock_timeout_s"):
+        Settings(rule_lock_timeout_s=bad)
