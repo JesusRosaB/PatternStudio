@@ -128,6 +128,10 @@ class RuleStore(Protocol):
         ...
 
     def get_version(self, rule_id: str, version: int) -> RuleVersion: ...
+    def is_enabled(self, rule_id: str) -> bool:
+        """Whether the rule is enabled; works for unreadable rules too."""
+        ...
+
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule: ...
     def delete(self, rule_id: str) -> None:
         """Forget the rule and, atomically, remember that the runtime must still drop it."""
@@ -299,6 +303,9 @@ class MemoryRuleStore:
             if v.version == version:
                 return v
         raise VersionNotFound(f"{rule_id} v{version}")
+
+    def is_enabled(self, rule_id: str) -> bool:
+        return self.get(rule_id).rule.enabled
 
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule:
         with self._lock:
@@ -645,6 +652,15 @@ class SqliteRuleStore:
         if r is None:
             raise VersionNotFound(f"{rule_id} v{version}")
         return RuleVersion(r[0], _parse_rule(r[1], rule_id), r[2], r[3])
+
+    def is_enabled(self, rule_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT enabled FROM rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+        if row is None:
+            raise RuleNotFound(rule_id)
+        return bool(row[0])
 
     def set_enabled(self, rule_id: str, enabled: bool) -> StoredRule:
         # One UPDATE: the stored JSON is patched in place, so a concurrent writer in another

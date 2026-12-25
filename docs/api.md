@@ -185,8 +185,9 @@ Registered streams (`/v2/streams`) only produce these warnings: events are not c
 
 **After an upgrade** a stored rule may break a check that is new. Such a rule does not run: startup logs
 the reason and marks it `failed`. The lists of rules and of versions still show it, with the reason in `invalid`
-(`null` for every other rule), so that you can correct it: `PUT` a new body or `DELETE` it. Other requests
-for that rule answer 409 `stored_rule_invalid`. If the stored text is damaged, the lists show only
+(`null` for every other rule), so that you can correct it: `PUT` a new body, restore an older version that
+is valid, or `DELETE` it. Other requests for that rule answer 409 `stored_rule_invalid`, and so does
+restoring a version that is itself invalid. If the stored text is damaged, the lists show only
 the `id`, and the other requests answer 500 `store_corrupt`.
 
 ### What `deploy_status` means

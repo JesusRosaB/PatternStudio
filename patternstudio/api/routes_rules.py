@@ -216,9 +216,9 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         with ctx.exclusive():
             with store_errors():
                 old = ctx.store.get_version(rule_id, version)
-                current = ctx.store.get(rule_id)
+                enabled = ctx.store.is_enabled(rule_id)  # the current rule may be unreadable
             # restore the rule body only: the current enabled flag is kept
-            rule = old.rule.model_copy(update={"enabled": current.rule.enabled}, deep=True)
+            rule = old.rule.model_copy(update={"enabled": enabled}, deep=True)
             ensure_safe_regex(rule, ctx.settings)
             if rule.enabled:
                 ensure_runnable(ctx, rule)

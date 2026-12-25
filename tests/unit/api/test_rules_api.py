@@ -665,3 +665,35 @@ def test_a_refused_rule_is_reported_at_startup(caplog: pytest.LogCaptureFixture)
     [text] = [r.getMessage() for r in caplog.records if "startup: rule b" in r.getMessage()]
     assert "1000" in text
     assert store.deploy_status_counts()["failed"] == 1  # what the metrics show
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_good_old_version_can_replace_an_invalid_current_rule(
+    enabled: bool, damaged: bool
+) -> None:
+    c, d, store = _with_refused_rule()
+    assert c.put("/v2/rules/b", json=v2("b")).status_code == 200  # version 2 is good
+    if not enabled:
+        assert c.post("/v2/rules/b/disable").status_code == 200
+    bad = '{"id": "b"' if damaged else json.dumps(store.versions("b")[0].document)  # type: ignore[union-attr]
+    store._conn.execute(
+        "INSERT INTO rule_versions (rule_id, version, rule_json, created_at_ms, note)"
+        " VALUES ('b', 3, ?, 0, '')",
+        (bad,),
+    )
+    store._conn.execute("UPDATE rules SET rule_json = ?, version = 3 WHERE id = 'b'", (bad,))
+    assert c.get("/v2/rules/b").status_code == (500 if damaged else 409)
+    applied, removed = len(d.applied), len(d.removed)
+
+    r = c.post("/v2/rules/b/versions/2/restore")
+
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["version"], body["invalid"], body["deploy_status"]) == (4, None, "deployed")
+    assert body["rule"]["enabled"] is enabled  # the state it had is kept
+    assert body["rule"]["pattern"] == c.get("/v2/rules/a").json()["rule"]["pattern"]
+    assert (len(d.applied) - applied, len(d.removed) - removed) == (enabled, not enabled)
+    assert c.put("/v2/rules/b", json=v2("b")).status_code == 200
+    assert c.post("/v2/rules/b/versions/99/restore").status_code == 404
+    assert c.post("/v2/rules/nope/versions/1/restore").status_code == 404

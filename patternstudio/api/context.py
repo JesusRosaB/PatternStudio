@@ -70,7 +70,7 @@ def store_errors() -> Iterator[None]:
             raise ApiError(
                 409,
                 "stored_rule_invalid",
-                "this release refuses the stored rule: replace or delete it",
+                "this release refuses the stored rule: replace, restore or delete it",
                 {"reason": trunc(exc.reason)},
             ) from None
         log.error("rule store error: %s: %s", type(exc).__name__, exc)
