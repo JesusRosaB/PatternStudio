@@ -285,7 +285,10 @@ def test_watermark_matches_deduped_and_carry_ids_of_bound_events() -> None:
     assert w1._dirty == {("t", 0)}  # watermark matches are unsaved work
     broker.leave("g", "w1", graceful=False)  # crash: no checkpoint
     w2 = _worker(broker, clock, _Tee(), member="w2", store=store, cfg=cfg)
-    _drain(w2)  # restored with both runs pending: they fire again, same ids
+    _drain(w2)  # restored with both runs pending, and the 3 s they had left at the snapshot
+    assert len(raw) == 2
+    clock.advance(3000)
+    w2.step()  # they fire again, same ids
     assert len(raw) == 4
     assert {m.match_id for m in raw[:2]} == {m.match_id for m in raw[2:]}
     assert dedup.suppressed == 2
@@ -751,5 +754,6 @@ def test_crash_restore_replay_gives_same_absence_match_ids(
         assert got == reference, crash_after
         by_id: dict[str, tuple[Any, ...]] = {}
         for m in raw:  # a replayed match is the same match: ids, ts and bound events
-            sig = (m.rule_id, m.ts_ms, m.event_ids)
+            # (in processing time a restart moves the deadline, see "Downtime" in the worker doc)
+            sig = (m.rule_id, m.ts_ms if semantics == "event" else None, m.event_ids)
             assert by_id.setdefault(m.match_id, sig) == sig

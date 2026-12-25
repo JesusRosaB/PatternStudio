@@ -121,10 +121,9 @@ exact v2 output for D1, D3, D4, D5 and D7.
 ### D8. The running services measure rules in processing time by arrival
 
 - **v1:** windows and sequences use the event's `timestamp`, also for a backlog.
-- **v2:** the worker (without `--event-time`) gives compiled v1 rules the time at which the broker
-  received the event, and the embedded API the time at which it reads the event, as
-  `time_semantics: "processing"` says. A device with a wrong clock cannot disturb a window, but events
-  that a device sends late, or in one go, count as happening when they are sent. Aggregates over time
+- **v2:** the worker (without `--event-time`) and the embedded API give compiled v1 rules the time at which
+  they process the event, by their own clock, as `time_semantics: "processing"` says. A device with a wrong clock cannot disturb a window, but events
+  that a device sends late, or in one go, count as happening when they are processed. Aggregates over time
   such as `rate` see the difference most. The engine as a library, the dry-run and a worker with
   `--event-time` use the event timestamps. Definition: `docs/runtime.md`, "Watermarks and timers".
 - **Tests:** the parity suite drives the engine with event timestamps, so it does not cover this;

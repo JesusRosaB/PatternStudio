@@ -16,7 +16,7 @@ thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
   clock, read for each event when it reaches the engine, and ignore ``timestamp``: old events sent
   now count as happening now, and the events of one batch as a burst (which the ``rate`` aggregate
   shows). Their alerts carry that time. A single-event rule reports the event's ``timestamp``. A
-  worker uses the broker's timestamp of the record instead (``docs/runtime.md``).
+  worker does the same with its own clock (``docs/runtime.md``).
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole

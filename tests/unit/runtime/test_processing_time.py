@@ -1,9 +1,8 @@
-"""The time of processing-time rules: fixed per event, whatever the batches, pauses and restarts."""
+"""Processing time is the worker's clock, for events and deadlines, without its downtime."""
 
 from __future__ import annotations
 
 import json
-import random
 from typing import Any
 
 import pytest
@@ -20,6 +19,7 @@ from patternstudio.runtime import (
     Worker,
     WorkerConfig,
 )
+from patternstudio.runtime.memory import partition_for_key
 
 T0 = 1_700_000_000_000
 HOUR = 3_600_000
@@ -73,7 +73,7 @@ class _Deployment:
         self.source.close()
 
     def produce(self, at: int, **event: Any) -> None:
-        """An event the broker received ``at`` ms after T0."""
+        """An event whose record is dated ``at`` ms after T0 (which must not matter)."""
         self.broker.produce("t", None, json.dumps(event).encode(), ts_ms=T0 + at)
 
     def run(self) -> None:
@@ -90,146 +90,367 @@ ABSENCE = _seq(10_000, _step("A"), _step("B", mode="not"))
 PAIR = _seq(10_000, _step("A"), _step("B"))
 
 
-# ------------------------------------------------------------------------ restarts and backlogs
+# ------------------------------------------------------------ one clock for events and deadlines
+@pytest.mark.parametrize("skew", [0, -9000, -30_000, 3000, 300_000, None])
+def test_record_timestamps_do_not_matter(skew: int | None) -> None:
+    """Five orders, each paid after 2 s; the producer's clock is wrong, or not sent at all."""
+    d = _Deployment(ABSENCE, partition_by=["o"])
+    d.start()
+    for order in range(5):
+        for t, wait in (("A", 2000), ("B", 18_000)):
+            ts_ms = 0 if skew is None else d.clock.now_ms() + skew
+            value = json.dumps({"t": t, "o": order, "timestamp": T0 - 300_000}).encode()
+            d.broker.produce("t", None, value, ts_ms=ts_ms)
+            for _ in range(wait // 1000):
+                d.worker.step()
+                d.clock.advance(1000)
+    assert d.alerts == []
+    d.produce(0, t="A", o=9)
+    d.run()
+    at = d.clock.now_ms() - T0
+    for _ in range(11):
+        d.clock.advance(1000)
+        d.run()
+    assert d.alerts == [at + 10_000]
+
+
+class _Ticking(ManualClock):
+    """Each reading takes ``step`` ms: the clock moves while a batch is processed."""
+
+    step = 0
+
+    def now_ms(self) -> int:
+        self._now += self.step
+        return self._now
+
+
+def test_a_batch_reads_the_clock_for_every_event() -> None:
+    d = _Deployment(_window("rate", ">", 5))
+    d.clock = clock = _Ticking(T0)
+    d.start()
+    d.worker.step()
+    for _ in range(100):
+        d.produce(0, v=1)
+    clock.step = 100
+    d.worker.step()
+    assert len(d.alerts) == 99
+    values = [m.details["value"] for m in d.sink.matches]
+    assert max(values) <= 20  # ten events per second, not a burst
+
+
+def test_a_backlog_counts_as_happening_when_it_is_read() -> None:
+    d = _Deployment(_window("count", ">=", 3))
+    for i in range(3):
+        d.produce(HOUR * i, v=1)
+    d.clock.set(T0 + 10 * HOUR)
+    d.start(poll_max=1)
+    d.run()
+    assert d.alerts == [10 * HOUR]
+
+
+# -------------------------------------------------------------------------- restarts: downtime
+def _open_run(d: _Deployment, age: int = 4000) -> None:
+    """An ``A``, then a clean stop ``age`` ms later."""
+    d.start()
+    d.produce(0, t="A")
+    d.worker.step()
+    d.clock.advance(age)
+    d.stop()
+
+
 @pytest.mark.parametrize("poll_max", [1, 500])
-@pytest.mark.parametrize("downtime", [5000, 20_000, HOUR])
-@pytest.mark.parametrize(("pattern", "alerts"), [(ABSENCE, []), (PAIR, [2000])])
-def test_an_event_that_waited_for_the_worker_keeps_its_time(
-    pattern: dict[str, Any], alerts: list[int], downtime: int, poll_max: int
+@pytest.mark.parametrize("downtime", [0, 5000, 20_000, HOUR])
+@pytest.mark.parametrize("pattern", [ABSENCE, PAIR])
+def test_downtime_does_not_count_against_within(
+    pattern: dict[str, Any], downtime: int, poll_max: int
 ) -> None:
     d = _Deployment(pattern)
-    d.start()
-    d.produce(0, t="A")
-    d.worker.step()
-    d.stop()
+    _open_run(d)
     d.produce(1000, t="X")
     d.produce(2000, t="B")
-    d.clock.set(T0 + downtime)
+    d.clock.advance(downtime)
     d.start(poll_max=poll_max)
     d.run()
-    assert d.alerts == alerts
+    assert d.alerts == ([] if pattern is ABSENCE else [4000 + downtime])
+    if pattern is PAIR:
+        assert d.sink.matches[0].details["duration_ms"] == 4000
+        assert d.sink.matches[0].event_ts["step_0"] == [T0]  # when it really arrived
     d.clock.advance(60_000)
     d.run()
-    assert d.alerts == alerts
+    assert len(d.alerts) == (pattern is PAIR)
 
 
-@pytest.mark.parametrize("poll_max", [1, 2, 500])
-def test_heartbeats_that_waited_are_not_an_absence(poll_max: int) -> None:
-    d = _Deployment(_seq(30_000, _step("hb"), _step("hb", mode="not")))
-    d.start()
-    d.produce(0, t="hb")
-    d.worker.step()
-    d.stop()
-    for at in range(10_000, 60_001, 10_000):
-        d.produce(at, t="hb")
-    d.clock.set(T0 + 120_000)
-    d.start(poll_max=poll_max)
-    d.run()
-    assert d.alerts == [90_000]
-
-
-def test_a_real_absence_during_a_pause_still_alerts_once() -> None:
+def test_an_absence_waits_for_the_rest_of_its_time_after_a_restart() -> None:
     d = _Deployment(ABSENCE)
+    _open_run(d)
+    d.clock.advance(HOUR)
     d.start()
-    d.produce(0, t="A")
-    d.worker.step()
-    d.stop()
-    d.produce(11_000, t="B")
-    d.clock.set(T0 + 20_000)
-    d.start(poll_max=1)
-    d.run()
-    assert d.alerts == [10_000]
-
-
-def test_a_backlog_without_a_snapshot_gives_the_same_alerts() -> None:
-    d = _Deployment(ABSENCE)
-    for at, t in ((0, "A"), (3000, "B"), (20_000, "A"), (40_000, "X"), (41_000, "A")):
-        d.produce(at, t=t)
-    d.clock.set(T0 + 42_000)
-    d.start(poll_max=1)
-    d.run()
-    assert d.alerts == [30_000]
-    d.clock.set(T0 + 60_000)
-    d.run()
-    assert d.alerts == [30_000, 51_000]
-
-
-def test_a_kill_and_redelivery_do_not_move_the_time_of_an_event() -> None:
-    d = _Deployment(ABSENCE)
-    d.start()
-    d.produce(0, t="A")
-    d.worker.step()  # processed, never checkpointed
-    d.broker.leave("g", "w1", graceful=False)
-    d.clock.set(T0 + 9000)
-    d.start()
-    d.run()
-    d.clock.set(T0 + 10_000)
-    d.run()
-    assert d.alerts == [10_000]
-
-
-def test_a_worker_that_lags_does_not_run_deadlines_ahead_of_its_events() -> None:
-    d = _Deployment(ABSENCE)
-    d.start(poll_max=1)
-    d.produce(0, t="A")
-    d.worker.step()
-    d.produce(1000, t="X")
-    d.produce(2000, t="B")
-    d.clock.set(T0 + 30_000)  # the worker was stuck
-    d.run()
-    assert d.alerts == []
-
-
-def test_offsets_that_never_arrive_delay_deadlines_only_for_a_while() -> None:
-    """Transaction markers count in the log end but are never delivered."""
-    d = _Deployment(_seq(3000, _step("A"), _step("B", mode="not")))
-    d.start()
-    end = d.source.end_offset
-    d.source.end_offset = lambda t, p: end(t, p) + 1  # type: ignore[method-assign]
-    d.source.cached_end_offset = d.source.end_offset  # type: ignore[method-assign]
-    d.produce(0, t="A")
-    d.run()
-    d.clock.set(T0 + 4000)
-    d.run()
-    assert d.alerts == []
-    d.clock.set(T0 + 10_000)
-    d.run()
-    assert d.alerts == [3000]
-
-
-# ------------------------------------------------------------------- what the time of an event is
-def test_the_broker_timestamp_wins_over_the_device_and_the_clock() -> None:
-    d = _Deployment(PAIR)
-    d.start()
-    d.produce(0, t="A", timestamp=T0 - 300_000)
-    d.produce(2000, t="B", timestamp=T0 + 300_000)
-    d.clock.set(T0 + 100_000)
-    d.run()
-    assert d.alerts == [2000]
-
-
-@pytest.mark.parametrize("ts_ms", [0, 1000 * (T0 + 1)])
-def test_an_unusable_broker_timestamp_falls_back_to_the_clock(ts_ms: int) -> None:
-    """None at all, or beyond the skew limit (microseconds sent as milliseconds)."""
-    d = _Deployment(PAIR)
-    d.start()
-    for t in "AB":
+    for _ in range(5):
+        d.run()
         d.clock.advance(1000)
-        value = json.dumps({"t": t, "timestamp": T0}).encode()
-        d.broker.produce("t", None, value, ts_ms=ts_ms)
-        d.worker.step()
-    assert d.alerts == [2000]
+    assert d.alerts == []
+    for _ in range(3):
+        d.clock.advance(1000)
+        d.run()
+    assert d.alerts == [HOUR + 10_000]
 
 
-@pytest.mark.parametrize("poll_max", [1, 7, 500])
-def test_rate_does_not_depend_on_the_poll_size(poll_max: int) -> None:
-    d = _Deployment(_window("rate", ">", 5))
-    for i in range(100):
-        d.produce(100 * i, v=1)
-    d.clock.set(T0 + 10_000)
-    d.start(poll_max=poll_max)
+def test_repeated_restarts_add_up() -> None:
+    d = _Deployment(ABSENCE)
+    _open_run(d, 2000)
+    for _ in range(3):  # 2 s up, one hour down
+        d.clock.advance(HOUR)
+        d.start()
+        d.run()
+        d.clock.advance(2000)
+        d.run()
+        d.stop()
+    d.produce(0, t="B")
+    d.clock.advance(HOUR)
+    d.start()
     d.run()
-    assert len(d.alerts) == 99
+    d.clock.advance(HOUR)
+    d.run()
+    assert d.alerts == []
+
+
+def test_a_stop_before_the_partition_was_heard_keeps_its_downtime() -> None:
+    d = _Deployment(ABSENCE)
+    _open_run(d)
+    d.clock.advance(HOUR)
+    d.start()  # no step: a rebalance takes the partition away at once
+    d.clock.advance(30_000)
+    d.stop()
+    d.start()
+    d.produce(0, t="B")
+    d.run()
+    d.clock.advance(60_000)
+    d.run()
+    assert d.alerts == []
+
+
+def test_the_parts_of_an_all_of_wait_too() -> None:
+    items = [_step(t)["event"] | {"alias": t} for t in "AB"]
+    d = _Deployment({"kind": "all_of", "within_ms": 10_000, "items": items})
+    _open_run(d)
+    d.produce(0, t="B")
+    d.clock.advance(HOUR)
+    d.start()
+    d.run()
+    assert d.alerts == [HOUR + 4000]
+
+
+def test_state_is_not_evicted_for_the_time_the_worker_was_down() -> None:
+    d = _Deployment(_seq(10_000, _step("A"), _step("B")) | {"within_ms": None})
+    d.start(state_ttl_ms=60_000)
+    d.produce(0, t="A")
+    d.worker.step()
+    d.stop()
+    d.clock.advance(HOUR)
+    d.start(state_ttl_ms=60_000)
+    d.run()
+    d.produce(0, t="B")
+    d.run()
+    assert d.alerts == [HOUR]
+
+
+def test_windows_do_not_stretch_over_downtime() -> None:
+    d = _Deployment(_window("count", ">=", 2))
+    d.start()
+    d.produce(0, v=1)
+    d.worker.step()
+    d.stop()
+    d.clock.advance(HOUR)
+    d.start()
+    d.produce(0, v=1)
+    d.run()
+    assert d.alerts == []
+
+
+def test_a_restart_with_the_clock_set_back_does_not_shift() -> None:
+    d = _Deployment(ABSENCE)
+    _open_run(d)
+    d.clock.set(T0 + 1000)
+    d.start()
+    d.run()
+    d.clock.set(T0 + 10_000)
+    d.run()
+    assert d.alerts == [10_000]
+
+
+def test_event_time_state_is_not_shifted() -> None:
+    d = _Deployment(ABSENCE)
+    d.start(watermark=EventTimeWatermark())
+    d.produce(0, t="A", timestamp=T0)
+    d.worker.step()
+    d.stop()
+    d.clock.advance(HOUR)
+    d.start(watermark=EventTimeWatermark())
+    d.produce(0, t="X", timestamp=T0 + 11_000)
+    d.run()
+    assert d.alerts == [10_000]
+
+
+def test_a_snapshot_without_its_time_counts_no_downtime(caplog: pytest.LogCaptureFixture) -> None:
+    d = _Deployment(ABSENCE)
+    _open_run(d)
+    [(key, doc)] = d.store._docs.items()
+    snap = json.loads(doc)
+    del snap["saved_at_ms"]
+    d.store._docs[key] = json.dumps(snap)
+    d.clock.advance(HOUR)
+    d.start()
+    d.run()
+    assert d.alerts == [10_000]
+    texts = [r.getMessage() for r in caplog.records if "older release" in r.getMessage()]
+    assert len(texts) == 1
+
+
+# ------------------------------------------------------- restarts: the other partitions come first
+KEYS = {partition_for_key(k, 2): k for k in (b"a", b"b", b"c", b"d", b"e")}
+
+
+def _two_partitions(ahead: int) -> tuple[_Deployment, _Ticking]:
+    """Partition 1 holds an ``A`` and, unread, its ``B``; ``ahead`` records of partition 0 are
+    delivered before it. The worker was down for a minute."""
+    d = _Deployment(ABSENCE)
+    d.broker = MemoryBroker({"t": 2})
+    [rule] = [Rule.model_validate({"id": "r", "name": "r", "pattern": ABSENCE})]
+    d.broker.publish_rule(RuleUpdate("r", rule, 1))
+    d.clock = clock = _Ticking(T0)
+    d.start()
+    d.broker.produce("t", KEYS[1], b'{"t": "A"}')
+    d.worker.step()
+    d.stop()
+    for _ in range(ahead):
+        d.broker.produce("t", KEYS[0], b'{"t": "X"}')
+    if ahead:
+        d.broker.produce("t", KEYS[1], b'{"t": "B"}')
+    clock.advance(60_000)
+    return d, clock
+
+
+def _partition_0_first(d: _Deployment) -> None:
+    poll, held = d.source.poll, []
+
+    def ordered(max_records: int = 500) -> list[Any]:
+        held.extend(poll(100_000))
+        held.sort(key=lambda r: (r.partition, r.offset))
+        out = held[:max_records]
+        del held[:max_records]
+        return out
+
+    d.source.poll = ordered  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("cost_ms", [1, 5, 10])
+def test_a_long_backlog_of_another_partition_is_downtime_too(cost_ms: int) -> None:
+    d, clock = _two_partitions(5000)
+    d.start()
+    _partition_0_first(d)
+    clock.step = cost_ms
+    d.run()
+    clock.step = 0
+    clock.advance(60_000)
+    d.run()
+    assert d.alerts == []
+
+
+def test_a_busy_partition_does_not_hold_the_alerts_of_a_quiet_one_for_ever() -> None:
+    d, clock = _two_partitions(0)
+    d.start(poll_max=1)
+    for _ in range(90):  # every poll is full: the worker never catches up
+        d.broker.produce("t", KEYS[0], b'{"t": "X"}')
+        d.worker.step()
+        clock.advance(1000)
+    assert len(d.alerts) == 1
+    assert 70_000 <= d.alerts[0] <= 131_000
+
+
+def test_an_unknown_log_end_and_empty_polls_after_a_restart() -> None:
+    d, clock = _two_partitions(1)
+    d.start()
+    d.source.end_offset = lambda t, p: None  # type: ignore[method-assign,assignment,return-value]
+    poll, empty = d.source.poll, [1, 2]
+    d.source.poll = (  # type: ignore[method-assign]
+        lambda n=500: [] if empty and empty.pop() else poll(n)
+    )
+    for _ in range(4):
+        clock.advance(1000)
+        d.worker.step()
+    clock.advance(60_000)
+    d.run()
+    assert d.alerts == []
+
+
+def test_a_crash_delays_the_alert_of_a_quiet_partition_by_a_minute_at_most() -> None:
+    d = _Deployment(_seq(HOUR, _step("A"), _step("B", mode="not")))
+    d.start()
+    d.produce(0, t="A")
+    for _ in range(59 * 60):
+        d.worker.step()
+        d.clock.advance(1000)
+    assert d.worker.metrics["checkpoints"] <= 60
+    d.broker.leave("g", "w1", graceful=False)
+    d.start()
+    while not d.alerts and d.clock.now_ms() < T0 + 3 * HOUR:
+        d.worker.step()
+        d.clock.advance(1000)
+    assert HOUR <= d.alerts[0] <= HOUR + 61_000
+    d.clock.advance(HOUR)
+    d.run()
+    saved = d.worker.metrics["checkpoints"]
+    d.clock.advance(HOUR)
+    d.run()
+    assert d.worker.metrics["checkpoints"] == saved  # nothing pending: not saved again
+
+
+# ----------------------------------------------------------------- partitions rebuilt in process
+class _FlakySink(MemorySink):
+    failures = 0
+
+    def emit(self, match: Any) -> None:
+        if self.failures:
+            self.failures -= 1
+            raise OSError("sink down")
+        super().emit(match)
+
+
+def test_a_sink_failure_does_not_postpone_an_absence_by_its_whole_window() -> None:
+    d = _Deployment(ABSENCE)
+    d.sink = sink = _FlakySink()
+    d.start()
+    d.produce(0, t="A")
+    d.worker.step()
+    d.clock.advance(6000)
+    d.run()  # saved; the partition is quiet from here on
+    sink.failures = 3
+    for _ in range(10):
+        d.clock.advance(1000)
+        d.run()
+    assert len(d.alerts) == 1
+    assert d.clock.now_ms() == T0 + 16_000
+
+
+def test_events_replayed_after_a_sink_outage_still_cancel() -> None:
+    d = _Deployment(ABSENCE)
+    rule = Rule.model_validate({"id": "c", "name": "c", "pattern": _step("C")["event"]})
+    d.broker.publish_rule(RuleUpdate("c", rule, 1))
+    d.sink = sink = _FlakySink()
+    d.start(snapshot_every_events=1)
+    d.produce(0, t="A")
+    d.worker.step()
+    d.worker.config = WorkerConfig(topics={"t": "default"}, snapshot_every_ms=HOUR)
+    d.clock.advance(8000)
+    d.produce(0, t="B")
+    d.worker.step()
+    d.clock.advance(4000)
+    sink.failures = 8
+    d.produce(0, t="C")
+    for _ in range(100):
+        d.worker.step()
+        d.clock.advance(1000)
+    assert [m.rule_id for m in d.sink.matches] == ["c"]
 
 
 # ------------------------------------------------------------------------------ time steps back
@@ -275,9 +496,11 @@ def test_a_cooldown_does_not_outlast_a_clock_correction() -> None:
     d = _Deployment({"kind": "event"}, cooldown_ms=5000)
     d.start()
     d.produce(0, v=1)
-    for i in range(12):
-        d.produce(-HOUR + 1000 * i, v=1)
     d.run()
+    for i in range(12):
+        d.clock.set(T0 - HOUR + 1000 * i)
+        d.produce(0, v=1)
+        d.run()
     assert d.alerts == [0, -HOUR + 5000, -HOUR + 10_000]
 
 
@@ -285,50 +508,12 @@ def test_all_of_goes_on_after_a_clock_correction() -> None:
     items = [_step(t)["event"] | {"alias": t} for t in "AB"]
     d = _Deployment({"kind": "all_of", "within_ms": 10_000, "items": items})
     d.start()
-    d.produce(0, t="A")
-    d.produce(-HOUR, t="A")
-    d.produce(-HOUR + 1000, t="B")
-    d.produce(0, t="B")
-    d.produce(-HOUR + 2000, t="A")
-    d.produce(-HOUR + 3000, t="B")
-    d.run()
-    assert d.alerts == [-HOUR + 1000, -HOUR + 3000]
-
-
-def test_backlog_matches_do_not_depend_on_batches_or_crashes() -> None:
-    window = _window("count", ">=", 4)
-    window["window"]["size_ms"] = 1500
-    patterns = {"absence": _seq(2000, _step("A"), _step("B", mode="not")), "window": window}
-    patterns["pair"] = _seq(2000, _step("A"), _step("B"))
-
-    def ids(log: list[tuple[int, str]], poll_max: int, crashes: tuple[int, ...] = ()) -> set[str]:
-        d = _Deployment(patterns["pair"])
-        for name, pattern in patterns.items():
-            rule = Rule.model_validate({"id": name, "name": name, "pattern": pattern})
-            d.broker.publish_rule(RuleUpdate(name, rule, 1))
-        for at, t in log:
-            d.produce(at, t=t, v=1)
-        d.clock.set(T0 + HOUR)
-        for steps in crashes:
-            d.start(poll_max=poll_max, snapshot_every_events=7)
-            for _ in range(steps):
-                d.worker.step()
-            d.broker.leave("g", f"w{d.lives}", graceful=False)
-            d.clock.advance(30_000)
-        d.start(poll_max=poll_max, snapshot_every_events=7)
+    times = ((0, "A"), (-HOUR, "A"), (-HOUR + 1000, "B"))
+    for at, t in (*times, (0, "B"), (-HOUR + 2000, "A"), (-HOUR + 3000, "B")):
+        d.clock.set(T0 + at)
+        d.produce(0, t=t)
         d.run()
-        return {m.match_id for m in d.sink.matches}
-
-    rng = random.Random(1)
-    for _ in range(20):
-        now, log = 0, []
-        for _ in range(60):
-            now += rng.choice([0, 100, 300, 900, 2500])
-            log.append((now, rng.choice("AABX")))
-        reference = ids(log, 1)
-        assert len(reference) > 20
-        assert ids(log, 7) == ids(log, 500) == reference
-        assert ids(log, 5, crashes=(4, 3)) == reference
+    assert d.alerts == [-HOUR + 1000, -HOUR + 3000]
 
 
 # ------------------------------------------------------- refused rules and records are reported
@@ -355,6 +540,7 @@ def test_a_refused_rule_does_not_cost_the_other_rules_their_runs(
     d.stop()
     _with_refused_rule(d)
     d.produce(2000, t="B")
+    d.clock.advance(2000)
     d.start()
     d.run()
     assert d.alerts == [2000]

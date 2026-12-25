@@ -515,6 +515,12 @@ class SequenceMatcher:
     def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
         return {"seq": int(data["seq"]), "runs": copy.deepcopy(data["runs"])}
 
+    def shift_state(self, state: dict[str, Any], ms: int) -> None:
+        for run in state["runs"]:  # not ``ts``: when the events arrived does not change
+            for name in ("start_ts", "last_ts", "end_ts"):
+                if name in run:
+                    run[name] += ms
+
 
 @register_matcher("sequence")
 def _build_sequence(rule: Rule, node: SequenceNode) -> SequenceMatcher:

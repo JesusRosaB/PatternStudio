@@ -20,8 +20,16 @@ later cannot bring the rule back. Versions are ints ``>= 0``.
 time: it calls ``engine.on_watermark`` only with a value strictly greater than the last one
 (:attr:`PartitionRuntime.watermark`, ``None`` before the first), so it never moves backwards.
 
+**Timers.** The time a partition had no worker does not count against ``within_ms``. A snapshot
+holds the wall time it stands for (``saved_at_ms``); :attr:`stopped_ms` of the restored runtime is
+that time, and :meth:`start_timers` moves the open runs of processing-time rules by what has passed
+since then. Until it is called the runtime is asleep: nothing may advance its watermark or offer it
+an event, and a snapshot of it still stands for the old time.
+
 **Snapshot.** ``{"v": 1, "topic", "partition", "next_offset", "engine": Engine.snapshot(),
-"rules_version": {rule_id: version}, "watermark": int | None}``. ``watermark`` was added in
+"rules_version": {rule_id: version}, "watermark": int | None, "saved_at_ms": int | None}``.
+``saved_at_ms`` may be missing or ``None`` (an older release, or a caller without a clock): the
+downtime is then unknown and counts as none. ``watermark`` was added in
 Plan 3 Task 5 without bumping ``v``: :meth:`PartitionRuntime.restore` accepts a document
 without it (written before) and restores the engine snapshot's ``watermark`` (``None`` if
 that has none either); a restored watermark is never below the engine's. When present it
@@ -52,9 +60,18 @@ from patternstudio.runtime.contracts import RuleUpdate
 SNAPSHOT_VERSION = 1
 
 _KEYS = frozenset(
-    {"v", "topic", "partition", "next_offset", "engine", "rules_version", "watermark"}
+    {
+        "v",
+        "topic",
+        "partition",
+        "next_offset",
+        "engine",
+        "rules_version",
+        "watermark",
+        "saved_at_ms",
+    }
 )
-_OPTIONAL_KEYS = frozenset({"watermark"})  # absent in snapshots written before Task 5
+_OPTIONAL_KEYS = frozenset({"watermark", "saved_at_ms"})  # absent in older snapshots
 
 
 _MAX_INT64 = 2**63 - 1
@@ -142,6 +159,8 @@ class PartitionRuntime:
         self.next_offset = next_offset
         self.skipped_rules: dict[str, str] = {}  # rule_id -> why ``restore`` left it out
         self.watermark: int | None = None  # last value passed to ``engine.on_watermark``
+        self.stopped_ms: int | None = None  # asleep since (wall time); ``None``: timers running
+        self.shift_ms = 0  # how far ``start_timers`` moved the runs (0 again once saved)
         self.engine = Engine(
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
         )
@@ -175,6 +194,20 @@ class PartitionRuntime:
             part = max(1, ttl // 10)
             evict = wm // part > previous // part
         return self.engine.on_watermark(wm, evict=evict)
+
+    def start_timers(self, now_ms: int) -> None:
+        """Wake up at ``now_ms``: the time since :attr:`stopped_ms` is left out of the limits of
+        the open runs. No-op when the timers run; a clock that went back counts as no downtime."""
+        if self.stopped_ms is None:
+            return
+        self.shift_ms = max(0, now_ms - self.stopped_ms)
+        self.stopped_ms = None
+        self.engine.shift_time(self.shift_ms)
+
+    def stopped_since(self, now_ms: int) -> int:
+        """The wall time from which to count downtime if this runtime is dropped at ``now_ms`` and
+        restored from its last snapshot, provided it processed no event after it."""
+        return now_ms - self.shift_ms if self.stopped_ms is None else self.stopped_ms
 
     def apply_rule(self, update: RuleUpdate) -> None:
         """Apply an upsert or tombstone if it is newer than the applied update.
@@ -249,9 +282,9 @@ class PartitionRuntime:
             del self._versions[rule_id]
         return removed
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, now_ms: int | None = None) -> dict[str, Any]:
         """``{"v", "topic", "partition", "next_offset", "engine", "rules_version",
-        "watermark"}``."""
+        "watermark", "saved_at_ms"}``; ``now_ms`` is the wall clock (``None``: unknown)."""
         return {
             "v": SNAPSHOT_VERSION,
             "topic": self.topic,
@@ -260,6 +293,7 @@ class PartitionRuntime:
             "engine": self.engine.snapshot(),
             "rules_version": dict(self._versions),
             "watermark": self.watermark,
+            "saved_at_ms": now_ms if self.stopped_ms is None else self.stopped_ms,
         }
 
     @classmethod
@@ -294,6 +328,8 @@ class PartitionRuntime:
         snapshot's keeps its state, an edited one replaces it (so edited static rule configs
         take effect), and snapshot rules absent from ``rules`` are kept.
 
+        The runtime comes back asleep if the snapshot holds its wall time (module doc, Timers).
+
         ``strict`` and ``max_run_events`` are engine options (see the constructor; not part of
         ``data``).
 
@@ -302,8 +338,9 @@ class PartitionRuntime:
         the other rules keep theirs; :attr:`skipped_rules` says which and why.
 
         Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
-        keys (``watermark`` may be missing: ``None``), bad types, ``partition``/``next_offset``
-        outside ``0..2**63-1``, a ``watermark`` neither ``None`` nor an int64, a negative or
+        keys (``watermark`` and ``saved_at_ms`` may be missing: ``None``), bad types,
+        ``partition``/``next_offset`` outside ``0..2**63-1``, a ``watermark`` or ``saved_at_ms``
+        neither ``None`` nor an int64, a negative or
         non-int version, an engine rule without a version, an invalid engine snapshot)
         raises ``ValueError`` and no runtime is built. Do not mutate ``data`` afterwards:
         restored matcher states may keep references to its event objects.
@@ -318,6 +355,9 @@ class PartitionRuntime:
         watermark = data.get("watermark")
         if watermark is not None and not is_watermark(watermark):
             raise _invalid(f"watermark must be None or an int in the int64 range: {watermark!r}")
+        saved_at = data.get("saved_at_ms")
+        if saved_at is not None and not is_watermark(saved_at):
+            raise _invalid(f"saved_at_ms must be None or an int in the int64 range: {saved_at!r}")
         topic, partition, next_offset = data["topic"], data["partition"], data["next_offset"]
         if not isinstance(topic, str):
             raise _invalid(f"topic must be a str, got {topic!r}")
@@ -359,6 +399,7 @@ class PartitionRuntime:
         if is_watermark(engine_wm) and (watermark is None or watermark < engine_wm):
             watermark = engine_wm
         rt.watermark = watermark
+        rt.stopped_ms = saved_at
         rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)
         return rt

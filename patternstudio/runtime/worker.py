@@ -44,25 +44,29 @@ dirty: they are unsaved work, so the time-based checkpoint saves them (after the
 that delivers them), and a failed flush resets the partition, whose replay from the last good
 snapshot fires them again with the same ``match_id`` (ids derive from the bound events, never
 from the watermark that fired them). A watermark that fires nothing does not dirty the
-partition (an idle partition is not re-saved every tick). A sink ``emit`` failure on a
-watermark match resets the partition like a record failure. ``metrics["watermarks"]``
-counts applied advances.
+partition (an idle partition is not re-saved every tick; see Downtime for the exception). A sink
+``emit`` failure on a watermark match resets the partition like a record failure.
+``metrics["watermarks"]`` counts applied advances.
 
 **The time of an event.** Event-time rules see the decoded event timestamp. Processing-time rules
-that keep state see the moment the broker received the record (``Record.ts_ms``), whatever the event
-says: it is the same in every batch, after a restart and when the record is delivered again. A
-record without a usable one (none, or beyond the skew limit below) gets the clock when it is
-processed. With an event-time policy (``EventTimeWatermark``) the event timestamps are the only
-time there is, for every rule.
+that keep state use one clock for everything: the worker's, read once for each event when it is
+processed, and for their deadlines. Neither the event's timestamp nor the record's
+(``Record.ts_ms``) matters, so a producer with a wrong clock cannot disturb them. Events that
+waited in the log therefore count as happening when they are read, in a burst. With an event-time
+policy (``EventTimeWatermark``) the event timestamps are the only time there is, for every rule.
 
-**Backlog.** With any other policy the watermark must not pass events that wait in the log, or an
-absence would alert although the event that cancels it is there. So the policy is given the clock
-only when the partition is read up to its end (the source's ``end_offset`` at the assignment, then
-its ``cached_end_offset`` or, without one, ``end_offset``); before that, the time of the newest
-record processed.
-A partition that is behind but delivers nothing for ``MAX_HOLD_MS`` gets the clock too: a log end
-can count offsets that are never delivered (transaction markers), and deadlines must not wait for
-ever.
+**Downtime.** Time without a worker must not count against ``within_ms``, or an absence would alert
+although the event that cancels it waits in the log. So a snapshot holds the wall time it was taken
+at, and a partition restored from it sleeps: no watermark. It wakes (:meth:`PartitionRuntime.
+start_timers`, which moves the open runs by the time since the snapshot) when its first record
+arrives, or at the end of a step whose poll was not full (nothing else was waiting to be read), or
+when it has slept for as long again as it was down: a worker that never catches up must not hold
+back alerts for ever. After that the clock runs, so a run has the rest of its ``within_ms`` for its
+events to be read. A partition rebuilt after a failure without having processed anything since its
+snapshot continues from the failure instead of from the snapshot, which may be old. After a crash
+nobody knows how long the worker lived on after its last snapshot, so that time counts as downtime
+too and an absence alerts that much later. To keep it short, a quiet partition with pending
+deadlines is saved again every ``QUIET_SAVE_MS``. With an event-time policy nothing sleeps or moves.
 
 **Timestamps ahead of the clock.** An event whose time is more than
 ``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
@@ -338,8 +342,8 @@ class _Failures:
     poison_count: int = 0
 
 
-MAX_HOLD_MS = 10_000
-"""How long a partition that is behind and delivers nothing may hold back its deadlines."""
+QUIET_SAVE_MS = 60_000
+"""How often a partition without new records is saved again while a deadline is pending."""
 
 
 class _CorruptSnapshot(Exception):
@@ -457,14 +461,6 @@ class WorkerConfig:
         object.__setattr__(self, "topics", MappingProxyType(topics))
 
 
-def _processing_time(broker_ms: int, clock_ms: int, max_skew_ms: int | None) -> int:
-    """When a record arrived: its broker timestamp, or the clock if that is unusable (not set, or
-    further ahead than the skew limit allows)."""
-    if broker_ms <= 0 or (max_skew_ms is not None and broker_ms > clock_ms + max_skew_ms):
-        return clock_ms
-    return broker_ms
-
-
 class Worker:
     """Consumes ``source``, runs one engine per assigned partition, emits matches to ``sink``.
 
@@ -505,10 +501,11 @@ class Worker:
         self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
         self._wm_policies: dict[TopicPartition, WatermarkPolicy] = {}  # private copies
         self._step_max_ts: dict[TopicPartition, int] = {}  # greatest event ts of this step
-        # processing time under a backlog (see the module doc)
-        self._rule_time: dict[TopicPartition, int] = {}  # newest processing time of an event
-        self._catch_up: dict[TopicPartition, int] = {}  # log end at the assignment
-        self._held: dict[TopicPartition, tuple[int, int]] = {}  # (next_offset, clock) of the hold
+        # partitions asleep since a restore (module doc, Downtime): clock of the restore
+        self._asleep: dict[TopicPartition, int] = {}
+        # of a partition dropped after a failure: its next_offset, and when its timers stopped
+        self._stopped: dict[TopicPartition, tuple[int, int]] = {}
+        self._no_save_time_logged = False
         self._wm_errors_logged: dict[TopicPartition, set[str]] = {}  # rate-limited logging
         # event-time rules under processing time (bounded, oldest forgotten first)
         self._mismatch_warned: dict[str, None] = {}
@@ -654,7 +651,6 @@ class Worker:
             rt = self._load_runtime(tp)
             self._resume(tp)  # before the seek: a paused partition must fetch from there
             self.source.seek(rt.topic, rt.partition, rt.next_offset)
-            log_end = None if self._event_time else self._log_end(tp, "end_offset")
         except Exception:
             n = self._note_failure(tp, "load").count
             delay = self._backoff_ms(n)
@@ -674,8 +670,13 @@ class Worker:
         self._runtimes[tp] = rt
         if policy is not None:
             self._wm_policies[tp] = policy
-        if log_end is not None:
-            self._catch_up[tp] = log_end
+        if self._event_time:
+            rt.stopped_ms = None  # event timestamps know no downtime
+        elif rt.stopped_ms is not None:
+            offset, since = self._stopped.get(tp, (None, 0))
+            if offset == rt.next_offset:
+                rt.stopped_ms = max(rt.stopped_ms, since)
+            self._asleep[tp] = self.clock.now_ms()
         self._step_max_ts.pop(tp, None)
         self._rule_errors_seen[tp] = rt.engine.stats["rule_errors"]
         self._since[tp] = 0
@@ -723,6 +724,13 @@ class Worker:
                 self._corrupt(tp, f"snapshot next_offset {rt.next_offset} past log end {end}")
                 return self._fresh_runtime(tp)
         self.metrics["snapshots_restored"] += 1
+        if rt.stopped_ms is None and not self._event_time and not self._no_save_time_logged:
+            self._no_save_time_logged = True
+            logger.warning(
+                "partition %s: the snapshot was written by an older release and does not say when; "
+                "the time the worker was down counts against within_ms (logged once)",
+                tp,
+            )
         for rule_id, why in rt.skipped_rules.items():
             self.metrics["snapshot_rules_skipped"] += 1
             logger.error(
@@ -776,6 +784,7 @@ class Worker:
         self._failures.pop(tp, None)
         self._retry_at.pop(tp, None)
         self._poison.pop(tp, None)
+        self._stopped.pop(tp, None)
         self._skips_logged = {s for s in self._skips_logged if s[0] != tp}
         self._lost.discard(tp)
         self._resume(tp)
@@ -784,9 +793,7 @@ class Worker:
         self._runtimes.pop(tp, None)
         self._wm_policies.pop(tp, None)
         self._step_max_ts.pop(tp, None)
-        self._rule_time.pop(tp, None)
-        self._catch_up.pop(tp, None)
-        self._held.pop(tp, None)
+        self._asleep.pop(tp, None)
         self._wm_errors_logged.pop(tp, None)
         self._rule_errors_seen.pop(tp, None)
         self._since.pop(tp, None)
@@ -832,6 +839,9 @@ class Worker:
         of clock time (then the partition stays pending until :meth:`_recover_pending`)."""
         self.metrics["partition_resets"] += 1
         self._skip.add(tp)  # the rest of the current batch is redelivered after the seek
+        rt = self._runtimes.get(tp)
+        if rt is not None:
+            self._stopped[tp] = (rt.next_offset, rt.stopped_since(self.clock.now_ms()))
         self._drop(tp)
         if delay_ms <= 0:
             self._install(tp)
@@ -979,12 +989,14 @@ class Worker:
                 self._flush_failed()
                 return False
         try:
-            self.store.save(rt.topic, rt.partition, rt.snapshot())
+            self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
         except Exception:
             self.metrics["checkpoint_failures"] += 1
             logger.exception("checkpoint of partition %s failed; offset not committed", tp)
             return False
         self._dirty.discard(tp)
+        rt.shift_ms = 0
+        self._stopped.pop(tp, None)
         self.metrics["checkpoints"] += 1
         self._progress(tp, "flush")
         poison = self._poison.get(tp)
@@ -1017,9 +1029,16 @@ class Worker:
             self._reset(tp, self._backoff_ms(self._note_failure(tp, "flush").count))
 
     def _checkpoint_due(self) -> None:
+        now = self.clock.now_ms()
+        if not self._event_time and self._wm_policies:
+            for tp in sorted(set(self._runtimes) - self._dirty - set(self._asleep) - self._lost):
+                if 0 <= now - self._last_ckpt_ms[tp] < QUIET_SAVE_MS:
+                    continue  # (below 0: the clock jumped backwards)
+                self._last_ckpt_ms[tp] = now
+                if self._runtimes[tp].engine.has_pending_deadlines():
+                    self._checkpoint(tp)
         if not self._dirty:
             return
-        now = self.clock.now_ms()
         every = self.config.snapshot_every_ms
         for tp in sorted(self._dirty):
             last = self._last_ckpt_ms.get(tp, now)
@@ -1159,6 +1178,8 @@ class Worker:
         self._recover_pending()
         records = self.source.poll(self.config.poll_max)
         backing_off = self._process(records) if records else 0
+        if self._asleep:
+            self._wake_partitions(full_poll=len(records) >= self.config.poll_max)
         self._advance_watermarks()
         self._checkpoint_due()
         self._maybe_publish_metrics()
@@ -1198,6 +1219,20 @@ class Worker:
             self._metrics_published_ms = now  # do not retry a failing render every step
             logger.exception("metrics publication failed")
 
+    def _wake(self, tp: TopicPartition, now: int) -> None:
+        """Start the timers of a restored partition (module doc, Downtime)."""
+        del self._asleep[tp]
+        self._runtimes[tp].start_timers(now)
+
+    def _wake_partitions(self, *, full_poll: bool) -> None:
+        """Wake every partition that has nothing to wait for any more, or waited long enough."""
+        now = self.clock.now_ms()
+        for tp, restored in list(self._asleep.items()):
+            stopped = self._runtimes[tp].stopped_ms
+            assert stopped is not None
+            if not full_poll or not 0 <= now - restored < restored - stopped:
+                self._wake(tp, now)
+
     def _advance_watermarks(self) -> None:
         """Ask every partition's policy for a watermark and apply the newer ones."""
         max_ts = self._step_max_ts
@@ -1211,51 +1246,15 @@ class Worker:
             for tp in sorted(self._wm_policies):
                 rt = self._runtimes.get(tp)
                 policy = self._wm_policies.get(tp)
-                if rt is None or policy is None or rt.topic not in topics:
+                if rt is None or policy is None or rt.topic not in topics or tp in self._asleep:
                     continue  # dropped by a reset earlier in this loop / unconfigured topic
-                at = now if self._event_time else self._deadline_clock(tp, rt, now)
-                if at is None:
-                    continue
-                wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), at)
+                wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), now)
                 if wm is not None:
                     touched.add(tp)
                     self._apply_watermark(tp, rt, wm)
         finally:
             max_ts.clear()
             self._collect_rule_errors(touched)
-
-    def _log_end(self, tp: TopicPartition, method: str) -> int | None:
-        """Log end of ``tp`` from an optional method of the source; ``None``: unknown."""
-        ask = getattr(self.source, method, None)
-        if not callable(ask):
-            return None
-        try:
-            end = ask(*tp)
-        except Exception:
-            logger.debug("log end of %s unavailable", tp, exc_info=True)
-            return None
-        return end if type(end) is int and end >= 0 else None
-
-    def _deadline_clock(self, tp: TopicPartition, rt: PartitionRuntime, now: int) -> int | None:
-        """The clock for the deadlines of ``tp``: ``now``, or while events wait in the log the
-        time of the newest one processed (``None`` before the first). See the module doc."""
-        target = self._catch_up.get(tp)
-        if target is not None and rt.next_offset >= target:
-            del self._catch_up[tp]
-            target = None
-        cached = hasattr(self.source, "cached_end_offset")
-        end = self._log_end(tp, "cached_end_offset" if cached else "end_offset")
-        if target is None and (end is None or rt.next_offset >= end):
-            self._held.pop(tp, None)
-            return now
-        held = self._held.get(tp)
-        if held is None or held[0] != rt.next_offset or now < held[1]:
-            self._held[tp] = (rt.next_offset, now)
-        elif now - held[1] >= MAX_HOLD_MS:
-            return now
-        newest = self._rule_time.get(tp)
-        # - 1: the next record may have the same time and cancel an absence due then
-        return None if newest is None else min(now, newest - 1)
 
     def _next_watermark(
         self,
@@ -1339,7 +1338,7 @@ class Worker:
         now = self.clock.now_ms()
         max_skew = self.config.max_future_skew_ms
         clock_ms = self.clock.now_ms
-        rule_time = self._rule_time
+        asleep = self._asleep
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
@@ -1371,6 +1370,8 @@ class Worker:
                     n_discarded += 1
                     skip.add(tp)
                     continue
+                if asleep and tp in asleep:
+                    self._wake(tp, clock_ms())
                 stream = topics.get(rec.topic)
                 if stream is None:
                     n_unknown += 1
@@ -1399,10 +1400,7 @@ class Worker:
                         if seen is None or ts_ms > seen:
                             max_ts[tp] = ts_ms
                         # time of the stateful processing-time rules (None: the event timestamp)
-                        rule_now = None
-                        if not self._event_time:
-                            rule_now = _processing_time(rec.ts_ms, arrival, max_skew)
-                            rule_time[tp] = max(rule_now, rule_time.get(tp, rule_now))
+                        rule_now = None if self._event_time else arrival
                         try:
                             matches = rt.engine.on_event(
                                 event, ts_ms, stream, event_id=event_id, now_ms=rule_now

@@ -224,6 +224,13 @@ class CompositeMatcher:
             "last": [None if r is None else _dump(_load(r)) for r in data["last"]],
         }
 
+    def shift_state(self, state: dict[str, Any], ms: int) -> None:
+        for i, child in enumerate(self.children):
+            child.shift_state(state["children"][i], ms)
+        for rec in state["last"]:
+            if rec is not None:
+                rec["ts"] += ms
+
 
 def _build(rule: Rule, node: AllOf | AnyOf, all_of: bool) -> CompositeMatcher:
     if not node.items:

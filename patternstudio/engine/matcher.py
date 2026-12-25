@@ -129,6 +129,11 @@ class Matcher(Protocol[S]):
         """Inverse of :meth:`snapshot_state`."""
         ...
 
+    def shift_state(self, state: S, ms: int) -> None:
+        """Move what a time limit is counted from ``ms`` later: the limits (``within_ms``) then
+        leave out a pause of ``ms`` (``Engine.shift_time``). The reported event times stay."""
+        ...
+
 
 class StatelessMatcher(Protocol):
     """Optional capability: a matcher that never needs per-partition state.
@@ -251,6 +256,9 @@ class EventMatcher:
 
     def restore_state(self, data: dict[str, Any]) -> dict[str, Any]:
         return {}
+
+    def shift_state(self, state: dict[str, Any], ms: int) -> None:
+        """Nothing: there is no state."""
 
 
 @register_matcher("event")

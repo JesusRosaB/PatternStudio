@@ -9,8 +9,9 @@ Time model (Task 8):
   processing-time rules (the caller passes its clock).
 * **Event time and processing time of an event.** ``on_event(event, ts_ms, now_ms=...)``: rules
   with ``time_semantics="event"`` use ``ts_ms``. Processing-time rules that keep state (sequences,
-  windows, composites, a cooldown) use ``now_ms``, when the event arrived, so an event with a wrong
-  timestamp cannot disturb them; their matches and ``event_ts`` carry that time. Without
+  windows, composites, a cooldown) use ``now_ms``, the caller's clock, so an event with a wrong
+  timestamp cannot disturb them; their matches and ``event_ts`` carry that time. After a pause in
+  which nobody could offer events, ``shift_time`` leaves the pause out of their limits. Without
   ``now_ms`` they use ``ts_ms`` too: the caller states that events happen when they arrive.
   Single-event rules without a cooldown keep no state and report ``ts_ms``.
 * **Lateness.** For ``time_semantics="event"`` rules an event with ``ts < W -
@@ -442,7 +443,7 @@ class Engine:
     ) -> list[Match]:
         """Offer one event of ``stream`` at ``ts_ms``; return the matches it completes.
 
-        ``now_ms`` is when the event arrived, the time of stateful processing-time rules (default
+        ``now_ms`` is the caller's clock, the time of stateful processing-time rules (default
         ``ts_ms``; see the module doc).
 
         ``event_id`` (optional, ``str`` or ``int``) identifies the event, e.g. a Kafka
@@ -621,6 +622,33 @@ class Engine:
         if evict and self.state_ttl_ms is not None:
             self._evict(ts_ms)
         return out
+
+    def shift_time(self, ms: int) -> None:
+        """Leave a pause of ``ms`` out of the time limits of processing-time rules.
+
+        Open sequence runs and the remembered parts of an ``all_of`` move ``ms`` later, and so do
+        their deadlines (absence, ``within_ms``) and the idle time of every state (TTL). Windows
+        and cooldowns do not: they are about the clock. Event-time rules are not touched."""
+        if type(ms) is not int or ms < 0:
+            raise ValueError(f"shift_time needs an int >= 0, got {ms!r}")
+        if ms == 0:
+            return
+        for rule_id, parts in list(self._partitions.items()):
+            if self._rules[rule_id].time_semantics == "event":
+                continue
+            matcher = self._matchers[rule_id]
+            for key, slot in list(parts.items()):
+                slot.last_seen_ts += ms
+                try:
+                    matcher.shift_state(slot.state, ms)
+                    slot.armed = matcher.next_deadline(slot.state)
+                except Exception:  # isolate, as in _settle_safe: drop the slot
+                    if self.strict:
+                        raise
+                    self._ctx.incr("rule_errors")
+                    self._drop_slot(rule_id, key, slot)
+            if rule_id in self._deadlines:
+                self._rebuild_heap(rule_id)
 
     def _fire_deadlines(self, rule_id: str, rule: Rule, ts_ms: int) -> list[Match]:
         heap = self._deadlines.get(rule_id)

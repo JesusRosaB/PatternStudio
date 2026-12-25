@@ -15,11 +15,11 @@ evaluated once, at its own position. Sliding windows that end at events already 
 evaluated again, so if the late event was the one that would have made such a window match,
 that match is not emitted; later events do see it.
 
-**Processing-time rules** expect arrival times, which normally grow. They can still step back: the
-clock is corrected, or one event of an event-time worker is far ahead. The state (``"at"``: time of
-the last event) therefore keeps what is within one window of the last **two** events and drops the
-rest, older or newer. One event far ahead costs nothing, and after a correction the window fills
-again from the first event, instead of waiting for time to catch up.
+**Processing-time rules** expect the time of a clock, which normally grows. It can still step back:
+the clock is corrected, or one event of an event-time worker is far ahead. The state (``"at"``:
+time of the last event) therefore keeps what is within one window of the last **two** events and
+drops the rest, older or newer. One event far ahead costs nothing, and after a correction the
+window fills again from the first event, instead of waiting for time to catch up.
 
 History entries are ``[ts_ms, number | None]``: like v1, every event carrying the field is
 recorded in timestamp order (so ``rate`` spans first to last entry, non-numeric ones included),
@@ -256,6 +256,9 @@ class WindowMatcher:
         ):
             history.sort(key=_TS)  # older snapshots hold them in arrival order
         return state
+
+    def shift_state(self, state: dict[str, Any], ms: int) -> None:
+        """Nothing: a window is the last minutes of the clock, whether the worker ran or not."""
 
 
 @register_matcher("window")

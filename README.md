@@ -207,7 +207,7 @@ it does not prove.
 ## Limits and safety
 
 - **Time.** Rules use *processing time* unless they say otherwise: windows and sequences follow the
-  moment an event arrives (on Kafka, the time of its record), not its `timestamp`. Old events sent now count as now.
+  moment an event is processed, not its `timestamp`. Old events sent now count as now.
   Test on past events with a dry-run, or use event time on Kafka workers.
 - **Clocks that are ahead.** An event dated more than one hour in the future is refused.
 - **Long sequences.** A sequence with a step that may repeat without a maximum holds at most 200 events (a

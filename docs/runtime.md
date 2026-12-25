@@ -21,6 +21,9 @@ Docker Desktop 29.10.2, `apache/kafka:3.8.0` single node (KRaft), `confluent-kaf
 - `docker compose stop worker-1` (SIGTERM) exits with code 0; its partition moved to the other worker,
   which resumed at the committed offset.
 
+That run came before processing time took its present form ("Watermarks and timers"): one worker clock,
+and downtime left out of `within_ms`. Those rules are verified with `MemoryBroker` and a manual clock only.
+
 This was a single-broker smoke run: no repeats, no fault injection beyond the integration test's
 kill, no sustained load, no broker restart, no multi-broker cluster. No compose or adapter bug
 surfaced. Everything else described below is verified against the in-memory broker
@@ -43,6 +46,10 @@ Risks still **not** checked against a real broker (the run above did not exercis
   a long snapshot, a big batch of expensive rules) is evicted from the group. The CLI catches the
   rule feed up before creating the event consumer to avoid the startup case; the steady-state case
   depends on `--poll-max`, snapshot and flush time, and was not exercised.
+- **The first polls after a restart.** The timers of a restored partition start at the first poll that is
+  not full. A real consumer may return empty polls before its first fetch arrives; a run with less time
+  left than that fetch takes can then alert although its event is in the topic. How long it takes on a real
+  broker was not measured.
 - **Eager assignor forced.** The consumer sets `partition.assignment.strategy=range` and refuses
   `cooperative-sticky`, because the worker assumes every revoke happens before any assign and that an
   assignment callback carries the full assignment. This has not been checked against broker behaviour
@@ -177,36 +184,43 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
 
 - **Processing time** (`ProcessingTimeWatermark`, the **default**): the watermark is the worker
   clock, at most once per `tick_ms` (1000). In detail:
-  - *The time of an event* for processing-time rules that keep state (sequences, windows, composites,
-    cooldowns) is **the Kafka record timestamp**, not the event's `timestamp` field. It is fixed: poll
-    size, a restart and a redelivery do not change it. A single-event rule without a cooldown reports
-    the event's `timestamp`.
-  - *With `message.timestamp.type=LogAppendTime`* the record timestamp is the broker's clock, which is
-    what these rules expect. With `CreateTime` (Kafka's default) it is the producer's clock, so producers
-    with different clocks can make time step back within a partition.
-  - *An unusable record timestamp* (not set, or further ahead than `--max-future-skew-ms`) is replaced by
-    the worker's clock when the record is processed; for such records the time can change on redelivery.
-  - *After a pause* (restart, rebalance, lag) the events that waited keep their time, and deadlines wait
-    for them: until the partition is read up to its end the watermark is the time of the newest record
-    processed. So an `A -> B` or a payment that arrived in time counts, however long the worker was
-    away. If a partition is behind but delivers nothing for 10 s, deadlines go on with the clock: the
-    end of a topic with transactions counts markers that are never delivered. On such topics an absence
-    can therefore alert up to 10 s later.
-  - *When time steps back* (clock correction, `CreateTime`), windows, `all_of` and cooldowns continue
-    with the new time: a window starts to fill again and a cooldown lasts at most its own length from
-    there. A sequence ignores an event that is older than the last one it bound, so an `A` from before a
-    correction is not completed or cancelled by a `B` after it, and the watermark never goes back, so
-    absence alerts wait until the clock passes the time it had before the correction.
-  - *`rate`* is the number of events divided by the time between the first and the last one, so events
-    that a client sends in one go look like a burst. If the rate at the source matters, use event time.
+  - *One clock.* Processing-time rules that keep state (sequences, windows, composites, cooldowns) take
+    the time of an event from the worker's clock, read for each event when it is processed. Their
+    deadlines use the same clock. The event's `timestamp` and the Kafka record timestamp do not matter, so
+    producers with wrong clocks cannot disturb them. A single-event rule without a cooldown reports the
+    event's `timestamp`.
+  - *Backlog.* Events that waited in Kafka count as happening when the worker reads them: a backlog is a
+    burst. Three failed logins spread over a day and read together look like three in one second, and
+    `rate` (the number of events divided by the time between the first and the last one) is far too high.
+    If a worker lags by more than `within_ms`, an absence can alert although the event that cancels it is
+    in the topic. If results must follow the source, or be the same in a replay, use event time.
+  - *Downtime does not count against `within_ms`.* A snapshot holds the time it was taken at. After a
+    restart or a rebalance the open sequences and the remembered parts of an `all_of` are moved by the
+    time the partition had no worker, so an `A -> B` still completes, and an "order without payment"
+    does not alert if the payment waits in the topic. An absence that nothing cancels alerts when the
+    rest of its time has passed after the restart, so later by the downtime. A payment that came too
+    late, but while the worker was down, still cancels the alert. Windows and cooldowns are not moved.
+  - *When the downtime ends.* A restored partition starts its timers when its first record arrives, or
+    when a poll returns fewer than `--poll-max` records, so nothing else was waiting. If the
+    worker does not catch up, they start after as long again as the downtime. From then on the events that cancel
+    a run must be read within the rest of its `within_ms`.
+  - *After a crash* the time since the last snapshot counts as downtime too. A partition with new events
+    is saved every 5 s (`snapshot_every_ms`), and one without, but with pending deadlines, every minute. So
+    its absence alerts can come up to a minute later.
+  - *When the clock steps back* (a correction), windows, `all_of` and cooldowns continue with the new
+    time: a window starts to fill again and a cooldown lasts at most its own length from there. A sequence
+    ignores an event that is older than the last one it bound, so an `A` from before a correction is not
+    completed or cancelled by a `B` after it, and the watermark never goes back, so absence alerts wait
+    until the clock passes the time it had before the correction.
+  - *Snapshots of older releases* do not hold their time. The downtime then counts against `within_ms`
+    once, and the worker logs it. An older release refuses a snapshot with the new field as corrupt.
 
   v1 used the event's `timestamp` everywhere ([v1-compat-notes.md](v1-compat-notes.md), D8).
   **This policy is unsafe for event-time rules**
   (`time_semantics="event"`): such rules drop as late every event older than the clock minus
   `allowed_lateness_ms`, and their deadlines fire by wall clock; the worker warns and counts
-  `semantics_mismatch` once per such rule. Its **match sets are not replay-deterministic**: an event that
-  reaches the worker after its deadline fired cancels nothing, while a replay sees it in time (ids of a
-  given match stay stable).
+  `semantics_mismatch` once per such rule. Its **match sets are not replay-deterministic**: they
+  depend on when the worker read the events (ids of a given match stay stable).
 - **Event time** (`EventTimeWatermark`, CLI `--event-time`): watermark = greatest event timestamp seen
   in the partition minus `--max-out-of-orderness-ms` minus 1; it moves only when events arrive. All
   rules then run on event timestamps, those in processing time too. Use it
