@@ -39,7 +39,10 @@ dev = [
     "uvicorn>=0.30",
     "google-genai>=1.30",
 ]
-kafka = ["confluent-kafka>=2.4"]
+# 2.16.0 to 2.16.2 never return from the first transaction after a broker restart. A worker recovers,
+# but it loses 15 s each time. Before you raise the limit, run tests/integration/test_broker_restart.py
+# with the new version and look for "the Kafka client did not return" in the logs of the workers.
+kafka = ["confluent-kafka>=2.4,<2.16"]
 api = ["fastapi>=0.120", "uvicorn>=0.30"]
 sdk = ["httpx>=0.28.1"]
 ai = ["google-genai>=1.30"]

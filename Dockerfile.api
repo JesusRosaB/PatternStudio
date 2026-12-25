@@ -9,7 +9,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY patternstudio ./patternstudio
-RUN pip install --no-cache-dir ".[api,kafka,ai]" \
+# this version of confluent-kafka is the one that was tested against broker restarts (pyproject.toml)
+RUN pip install --no-cache-dir ".[api,kafka,ai]" "confluent-kafka==2.15.1" \
     && useradd --create-home --uid 10001 patternstudio \
     && mkdir -p /data && chown patternstudio /data
 
