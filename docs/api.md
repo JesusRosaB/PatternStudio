@@ -392,7 +392,7 @@ Windows for patterns with many groups, so the estimate has a margin over it.
 | Slowest single search | 0.41 s |
 | **Slowest full rule, one event** | **0.65 s** |
 | Rules with large character classes tried, accepted | 2 044, 557 |
-| Slowest check of such a rule, compilation included | 0.043 s |
+| Slowest check of such a rule, compilation included | 0.055 s |
 
 Times vary with the load and the temperature of the machine: the same rule was seen to take 30 % longer
 in one run than in another.
@@ -400,7 +400,8 @@ in one run than in another.
 Before this check, `a*a*a*(?:aa){30}$b` was accepted and took 22.8 s for one search. A short version of
 the search runs in the test suite. It is a search, not a proof: a shape that nobody has tried could
 exceed its estimate. An earlier version of the estimate was too low for nested groups, where searches
-took up to 0.93 of it; the weights were raised after that.
+took up to 0.93 of it; the weights were raised after that. They were raised again when the Python of the
+Linux image took 1.03 times the estimate for one pattern, and 1.05 s for a full rule.
 
 ## AI generation
 
