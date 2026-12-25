@@ -508,8 +508,9 @@ class Rules:
         tag: str | None = None,
         page_size: int = 100,
     ) -> Iterator[JsonDict]:
-        """Every matching rule, fetching pages lazily. Stops with an error if the server repeats
-        a cursor (it would loop forever)."""
+        """Every matching rule, fetching pages lazily. ``invalid`` of a rule is a text when the
+        server refuses it now (an older release stored it). Stops with an error if the server
+        repeats a cursor (it would loop forever)."""
         after: str | None = None
         seen: set[str] = set()
         for _ in range(MAX_PAGES):

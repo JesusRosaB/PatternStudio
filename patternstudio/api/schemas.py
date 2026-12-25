@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from patternstudio.api.errors import ApiError
 from patternstudio.api.settings import Settings
 from patternstudio.api.shape import check_payload_shape
-from patternstudio.api.store import StoredRule
+from patternstudio.api.store import InvalidRule, StoredRule
 from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
 from patternstudio.ir.models import Rule
@@ -32,6 +32,7 @@ class StoredRuleOut(TypedDict):
     deploy_error: str | None
     created_at_ms: int
     updated_at_ms: int
+    invalid: str | None
 
 
 class VersionOut(TypedDict):
@@ -39,16 +40,19 @@ class VersionOut(TypedDict):
     created_at_ms: int
     note: str
     rule: dict[str, Any]
+    invalid: str | None
 
 
-def stored_out(s: StoredRule) -> StoredRuleOut:
+def stored_out(s: StoredRule | InvalidRule) -> StoredRuleOut:
+    """``invalid`` says why this release refuses the stored rule (``None``: it does not)."""
     return {
-        "rule": s.rule.model_dump(mode="json"),
+        "rule": s.document if isinstance(s, InvalidRule) else s.rule.model_dump(mode="json"),
         "version": s.version,
         "deploy_status": s.deploy_status,
         "deploy_error": s.deploy_error,
         "created_at_ms": s.created_at_ms,
         "updated_at_ms": s.updated_at_ms,
+        "invalid": s.reason if isinstance(s, InvalidRule) else None,
     }
 
 

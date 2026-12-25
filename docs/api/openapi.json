@@ -392,6 +392,17 @@
             "title": "Deploy Status",
             "type": "string"
           },
+          "invalid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalid"
+          },
           "rule": {
             "additionalProperties": true,
             "title": "Rule",
@@ -412,7 +423,8 @@
           "deploy_status",
           "deploy_error",
           "created_at_ms",
-          "updated_at_ms"
+          "updated_at_ms",
+          "invalid"
         ],
         "title": "StoredRuleOut",
         "type": "object"
@@ -569,6 +581,17 @@
             "title": "Created At Ms",
             "type": "integer"
           },
+          "invalid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalid"
+          },
           "note": {
             "title": "Note",
             "type": "string"
@@ -587,7 +610,8 @@
           "version",
           "created_at_ms",
           "note",
-          "rule"
+          "rule",
+          "invalid"
         ],
         "title": "VersionOut",
         "type": "object"
@@ -1567,6 +1591,7 @@
     },
     "/v2/rules": {
       "get": {
+        "description": "The stored rules by id. ``invalid`` says why this release refuses a rule that an older\none stored; it does not run and must be replaced or deleted.",
         "operationId": "list_rules_v2_rules_get",
         "parameters": [
           {

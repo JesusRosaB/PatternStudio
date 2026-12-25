@@ -146,7 +146,7 @@ Program against `code`; messages may change.
 | 401 | `unauthorized` |
 | 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
 | 405 | `method_not_allowed` |
-| 409 | `rule_exists` (id **or** name taken), `rule_limit`, `partition_key_mismatch`, `streams_not_joinable`, `stream_limit`, `webhook_limit` |
+| 409 | `rule_exists` (id **or** name taken), `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
 | 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
@@ -179,6 +179,12 @@ a version brings back its body but keeps the current enabled or disabled state.
 `POST /v2/rules/validate` answers 200 also for an invalid rule: look at `valid` and `errors`. Its
 `warnings` cover fields that a registered stream does not declare and problems of this deployment.
 Registered streams (`/v2/streams`) only produce these warnings: events are not checked against them.
+
+**After an upgrade** a stored rule may break a check that is new. Such a rule does not run: startup logs
+the reason and marks it `failed`. The lists of rules and of versions still show it, with the reason in `invalid`
+(`null` for every other rule), so that you can correct it: `PUT` a new body or `DELETE` it. Other requests
+for that rule answer 409 `stored_rule_invalid`. If the stored text is damaged, the lists show only
+the `id`, and the other requests answer 500 `store_corrupt`.
 
 ### What `deploy_status` means
 
@@ -213,8 +219,9 @@ can contain rejections**; always check them.
 
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
-  ignore it and use the clock when the event is processed (in Kafka mode, the worker's), so old events sent now count as happening now, and the events of one batch as a burst: the
-  `rate` of a client that sends its readings in batches is far too high.
+  ignore it and use the clock when the event is processed (in Kafka mode, the worker's). So old
+  events sent now count as happening now, and the events of one batch as a burst: the `rate` of a
+  client that sends its readings in batches is far too high.
   Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202.

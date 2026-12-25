@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 
 from patternstudio.api.store import (
+    InvalidRule,
+    InvalidVersion,
     MemoryRuleStore,
     RuleExists,
     RuleNotFound,
@@ -400,10 +402,11 @@ class TestSqliteSpecific:
         con.commit()
         con.close()
         with pytest.raises(StoreError):
-            s.get("r1") if table == "rules" else s.versions("r1")
-        if table == "rules":
-            with pytest.raises(StoreError):
-                s.list()
+            s.get("r1") if table == "rules" else s.get_version("r1", 1)
+        # the lists mark it and go on
+        found = s.list()[0] if table == "rules" else s.versions("r1")[0]
+        assert isinstance(found, (InvalidRule, InvalidVersion)) and found.document == {"id": "r1"}
+        assert len(s.list()) == 2
         # schema-valid JSON that no longer validates as a Rule
         con = sqlite3.connect(path)
         con.execute('UPDATE rules SET rule_json = \'{"id": "r2", "pattern": 3}\' WHERE id = \'r2\'')

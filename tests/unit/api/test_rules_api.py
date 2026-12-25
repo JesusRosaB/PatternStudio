@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import threading
 from typing import Any
@@ -76,6 +77,7 @@ def test_create_v2_rule_201_and_get_equal(c: TestClient) -> None:
         "deploy_error",
         "created_at_ms",
         "updated_at_ms",
+        "invalid",
     }
     assert body["version"] == 1 and body["deploy_status"] == "deployed"
     assert body["deploy_error"] is None
@@ -503,9 +505,14 @@ def test_corrupt_store_row_is_500_store_corrupt_and_logged(caplog: Any) -> None:
     store._conn.execute("UPDATE rules SET rule_json = ? WHERE id = 'a'", (bad,))
     store._conn.execute("UPDATE rule_versions SET rule_json = ? WHERE rule_id = 'a'", (bad,))
     with caplog.at_level(logging.ERROR, logger="patternstudio.api"):
-        for url in ("/v2/rules/a", "/v2/rules", "/v2/rules/a/versions"):
+        for url in ("/v2/rules/a", "/v2/rules/a/versions/1"):
             r = c.get(url)
             assert r.status_code == 500 and _code(r) == "store_corrupt", url
+            assert "TOPSECRET" not in r.text
+        for url, key in (("/v2/rules", "rules"), ("/v2/rules/a/versions", "versions")):
+            r = c.get(url)
+            [item] = r.json()[key]
+            assert item["rule"] == {"id": "a"} and "errors" in item["invalid"], url
             assert "TOPSECRET" not in r.text
     assert any("store" in rec.getMessage() for rec in caplog.records)
     assert "TOPSECRET" not in caplog.text
@@ -583,3 +590,78 @@ def test_openapi_has_all_routes_with_security_scheme() -> None:
     assert schemes["bearerAuth"]["type"] == "http" and schemes["bearerAuth"]["scheme"] == "bearer"
     assert spec["security"] == [{"bearerAuth": []}]
     assert paths["/v2/health"]["get"]["security"] == []
+
+
+def _with_refused_rule() -> tuple[TestClient, FakeDeployer, SqliteRuleStore]:
+    """Rules a, b and c; b was stored by a release that did not limit the sum of ``max``."""
+    store = SqliteRuleStore(":memory:")
+    c, d = mk(store=store)
+    for rid in "abc":
+        assert c.post("/v2/rules", json=v2(rid)).status_code == 201
+    step = {"event": {"kind": "event"}, "quantifier": {"min": 1, "max": 5000}}
+    document = c.get("/v2/rules/b").json()["rule"]
+    document["pattern"] = {"kind": "sequence", "within_ms": 1000, "steps": [step]}
+    for table, key in (("rules", "id"), ("rule_versions", "rule_id")):
+        store._conn.execute(
+            f"UPDATE {table} SET rule_json = ? WHERE {key} = 'b'", (json.dumps(document),)
+        )
+    return c, d, store
+
+
+def test_a_stored_rule_that_is_refused_now_does_not_break_the_list() -> None:
+    c, _, _ = _with_refused_rule()
+    rules = c.get("/v2/rules").json()["rules"]
+    assert [r["rule"]["id"] for r in rules] == ["a", "b", "c"]
+    assert [r["invalid"] is None for r in rules] == [True, False, True]
+    assert "1000" in rules[1]["invalid"]  # the limit it exceeds
+    assert rules[1]["rule"]["pattern"]["steps"][0]["quantifier"]["max"] == 5000  # to correct it
+    page = c.get("/v2/rules", params={"limit": 2}).json()
+    assert page["next_after"] == "b"
+    page = c.get("/v2/rules", params={"limit": 2, "after": "b"}).json()
+    assert [r["rule"]["id"] for r in page["rules"]] == ["c"]
+
+
+def test_versions_that_are_refused_now_are_listed_and_not_restored() -> None:
+    c, _, _ = _with_refused_rule()
+    assert c.put("/v2/rules/b", json=v2("b")).status_code == 200  # corrected
+    versions = c.get("/v2/rules/b/versions").json()["versions"]
+    assert [(v["version"], v["invalid"] is None) for v in versions] == [(2, True), (1, False)]
+    for method, url in (
+        ("GET", "/v2/rules/b/versions/1"),
+        ("POST", "/v2/rules/b/versions/1/restore"),
+    ):
+        r = c.request(method, url)
+        assert (r.status_code, _code(r)) == (409, "stored_rule_invalid"), url
+        assert "1000" in r.json()["error"]["details"]["reason"]
+    assert c.get("/v2/rules/b").json()["version"] == 2
+
+
+def test_requests_for_one_refused_rule_say_why_and_change_nothing() -> None:
+    c, d, store = _with_refused_rule()
+    before = ((list(d.applied), list(d.removed)), store.list()[1])
+    for method, url in (
+        ("GET", "/v2/rules/b"),
+        ("GET", "/v2/rules/b/explain"),
+        ("POST", "/v2/rules/b/enable"),
+        ("POST", "/v2/rules/b/disable"),
+    ):
+        r = c.request(method, url)
+        assert (r.status_code, _code(r)) == (409, "stored_rule_invalid"), url
+        assert "1000" in r.json()["error"]["details"]["reason"]
+    r = c.post("/v2/dry-run", json={"rule_id": "b", "events": []})
+    assert _code(r) == "stored_rule_invalid"
+    assert ((d.applied, d.removed), store.list()[1]) == before
+    assert c.delete("/v2/rules/b").status_code == 204
+    assert [r["rule"]["id"] for r in c.get("/v2/rules").json()["rules"]] == ["a", "c"]
+
+
+def test_a_refused_rule_is_reported_at_startup(caplog: pytest.LogCaptureFixture) -> None:
+    _, _, store = _with_refused_rule()
+    c, _ = mk(store=store)
+    with c:
+        rules = c.get("/v2/rules").json()["rules"]
+    assert [r["deploy_status"] for r in rules] == ["deployed", "failed", "deployed"]
+    assert "1000" in rules[1]["deploy_error"]
+    [text] = [r.getMessage() for r in caplog.records if "startup: rule b" in r.getMessage()]
+    assert "1000" in text
+    assert store.deploy_status_counts()["failed"] == 1  # what the metrics show

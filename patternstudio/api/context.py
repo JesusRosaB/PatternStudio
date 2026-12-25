@@ -13,7 +13,7 @@ from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
 from patternstudio.api.metrics import Metrics
 from patternstudio.api.safety import check_regex_safety
-from patternstudio.api.schemas import cap_details
+from patternstudio.api.schemas import cap_details, trunc
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStreams
 from patternstudio.api.store import (
@@ -22,6 +22,7 @@ from patternstudio.api.store import (
     RuleStore,
     StoredRule,
     StoreError,
+    UnreadableRule,
     VersionNotFound,
 )
 from patternstudio.api.streams import StreamRegistry
@@ -54,7 +55,8 @@ class ApiContext:
 
 @contextmanager
 def store_errors() -> Iterator[None]:
-    """Map store exceptions to API errors; unreadable rows are 500 ``store_corrupt``, not 404."""
+    """Map store exceptions to API errors; unreadable rows are 500 ``store_corrupt``, not 404, and
+    a stored rule that only the checks of this release refuse is 409: the client can replace it."""
     try:
         yield
     except RuleNotFound:
@@ -64,6 +66,13 @@ def store_errors() -> Iterator[None]:
     except RuleExists:
         raise ApiError(409, "rule_exists", "rule id or name already exists") from None
     except StoreError as exc:
+        if isinstance(exc, UnreadableRule) and exc.refused:
+            raise ApiError(
+                409,
+                "stored_rule_invalid",
+                "this release refuses the stored rule: replace or delete it",
+                {"reason": trunc(exc.reason)},
+            ) from None
         log.error("rule store error: %s: %s", type(exc).__name__, exc)
         raise ApiError(500, "store_corrupt", "stored rule data could not be read") from None
 

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from patternstudio.api.context import ApiContext, deploy, log, remove_deleted
+from patternstudio.api.context import MAX_DEPLOY_ERROR, ApiContext, deploy, log, remove_deleted
 from patternstudio.api.errors import ApiError
-from patternstudio.api.store import StoreError
+from patternstudio.api.store import StoreError, UnreadableRule
 
 PAGE = 200
 
@@ -58,5 +58,7 @@ def _deploy_stored(ctx: ApiContext, rule_id: str) -> None:
     except ApiError as exc:
         log.error("startup: rule %s was not deployed: %s", rule_id, exc.code)
     except StoreError as exc:
-        log.error("startup: rule %s could not be read: %s", rule_id, type(exc).__name__)
-        ctx.store.mark_deploy(rule_id, "failed", "the stored rule could not be read")
+        why = exc.reason if isinstance(exc, UnreadableRule) else type(exc).__name__
+        log.error("startup: rule %s could not be read: %s", rule_id, why)
+        error = f"the stored rule could not be read: {why}"[:MAX_DEPLOY_ERROR]
+        ctx.store.mark_deploy(rule_id, "failed", error)

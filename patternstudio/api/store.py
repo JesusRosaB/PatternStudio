@@ -2,7 +2,9 @@
 
 Two implementations of :class:`RuleStore`: :class:`MemoryRuleStore` (tests, embedding) and
 :class:`SqliteRuleStore` (stdlib ``sqlite3``). Rules are stored as
-``rule.model_dump(mode="json")`` text and re-validated on read. Of each rule the newest
+``rule.model_dump(mode="json")`` text and re-validated on read. The checks of a newer release can
+refuse a stored rule: reading it alone raises :class:`UnreadableRule`, and the lists hold an
+:class:`InvalidRule` or :class:`InvalidVersion` in its place. Of each rule the newest
 ``max_versions`` versions are kept, the current one included; a write drops the older ones.
 """
 
@@ -15,11 +17,12 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError
 
 from patternstudio.ir.models import Rule
+from patternstudio.ir.validate import refusal
 
 DeployStatus = Literal["pending", "deployed", "failed"]
 _DEPLOY_STATUSES: tuple[str, ...] = ("pending", "deployed", "failed")
@@ -30,6 +33,16 @@ DEFAULT_MAX_VERSIONS = 100
 
 class StoreError(Exception):
     """Base class for store failures (including unreadable or newer-schema data)."""
+
+
+class UnreadableRule(StoreError):
+    """The stored text is no valid rule. ``refused``: it is well formed, but ``validate_rule``
+    refuses it (it was stored by a release with fewer checks); ``reason`` then says why."""
+
+    def __init__(self, rule_id: str, reason: str, *, refused: bool) -> None:
+        super().__init__(f"stored rule {rule_id!r} is unreadable ({reason})")
+        self.reason = reason
+        self.refused = refused
 
 
 class RuleExists(StoreError):
@@ -54,11 +67,39 @@ class StoredRule:
     deploy_error: str | None
     generation: int = 1  # bumped on every write except mark_deploy
 
+    @property
+    def rule_id(self) -> str:
+        return self.rule.id
+
 
 @dataclass(frozen=True)
 class RuleVersion:
     version: int
     rule: Rule
+    created_at_ms: int
+    note: str
+
+
+@dataclass(frozen=True)
+class InvalidRule:
+    """A stored rule that cannot be read; ``document`` is its text, or only its id if that is not
+    even a well-formed rule."""
+
+    rule_id: str
+    document: dict[str, Any]
+    reason: str
+    version: int
+    created_at_ms: int
+    updated_at_ms: int
+    deploy_status: DeployStatus
+    deploy_error: str | None
+
+
+@dataclass(frozen=True)
+class InvalidVersion:
+    version: int
+    document: dict[str, Any]
+    reason: str
     created_at_ms: int
     note: str
 
@@ -74,14 +115,14 @@ class RuleStore(Protocol):
         tag: str | None = None,
         limit: int = 100,
         after: str | None = None,
-    ) -> builtins.list[StoredRule]: ...
+    ) -> builtins.list[StoredRule | InvalidRule]: ...
     def ids(self, *, after: str | None = None, limit: int = 100) -> builtins.list[str]:
         """Rule ids greater than ``after``, ascending; works for unreadable rules too."""
         ...
 
     def versions(
         self, rule_id: str, *, limit: int | None = None, before: int | None = None
-    ) -> builtins.list[RuleVersion]:
+    ) -> builtins.list[RuleVersion | InvalidVersion]:
         """The versions that are kept, ascending; with ``limit`` only the newest ones, and with
         ``before`` only those with a lower number."""
         ...
@@ -214,10 +255,10 @@ class MemoryRuleStore:
         tag: str | None = None,
         limit: int = 100,
         after: str | None = None,
-    ) -> builtins.list[StoredRule]:
+    ) -> builtins.list[StoredRule | InvalidRule]:
         limit = _clamp(limit)
         with self._lock:
-            out: list[StoredRule] = []
+            out: list[StoredRule | InvalidRule] = []
             for rid in sorted(self._rules):
                 if after is not None and rid <= after:
                     continue
@@ -238,6 +279,12 @@ class MemoryRuleStore:
 
     def versions(
         self, rule_id: str, *, limit: int | None = None, before: int | None = None
+    ) -> builtins.list[RuleVersion | InvalidVersion]:
+        with self._lock:
+            return list(self._versions(rule_id, limit, before))
+
+    def _versions(
+        self, rule_id: str, limit: int | None = None, before: int | None = None
     ) -> builtins.list[RuleVersion]:
         with self._lock:
             if rule_id not in self._rules:
@@ -248,7 +295,7 @@ class MemoryRuleStore:
             return [RuleVersion(v.version, _copy(v.rule), v.created_at_ms, v.note) for v in found]
 
     def get_version(self, rule_id: str, version: int) -> RuleVersion:
-        for v in self.versions(rule_id):
+        for v in self._versions(rule_id):
             if v.version == version:
                 return v
         raise VersionNotFound(f"{rule_id} v{version}")
@@ -363,9 +410,14 @@ def _parse_rule(text: str, rule_id: str) -> Rule:
     except ValidationError as exc:
         # Do not chain or echo the pydantic text: it embeds snippets of the stored input.
         kinds = sorted({str(e["type"]) for e in exc.errors(include_input=False)})
-        raise StoreError(
-            f"stored rule {rule_id!r} is unreadable ({exc.error_count()} errors: {kinds})"
-        ) from None
+        why = refusal(exc)
+        reason = why or f"{exc.error_count()} errors: {kinds}"
+        raise UnreadableRule(rule_id, reason, refused=why is not None) from None
+
+
+def _document(text: str, rule_id: str, exc: UnreadableRule) -> dict[str, Any]:
+    document = json.loads(text) if exc.refused else None
+    return document if isinstance(document, dict) else {"id": rule_id}
 
 
 def _dump(rule: Rule) -> str:
@@ -434,6 +486,32 @@ class SqliteRuleStore:
             None if error is None else str(error),
             int(generation),  # type: ignore[call-overload]
         )
+
+    @classmethod
+    def _listed(cls, row: tuple[object, ...]) -> StoredRule | InvalidRule:
+        try:
+            return cls._stored(row)
+        except UnreadableRule as exc:
+            rule_id, rule_json, version, created, updated, status, error, _ = row
+            return InvalidRule(
+                str(rule_id),
+                _document(str(rule_json), str(rule_id), exc),
+                exc.reason,
+                int(version),  # type: ignore[call-overload]
+                int(created),  # type: ignore[call-overload]
+                int(updated),  # type: ignore[call-overload]
+                _check_status(str(status)),
+                None if error is None else str(error),
+            )
+
+    @staticmethod
+    def _listed_version(row: tuple[Any, ...], rule_id: str) -> RuleVersion | InvalidVersion:
+        version, text, created, note = row
+        try:
+            return RuleVersion(version, _parse_rule(text, rule_id), created, note)
+        except UnreadableRule as exc:
+            document = _document(text, rule_id, exc)
+            return InvalidVersion(version, document, exc.reason, created, note)
 
     def _get_unlocked(self, rule_id: str) -> StoredRule:
         row = self._conn.execute(
@@ -512,7 +590,7 @@ class SqliteRuleStore:
         tag: str | None = None,
         limit: int = 100,
         after: str | None = None,
-    ) -> builtins.list[StoredRule]:
+    ) -> builtins.list[StoredRule | InvalidRule]:
         clauses: list[str] = []
         params: list[object] = []
         if after is not None:
@@ -530,7 +608,7 @@ class SqliteRuleStore:
         sql = f"SELECT {_RULE_COLS} FROM rules{where} ORDER BY id LIMIT ?"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [self._stored(r) for r in rows]
+        return [self._listed(r) for r in rows]
 
     def ids(self, *, after: str | None = None, limit: int = 100) -> builtins.list[str]:
         with self._lock:
@@ -542,7 +620,7 @@ class SqliteRuleStore:
 
     def versions(
         self, rule_id: str, *, limit: int | None = None, before: int | None = None
-    ) -> builtins.list[RuleVersion]:
+    ) -> builtins.list[RuleVersion | InvalidVersion]:
         with self._lock:
             exists = self._conn.execute("SELECT 1 FROM rules WHERE id = ?", (rule_id,)).fetchone()
             if exists is None:
@@ -552,7 +630,7 @@ class SqliteRuleStore:
                 " WHERE rule_id = ? AND (? IS NULL OR version < ?) ORDER BY version DESC LIMIT ?",
                 (rule_id, before, before, -1 if limit is None else _clamp(limit)),
             ).fetchall()
-        return [RuleVersion(r[0], _parse_rule(r[1], rule_id), r[2], r[3]) for r in reversed(rows)]
+        return [self._listed_version(r, rule_id) for r in reversed(rows)]
 
     def get_version(self, rule_id: str, version: int) -> RuleVersion:
         with self._lock:

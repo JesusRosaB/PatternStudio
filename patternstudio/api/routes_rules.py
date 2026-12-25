@@ -26,7 +26,7 @@ from patternstudio.api.schemas import (
     parse_rule_payload,
     stored_out,
 )
-from patternstudio.api.store import RuleNotFound, RuleVersion
+from patternstudio.api.store import InvalidVersion, RuleNotFound, RuleVersion
 from patternstudio.explain import Explanation, explain
 
 
@@ -62,12 +62,13 @@ MAX_VERSION_PAGE = 100
 VersionNo = Annotated[int, PathParam(ge=1, le=MAX_VERSION_NO)]
 
 
-def _version_out(v: RuleVersion) -> VersionOut:
+def _version_out(v: RuleVersion | InvalidVersion) -> VersionOut:
     return {
         "version": v.version,
         "created_at_ms": v.created_at_ms,
         "note": v.note,
-        "rule": v.rule.model_dump(mode="json"),
+        "rule": v.document if isinstance(v, InvalidVersion) else v.rule.model_dump(mode="json"),
+        "invalid": v.reason if isinstance(v, InvalidVersion) else None,
     }
 
 
@@ -98,12 +99,14 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
         after: Annotated[str | None, Query(max_length=128)] = None,
     ) -> RuleListOut:
+        """The stored rules by id. ``invalid`` says why this release refuses a rule that an older
+        one stored; it does not run and must be replaced or deleted."""
         with store_errors():
             items = ctx.store.list(enabled=enabled, tag=tag, limit=limit, after=after)
         more = len(items) == limit
         return {
             "rules": [stored_out(s) for s in items],
-            "next_after": items[-1].rule.id if more and items else None,
+            "next_after": items[-1].rule_id if more and items else None,
         }
 
     @router.post("/explain", response_model=ExplainOut)
@@ -169,9 +172,9 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     def _set_enabled(rule_id: str, enabled: bool) -> StoredRuleOut:
         with ctx.exclusive():
+            with store_errors():
+                rule = ctx.store.get(rule_id).rule  # an unreadable one: refused before the write
             if enabled:
-                with store_errors():
-                    rule = ctx.store.get(rule_id).rule
                 ensure_safe_regex(rule, ctx.settings)  # it may have been stored under older limits
                 ensure_runnable(ctx, rule)
             with store_errors():
