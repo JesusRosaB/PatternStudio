@@ -92,7 +92,9 @@ def ask_broker(config: Mapping[str, Any], topic: str, timeout_s: float) -> Ask:
                 try:
                     end = answer.result(timeout_s + 1).offset
                 except Exception:
-                    logger.debug("no end of %s from %s", tp, address, exc_info=True)
+                    logger.debug(
+                        "no end of %s[%d] from %s", tp.topic, tp.partition, address, exc_info=True
+                    )
                     continue
                 if end >= 0:
                     ends[tp.topic, tp.partition] = end
@@ -159,13 +161,13 @@ class KafkaProbe:
         answers: dict[str, Answer],
         problems: dict[str, str],
     ) -> None:
-        got: dict[str, Answer | Exception] = {}
+        got: dict[str, Answer | str] = {}
 
         def run(address: str) -> None:
             try:
                 got[address] = self._ask(address, parts)
             except Exception as exc:  # noqa: BLE001 - any client error is no answer
-                got[address] = exc
+                got[address] = str(exc)  # the exception itself would keep the client alive
 
         threads = [
             threading.Thread(target=run, args=(a,), name="kafka-probe", daemon=True)
@@ -177,8 +179,8 @@ class KafkaProbe:
         for thread in threads:
             thread.join(max(0.0, until - time.monotonic()))
         for address in addresses:
-            answer = got.get(address, TimeoutError("no answer in time"))
+            answer = got.get(address, "no answer in time")
             if isinstance(answer, Answer):
                 answers[address] = answer
             else:
-                problems[address] = str(answer)
+                problems[address] = answer

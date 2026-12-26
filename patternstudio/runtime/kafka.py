@@ -927,10 +927,11 @@ class KafkaRuleFeed:
         self._last: dict[str, int] = {}  # rule id -> offset of its newest message, valid or not
         # the check against the other brokers (module doc)
         self._check: Callable[[], None] | None = None
-        self._view: View | None = None  # written by the thread of the monitor
+        self._view: tuple[View, int] | None = None  # written by the thread of the monitor
         self._topic_id: str | None = None
-        # the end to reach, a broker that has it, how far the feed was, and since when
-        self._behind: tuple[int, str, int, float] | None = None
+        # the end to reach, a broker that has it, how far the feed was, since when, and what
+        # self._confirmed_at will be then
+        self._behind: tuple[int, str, int, float, float | None] | None = None
         self._asked_at = 0  # position when the brokers were asked
         self._confirmed_at = 0.0
         self._started_at = 0.0
@@ -1073,13 +1074,15 @@ class KafkaRuleFeed:
         return [] if self._target is None else [(self.topic, 0)]
 
     def offer(self, view: View) -> None:
-        """What the brokers say; the next :meth:`poll` uses it. For any thread."""
-        self._view = view
+        """What the brokers say after :meth:`wanted`; the next :meth:`poll` uses it. For any
+        thread."""
+        self._view = (view, self._asked_at)
 
     def _judge(self) -> None:
-        view, self._view = self._view, None
-        if view is None:
+        offered, self._view = self._view, None
+        if offered is None:
             return
+        view, asked_at = offered  # not self._asked_at: the next look may have begun
         if view.conclusive and view.topic_id is not None:
             if self._topic_id is None:
                 self._topic_id = view.topic_id
@@ -1089,13 +1092,15 @@ class KafkaRuleFeed:
         if end is None:
             return
         if end > self._pos:
-            _, _, pos, since = self._behind or (0, "", self._pos, self._monotonic())
-            self._behind = (end, view.where[self.topic, 0], pos, since)
+            _, _, pos, since, _ = self._behind or (0, "", self._pos, self._monotonic(), None)
+            started = view.started if view.conclusive else None
+            self._behind = (end, view.where[self.topic, 0], pos, since, started)
         elif view.conclusive:
             self._confirmed_at = max(self._confirmed_at, view.started)
         if not view.conclusive:
             return
-        needed = self._asked_at
+        # The id says it better than the end, which may come from a broker that is cut off
+        needed = asked_at if view.topic_id is None else 0
         if self._required > needed and view.started > self._required_at:
             needed = self._required
         if end >= needed:
@@ -1119,15 +1124,17 @@ class KafkaRuleFeed:
         """Replace a consumer that does not get what another broker has."""
         if self._behind is None:
             return
-        end, address, before, since = self._behind
+        end, address, before, since, confirms = self._behind
         now = self._monotonic()
         if self._pos >= end:
             self._behind = None
+            if confirms is not None:
+                self._confirmed_at = max(self._confirmed_at, confirms)
             if self._check is not None:
                 self._check()  # is that all?
             return
         if self._pos > before:  # it is reading
-            self._behind = (end, address, self._pos, now)
+            self._behind = (end, address, self._pos, now, confirms)
             return
         if now - since < REPLACE_AFTER_S or now < self._next_replace:
             return

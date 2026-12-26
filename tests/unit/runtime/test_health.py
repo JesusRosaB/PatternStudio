@@ -105,7 +105,9 @@ class _Feed:
     def ask(self) -> None:
         self.asked += 1
 
-    def look(self, end: int | None = None, conclusive: bool = True, topic_id: str = "id") -> None:
+    def look(
+        self, end: int | None = None, conclusive: bool = True, topic_id: str | None = "id"
+    ) -> None:
         [tp] = self.feed.wanted()
         self.time.now += 0.1
         end = len(self.new.logs[tp]) if end is None else end
@@ -201,14 +203,56 @@ def test_what_was_read_since_the_question_is_no_sign_of_a_shorter_topic() -> Non
     f = _Feed()
     f.start()
     for _ in range(5):
-        f.look()  # the end as it is now...
+        f.look(topic_id=None)  # the end as it is now...
         f.old.produce("rules", 0, b"a", _rule_json("a"))
         f.new.produce("rules", 0, b"a", _rule_json("a"))
         view, f.feed._view = f.feed._view, None
         f.feed.poll()  # ...and the feed reads on before it sees the answer
-        assert view is not None
-        f.feed.offer(view)
+        f.feed._view = view
         f.feed.poll()
+
+
+@pytest.mark.parametrize("topic_id", ["id", None])
+def test_an_answer_that_waits_while_the_next_question_is_asked_is_no_shorter_topic(
+    topic_id: str | None,
+) -> None:
+    """The main thread was busy with a slow save, and somebody changes rules all the time."""
+    f = _Feed()
+    f.start()
+    for _ in range(5):
+        f.look(topic_id=topic_id)
+        f.old.produce("rules", 0, b"a", _rule_json("a"))
+        f.new.produce("rules", 0, b"a", _rule_json("a"))
+        view, f.feed._view = f.feed._view, None
+        f.feed.poll()
+        f.feed._view = view
+        f.feed.wanted()  # the next look begins before the feed sees the answer of this one
+        f.feed.poll()
+
+
+def test_the_end_that_a_broker_without_contact_knows_is_no_shorter_topic() -> None:
+    """The old leader is cut off, and the new one, from which the feed read, does not answer."""
+    f = _Feed()
+    f.start()
+    for cluster in (f.old, f.new):
+        cluster.produce("rules", 0, b"a", _rule_json("a"))
+    f.feed.poll()
+    for _ in range(3):
+        f.look(end=1)
+        f.feed.poll()
+
+
+def test_what_was_read_right_after_the_answer_counts_as_confirmed() -> None:
+    f = _Feed()
+    f.start()
+    for i in range(12):  # each answer names a change that comes a moment later
+        for cluster in (f.old, f.new):
+            cluster.produce("rules", 0, b"a", _rule_json("a", str(i)))
+        f.time.now += 5
+        f.look()
+        f.feed.poll()
+        f.feed.poll()
+        assert f.feed.trouble() is None
 
 
 def test_a_topic_that_was_created_again_stops_the_worker() -> None:
@@ -220,9 +264,9 @@ def test_a_topic_that_was_created_again_stops_the_worker() -> None:
         assert len(f.feed.poll()) == 4
         f.look()
         f.feed.poll()
-    shorter.look(end=1)
+    shorter.look(end=1, topic_id=None)  # an old broker, which has no ids
     shorter.feed.poll()  # a new leader may need a moment
-    shorter.look(end=1)
+    shorter.look(end=1, topic_id=None)
     with pytest.raises(SourceError, match="ends at 1, but 4 was read.*clear the state"):
         shorter.feed.poll()
     renamed.look(end=50, topic_id="another")
