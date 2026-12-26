@@ -54,6 +54,7 @@ class FakeMessage:
     _value: bytes | None = None
     _ts: tuple[int, int] = (1, 1000)
     _error: FakeError | None = None
+    _headers: list[tuple[str, bytes | None]] | None = None
 
     def topic(self) -> str:
         return self._topic
@@ -76,6 +77,9 @@ class FakeMessage:
     def error(self) -> FakeError | None:
         return self._error
 
+    def headers(self) -> list[tuple[str, bytes | None]] | None:
+        return self._headers
+
 
 class FakeKafkaException(Exception):
     pass
@@ -84,15 +88,29 @@ class FakeKafkaException(Exception):
 @dataclass
 class FakeCluster:
     """Partition logs (``(key, value, ts)`` per offset, ``None`` = compacted away) and the
-    committed offsets of every group."""
+    committed offsets of every group. ``meta`` has the timestamp type and the headers of the
+    records that were produced with other than the defaults (create time, none)."""
 
     logs: dict[tuple[str, int], list[tuple[bytes | None, bytes | None, int] | None]] = field(
         default_factory=dict
     )
     committed: dict[str, dict[tuple[str, int], int]] = field(default_factory=dict)
+    meta: dict[tuple[str, int, int], tuple[int, list[tuple[str, bytes | None]] | None]] = field(
+        default_factory=dict
+    )
 
-    def produce(self, topic: str, partition: int, key: bytes | None, value: bytes | None) -> int:
+    def produce(
+        self,
+        topic: str,
+        partition: int,
+        key: bytes | None,
+        value: bytes | None,
+        *,
+        ts_type: int = 1,
+        headers: list[tuple[str, bytes | None]] | None = None,
+    ) -> int:
         log = self.logs.setdefault((topic, partition), [])
+        self.meta[(topic, partition, len(log))] = (ts_type, headers)
         log.append((key, value, 1000 + len(log)))
         return len(log) - 1
 
@@ -200,7 +218,8 @@ class FakeConsumer:
                 self.assignment_[tp] = pos + 1
                 self.rr += 1
                 key, value, ts = entry
-                return FakeMessage(tp[0], tp[1], pos, key, value, (1, ts))
+                ts_type, headers = self.cluster.meta.get((*tp, pos), (1, None))
+                return FakeMessage(tp[0], tp[1], pos, key, value, (ts_type, ts), _headers=headers)
             if self.conf.get("enable.partition.eof") and tp not in self.eof_sent:
                 self.eof_sent.add(tp)
                 return FakeMessage(tp[0], tp[1], pos, _error=FakeError(-191, "_PARTITION_EOF"))
@@ -267,28 +286,39 @@ class FakeProducer:
     fail with ``fail_code``); ``stuck`` makes ``flush`` leave messages queued; ``capacity``
     bounds the queue; values longer than ``max_bytes`` fail delivery with MSG_SIZE_TOO_LARGE
     (or raise in ``produce`` with ``size_check_in_produce``). ``conf["error_cb"]`` is the
-    adapter's error callback (``fire_error``)."""
+    adapter's error callback (``fire_error``). ``sent`` has the delivered messages with their
+    partition and headers."""
 
     def __init__(self, conf: dict[str, Any]) -> None:
         self.conf = conf
         self.fail_code = -192
         self.max_bytes: int | None = None
         self.size_check_in_produce = False
-        self.queue: list[tuple[str, bytes, bytes, Any]] = []
-        self.delivered: list[tuple[str, bytes, bytes]] = []
+        self.queue: list[tuple[FakeMessage, Any]] = []
+        self.delivered: list[tuple[str, bytes | None, bytes | None]] = []
+        self.sent: list[FakeMessage] = []
         self.capacity = 1000
         self.fail_next = 0
         self.stuck = False
         self.full_forever = False
         self.polls: list[float] = []
 
-    def produce(self, topic: str, key: bytes, value: bytes, on_delivery: Any) -> None:
+    def produce(
+        self,
+        topic: str,
+        key: bytes | None = None,
+        value: bytes | None = None,
+        partition: int = -1,
+        headers: list[tuple[str, bytes | None]] | None = None,
+        on_delivery: Any = None,
+    ) -> None:
         if self.full_forever or len(self.queue) >= self.capacity:
             raise BufferError("Local: Queue full")
-        too_large = self.max_bytes is not None and len(value) > self.max_bytes
+        too_large = self.max_bytes is not None and len(value or b"") > self.max_bytes
         if too_large and self.size_check_in_produce:
             raise FakeKafkaException(FakeError(10, "MSG_SIZE_TOO_LARGE"))
-        self.queue.append((topic, key, value, on_delivery))
+        msg = FakeMessage(topic, max(partition, 0), -1, key, value, _headers=headers)
+        self.queue.append((msg, on_delivery))
 
     def fire_error(self, err: FakeError) -> None:
         self.conf["error_cb"](err)
@@ -299,15 +329,19 @@ class FakeProducer:
             for item in queue:
                 self._deliver(*item)
 
-    def _deliver(self, topic: str, key: bytes, value: bytes, cb: Any) -> None:
-        if self.max_bytes is not None and len(value) > self.max_bytes:
-            cb(FakeError(10, "MSG_SIZE_TOO_LARGE"), None)
+    def _deliver(self, msg: FakeMessage, cb: Any) -> None:
+        err = None
+        if self.max_bytes is not None and len(msg.value() or b"") > self.max_bytes:
+            err = FakeError(10, "MSG_SIZE_TOO_LARGE")
         elif self.fail_next:
             self.fail_next -= 1
-            cb(FakeError(self.fail_code, "DELIVERY_FAILED"), None)
+            err = FakeError(self.fail_code, "DELIVERY_FAILED")
         else:
-            self.delivered.append((topic, key, value))
-            cb(None, FakeMessage(topic, 0, len(self.delivered) - 1, key, value))
+            msg._offset = len(self.delivered)
+            self.delivered.append((msg.topic(), msg.key(), msg.value()))
+            self.sent.append(msg)
+        if cb is not None:
+            cb(err, None if err else msg)
 
     def poll(self, timeout: float = 0) -> int:
         self.polls.append(timeout)

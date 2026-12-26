@@ -306,6 +306,7 @@ AUTHORIZATION_CODES: frozenset[int] = frozenset(
 """A permission (ACL) is missing: trying again does not help until an operator grants it."""
 
 _TIMESTAMP_NOT_AVAILABLE = 0
+_TIMESTAMP_LOG_APPEND_TIME = 2
 
 ClientFactory = Callable[[dict[str, Any]], Any]
 TopicPartitionFactory = Callable[..., Any]
@@ -669,6 +670,8 @@ class KafkaSource:
                     msg.key(),
                     b"" if value is None else bytes(value),
                     ts if ts_type != _TIMESTAMP_NOT_AVAILABLE and ts >= 0 else 0,
+                    ts_type == _TIMESTAMP_LOG_APPEND_TIME,
+                    tuple(msg.headers() or ()),
                 )
             )
         owned = self._owned

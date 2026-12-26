@@ -22,6 +22,7 @@ from patternstudio.runtime import (
     SystemClock,
     partition_for_key,
 )
+from patternstudio.runtime.contracts import TIME_HEADER
 
 from ..envs import clean_env
 
@@ -292,3 +293,25 @@ def test_manual_clock_never_goes_backwards_when_advanced() -> None:
     sys_clock = SystemClock()
     t1 = sys_clock.now_ms()
     assert isinstance(t1, int) and t1 > 1_600_000_000_000
+
+
+def test_a_record_needs_only_the_six_fields_of_before() -> None:
+    rec = Record("events", 0, 0, None, b"", 5)
+    assert (rec.append_time, rec.headers, rec.is_time_marker) == (False, (), False)
+
+
+def test_produce_with_partition_append_time_and_headers() -> None:
+    broker = MemoryBroker({"events": 3})
+    headers = ((TIME_HEADER, b"1"),)
+    rec = broker.produce(
+        "events", None, b"", ts_ms=7, partition=2, append_time=True, headers=headers
+    )
+    assert rec == Record("events", 2, 0, None, b"", 7, True, headers)
+    assert rec.is_time_marker
+    assert broker.records("events", 2) == [rec]
+    # an explicit partition wins over the key and does not move the round robin
+    assert broker.produce("events", b"k", b"v", partition=1).partition == 1
+    assert broker.produce("events", None, b"v").partition == 0
+    for partition in (-1, 3):
+        with pytest.raises(ValueError, match="no partition"):
+            broker.produce("events", None, b"v", partition=partition)

@@ -28,6 +28,7 @@ from patternstudio.runtime import (
     match_to_dict,
 )
 from patternstudio.runtime import kafka as kafka_module
+from patternstudio.runtime.contracts import TIME_HEADER
 from patternstudio.runtime.kafka import (
     CONSUMER_TOLERATED,
     KAFKA_ERROR_CODES,
@@ -300,6 +301,50 @@ def test_poll_values_timestamps_and_tombstones() -> None:
         (b"k", _ev(n=1), 1000),
         (b"k", b"", 1001),
     ]
+
+
+def test_poll_says_which_timestamps_are_append_times() -> None:
+    cluster = FakeCluster()
+    for ts_type in (0, 1, 2):  # not available, create time, log append time
+        cluster.produce("t", 0, None, _ev(n=ts_type), ts_type=ts_type)
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert [(r.append_time, r.ts_ms) for r in src.poll(10)] == [
+        (False, 0),
+        (False, 1001),
+        (True, 1002),
+    ]
+
+
+def test_append_time_type_matches_confluent_kafka_when_installed() -> None:
+    try:
+        import confluent_kafka
+    except ImportError:
+        pytest.skip("confluent_kafka not installed")
+    assert confluent_kafka.TIMESTAMP_LOG_APPEND_TIME == 2
+
+
+def test_poll_keeps_headers_in_order_with_repeated_names() -> None:
+    cluster = FakeCluster()
+    headers = [("b", b"2"), ("a", None), ("b", b"1")]
+    cluster.produce("t", 0, None, _ev(n=1), headers=headers)
+    cluster.produce("t", 0, None, _ev(n=2))  # msg.headers() is None
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert [r.headers for r in src.poll(10)] == [(("b", b"2"), ("a", None), ("b", b"1")), ()]
+
+
+def test_only_a_record_without_value_and_with_the_header_is_a_time_marker() -> None:
+    cluster = FakeCluster()
+    marker = [(TIME_HEADER, b"1")]
+    cluster.produce("t", 0, None, None, headers=marker)
+    cluster.produce("t", 0, None, None)  # a tombstone
+    cluster.produce("t", 0, None, None, headers=[("other", b"1")])
+    cluster.produce("t", 0, None, _ev(n=1), headers=marker)  # an event, whatever its headers
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert TIME_HEADER == "patternstudio-time"
+    assert [r.is_time_marker for r in src.poll(10)] == [True, False, False, False]
 
 
 TOLERATED_NAMES = (
