@@ -107,11 +107,14 @@ test("a token that stops working keeps the changes", async ({ page, demo }) => {
   await open(page, demo, "/rules/new");
   await page.getByRole("button", { name: /^High temperature/ }).click();
   await page.getByLabel("Name", { exact: true }).fill("Kept");
-  await page.route("**/v2/rules", (route) =>
+  // every request is refused, as with a real token that stops working: an answer to another one
+  // would close the dialog again
+  await page.route("**/v2/**", (route) =>
     route.fulfill({ status: 401, json: { error: { code: "unauthorized", message: "", details: null } } }),
   );
   await page.getByRole("button", { name: "Save and activate" }).click();
-  await page.unroute("**/v2/rules");
+  await expect(page.getByRole("dialog")).toBeVisible(); // the request has had its 401
+  await page.unroute("**/v2/**");
   await connect(page);
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Kept");
   await page.getByRole("button", { name: "Save and activate" }).click();

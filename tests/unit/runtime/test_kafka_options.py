@@ -253,7 +253,11 @@ def test_the_real_client_refuses_a_large_record_and_takes_its_position() -> None
     pytest.importorskip("confluent_kafka")
     dl = KafkaDeadLetter("127.0.0.1:1", "dead", flush_timeout_s=0.0)
     dl.put(Record("t", 2, 7, b"k", b"x" * 1_000_000, 1234), "why")
-    assert len(dl._producer) == 1
+    # len(producer) counts events of the client too, such as the refused connection: purge the
+    # queue instead and count the records that it held
+    dl._producer.purge()
+    dl._producer.flush(5.0)
+    assert dl.metrics() == {"delivered": 0, "undelivered": 1}
 
 
 @pytest.mark.parametrize("refused_by", ["client", "broker"])
