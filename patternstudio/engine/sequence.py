@@ -472,6 +472,22 @@ class SequenceMatcher:
         earliest: int = min(r["start_ts"] for r in runs)
         return earliest + within + self.grace
 
+    @property
+    def alerts_by_time(self) -> bool:
+        """Only a sequence that ends with ``not`` alerts by time; other runs just expire."""
+        return self.node.within_ms is not None and bool(self.guards[-1])
+
+    def next_alert_deadline(self, state: dict[str, Any]) -> int | None:
+        """The deadline of the earliest pending run (waiting for its absence), or None."""
+        within = self.node.within_ms
+        if within is None:
+            return None
+        starts = [r["start_ts"] for r in state["runs"] if r.get("pending")]
+        if not starts:
+            return None
+        earliest: int = min(starts)
+        return earliest + within + self.grace
+
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
         within = self.node.within_ms
         if within is None:

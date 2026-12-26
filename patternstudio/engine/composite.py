@@ -204,6 +204,19 @@ class CompositeMatcher:
             ]
         return min(ds) if ds else None
 
+    @property
+    def alerts_by_time(self) -> bool:
+        return any(getattr(c, "alerts_by_time", True) for c in self.children)
+
+    def next_alert_deadline(self, state: dict[str, Any]) -> int | None:
+        """The earliest of the children: forgetting an ``all_of`` part alerts nobody."""
+        ds = []
+        for i, child in enumerate(self.children):
+            ask = getattr(child, "next_alert_deadline", child.next_deadline)
+            if (d := ask(state["children"][i])) is not None:
+                ds.append(d)
+        return min(ds) if ds else None
+
     def is_empty(self, state: dict[str, Any]) -> bool:
         return all(r is None for r in state["last"]) and all(
             c.is_empty(state["children"][i]) for i, c in enumerate(self.children)
