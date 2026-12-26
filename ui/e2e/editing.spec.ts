@@ -72,10 +72,11 @@ test("a failed generation leaves the rule as it was", async ({ page, demo }) => 
 });
 
 test.describe("when the server goes away", () => {
-  // what the browsers say of a request that gets no answer: Chromium, and then WebKit twice
+  // what the browsers say of a request that gets no answer: Chromium, and then WebKit, whose
+  // words differ between systems
   const noAnswer = [
     /ERR_(CONNECTION|INCOMPLETE|EMPTY|NETWORK|SOCKET)/,
-    /Could not connect to server/,
+    /Could not connect to (server|127\.0\.0\.1)/,
     /Send failed since rewinding of the data stream failed/,
   ];
   test.use({ allowed: async ({}, use) => use(noAnswer) });
