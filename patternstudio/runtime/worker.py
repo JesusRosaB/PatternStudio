@@ -544,8 +544,9 @@ class Worker:
         # partitions whose former owner knew newer rule changes, and the last of them
         self._rules_wait: dict[TopicPartition, int] = {}
         self._fatal: SourceError | None = None  # raised by the next step
-        # partitions with failures: when they began, the last one, and why (:meth:`troubles`)
-        self._episodes: dict[TopicPartition, tuple[int, int, str]] = {}
+        # partitions with failures: when they began, the last one, how long after it they are
+        # over, and why (:meth:`troubles`)
+        self._episodes: dict[TopicPartition, tuple[int, int, int, str]] = {}
         self._beat: Callable[[], None] = beat or (lambda: None)
         self._runtimes: dict[TopicPartition, PartitionRuntime] = {}
         self._rule_errors_seen: dict[TopicPartition, int] = {}
@@ -893,6 +894,7 @@ class Worker:
         self._retry_at.pop(tp, None)
         self._poison.pop(tp, None)
         self._stopped.pop(tp, None)
+        self._episodes.pop(tp, None)
         self._skips_logged = {s for s in self._skips_logged if s[0] != tp}
         self._lost.discard(tp)
         self._resume(tp)
@@ -1091,6 +1093,7 @@ class Worker:
             self._dirty.discard(tp)
             if tp not in self._lost:
                 self._lost.add(tp)
+                self._episodes.pop(tp, None)
                 self.metrics["checkpoint_skipped"] += 1
                 logger.warning("partition %s is no longer owned; checkpoint skipped", tp)
             return False
@@ -1120,7 +1123,7 @@ class Worker:
             self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
         except Exception as exc:
             self.metrics["checkpoint_failures"] += 1
-            self._trouble(tp, f"its state cannot be saved: {exc}")
+            self._trouble(tp, f"its state cannot be saved: {exc}", save=True)
             logger.exception("checkpoint of partition %s failed; offset not committed", tp)
             return False
         self._dirty.discard(tp)
@@ -1142,7 +1145,7 @@ class Worker:
             self.source.commit({tp: rt.next_offset})
         except Exception as exc:  # CommitFailedError after a revoke/fencing included
             self.metrics["commit_failures"] += 1
-            self._trouble(tp, f"its offset cannot be committed: {exc}")
+            self._trouble(tp, f"its offset cannot be committed: {exc}", save=True)
             logger.warning("commit of partition %s failed", tp, exc_info=True)
         else:
             self._episodes.pop(tp, None)
@@ -1150,24 +1153,26 @@ class Worker:
 
     # -- health -----------------------------------------------------------------------------
 
-    def _trouble(self, tp: TopicPartition, why: str) -> None:
+    def _trouble(self, tp: TopicPartition, why: str, *, save: bool = False) -> None:
         """A failure of ``tp``. Only a save ends the episode at once: a partition that is taken
-        over and fails again and again makes no progress."""
+        over and fails again and again makes no progress. Otherwise it is over when the next try
+        must have been long ago; ``save``: that of a save comes with the next interval."""
         now = self.clock.now_ms()
-        since, last, _ = self._episodes.get(tp, (now, now, ""))
-        if now - last >= self._quiet_after_ms():
+        since, last, quiet, _ = self._episodes.get(tp, (now, now, 0, ""))
+        if now - last >= quiet:
             since = now
-        self._episodes[tp] = (since, now, why[:_MAX_REASON])
-
-    def _quiet_after_ms(self) -> int:
-        return self.config.backoff_max_ms * 3 // 2
+        again = self.config.backoff_max_ms
+        if save:
+            again = max(again, self.config.snapshot_every_ms, QUIET_SAVE_MS)
+        self._episodes[tp] = (since, now, again * 3 // 2, why[:_MAX_REASON])
 
     def troubles(self) -> dict[TopicPartition, tuple[int, str]]:
         """Partitions that make no progress: for how many ms, and why. For any thread."""
-        now, quiet = self.clock.now_ms(), self._quiet_after_ms()
+        now = self.clock.now_ms()
         return {
-            tp: (now - since, why)
-            for tp, (since, last, why) in list(self._episodes.items())
+            # one failure is not a long one, only because the next try comes late
+            tp: ((now if tp in self._pending else last) - since, why)
+            for tp, (since, last, quiet, why) in list(self._episodes.items())
             if tp in self._pending or now - last < quiet
         }
 

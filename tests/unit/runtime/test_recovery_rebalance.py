@@ -939,6 +939,44 @@ def test_failed_saves_are_a_trouble_until_one_succeeds() -> None:
     assert w.troubles() == {}
 
 
+def test_failed_saves_are_a_trouble_with_a_long_interval_too() -> None:
+    broker, clock, store = MemoryBroker({"t": 1}), ManualClock(), _RefusingStore()
+    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 1))
+    w = _worker(
+        broker,
+        "w1",
+        store=store,
+        sink=MemorySink(),
+        clock=clock,
+        cfg=_cfg(snapshot_every_ms=120_000),
+    )
+    broker.produce("t", None, _val(t="A", timestamp=1))
+    _drain(w)
+    for _ in range(23):
+        clock.advance(10_000)
+        w.step()
+        assert all(ms == 0 for ms, _ in w.troubles().values())  # one failure is no trouble yet
+    for _ in range(12):
+        clock.advance(10_000)
+        w.step()
+        assert w.troubles()["t", 0][0] == 120_000
+    store.refuses = False
+    clock.advance(10_000)
+    w.step()
+    assert w.troubles() == {}
+
+
+def test_a_partition_that_went_to_another_worker_is_no_trouble_here() -> None:
+    broker, store = MemoryBroker({"t": 1}), _RefusingStore()
+    broker.publish_rule(RuleUpdate("r", _event_rule("r", "A"), 1))
+    w = _worker(broker, "w1", store=store, sink=MemorySink(), cfg=_cfg(snapshot_every_events=1))
+    broker.produce("t", None, _val(t="A", timestamp=1))
+    _drain(w)
+    assert ("t", 0) in w.troubles()
+    w._on_revoked({("t", 0)})  # its last save fails too
+    assert w.troubles() == {}
+
+
 def test_the_trouble_says_why_alerts_cannot_be_written() -> None:
     class _Refused(MemorySink):
         def emit(self, match: Any) -> None:
