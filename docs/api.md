@@ -1,7 +1,7 @@
 # PatternStudio v2 API guide
 
 The `/v2` API manages rules, takes events and serves alerts over HTTP. Status:
-pre-release, 2.0.0.dev0. This guide covers what the contract cannot say; the contract itself (every
+2.0.0. This guide covers what the contract cannot say; the contract itself (every
 route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish it at a
 URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
 

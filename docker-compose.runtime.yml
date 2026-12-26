@@ -1,5 +1,5 @@
 # PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers, API.
-# Status: pre-release, 2.0.0.dev0.
+# Status: 2.0.0.
 #
 # Verified by hand on 2026-12-25 (Docker Desktop, one broker, state in a topic): workers and API, a clean
 # stop, and the broker killed for half a minute, twice. See docs/runtime.md, "What is NOT verified".

@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased, currently 2.0.0.dev0)
+## 2.0.0 (2026-12-26)
 
 A rewrite. The engine no longer needs Apache Flink: it is a Python package, `patternstudio`, that runs
 inside a program, as one server, or as several workers over Kafka.
@@ -42,7 +42,7 @@ inside a program, as one server, or as several workers over Kafka.
 - The routes of v1 (`/patterns`, `/ws/alerts`) are not part of the v2 server.
 - The web interface of v1 works only with v1. The v2 server has its own.
 
-### Changed since the first 2.0.0.dev0 builds
+### For users of a development build (2.0.0.dev0)
 
 - The default model of the Gemini provider is `gemini-3.5-flash-lite`, and the log keeps the HTTP status of a
   failed call.
@@ -69,7 +69,7 @@ inside a program, as one server, or as several workers over Kafka.
 - Workers no longer go on with old rules when the leader of the rules topic is cut off from the other brokers or hangs: each worker asks several
   brokers how far the topic reaches, and reads on from one that has more.
 - `/healthz` of a worker answers 503 and the reason when for 30 s it cannot confirm that it has every rule change, or when a partition cannot be read, written or
-  saved for a minute. Do not use it to restart workers: an outage of Kafka makes all of them unhealthy.
+  saved for a minute (with `--snapshot-every-ms` above that, at the second failed save). Do not use it to restart workers: an outage of Kafka makes all of them unhealthy.
 - A worker writes and reads a test record in the state topic when it starts, and names a missing permission.
 - A rules topic that was deleted and created again stops the workers instead of leaving deleted rules active. The rules topic must have exactly one partition.
 - `GET /v2/alerts` and its stream answer 503 `alerts_unavailable` if Kafka does not let the API read the alerts.

@@ -48,11 +48,16 @@ def test_the_images_are_pinned_by_digest() -> None:
 
 def test_the_links_of_the_readmes_work_outside_the_repository() -> None:
     """PyPI shows README.md as it is: relative links lead nowhere there (pictures excepted)."""
-    blob = "https://github.com/JesusRosaB/PatternStudio/blob/master/"
+    repo = "https://github.com/JesusRosaB/PatternStudio"
+    tag = f"v{patternstudio.__version__}"
+    blob = f"{repo}/blob/{tag}/"  # the default branch may hold another version
     targets = []
     for name in ("README.md", "README.es.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
         links = re.findall(r"\]\(([^)]+)\)", text)
+        assert [link for link in links if "/blob/" in link and not link.startswith(blob)] == []
+        clones = re.findall(r"^git clone .*$", text, re.MULTILINE)
+        assert clones == [f"git clone --branch {tag} {repo}.git"] * 2
         pictures = {link for link in links if link.startswith("docs/images/")}
         others = [link for link in links if link not in pictures]
         assert [link for link in others if not link.startswith(("https://", "#"))] == []

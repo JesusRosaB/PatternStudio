@@ -90,6 +90,7 @@ def tour(client: Client) -> int:
     stored = client.rules.create(rule)
     try:
         print(f"rule {rule_id}: version {stored['version']}, {stored['deploy_status']}")
+        time.sleep(1)  # with Kafka, the workers get the rule a moment later than the API answers
         result = client.ingest(events)
         print(f"events: {result['accepted']} accepted, {len(result['rejected'])} rejected")
         alert = wait_for_alert(client, rule_id)

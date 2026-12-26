@@ -1,6 +1,6 @@
 # PatternStudio v2 runtime guide
 
-Status: pre-release, 2.0.0.dev0.
+Status: 2.0.0.
 
 The runtime (`patternstudio/runtime/`) runs the v2 engine over a partitioned event log: a
 `worker` consumes events, applies rules deployed through a compacted topic, snapshots its state,
@@ -98,13 +98,18 @@ leader while the old one was cut off for 180 s waited less than a second for the
 (`topic.metadata.refresh.interval.ms`, which `--consumer-config` changes).
 A worker that could not reach one broker for 4 minutes answered 503 on `/healthz` 74 s and 27 s after the cut (two runs), and 200 again 15 s after it ended.
 
-**With a build of the same day, before the last changes of the workers and the API, and not repeated since:**
+**Repeated on 2026-12-26, before the last corrections of the health check and of the check for a recreated rules topic:**
 
 - the same rule changes with **one broker** that was killed, frozen and restarted, also with event-time rules, and with **two of three brokers down** at once, for up to 150 s:
   nothing lost, nothing false. The API refused events for up to 172 s, and for 14 s after a plain restart of a single broker;
 - **login and encryption**: `PLAIN`, `SCRAM-SHA-256` and `SCRAM-SHA-512`, with and without TLS. A wrong password, another CA or no login ends the worker with code 1;
-- **the steps for several machines on Linux**, on three "machines" that were containers with a Docker of their own, with clocks up to 30 s apart;
-- `scripts/load_test.py` at 5 000 events/s for 90 s with a killed worker: no alert of the exactly checked rules lost.
+- **the steps for several machines on Linux**, on "machines" that were containers with a Docker of their own (clocks up to 30 s apart only
+  with an earlier build);
+- the same rule changes with **two brokers**, one of them killed for up to 150 s, frozen and restarted: nothing lost, nothing false;
+- `scripts/load_test.py` at 5 000 events/s for 90 s with a killed worker: no alert of the exactly checked rules lost;
+- **45 and 40 minutes without a fault** on three brokers, with a rule change every 3 to 12 s: 551 919 events and 1 168 015 alerts, none missing,
+  false or repeated, `/healthz` always 200. Threads and open files stayed constant, and so did the memory once each worker remembered its last
+  100 000 alert ids.
 
 [Permissions](#permissions) were tried with this build, on one broker.
 
@@ -263,6 +268,8 @@ kafka-topics.sh --bootstrap-server HOST:PORT --create --topic patternstudio.stat
   fewer than 3 brokers set both to 1, as the compose file does.
 - **Replication.** With several brokers use 3, with `min.insync.replicas=2`, as for the other topics. A lost
   state topic loses the open sequences and windows, not the events.
+- **Two brokers that are also the controllers** survive a failure no better than one: neither can decide without the other, so everything
+  stands still until both are back (nothing is lost). With a controller on a third machine, one of the two brokers can fail.
 - **Partitions.** Any number works; about as many as the events topic has keeps the search short. Adding some later is
   useless, not dangerous: every record tells how many partitions there were at the first save, the workers go on
   using those, and the log says so. To use more, stop every worker and make a new topic; the state starts from zero.
@@ -764,7 +771,8 @@ do nothing. It answers 503
 - while it starts, and when the [watchdog](#the-watchdog) sees one call that takes too long;
 - when for 30 s it could not make sure that it has every rule change ([When a broker is cut off](#when-a-broker-is-cut-off));
 - when a partition makes no progress for a minute: it cannot be taken over, its alerts cannot be written, its state or its offset
-  cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get.
+  cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get. A failed save
+  is repeated after `--snapshot-every-ms`: if that is longer than a minute, the worker is unhealthy from the second failure on.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. A partition that is only behind is healthy: watch `partition_lag` for that.
@@ -883,7 +891,8 @@ the state, so nothing else has to be shared. This replaces `docker-compose-maste
 Without these steps no port is open to other machines. With them, one is: 9094, with TLS and a password. The ports
 without authentication (29092, the API, the metrics) stay on `127.0.0.1`.
 
-Each machine needs Docker (28 or newer) and a copy of this repository, of the same version. In the examples the first machine
+Each machine needs Docker (28 or newer) and a copy of this repository, of the same version
+(`git clone --branch v2.0.0 https://github.com/JesusRosaB/PatternStudio.git`). In the examples the first machine
 has the address 192.168.1.10. The variables last until you close the terminal.
 
 **1. On the first machine**, start the stack. Use its address as the others see it (IPv4, or a name that they can resolve).

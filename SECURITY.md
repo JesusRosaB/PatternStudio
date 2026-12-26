@@ -15,7 +15,7 @@ that show the problem. There is no guaranteed response time.
 
 | Version | Fixes |
 |---|---|
-| 2.0.0.dev0 (pre-release) | yes |
+| 2.0.x | yes |
 | 1.x (Flink) | no |
 
 ## Before you expose a server
