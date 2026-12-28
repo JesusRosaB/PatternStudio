@@ -45,7 +45,7 @@ def stream(name: str) -> tuple[bytes, bytes | None]:
 
 
 def meta(format: int = FORMAT, topic: str = "events") -> tuple[bytes, bytes | None]:
-    return rec(("meta",), Meta(format, ("user",), topic, "main", False, None))
+    return rec(("meta",), Meta(format, ("user",), topic, "rules", "main", False, None))
 
 
 def version(n: int, note: str = "") -> tuple[bytes, bytes | None]:

@@ -7,7 +7,7 @@ that the routes use.
 **Start.** An instance serves nothing before it has read all there is, has found that its settings
 are those of the others (``["meta"]``), and has repaired the rules topic
 (:mod:`patternstudio.api.config_repair`). If that does not work, :meth:`Replica.start` raises, after
-at most a few minutes, and the log says why.
+at most a few minutes, and the log says why. :meth:`Replica.cancel` ends a start that waits.
 
 **While it runs** a thread looks for records in the rules topic that did not come through the config
 topic, and lets the idle producer report what it has to say. If the reader stops for good, because
@@ -30,7 +30,7 @@ from patternstudio.api.config_repair import (
     RulesFollower,
     RulesTopic,
     StartRefused,
-    check_meta,
+    check_settings,
     repair,
     settle_meta,
 )
@@ -55,7 +55,7 @@ from patternstudio.runtime.kafka_logs import client_logger
 
 log = logging.getLogger("patternstudio.api")
 
-__all__ = ["Replica", "StoredWebhooks", "connect"]
+__all__ = ["Replica", "StartStopped", "StoredWebhooks", "connect"]
 
 LOAD_TIMEOUT_S = 60.0
 TEND_EVERY_S = 1.0
@@ -68,6 +68,10 @@ Allowed = Callable[[str], Collection[str] | None]
 _SAFE_TO_SHOW = (
     StartRefused, SourceError, RulesBusy, OutcomeUnknown, WriterUnavailable, RecordTooLarge,
 )  # fmt: skip
+
+
+class StartStopped(Exception):
+    """:meth:`Replica.cancel` came before the start was complete."""
 
 
 class Replica:
@@ -102,27 +106,55 @@ class Replica:
         self._load_timeout_s = load_timeout_s
         self._tend_every_s = tend_every_s
         self._stopping = threading.Event()
+        self._cancelled = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        done = threading.Event()
+        threading.Thread(
+            target=self._end_if_cancelled, args=(done,), name="config-start", daemon=True
+        ).start()
         try:
             self._start()
-        except _SAFE_TO_SHOW as exc:
-            log.error("this instance cannot start: %s", exc)
+        except Exception as exc:
+            if self.cancelled:  # whatever it was: what the start needs was taken away
+                log.info("stopped before the start was complete")
+                raise StartStopped from None
+            if isinstance(exc, _SAFE_TO_SHOW):
+                log.error("this instance cannot start: %s", exc)
             raise
+        finally:
+            done.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def cancel(self) -> None:
+        """End a start that is not complete; nothing else, so a signal handler may call it."""
+        self._cancelled.set()
+
+    def _end_if_cancelled(self, done: threading.Event) -> None:
+        while not done.is_set():
+            if self._cancelled.wait(0.1):
+                if not done.is_set():
+                    self._reader.cancel()
+                    self._rules_reader.cancel()
+                    self._writer.close()
+                return
 
     def _start(self) -> None:
         limit = self._load_timeout_s
         self._load(self._reader)
-        if self.state.meta is not None:  # before others are disturbed by a transaction
-            check_meta(self._reader.topic, self.state.meta, self._expected)
+        # before others are disturbed by a transaction, or it writes into a topic of others
+        check_settings(self._reader.topic, self.state, self._expected)
         self._load(self._rules_reader)
         # in this order: see "What is compared" in config_repair
-        known = self.state.rule_stamps()
+        changed, known = self.state.rules_changed, self.state.rule_stamps()
         if not self._rules_reader.wait_confirmed(limit):
             raise StartRefused(self._not_read(self._rules_reader))
         end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
-        settle_meta(self._writer, self._expected, newest, timeout_s=limit)
+        settle_meta(self._writer, self._expected, newest, rules_changed=changed, timeout_s=limit)
         report = repair(self._writer, self._reader, newest, known=known, end=end, timeout_s=limit)
         self._foreign.add(len(report.foreign))
         self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
@@ -177,6 +209,9 @@ class Replica:
         return {
             "rules_position": self._rules_reader.state.position,
             "foreign_rule_records": self._foreign.count,
+            "config_readers": {
+                f.kind: f.problem() is None for f in (self._reader, self._rules_reader)
+            },
         }
 
 
@@ -233,7 +268,9 @@ def connect(
         reader,
         RulesFollower(bootstrap, rules_topic, RulesTopic(), config=config),
         ConfigWriter(bootstrap, config_topic, rules_topic, reader, client_config=config),
-        Meta(FORMAT, tuple(event_key_fields), events_topic, default_stream, False, None),
+        Meta(
+            FORMAT, tuple(event_key_fields), events_topic, rules_topic, default_stream, False, None
+        ),
         max_versions=max_versions,
         timeout_s=timeout_s,
         allowed=_ask_allowed(bootstrap, config),

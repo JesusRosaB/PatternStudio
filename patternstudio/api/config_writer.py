@@ -233,6 +233,10 @@ class ConfigWriter:
         """Calls of a client that never returned."""
         return self._calls.hung
 
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
     def run[T](
         self,
         work: Callable[[ConfigState, str], tuple[T, Draft | None]],

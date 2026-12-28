@@ -259,6 +259,34 @@ def test_bad_kafka_options_exit_2_without_their_values(variable: str, shown: str
     assert "hunter2" not in out.stderr and "Traceback" not in out.stderr
 
 
+def test_a_stop_signal_ends_a_start_that_waits_for_kafka(tmp_path: Path) -> None:
+    pytest.importorskip("confluent_kafka")
+    log = tmp_path / "api.log"
+    options = ["--port", "0", "--bootstrap", "127.0.0.1:1", "--config-topic", "cfg"]
+    with log.open("wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "patternstudio.api", "serve", *options],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env(),
+            cwd=tmp_path,
+            creationflags=NEW_GROUP,
+        )
+    try:
+        deadline = time.monotonic() + 60
+        while "trying again" not in log.read_text(errors="replace"):  # it has asked once
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+        proc.send_signal(STOP)
+        assert proc.wait(30) == 0, log.read_text(errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(20)
+    text = log.read_text(errors="replace")
+    assert "stopped before the start was complete" in text and "cannot start" not in text
+
+
 def test_unusable_database_exits_1_without_its_path(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:

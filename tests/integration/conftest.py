@@ -22,4 +22,4 @@ def three_apis(tmp_path: Path) -> Iterator[Any]:
     finally:
         if apis is not None:
             apis.close()
-        topics.delete("config", "rules", "events", "alerts")
+        topics.delete("config", "rules", "rules2", "events", "alerts")

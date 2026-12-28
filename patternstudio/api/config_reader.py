@@ -240,6 +240,10 @@ class TopicFollower[S: Followed]:
             self._threads.append(thread)
             thread.start()
 
+    def cancel(self) -> None:
+        """End what waits for this reader, and the reader; :meth:`stop` is needed all the same."""
+        self._end()
+
     def stop(self) -> None:
         self._closed = True
         self._end()

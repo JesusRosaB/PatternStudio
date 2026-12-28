@@ -123,43 +123,62 @@ class RulesFollower(TopicFollower[RulesTopic]):
 
 
 def settle_meta(
-    writer: ConfigWriter, expected: Meta, newest_rules: NewestRules, *, timeout_s: float = 60.0
+    writer: ConfigWriter,
+    expected: Meta,
+    newest_rules: NewestRules,
+    *,
+    rules_changed: int | None = None,
+    timeout_s: float = 60.0,
 ) -> None:
     """Write ``["meta"]`` into an empty config topic, or check that it fits this instance.
+
+    A config topic without any rule beside a rules topic with rules is refused, with ``["meta"]`` or
+    not: :func:`repair` would take all of them away from the workers. So whatever brings rules in
+    from elsewhere (an import) must write them into the config topic before an instance starts.
+    ``rules_changed`` is :attr:`ConfigState.rules_changed` before ``newest_rules`` was read: if it
+    is another one now, instances that run have made and deleted rules since.
 
     If several instances start together, one writes it and the others compare. This is a transaction
     even if there is nothing to write, so it also shows whether this user may make changes. Raises
     :class:`StartRefused`."""
 
     def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
-        if state.meta is not None:
-            check_meta(writer.config_topic, state.meta, expected)
-            return None, None
-        if not state.empty:
-            raise StartRefused(
-                f"config topic {writer.config_topic!r} holds records, but none with the key "
-                '["meta"], which names the settings of its instances'
-            )
+        check_settings(writer.config_topic, state, expected)
         live = sorted(rule_id for rule_id, (_, value) in newest_rules.items() if value)
-        if live:
+        same = rules_changed is None or rules_changed == state.rules_changed
+        if live and same and not state.holds_rules:
             raise StartRefused(
-                f"config topic {writer.config_topic!r} is empty, but rules topic "
-                f"{writer.rules_topic!r} holds {len(live)} rules ({_some(live)}). This instance "
-                "would take them away from the workers. Was the config topic deleted, or do the "
-                "rules belong to an API with a database? To start without them, use a new rules "
-                "topic"
+                f"config topic {writer.config_topic!r} holds no rule, but rules topic "
+                f"{writer.rules_topic!r} holds {len(live)} ({_some(live)}). This instance would "
+                "take them away from the workers. Was the config topic deleted, or do the rules "
+                "belong to an API with a database? To start without them, use a new config topic "
+                "and a new rules topic, or write a tombstone for each of them into the rules topic"
             )
+        if state.meta is not None:
+            return None, None
         return None, Draft([], lambda _: [(("meta",), expected)])
 
     _persist(writer, work, time.monotonic() + timeout_s)
 
 
+def check_settings(topic: str, state: ConfigState, expected: Meta) -> None:
+    """Raises :class:`StartRefused` if the topic belongs to other instances or to something else."""
+    if state.meta is not None:
+        check_meta(topic, state.meta, expected)
+    elif not state.empty:
+        raise StartRefused(
+            f"config topic {topic!r} holds records, but none with the key "
+            '["meta"], which names the settings of its instances. Is it the right --config-topic?'
+        )
+
+
 def check_meta(topic: str, found: Meta, expected: Meta) -> None:
     """Raises :class:`StartRefused` if instances with these settings must not work together: they
-    would send the events of one key to different partitions."""
+    would send the events of one key to different partitions, or the rules to different workers."""
     names = {
         "event_key_fields": "event key fields (PATTERNSTUDIO_API_EVENT_KEY_FIELDS)",
         "events_topic": "events topic (--events-topic)",
+        "rules_topic": "rules topic (--rules-topic)",
         "default_stream": "default stream (--events-topic TOPIC=STREAM)",
         "shared": "shared events topic",
     }
@@ -224,6 +243,13 @@ def repair(
             "rules topic %r holds records that did not come through the config topic; they are "
             "replaced (%d): %s",
             *(writer.rules_topic, len(foreign), _some(foreign)),
+        )
+    broken = sorted(str(key[1]) for key in state.broken if key[0] == "rule")
+    if broken:
+        log.warning(
+            "config topic %r holds records of rules that cannot be read; what rules topic %r has "
+            "for them is not compared and stays as it is (%d): %s",
+            *(writer.config_topic, writer.rules_topic, len(broken), _some(broken)),
         )
     until = time.monotonic() + timeout_s
     published: list[str] = []
@@ -350,7 +376,7 @@ def _persist[T](
             limit = max(1.0, min(ATTEMPT_S, until - time.monotonic()))
             return writer.run(work, limit, rules_topic_may_be_new=rules_topic_may_be_new).value
         except (RulesBusy, OutcomeUnknown, WriterUnavailable) as exc:
-            if time.monotonic() >= until:
+            if time.monotonic() >= until or writer.closed:
                 raise
             more = logs.check(type(exc).__name__)
             if more is not None:

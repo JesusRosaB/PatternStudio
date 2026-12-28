@@ -6,6 +6,7 @@ import dataclasses
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -20,7 +21,7 @@ from patternstudio.api.config_records import FORMAT, encode_key, encode_value
 from patternstudio.api.config_repair import StartRefused
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.kafka_backend import KafkaBackend
-from patternstudio.api.replica import Replica
+from patternstudio.api.replica import Replica, StartStopped
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore
 from patternstudio.ir.models import Rule
@@ -371,6 +372,7 @@ def test_the_backend_writes_no_rules(cluster: Instances) -> None:
     [
         ({"event_key_fields": ("u",)}, ("event key fields", "'k'", "'u'")),
         ({"events_topic": "other"}, ("events topic", "'ev'", "'other'")),
+        ({"rules_topic": "other"}, ("rules topic", "'rules'", "'other'")),
         ({"default_stream": "main"}, ("default stream", "'default'", "'main'")),
         ({"shared": True}, ("shared", "False", "True")),
     ],
@@ -434,8 +436,78 @@ def test_a_config_topic_that_was_emptied_is_not_filled_by_a_restart(
     cluster.log.create(CONFIG)
     before = cluster.values(RULES)
     cluster.refused()
-    assert "'cfg' is empty" in caplog.text
+    assert "'cfg' holds no rule" in caplog.text
     assert cluster.values(RULES) == before and cluster.log.committed(CONFIG) == []
+
+
+def test_rules_beside_a_config_topic_without_any_refuse_the_start(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A first start on an empty rules topic, and the rules came later."""
+    cluster.start()
+    cluster.stop()
+    for rule_id in (b"a", b"b"):
+        cluster.log.append(RULES, rule_id, b"{}")
+    before = cluster.values(RULES), cluster.log.committed(CONFIG)
+    cluster.refused()
+    assert "holds no rule" in caplog.text and "(a, b)" in caplog.text
+    assert (cluster.values(RULES), cluster.log.committed(CONFIG)) == before
+
+
+def test_a_wrong_config_topic_is_refused_before_anything_is_written(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    cluster.log.append(CONFIG, b"o1", b"{}")
+    end = cluster.log.end_of(CONFIG)
+    cluster.refused()
+    assert "right --config-topic" in caplog.text
+    assert cluster.log.end_of(CONFIG) == end and not cluster.log.producers
+
+
+@pytest.mark.parametrize("where", ["load", "settle", "topic"])
+def test_a_stop_ends_a_start_that_waits(
+    cluster: Instances, caplog: pytest.LogCaptureFixture, where: str
+) -> None:
+    made = replica(cluster.log, load_timeout_s=60.0)
+    if where == "load":
+        cluster.log.silent = True
+    elif where == "topic":
+        made._reader._fail_after_s = 60.0
+        cluster.log.delete(CONFIG)
+    else:
+        for _ in range(1000):
+            cluster.log.fail_at("init", kafka_error(KAFKA_ERROR_CODES["_TRANSPORT"], "_TRANSPORT"))
+    ended: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            made.start()
+        except BaseException as exc:  # noqa: BLE001 - looked at below
+            ended.append(exc)
+
+    thread = threading.Thread(target=start)
+    thread.start()
+    time.sleep(0.5)  # it is no fault if the start is elsewhere by then
+    assert thread.is_alive()
+    made.cancel()
+    began = time.monotonic()
+    thread.join(20)
+    made.stop()
+    assert not thread.is_alive() and time.monotonic() - began < 8
+    assert [type(exc) for exc in ended] == [StartStopped]
+    assert "cannot start" not in caplog.text
+
+
+def test_a_reader_that_stopped_is_seen_in_the_metrics(cluster: Instances) -> None:
+    client = cluster.start()
+    client.post("/v2/rules", json=threshold("a", **KEYED))
+    name = "config_reader_up"
+    assert metric(client, f'{name}{{topic="config"}}') == 1
+    assert metric(client, f'{name}{{topic="rules"}}') == 1
+    cluster.log.delete(RULES)
+    cluster.log.create(RULES)
+    eventually(lambda: metric(client, f'{name}{{topic="rules"}}') == 0)
+    assert metric(client, f'{name}{{topic="config"}}') == 1
 
 
 def test_foreign_records_at_the_start_and_later(cluster: Instances) -> None:

@@ -53,13 +53,14 @@ def rule(rule_id: str, t: str, **extra: Any) -> dict[str, Any]:
 
 
 class Topics:
-    """``config``, ``rules``, ``events`` and ``alerts``, and a group for workers."""
+    """``config``, ``rules``, ``events`` and ``alerts``, and a group for workers.
+    ``rules2`` is another rules topic, which is not there before :meth:`create`."""
 
     def __init__(self, prefix: str = "ps-ra") -> None:
         from confluent_kafka.admin import AdminClient
 
         run = uuid.uuid4().hex[:8]
-        names = ("config", "rules", "events", "alerts", "group")
+        names = ("config", "rules", "events", "alerts", "group", "rules2")
         self.names = {name: f"{prefix}-{name}-{run}" for name in names}
         self.admin: Any = AdminClient({"bootstrap.servers": BOOTSTRAP})
         self.create("config", "rules", "events", "alerts")
@@ -72,7 +73,7 @@ class Topics:
 
         new = []
         for name in names:
-            compacted = name in ("config", "rules")
+            compacted = name in ("config", "rules", "rules2")
             settings = {"cleanup.policy": "compact"} if compacted else {}
             if CLUSTER:
                 settings["min.insync.replicas"] = "2"
@@ -105,8 +106,12 @@ class Topics:
 class Api:
     """One process. ``start`` does not wait for it, ``wait_started`` does."""
 
-    def __init__(self, name: str, topics: Topics, logs: Path, **env: str) -> None:
+    def __init__(
+        self, name: str, topics: Topics, logs: Path, *, rules: str = "rules", **env: str
+    ) -> None:
+        """``rules``: which of the topics is the rules topic."""
         self.name = name
+        self.rules = rules
         self.topics = topics
         self.env = env
         self.log = logs / f"{name}.log"
@@ -123,7 +128,7 @@ class Api:
         command = [
             sys.executable, "-m", "patternstudio.api", "serve", "--port", str(self.port),
             "--bootstrap", BOOTSTRAP, "--config-topic", self.topics["config"],
-            "--rules-topic", self.topics["rules"], "--events-topic", self.topics["events"],
+            "--rules-topic", self.topics[self.rules], "--events-topic", self.topics["events"],
             "--alerts-topic", self.topics["alerts"],
         ]  # fmt: skip
         own = {

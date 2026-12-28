@@ -291,6 +291,21 @@ def test_a_rule_that_this_release_refuses(
     assert published(cluster) == {"a": document}
 
 
+def test_the_repair_names_the_rules_that_it_cannot_judge(
+    cluster: Cluster, one: Instance, rules: RulesFollower, caplog: pytest.LogCaptureFixture
+) -> None:
+    for rule_id in ("a", "b"):
+        create(one, rule_id)
+    before = published(cluster)
+    position = cluster.log.append(CONFIG, encode_key(("rule", "b")), b"{")
+    assert one.reader.wait_for(position + 1, 20)
+    caplog.clear()
+    assert fix(one, rules) == NOTHING
+    assert published(cluster) == before
+    [line] = [m for m in caplog.messages if "cannot be read" in m]
+    assert "(1): b" in line and "'cfg'" in line and "'rules'" in line
+
+
 def test_the_repair_tries_again_and_gives_up(
     cluster: Cluster,
     one: Instance,
@@ -352,6 +367,7 @@ def test_one_of_three_instances_writes_the_settings(cluster: Cluster) -> None:
     [
         ({"event_key_fields": ("k", "u")}, "PATTERNSTUDIO_API_EVENT_KEY_FIELDS", "'k,u'", "'k'"),
         ({"events_topic": "old"}, "--events-topic", "'old'", "'ev'"),
+        ({"rules_topic": "old"}, "--rules-topic", "'old'", "'rules'"),
         ({"default_stream": "main"}, "default stream", "'main'", "'default'"),
         ({"shared": True}, "shared events topic", "True", "False"),
     ],
@@ -374,11 +390,44 @@ def test_the_import_mark_is_no_other_setting(one: Instance) -> None:
 
 def test_an_empty_config_topic_does_not_take_rules_away(cluster: Cluster, one: Instance) -> None:
     """It was deleted, or the rules are those of an API with a database."""
-    with pytest.raises(StartRefused, match=r"'cfg' is empty.*'rules' holds 2 rules \(a, b\)"):
+    with pytest.raises(StartRefused, match=r"'cfg' holds no rule.*'rules' holds 2 \(a, b\)"):
         settle_meta(one.writer, META, {"b": (0, b"{}"), "a": (1, b"{}"), "c": (2, None)})
     assert cluster.log.committed(CONFIG) == []
     settle_meta(one.writer, META, {"c": (2, None)})
     assert one.state.meta == META
+
+
+def test_a_config_topic_without_rules_does_not_take_them_away_later(
+    cluster: Cluster, one: Instance
+) -> None:
+    """``["meta"]`` alone is no sign that the live rules are not wanted."""
+    settle_meta(one.writer, META, {})
+    one.do(lambda change: change.streams.put("s", StreamSchema({}, "")))
+    live = {"a": (0, b"{}")}
+    before = cluster.log.committed(CONFIG)
+    with pytest.raises(StartRefused, match=r"'cfg' holds no rule.*'rules' holds 1 \(a\)"):
+        settle_meta(one.writer, META, live)
+    assert cluster.log.committed(CONFIG) == before
+    create(one, "b")
+    settle_meta(one.writer, META, live)  # it holds rules, so "a" is a foreign record
+
+
+def test_a_rule_that_came_and_went_meanwhile_refuses_nothing(one: Instance) -> None:
+    settle_meta(one.writer, META, {})
+    changes = one.state.rules_changed
+    create(one, "a")
+    one.do(lambda change: change.rules.delete("a"))
+    settle_meta(one.writer, META, {"a": (0, b"{}")}, rules_changed=changes)
+    with pytest.raises(StartRefused):
+        settle_meta(one.writer, META, {"a": (0, b"{}")}, rules_changed=one.state.rules_changed)
+
+
+def test_a_topic_of_something_else_is_not_empty(cluster: Cluster, one: Instance) -> None:
+    position = cluster.log.append(CONFIG, b"o1", b"{}")
+    assert one.reader.wait_for(position + 1, 20)
+    with pytest.raises(StartRefused, match="right --config-topic"):
+        settle_meta(one.writer, META, {})
+    assert [k for k, _ in cluster.log.committed(CONFIG)] == [b"o1"]
 
 
 def test_records_without_settings_are_refused(cluster: Cluster, one: Instance) -> None:

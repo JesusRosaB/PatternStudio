@@ -6,6 +6,7 @@ Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server; see ``replicate
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -158,6 +159,31 @@ def test_other_settings_are_refused(three_apis: ThreeApis, tmp_path: Path) -> No
     assert "Traceback" not in log
 
 
+def test_another_rules_topic_is_refused(three_apis: ThreeApis, tmp_path: Path) -> None:
+    three_apis.topics.create("rules2")
+    other = Api("other", three_apis.topics, tmp_path, rules="rules2")
+    other.start()
+    assert other.process is not None
+    try:
+        assert other.process.wait(60) == 1
+    finally:
+        other.kill()
+        other.http.close()
+    assert "rules topic (--rules-topic) is" in other.logged(), other.logged()
+
+
+def test_live_rules_beside_a_config_topic_without_any_are_kept(three_apis: ThreeApis) -> None:
+    one, topics = three_apis[0], three_apis.topics
+    one.stop()
+    for rule_id in ("a", "b"):
+        topics.write("rules", rule_id, json.dumps(rule(rule_id, "A")).encode())
+    before = dict(_records(three_apis))
+    one.start()
+    assert one.process is not None and one.process.wait(120) == 1
+    assert "holds no rule, but rules topic" in one.logged() and "(a, b)" in one.logged()
+    assert dict(_records(three_apis)) == before
+
+
 def test_a_config_topic_that_is_deleted_is_never_filled_again(three_apis: ThreeApis) -> None:
     one, topics = three_apis[0], three_apis.topics
     assert one.http.post("/v2/rules", json=rule("a", "A")).status_code == 201
@@ -181,6 +207,6 @@ def test_a_config_topic_that_is_deleted_is_never_filled_again(three_apis: ThreeA
     one.stop()
     one.start()
     assert one.process is not None and one.process.wait(120) == 1
-    assert "is empty, but rules topic" in one.logged()
+    assert "holds no rule, but rules topic" in one.logged()
     committed = sw.committed_values(BOOTSTRAP, topics["config"])
     assert committed == []

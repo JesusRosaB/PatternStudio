@@ -328,7 +328,8 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     try:
         server.run()
     except SystemExit:  # uvicorn's own codes for a failed bind or startup; its 3 is not ours
-        return EXIT_FAILURE
+        stopped = replica is not None and replica.cancelled  # by a signal, during the start
+        return EXIT_OK if stopped else EXIT_FAILURE
     return EXIT_OK if server.started else EXIT_FAILURE
 
 

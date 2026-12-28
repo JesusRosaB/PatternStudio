@@ -21,7 +21,7 @@ from patternstudio.api.replica import Replica
 from .fake_log import BOOTSTRAP, FakeLog
 
 CONFIG, RULES = "cfg", "rules"
-META = Meta(FORMAT, ("k",), "ev", "default", False, None)
+META = Meta(FORMAT, ("k",), "ev", RULES, "default", False, None)
 
 
 def follower_options(log: FakeLog) -> dict[str, Any]:

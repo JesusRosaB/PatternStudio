@@ -34,7 +34,7 @@ from patternstudio.api.errors import ApiError, error_body, error_response
 from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.metrics import ObservabilityMiddleware, RouteTemplates
 from patternstudio.api.openapi import build_openapi
-from patternstudio.api.replica import Replica, StoredWebhooks
+from patternstudio.api.replica import Replica, StartStopped, StoredWebhooks
 from patternstudio.api.routes_ai import build_ai_router
 from patternstudio.api.routes_alerts_stream import build_alerts_stream_router
 from patternstudio.api.routes_dryrun import build_dryrun_router
@@ -75,6 +75,8 @@ async def _lifespan_step(what: str, step: Callable[..., None], *args: Any) -> No
     """Run a blocking step; a failure is logged by type here, as servers log it with its text."""
     try:
         await run_in_threadpool(step, *args)
+    except StartStopped:  # somebody asked for it, and it is in the log
+        raise
     except Exception as exc:
         log.error("%s failed: %s", what, type(exc).__name__)
         raise
