@@ -1,9 +1,9 @@
 """Metrics export: counters and gauges, a flat snapshot and the Prometheus text format.
 
 :class:`Metrics` is a small registry. Counters only go up (:meth:`Metrics.inc`, or
-:meth:`Metrics.set_counter` to export a total kept elsewhere); gauges hold any number and may
+:meth:`Metrics.set_counter` to export a total kept elsewhere); gauges hold any number. Both may
 carry labels. :meth:`Metrics.snapshot` returns ``{key: value}`` where the key is the bare
-metric name (no prefix, no ``_total``) followed, for labelled gauges, by the labels in
+metric name (no prefix, no ``_total``) followed, for labelled metrics, by the labels in
 Prometheus syntax (``partition_lag{topic="t",partition="0"}``).
 :meth:`Metrics.render_prometheus` renders the text exposition format 0.0.4: one ``# HELP``
 and one ``# TYPE`` line per family, counters named ``<prefix>_<name>_total``, gauges
@@ -18,7 +18,9 @@ job of the deployment layer (Plan 3 Task 7).
   ``partition_backoffs``, ``checkpoints``, ``checkpoint_failures``, ``commit_failures``,
   ``snapshot_corrupt``, ``assign_failures``, ``watermarks``, ``watermark_errors``,
   ``semantics_mismatch``, ``append_time_steps_back``, ``time_markers_written``,
-  ``time_marker_errors``, ...);
+  ``time_marker_errors``, ``foreign_stream_events``, ``events_without_rule``, ...);
+* ``stream_events`` with the label ``stream``: events of each stream, for 100 names at most and
+  the rest under ``other``;
 * gauges summed over the engines of the currently owned partitions (they follow the
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_runs_evicted`` and
@@ -110,6 +112,9 @@ _HELP: dict[str, str] = {
     "append_time_steps_back": "Times that the clock of a broker went back by more than 10 s.",
     "time_markers_written": "Time markers stored in quiet partitions with an alert due.",
     "time_marker_errors": "Time markers that could not be written.",
+    "stream_events": "Events offered to the engines, by stream (100 names, the rest: other).",
+    "events_without_rule": "Events of a stream that no enabled rule reads.",
+    "foreign_stream_events": "Events of a topic of one stream whose header names another one.",
     "broker_clock_difference_ms": "Clock of the broker minus clock of the worker (the largest).",
     "partitions_broker_time": "Partitions that take the time from the append times of their log.",
     "partitions_create_time": "Partitions whose last record had no append time.",
@@ -127,6 +132,15 @@ _HELP: dict[str, str] = {
 def _check_name(name: str) -> None:
     if not isinstance(name, str) or not _NAME.match(name):
         raise ValueError(f"invalid metric name {name!r}")
+
+
+def _label_key(labels: Mapping[str, object] | None) -> Labels:
+    if not labels:
+        return ()
+    for label in labels:
+        if not isinstance(label, str) or not _LABEL.match(label):
+            raise ValueError(f"invalid label name {label!r}")
+    return tuple((k, str(v)) for k, v in labels.items())
 
 
 def _escape(value: str) -> str:
@@ -150,12 +164,12 @@ def _format_value(value: Number) -> str:
 
 
 class Metrics:
-    """Counters and (optionally labelled) gauges; see the module doc."""
+    """Counters and gauges, optionally labelled; see the module doc."""
 
     def __init__(self, prefix: str = PREFIX) -> None:
         _check_name(prefix)
         self.prefix = prefix
-        self._counters: dict[str, Number] = {}
+        self._counters: dict[str, dict[Labels, Number]] = {}
         self._gauges: dict[str, dict[Labels, Number]] = {}
 
     # -- recording --------------------------------------------------------------------------
@@ -165,37 +179,34 @@ class Metrics:
         _check_name(name)
         if n < 0:
             raise ValueError(f"counter {name!r} cannot decrease (inc by {n!r})")
-        self._counters[name] = self._counters.get(name, 0) + n
+        series = self._counters.setdefault(name, {})
+        series[()] = series.get((), 0) + n
 
-    def set_counter(self, name: str, value: Number) -> None:
+    def set_counter(
+        self, name: str, value: Number, labels: Mapping[str, object] | None = None
+    ) -> None:
         """Export a counter whose total is kept elsewhere (e.g. ``worker.metrics``)."""
         _check_name(name)
         if value < 0:
             raise ValueError(f"counter {name!r} cannot be negative: {value!r}")
-        self._counters[name] = value
+        self._counters.setdefault(name, {})[_label_key(labels)] = value
 
     def set_gauge(
         self, name: str, value: Number, labels: Mapping[str, object] | None = None
     ) -> None:
         """Set gauge ``name`` (for these ``labels``, in the given order) to ``value``."""
         _check_name(name)
-        key: Labels = ()
-        if labels:
-            for label in labels:
-                if not isinstance(label, str) or not _LABEL.match(label):
-                    raise ValueError(f"invalid label name {label!r}")
-            key = tuple((k, str(v)) for k, v in labels.items())
-        self._gauges.setdefault(name, {})[key] = value
+        self._gauges.setdefault(name, {})[_label_key(labels)] = value
 
     # -- export -----------------------------------------------------------------------------
 
     def snapshot(self) -> dict[str, Number]:
-        """``{name: value}`` for counters and unlabelled gauges, ``{name{labels}: value}`` for
-        labelled gauges (no prefix)."""
-        out: dict[str, Number] = dict(self._counters)
-        for name, series in self._gauges.items():
-            for labels, value in series.items():
-                out[name + _format_labels(labels)] = value
+        """``{name: value}``, or ``{name{labels}: value}`` for labelled metrics (no prefix)."""
+        out: dict[str, Number] = {}
+        for family in (self._counters, self._gauges):
+            for name, series in family.items():
+                for labels, value in series.items():
+                    out[name + _format_labels(labels)] = value
         return out
 
     def render_prometheus(self) -> str:
@@ -206,7 +217,8 @@ class Metrics:
             full = f"{prefix}_{name}_total"
             lines.append(f"# HELP {full} {_HELP.get(name, name.replace('_', ' '))}")
             lines.append(f"# TYPE {full} counter")
-            lines.append(f"{full} {_format_value(self._counters[name])}")
+            for labels, value in self._counters[name].items():
+                lines.append(f"{full}{_format_labels(labels)} {_format_value(value)}")
         for name in sorted(self._gauges):
             full = f"{prefix}_{name}"
             lines.append(f"# HELP {full} {_HELP.get(name, name.replace('_', ' '))}")
@@ -223,6 +235,8 @@ class Metrics:
         m = cls(prefix)
         for name, value in worker.metrics.items():
             m.set_counter(name, value)
+        for stream, n in worker.stream_events.items():
+            m.set_counter("stream_events", n, {"stream": stream})
         runtimes = worker.partition_runtimes
         totals = dict.fromkeys(_ENGINE_STATS, 0)
         state_size = 0

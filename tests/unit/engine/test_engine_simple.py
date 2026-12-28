@@ -598,3 +598,13 @@ def test_absence_match_does_not_move_last_match_ts_backwards() -> None:
     assert (b.ts_ms, absent.ts_ms) == (5000, 1000)
     assert engine._partitions["mix"][()].last_match_ts == 5000
     assert engine.snapshot()["partitions"]["mix"][0]["last_match_ts"] == 5000
+
+
+def test_reads_the_streams_of_enabled_rules() -> None:
+    engine = Engine()
+    assert not engine.reads("default")
+    engine.add_rule(_rule())
+    assert engine.reads("default")
+    assert not engine.reads("doors")
+    engine.add_rule(_rule(enabled=False))
+    assert not engine.reads("default")
