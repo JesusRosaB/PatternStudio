@@ -11,7 +11,8 @@ Each :meth:`Worker.step`:
    current rule set and versions, and the source is sought to its ``next_offset``; a revoked
    one is checkpointed, then dropped);
 4. routes every record: ``record.topic`` maps to a stream name through
-   :attr:`WorkerConfig.topics` (records of other topics are counted in
+   :attr:`WorkerConfig.topics`, or is one of :attr:`WorkerConfig.shared_topics`, whose records
+   name their stream (Shared topics, below; records of other topics are counted in
    ``metrics["unknown_topic"]`` and skipped), the value is decoded by :func:`decode_record`
    (a :class:`DecodeError` is counted in ``metrics["dead_lettered"]`` and handed to the
    optional dead-letter sink, see :mod:`patternstudio.runtime.deadletter`), and the event
@@ -140,6 +141,25 @@ that is read late enough would look good to it, and move the watermark ahead of 
 A record without an append time is compared with the clock of the worker all the same: a replay long
 after may accept what the first run refused, and a worker whose clock is behind by more than the
 limit refuses good events.
+
+**Shared topics.** The records of a topic of ``WorkerConfig.shared_topics`` name their stream in a
+header (:func:`~patternstudio.runtime.streams.record_stream`), so one engine sees several streams
+and its rules can join them. One that names no valid stream, or whose headers cannot be read, goes
+to the dead-letter path. So does one that names a stream of ``WorkerConfig.topics``: that stream
+belongs to another topic, and rules on it would silently see only a part of its events in each
+engine. A topic of ``WorkerConfig.topics`` keeps its one stream whatever its records say; those that
+name another one are counted (``metrics["foreign_stream_events"]``) and logged once per topic,
+because a producer or the API then takes the topic for a shared one. A partition has one time for
+all its streams: with an event-time policy, a stream whose timestamps are behind those of the others
+is late.
+
+The default stream of a shared topic may be a stream of ``WorkerConfig.topics`` too. Its records are
+then accepted from both, with or without the name, and rules that keep state on it are rejected
+(:mod:`patternstudio.runtime.topics`), so nothing is split.
+
+A misspelled stream is a valid name that matches nothing. :attr:`Worker.stream_events` counts the
+events of each stream, for at most ``MAX_STREAM_SERIES`` names and the rest under ``"other"``, and
+``metrics["events_without_rule"]`` those that no enabled rule reads.
 
 **Rule versions.** The worker mirrors :meth:`PartitionRuntime.apply_rule`: an update older
 than the remembered version of its ``rule_id`` is ignored, and so is a same-version tombstone
@@ -351,6 +371,12 @@ from patternstudio.runtime.decode import (
 from patternstudio.runtime.markers import Markers, MarkerWriter
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.snapshot import SnapshotStore
+from patternstudio.runtime.streams import (
+    STREAM_HEADER,
+    STREAM_NAME_RE,
+    SharedTopic,
+    record_stream,
+)
 from patternstudio.runtime.topics import split_reason
 from patternstudio.runtime.watermark import ProcessingTimeWatermark, WatermarkPolicy
 
@@ -397,8 +423,16 @@ METRIC_NAMES = (
     "append_time_steps_back",
     "time_markers_written",
     "time_marker_errors",
+    "events_without_rule",
+    "foreign_stream_events",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
+
+MAX_STREAM_SERIES = 100
+"""Streams that :attr:`Worker.stream_events` counts by name."""
+
+OTHER_STREAMS = "other"
+"""Where it counts the rest, and a stream of that name."""
 
 _MAX_LOGGED_WM_ERRORS = 16
 """Distinct watermark failures logged (with traceback) per partition; the rest are counted."""
@@ -479,8 +513,10 @@ class WorkerConfig:
     and poison quarantine of the module doc. ``fail_on_corrupt_snapshot`` fails the assignment of a
     partition whose snapshot is corrupt instead of restarting it fresh (fail closed).
 
-    ``topics`` maps each consumed topic to the engine stream its events belong to. Every topic
-    is matched on its own: rules that correlate several topics are rejected.
+    ``topics`` maps each consumed topic to the engine stream its events belong to.
+    ``shared_topics`` are the topics that hold many streams, and how their records name them; none
+    of them may be in ``topics`` too. Every topic is matched on its own: rules that correlate
+    several topics are rejected, those over several streams of one shared topic are not.
     ``metrics_interval_ms`` (positive int or ``None``, the default: never) makes
     :meth:`Worker.step` publish the metrics text at most that often (see the module doc).
     ``state_ttl_ms`` and ``max_run_events`` (positive int: the most events one sequence run may
@@ -517,6 +553,12 @@ class WorkerConfig:
     metrics_lag_budget_ms: int = 2000
     max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS
     max_run_events: int = MAX_RUN_EVENTS
+    shared_topics: Mapping[str, SharedTopic] = field(default_factory=dict)
+
+    @property
+    def events_topics(self) -> tuple[str, ...]:
+        """Every topic that the worker consumes."""
+        return (*self.topics, *self.shared_topics)
 
     def __post_init__(self) -> None:
         if not isinstance(self.topics, Mapping):
@@ -527,6 +569,22 @@ class WorkerConfig:
                 raise ValueError(f"topic names must be non-empty str, got {topic!r}")
             if not isinstance(stream, str) or not stream:
                 raise ValueError(f"stream of topic {topic!r} must be a non-empty str")
+        if not isinstance(self.shared_topics, Mapping):
+            raise TypeError(
+                f"shared_topics must be a mapping, got {type(self.shared_topics).__name__}"
+            )
+        shared_topics = dict(self.shared_topics)
+        for topic, shared in shared_topics.items():
+            if not isinstance(topic, str) or not topic:
+                raise ValueError(f"shared topic names must be non-empty str, got {topic!r}")
+            if not isinstance(shared, SharedTopic):
+                raise TypeError(
+                    f"shared topic {topic!r} needs a SharedTopic, got {type(shared).__name__}"
+                )
+            if topic in topics:
+                raise ValueError(
+                    f"topic {topic!r} cannot be a shared topic and a topic of one stream"
+                )
         if self.state_ttl_ms is not None:
             _positive_int("state_ttl_ms", self.state_ttl_ms)
         _positive_int("snapshot_every_events", self.snapshot_every_events)
@@ -565,8 +623,9 @@ class WorkerConfig:
                     f"watermark policy {type(self.watermark).__name__} cannot be deep-copied: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
-        # a private copy: mutating the caller's mapping later does not reroute topics
+        # private copies: mutating the caller's mapping later does not reroute topics
         object.__setattr__(self, "topics", MappingProxyType(topics))
+        object.__setattr__(self, "shared_topics", MappingProxyType(shared_topics))
 
 
 class Worker:
@@ -603,6 +662,11 @@ class Worker:
         self.config = config
         self.dead_letter = dead_letter
         self.metrics: dict[str, int] = dict.fromkeys(METRIC_NAMES, 0)
+        self._events_topics = frozenset(config.events_topics)
+        self._topic_of = {stream: topic for topic, stream in config.topics.items()}
+        self._stream_events: dict[str, int] = {}  # at most MAX_STREAM_SERIES names
+        self._other_stream_events = 0
+        self._foreign_logged: set[str] = set()  # topics
         self._rules: dict[str, Rule] = {}
         self._versions: dict[str, int] = {}
         self._rules_ready = False
@@ -702,6 +766,15 @@ class Worker:
     def pending_partitions(self) -> set[TopicPartition]:
         """Owned partitions without runtime (failed assignment, or backing off)."""
         return set(self._pending)
+
+    @property
+    def stream_events(self) -> dict[str, int]:
+        """``stream -> events`` offered to the engines; ``OTHER_STREAMS`` holds the streams after
+        the first ``MAX_STREAM_SERIES`` (module doc, Shared topics)."""
+        out = dict(self._stream_events)
+        if self._other_stream_events:
+            out[OTHER_STREAMS] = self._other_stream_events
+        return out
 
     def create_time_partitions(self) -> set[TopicPartition]:
         """Partitions whose last record had no append time, so that it did not say what time it is.
@@ -859,7 +932,7 @@ class Worker:
         Raises what ``store.load`` raises (the assignment then fails)."""
         topic, partition = tp
         self._waiting.discard(tp)
-        if topic not in self.config.topics:
+        if topic not in self._events_topics:
             return self._fresh_runtime(tp)  # never checkpointed: nothing to restore
         corrupt_before = getattr(self.store, "corrupt_count", None)
         data = self.store.load(topic, partition)
@@ -1184,7 +1257,7 @@ class Worker:
         rt = self._runtimes.get(tp)
         if rt is None:
             return False
-        if rt.topic not in self.config.topics:
+        if rt.topic not in self._events_topics:
             self.metrics["checkpoint_skipped"] += 1
             return False
         if tp not in self.source.assign():
@@ -1313,7 +1386,7 @@ class Worker:
         now = self.clock.now_ms()
         for tp, rt in self._runtimes.items():
             clock = rt.clock
-            if clock is not None and rt.topic in self.config.topics and tp not in self._lost:
+            if clock is not None and rt.topic in self._events_topics and tp not in self._lost:
                 if clock.last_ms is not None and clock.last_ms > now:
                     markers.seen(tp, clock.last_ms)
                 markers.consider(tp, rt.engine.next_alert_deadline())
@@ -1421,7 +1494,7 @@ class Worker:
             except (ValueError, TypeError, NotImplementedError) as exc:
                 self._reject(rule_id, f"{type(exc).__name__}: {exc}")
                 return
-            split = split_reason(rule, self.config.topics)
+            split = split_reason(rule, self.config.topics, self.config.shared_topics)
             if split is not None:
                 self._reject(rule_id, split)
                 return
@@ -1674,7 +1747,7 @@ class Worker:
         if not self._wm_policies:
             max_ts.clear()
             return
-        topics = self.config.topics
+        topics = self._events_topics
         touched: set[TopicPartition] = set()
         try:
             for tp in sorted(self._wm_policies):
@@ -1838,6 +1911,7 @@ class Worker:
         """Process one polled batch; returns the number of records discarded because their
         partition is backing off."""
         topics = self.config.topics
+        shared_topics = self.config.shared_topics
         runtimes = self._runtimes
         emit = self.sink.emit
         every = self.config.snapshot_every_events
@@ -1899,7 +1973,8 @@ class Worker:
                     skip.add(tp)
                     continue
                 stream = topics.get(rec.topic)
-                if stream is None:
+                shared = shared_topics.get(rec.topic) if stream is None else None
+                if stream is None and shared is None:
                     n_unknown += 1
                     rt.next_offset = rec.offset + 1
                     n_records += 1
@@ -1926,10 +2001,14 @@ class Worker:
                     if rec.append_time and self._markers is not None:
                         self._markers.read_back(tp, rec.ts_ms, rec.offset)
                 else:
-                    decoded = False
+                    failed = "invalid"
                     try:
                         event, ts_ms = decode_record(rec)
-                        decoded = True
+                        if shared is not None:
+                            failed = "stream"
+                            stream = self._shared_stream(rec, event, shared)
+                        assert stream is not None
+                        failed = "future"
                         if rec.append_time:  # not ``arrival``: its clock may be wrong
                             clock = rt.clock
                             newest = newest_append[tp] if clock is None else clock.newest_ms
@@ -1938,9 +2017,9 @@ class Worker:
                         else:
                             check_future_skew(ts_ms, arrival, max_skew)
                     except DecodeError as exc:
-                        if decoded:
+                        if failed == "future":
                             self.metrics["future_timestamps"] += 1
-                        self._log_skip(rec, "future" if decoded else "invalid", exc.reason)
+                        self._log_skip(rec, failed, exc.reason)
                         self._dead_letter(rec, exc.reason)
                     else:
                         event_id = f"{rec.topic}:{rec.partition}:{rec.offset}"
@@ -1958,6 +2037,9 @@ class Worker:
                             self._failed(tp, rec, exc, poisonable=True)
                             continue
                         n_events += 1
+                        self._count_stream(rt, stream)
+                        if rec.headers and shared is None:
+                            self._check_foreign(rec, stream)
                         try:
                             for m in matches:
                                 emit(m)
@@ -2000,6 +2082,60 @@ class Worker:
             metrics["records_discarded"] += n_discarded
             self._collect_rule_errors(touched)
         return n_backoff
+
+    def _shared_stream(self, rec: Record, event: Mapping[str, Any], shared: SharedTopic) -> str:
+        """The stream of a record of a shared topic (module doc, Shared topics); raises
+        :class:`DecodeError` if there is none, or if it belongs to a topic of its own."""
+        stream = record_stream(rec.headers, event, shared, unreadable=rec.headers_unreadable)
+        topic = self._topic_of.get(stream)
+        # (rules with state on the default stream are refused if another topic feeds it too)
+        if topic is not None and stream != shared.default:
+            raise DecodeError(
+                f"the record names stream {stream!r}, but this worker takes that stream from "
+                f"topic {topic!r}"
+            )
+        return stream
+
+    def _count_stream(self, rt: PartitionRuntime, stream: str) -> None:
+        counts = self._stream_events
+        if stream in counts:
+            counts[stream] += 1
+        elif stream != OTHER_STREAMS and len(counts) < MAX_STREAM_SERIES:
+            counts[stream] = 1
+        else:
+            self._other_stream_events += 1
+        if not rt.engine.reads(stream):
+            self.metrics["events_without_rule"] += 1
+
+    def _check_foreign(self, rec: Record, stream: str) -> None:
+        """Count an event of a topic of one stream whose header names another one."""
+        own = stream.encode()
+        named = next(
+            (v for k, v in rec.headers if k == STREAM_HEADER and v is not None and v != own), None
+        )
+        if named is None:
+            return
+        self.metrics["foreign_stream_events"] += 1
+        if rec.topic in self._foreign_logged:
+            return
+        self._foreign_logged.add(rec.topic)
+        option = f"--shared-events {rec.topic}={stream}"
+        if STREAM_NAME_RE.fullmatch(stream) is None:
+            option = (
+                f"--shared-events and a default stream whose name matches {STREAM_NAME_RE.pattern}"
+            )
+        logger.warning(
+            "topic %r partition %d offset %d: the record names stream %r, but this worker takes "
+            "every event of the topic for stream %r. If the topic holds several streams, start "
+            "every worker with %s (logged once per topic, counted in "
+            "metrics['foreign_stream_events'])",
+            rec.topic,
+            rec.partition,
+            rec.offset,
+            named[:64].decode("utf-8", "replace"),
+            stream,
+            option,
+        )
 
     def _seek_gap(self, tp: TopicPartition, rt: PartitionRuntime, rec: Record) -> bool:
         """First record of ``tp`` at or past ``next_offset`` after a seek: returns whether

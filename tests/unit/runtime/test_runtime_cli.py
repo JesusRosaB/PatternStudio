@@ -39,10 +39,12 @@ from patternstudio.runtime.__main__ import (
     main,
     parse_events,
     parse_key_values,
+    parse_shared_events,
     run,
 )
 from patternstudio.runtime.metrics import Metrics
 from patternstudio.runtime.metrics_http import CONTENT_TYPE, MetricsServer
+from patternstudio.runtime.streams import STREAM_HEADER, SharedTopic
 from tests.unit.runtime.fakes import (
     FakeCluster,
     FakeConsumer,
@@ -151,6 +153,46 @@ def test_cli_usage_errors_exit_2(capsys: pytest.CaptureFixture[str]) -> None:
     assert run(_args("--events", "nope"), lambda: True) == EXIT_USAGE
     assert "topic=stream" in capsys.readouterr().err
     assert run(_args("--events", "t=s", "--consumer-config", "x"), lambda: True) == EXIT_USAGE
+
+
+def test_cli_parses_shared_events() -> None:
+    config = build_config(_args("--shared-events", "events", "--shared-events", " more = temps "))
+    assert dict(config.topics) == {}
+    assert dict(config.shared_topics) == {"events": SharedTopic(), "more": SharedTopic("temps")}
+    both = _args("--events", "t=s", "--shared-events", "events", "--stream-field", "kind")
+    config = build_config(both)
+    assert dict(config.topics) == {"t": "s"}
+    assert dict(config.shared_topics) == {"events": SharedTopic(field="kind")}
+    assert parse_shared_events(None) == {}
+    assert dict(build_config(_args("--events", "t=s")).shared_topics) == {}
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ([], "--events or --shared-events"),
+        (["--shared-events", ""], "--shared-events expects"),
+        (["--shared-events", "=s"], "--shared-events expects"),
+        (["--shared-events", "t="], "default stream"),
+        (["--shared-events", "t=no spaces"], "default stream"),
+        (["--shared-events", "t", "--shared-events", "t=s"], "given twice"),
+        (["--shared-events", "t", "--events", "t=s"], "'t'"),
+        (["--events", "t=s", "--stream-field", "kind"], "--shared-events"),
+        (["--shared-events", "t", "--stream-field", ""], "--stream-field"),
+        (["--shared-events", "t", "--dead-letter-topic", "t"], "--dead-letter-topic"),
+    ],
+)
+def test_cli_shared_events_usage_errors_exit_2(
+    options: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(_args(*options), lambda: True) == EXIT_USAGE
+    assert message in capsys.readouterr().err
+
+
+def test_cli_the_state_topic_is_not_a_shared_topic(capsys: pytest.CaptureFixture[str]) -> None:
+    argv = ["worker", "--bootstrap", "b", "--state-topic", "t", "--shared-events", "t"]
+    assert run(build_parser().parse_args(argv), lambda: True) == EXIT_USAGE
+    assert "--state-topic" in capsys.readouterr().err
 
 
 def test_cli_without_confluent_kafka_exits_3_with_install_hint(
@@ -379,6 +421,43 @@ def _factories(cluster: FakeCluster, group: str = "g1") -> tuple[Any, Any, list[
         return producers[-1]
 
     return consumer_factory, producer_factory, consumers, producers
+
+
+def test_cli_run_with_a_shared_topic(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    rule = json.loads(_rule_json("a"))
+    rule["pattern"]["stream"] = "doors"
+    cluster.produce("rules", 0, b"a", json.dumps(rule).encode())
+    cluster.produce("t", 0, b"k", _ev(t="A"), headers=[(STREAM_HEADER, b"doors")])
+    cluster.produce("t", 0, b"k", _ev(t="A", kind="doors"))
+    cluster.produce("t", 0, b"k", _ev(t="A"))
+    consumer_factory, producer_factory, consumers, producers = _factories(cluster)
+    asked: list[str] = []
+
+    def read_config(topic: str) -> dict[str, str]:
+        asked.append(topic)
+        return {"message.timestamp.type": "CreateTime"}
+
+    steps = iter(range(20))
+    args = build_parser().parse_args(
+        ["worker", "--bootstrap", "b:1", "--state-dir", str(tmp_path), "--group", "g1",
+         "--shared-events", "t", "--stream-field", "kind", "--events", "z=temps",
+         "--rules-topic", "rules"]
+    )  # fmt: skip
+    code = run(
+        args,
+        lambda: next(steps) >= 10,
+        consumer_factory=consumer_factory,
+        producer_factory=producer_factory,
+        read_config=read_config,
+        clock=ManualClock(0),
+        idle_sleep=lambda s: None,
+    )
+    assert code == EXIT_OK
+    assert asked == ["z", "t"]  # the time setting of both is checked
+    assert consumers[1].subscribed == ["z", "t"]
+    assert len(producers[0].delivered) == 2
+    assert cluster.committed["g1"] == {("t", 0): 3}
 
 
 def test_cli_rule_catchup_timeout_exits_5_and_health_says_starting(tmp_path: Path) -> None:

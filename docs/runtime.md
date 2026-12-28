@@ -681,7 +681,8 @@ with longer limits, had none. This was one fast computer. The run of 24 h on thr
   Under the CLI bad records are counted, and the first one of each partition is
   logged (undecodable and too far ahead separately). They are **stored only with `--dead-letter-topic
   NAME`**: the topic then gets the original key and value, and the headers `reason`, `topic`,
-  `partition`, `offset` and `timestamp`. Create the topic first and restrict who reads it: it holds event data.
+  `partition`, `offset` and `timestamp`, and `patternstudio-stream` as the record had it. Whoever sends the event again must
+  copy that last one, or it counts for the default stream of a shared topic. Create the topic first and restrict who reads it: it holds event data.
   If the record is too large for the topic (the producer allows 1 000 000 bytes, headers included), only its
   headers are stored, with `value-left-out` and its size. To keep such records whole, raise
   `message.max.bytes` with `--producer-config` and `max.message.bytes` of the topic.
@@ -817,10 +818,17 @@ python -m patternstudio.runtime worker --bootstrap kafka:9092 \
     --event-time --max-out-of-orderness-ms 2000 --metrics-port 9100
 ```
 
-Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), and `--state-topic` or `--state-dir`
+Required: `--bootstrap`, `--events TOPIC=STREAM` or `--shared-events TOPIC[=DEFAULT_STREAM]` (both repeatable, for
+different topics), and `--state-topic` or `--state-dir`
 ([Where the state lives](#where-the-state-lives)). A second
 `--events` adds an independent topic, not a join (see
-[Rules over several topics](#rules-over-several-topics)). Common options:
+[Rules over several topics](#rules-over-several-topics)). A topic of `--shared-events` holds several streams, which one
+rule can join: each record names its stream in the header `patternstudio-stream`, or else in the top-level field that
+`--stream-field NAME` gives; one that names none is of the default stream (`default`). A record that names no valid
+stream, or one that `--events` takes from another topic, goes to the dead letter. Only the default stream may come from
+an `--events` topic too; rules that keep state on it are then rejected. So is a rule on
+a stream whose name no record can carry (letters, digits, `_`, `.` and `-`, at most 64), unless `--events` feeds it. All workers of a group need the
+same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
@@ -990,7 +998,10 @@ most, and closes any further one.
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
   `stalls`, `append_time_steps_back` (the clock of a broker went back by more than 10 s),
   `time_markers_written` and `time_marker_errors` (records without a value, with which a worker asks a quiet partition for the time
-  when an absence is due, [Time markers](#the-time-setting-of-the-events-topic)).
+  when an absence is due, [Time markers](#the-time-setting-of-the-events-topic)),
+  `stream_events` (label `stream`: events of each stream, for the first 100 names, the rest under `other`), `events_without_rule`
+  (events of a stream that no enabled rule reads: a misspelled name, for example) and `foreign_stream_events` (events of an
+  `--events` topic whose header names another stream: the topic is probably a shared one, and needs `--shared-events`).
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
   the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,

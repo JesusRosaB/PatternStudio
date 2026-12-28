@@ -480,6 +480,10 @@ class Engine:
     def _enabled(self) -> tuple[RuleEntry, ...]:
         return self._tables()[1]
 
+    def reads(self, stream: str) -> bool:
+        """Whether an enabled rule reads events of ``stream``."""
+        return stream in self._dispatch
+
     def _drop_rule_state(self, rule_id: str) -> None:
         self._partitions.pop(rule_id, None)
         self._deadlines.pop(rule_id, None)
