@@ -789,7 +789,75 @@ must be configured with this in mind; nothing in the runtime detects a violation
 keys the events it ingests by its `event_key_fields` setting and refuses rules that break this condition
 (409 `partition_key_mismatch`).
 
-## Rules over several topics
+## Several streams in one topic
+
+A rule can join events of several streams, such as "order without payment", if they are in **one shared topic**. Start
+the workers with `--shared-events TOPIC` in place of `--events`, and the API with `--shared-events-topic TOPIC`. The Compose files do so.
+
+**The stream of an event** is the first of these that the record has:
+
+1. the Kafka header `patternstudio-stream`, a stream name in UTF-8. The API always writes it;
+2. the top-level field of the event that `--stream-field NAME` of the workers gives, for producers that cannot set headers. The
+   field stays in the event. Add the option only [when every API writes the header](api.md#from-one-stream-to-a-shared-topic);
+3. the default stream of the topic: `default`, or the one in `--shared-events TOPIC=STREAM`. So a topic of one stream can become shared
+   as it is, and its old events still count.
+
+A name has 1 to 64 letters without accents, digits, `_`, `.` and `-`. A record with another name, or with the header twice and
+different values, goes to the dead letter.
+
+**The key.** All events that a rule joins must have the same message key, so all streams of the topic use the same key
+fields, with the same names, and `partition_by` of the rule has all of them ([Co-partitioning limit](#co-partitioning-limit)). If one stream says
+`user` and another `user_id`, the producer has to rename one: there is no setting for it.
+
+### Producing without the API
+
+**Every producer of the topic must send a key to the same partition as the API. If one does not, rules miss events, absences alert falsely, and nothing
+reports it.** Two complete programs do it right; both read events from standard input and are tested against the API:
+
+- [`examples/shared_topic_producer.py`](../examples/shared_topic_producer.py), with `confluent-kafka`;
+- [`examples/SharedTopicProducer.java`](../examples/SharedTopicProducer.java), with `kafka-clients` and Jackson, for Java 19 or newer.
+
+The bytes of the key, with the fields in the order of `PATTERNSTUDIO_API_EVENT_KEY_FIELDS`:
+
+| Key fields | Values | Key |
+|---|---|---|
+| one | text `A-1` | `A-1`, as it is, in UTF-8 |
+| one | number `7`, `7.0` | `7` |
+| one | `true`, `false` | `1`, `0` |
+| one | `null`, or the event has no such field | `null` |
+| one | empty text | `""` (two quotes) |
+| several | `A-1` and `7` | `["A-1",7]`: JSON without spaces, letters with accents as they are |
+| none | | `all` |
+
+In JSON, `"`, `\` and control characters are written as `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and the other ones below 32 as `\u001f`, in small letters. A fraction is
+written with the fewest digits that give the same number, as Python does (`0.5`, `1e-05`). It is easier to use text or whole numbers as keys. The API also takes
+lists and objects; the examples refuse them.
+
+**The partition** is the CRC32 of the key, as an unsigned number, modulo the number of partitions. That is the partitioner `consistent` of
+librdkafka. Its default, `consistent_random`, does the same for a key that is not empty, and none is empty here. **The Java client uses another one
+(murmur2)**, so a Java producer computes the partition and gives it with each record, as the example does. Tools and connectors that are built on the Java client,
+such as `kafka-console-producer.sh` and Kafka Connect, choose the partition as it does.
+
+### What to know
+
+- **Order.** Two events meet in the order in which they are in the partition. If different producers send an order and its payment at the same
+  moment, either can be first. If the payment is, a sequence "order, then payment" does not match, and **"order without payment" gives a false
+  alert**. If that can happen, send both from one producer, the second after the first. For a rule that waits for both events, an `all_of`,
+  which takes any order, is another way; for an absence there is none.
+- **Misspelled names.** `paymnet` is a valid name that matches nothing. Look at the metric `events_without_rule`, and at `stream_events`, which counts
+  the events of each stream. The API answers with a warning if the stream is not registered and any other is.
+- **Give every worker of the group `--shared-events` before you create rules that join streams.** One without it takes all events
+  of the topic for its own stream, so joins are lost, and absences can alert falsely, even after the partition has moved to a worker with the option:
+  - if the rule uses the stream of that worker, it rejects the rule, and removes it with its open sequences from the saved state of each partition it takes over;
+  - if not, it **accepts the rule without a word** and keeps the open sequences, but never sees the events that continue or cancel them.
+
+  So `rule_rejected` does not show every case. Watch `foreign_stream_events`, which must stay at 0: it counts the events whose header names another
+  stream, and the log has a warning. A worker of 2.0 has neither.
+- **With `--event-time`, all streams of a partition have one watermark.** A stream whose timestamps are behind those of the others is late
+  and can be dropped, so set `--max-out-of-orderness-ms` for the slowest. Events of streams that no rule reads, or with a misspelled name, move the watermark too.
+- **Sending a dead letter again:** copy its header `patternstudio-stream`, or the event counts for the default stream.
+
+### Rules over several topics
 
 The worker keeps one engine per `(topic, partition)`, so **events of different topics never meet in one
 rule**. A rule that needs them together would miss its matches, and "order without payment" would
@@ -801,14 +869,14 @@ active until the worker restarts. Rejected are rules in which a sequence, a wind
 - covers a stream that this worker is fed and another one that it is not.
 
 Branches of an `any_of` are independent, so each may use its own topic. A rule none of whose streams is
-fed is accepted and does nothing here, since other workers may share the rules topic. The API with `--events-topic` is
-stricter: it answers 409 `streams_not_joinable` for any sequence, window or `all_of` over several
-streams. With `--shared-events-topic` it accepts them, for workers with `--shared-events` ([CLI](#cli)).
+fed is accepted and does nothing here, since other workers may share the rules topic. If its topic is in truth a shared one, that
+loses joins ([What to know](#what-to-know)).
 
-To correlate two kinds of events, publish both to **one topic**, mapped to one stream, with the same
-message key, and tell them apart by a field (`type == "order"`, `type == "payment"`). A topic has
-exactly one stream, so a sequence whose steps name different streams (the `order_payment_join` template,
-for example) only works in the embedded engine and must be rewritten that way for the workers.
+- `--events TOPIC=STREAM` gives one topic to one stream and ignores the header. With `--events-topic` the API answers 409
+  `streams_not_joinable` for any sequence, window or `all_of` over several streams. Two kinds of events in one stream can still be told apart by
+  a field (`type == "order"`, `type == "payment"`).
+- **A worker with two shared topics** rejects a rule that keeps state, a cooldown included, unless all streams of the rule have a topic
+  of their own in `--events`: any other stream may be in both shared topics. Use one shared topic, or one group of workers for each.
 
 ## CLI
 

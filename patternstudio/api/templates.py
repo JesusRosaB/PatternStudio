@@ -51,14 +51,14 @@ _V1: dict[str, dict[str, Any]] = {
 }
 
 # v1 "join" is not compilable (compat_v1 refuses it): expressed natively as a sequence whose
-# second step references the first by order_id. Its two streams meet only in the embedded engine:
-# the Kafka backend refuses it, hence the tag.
+# second step references the first by order_id. On Kafka its two streams meet only in a shared
+# events topic, and ``partition_by`` needs the event key fields, which the template cannot know.
 _JOIN: dict[str, Any] = {
     "ir_version": 2,
     "id": "tpl_order_payment_join",
     "name": "Unión Pedido-Pago",
-    "description": "Une pedidos con pagos. Solo con el motor embebido: los workers no unen streams",
-    "tags": ["embedded-only"],
+    "description": "Une pedidos con pagos. En Kafka: topic compartido y la clave en partition_by",
+    "tags": [],
     "severity": "info",
     "partition_by": [],
     "pattern": {

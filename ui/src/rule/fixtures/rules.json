@@ -1470,12 +1470,10 @@
     "ir_version": 2,
     "id": "tpl_order_payment_join",
     "name": "Unión Pedido-Pago",
-    "description": "Une pedidos con pagos. Solo con el motor embebido: los workers no unen streams",
+    "description": "Une pedidos con pagos. En Kafka: topic compartido y la clave en partition_by",
     "severity": "info",
     "enabled": true,
-    "tags": [
-      "embedded-only"
-    ],
+    "tags": [],
     "pattern": {
       "kind": "sequence",
       "steps": [

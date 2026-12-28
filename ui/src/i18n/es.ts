@@ -210,7 +210,7 @@ export const es: Messages = {
   "template.user_journey.name": "Recorrido de un usuario",
   "template.user_journey.text": "Ve una página, llena el carrito y paga, en 5 minutos",
   "template.order_payment_join.name": "Pedido con su pago",
-  "template.order_payment_join.text": "Une dos streams por el pedido. Solo con el motor embebido",
+  "template.order_payment_join.text": "Une dos streams por el pedido. Con Kafka, los dos deben ir en un topic compartido",
 
   "json.label": "La regla en JSON",
   "json.hint": "Los bloques y el diagrama siguen lo que escribas aquí.",

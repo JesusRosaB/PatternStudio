@@ -209,7 +209,7 @@ export const en = {
   "template.user_journey.name": "Path of a user",
   "template.user_journey.text": "Sees a page, fills the cart and pays, in 5 minutes",
   "template.order_payment_join.name": "Order and its payment",
-  "template.order_payment_join.text": "Joins two streams by the order. Only with the embedded engine",
+  "template.order_payment_join.text": "Joins two streams by the order. With Kafka, both must be in one shared topic",
 
   "json.label": "The rule as JSON",
   "json.hint": "The blocks and the diagram follow what you write here.",
