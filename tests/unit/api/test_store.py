@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from patternstudio.api.config_store import KafkaChanges
 from patternstudio.api.store import (
     InvalidRule,
     InvalidVersion,
@@ -21,6 +23,7 @@ from patternstudio.api.store import (
 from patternstudio.ir.models import Rule
 
 from ..timing import join_all
+from .kafka_changes import Cluster, OneByOne
 
 
 def make_rule(rule_id: str, name: str | None = None, **kw: Any) -> Rule:
@@ -57,14 +60,34 @@ class Clock:
         return self.now
 
 
-@pytest.fixture(params=["memory", "sqlite-mem", "sqlite-file"])
-def store(request: pytest.FixtureRequest, tmp_path: Path) -> RuleStore:
+LOCAL = ["memory", "sqlite-mem", "sqlite-file"]
+
+
+def _local(kind: str, tmp_path: Path) -> RuleStore:
     clock = Clock()
-    if request.param == "memory":
+    if kind == "memory":
         return MemoryRuleStore(clock=clock)
-    if request.param == "sqlite-mem":
+    if kind == "sqlite-mem":
         return SqliteRuleStore(":memory:", clock=clock)
     return SqliteRuleStore(str(tmp_path / "rules.db"), clock=clock)
+
+
+@pytest.fixture(params=[*LOCAL, "kafka"])
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Any]:
+    if request.param != "kafka":
+        yield _local(request.param, tmp_path)
+        return
+    cluster = Cluster()
+    try:
+        yield OneByOne(cluster.instance(clock=Clock()))
+    finally:
+        cluster.close()
+
+
+@pytest.fixture(params=LOCAL)
+def local_store(request: pytest.FixtureRequest, tmp_path: Path) -> RuleStore:
+    """The stores that say whether a rule was deployed. In Kafka it always is."""
+    return _local(request.param, tmp_path)
 
 
 class TestRuleStoreContract:
@@ -75,7 +98,6 @@ class TestRuleStoreContract:
         assert dump(got.rule) == dump(rule)
         assert dump(created.rule) == dump(rule)
         assert got.version == 1
-        assert got.deploy_status == "pending"
         assert got.deploy_error is None
         assert got.created_at_ms == got.updated_at_ms
         assert store.count() == 1
@@ -117,16 +139,19 @@ class TestRuleStoreContract:
         # replace keeping its own name is fine
         assert store.replace(make_rule("r2", "different", severity="info")).version == 2
 
-    def test_an_unchanged_rule_adds_no_version_but_is_deployed_again(
-        self, store: RuleStore
-    ) -> None:
+    def test_an_unchanged_rule_is_deployed_again(self, local_store: RuleStore) -> None:
+        store = local_store
         store.create(make_rule("r1"))
         store.mark_deploy("r1", "failed", "boom")
         before = store.get("r1")
         same = store.replace(make_rule("r1"), note="again")
-        assert (same.version, same.updated_at_ms) == (1, before.updated_at_ms)
         assert (same.deploy_status, same.deploy_error) == ("pending", None)
         assert same.generation == before.generation + 1
+
+    def test_an_unchanged_rule_adds_no_version(self, store: RuleStore) -> None:
+        before = store.create(make_rule("r1"))
+        same = store.replace(make_rule("r1"), note="again")
+        assert (same.version, same.updated_at_ms) == (1, before.updated_at_ms)
         assert [v.version for v in store.versions("r1")] == [1]
         store.set_enabled("r1", False)
         # the enabled state counts: this turns the rule on again
@@ -181,8 +206,10 @@ class TestRuleStoreContract:
         with pytest.raises(RuleNotFound):
             store.stamp("nope")
 
-    def test_replace_resets_deploy_status_to_pending(self, store: RuleStore) -> None:
-        store.create(make_rule("r1"))
+    def test_replace_resets_deploy_status_to_pending(self, local_store: RuleStore) -> None:
+        store = local_store
+        assert store.create(make_rule("r1")).deploy_status == "pending"
+        assert store.get("r1").deploy_status == "pending"
         store.mark_deploy("r1", "failed", "boom")
         got = store.get("r1")
         assert (got.deploy_status, got.deploy_error) == ("failed", "boom")
@@ -216,11 +243,9 @@ class TestRuleStoreContract:
 
     def test_set_enabled_keeps_version_and_syncs_rule_enabled_flag(self, store: RuleStore) -> None:
         store.create(make_rule("r1"))
-        store.mark_deploy("r1", "deployed")
         out = store.set_enabled("r1", False)
         assert out.version == 1
         assert out.rule.enabled is False
-        assert out.deploy_status == "pending"
         got = store.get("r1")
         assert got.rule.enabled is False
         assert got.version == 1
@@ -229,6 +254,11 @@ class TestRuleStoreContract:
         assert [s.rule.id for s in store.list(enabled=False)] == ["r1"]
         assert store.list(enabled=True) == []
         assert store.set_enabled("r1", True).rule.enabled is True
+
+    def test_set_enabled_must_be_deployed(self, local_store: RuleStore) -> None:
+        local_store.create(make_rule("r1"))
+        local_store.mark_deploy("r1", "deployed")
+        assert local_store.set_enabled("r1", False).deploy_status == "pending"
 
     def test_delete_removes_rule_and_history(self, store: RuleStore) -> None:
         store.create(make_rule("r1"))
@@ -239,13 +269,19 @@ class TestRuleStoreContract:
             store.get("r1")
         with pytest.raises(RuleNotFound):
             store.versions("r1")
-        assert store.pending_removals() == ["r1"]
         # name and id are reusable, history starts fresh
         store.create(make_rule("r1"))
         assert [v.version for v in store.versions("r1")] == [1]
-        assert store.pending_removals() == []  # the new rule supersedes the removal
 
-    def test_pending_removals_are_kept_until_cleared(self, store: RuleStore) -> None:
+    def test_a_new_rule_supersedes_the_removal(self, local_store: RuleStore) -> None:
+        local_store.create(make_rule("r1"))
+        local_store.delete("r1")
+        assert local_store.pending_removals() == ["r1"]
+        local_store.create(make_rule("r1"))
+        assert local_store.pending_removals() == []
+
+    def test_pending_removals_are_kept_until_cleared(self, local_store: RuleStore) -> None:
+        store = local_store
         for rid in ("b", "a"):
             store.create(make_rule(rid))
             store.delete(rid)
@@ -301,7 +337,10 @@ class TestRuleStoreContract:
         assert store.mark_deploy("r1", "deployed") is True
         assert store.get("r1").generation == 4
 
-    def test_mark_deploy_compare_and_set_ignores_stale_generation(self, store: RuleStore) -> None:
+    def test_mark_deploy_compare_and_set_ignores_stale_generation(
+        self, local_store: RuleStore
+    ) -> None:
+        store = local_store
         store.create(make_rule("r1"))
         gen1 = store.get("r1").generation
         store.set_enabled("r1", False)  # no version bump, still invalidates in-flight deploys
@@ -530,13 +569,23 @@ class TestSqliteSpecific:
         assert before <= got.created_at_ms <= int(time.time() * 1000)
 
 
-@pytest.mark.parametrize("kind", ["memory", "sqlite"])
-def test_only_the_newest_versions_are_kept(kind: str) -> None:
-    store: RuleStore = (
-        MemoryRuleStore(max_versions=3)
-        if kind == "memory"
-        else SqliteRuleStore(":memory:", max_versions=3)
-    )
+@pytest.fixture(params=["memory", "sqlite", "kafka"])
+def store_of_three(request: pytest.FixtureRequest) -> Iterator[Any]:
+    """Keeps three versions."""
+    cluster = Cluster()
+    try:
+        if request.param == "memory":
+            yield MemoryRuleStore(max_versions=3)
+        elif request.param == "sqlite":
+            yield SqliteRuleStore(":memory:", max_versions=3)
+        else:
+            yield OneByOne(cluster.instance(max_versions=3))
+    finally:
+        cluster.close()
+
+
+def test_only_the_newest_versions_are_kept(store_of_three: RuleStore) -> None:
+    store = store_of_three
     for rid in ("r1", "r2"):
         store.create(make_rule(rid, rid))
     for n in range(2, 7):
@@ -561,7 +610,14 @@ def test_a_lower_limit_prunes_an_existing_database_at_the_next_write(tmp_path: P
     store.close()
 
 
-@pytest.mark.parametrize("make", [MemoryRuleStore, lambda **kw: SqliteRuleStore(":memory:", **kw)])
+@pytest.mark.parametrize(
+    "make",
+    [
+        MemoryRuleStore,
+        lambda **kw: SqliteRuleStore(":memory:", **kw),
+        lambda **kw: KafkaChanges(None, None, timeout_s=1, **kw),  # type: ignore[arg-type]
+    ],
+)
 def test_at_least_the_current_version_is_kept(make: Any) -> None:
     with pytest.raises(ValueError, match="max_versions"):
         make(max_versions=0)

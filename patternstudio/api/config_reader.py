@@ -85,6 +85,10 @@ ANSWERS_TO_STOP = 2
 
 _META = encode_key(("meta",))
 
+_ONE_RECORD: dict[str, Any] = {"fetch.wait.max.ms": 5, "fetch.message.max.bytes": 65_536}
+"""For a client that jumps from record to record. It asks for what follows each record too, and the
+next jump waits until the broker has answered that. A larger record still comes whole."""
+
 
 class ConfigUnavailableError(Exception):
     """The config topic did not give an answer in time."""
@@ -261,10 +265,11 @@ class ConfigFollower:
 
     # -- the start ----------------------------------------------------------------------------
 
-    def _connect(self, bootstrap: str | None = None) -> Any:
+    def _connect(self, bootstrap: str | None = None, **settings: Any) -> Any:
         return self._new_consumer(
             {
                 **self._conf,
+                **settings,
                 "bootstrap.servers": bootstrap or self._bootstrap,
                 "group.id": f"patternstudio-config-{uuid.uuid4().hex}",  # never joins nor commits
             }
@@ -518,14 +523,17 @@ class ConfigFollower:
 
     # -- old versions -------------------------------------------------------------------------
 
-    def read_version(self, rule_id: str, version: int) -> dict[str, Any]:
+    def read_version(
+        self, rule_id: str, version: int, timeout_s: float | None = None
+    ) -> dict[str, Any]:
         """The fields of the :class:`VersionRecord`, read from the topic.
 
         :class:`VersionNotFound` if the state has no such version, :class:`ConfigUnavailableError`
-        if the topic does not give it within ``timeout_s``."""
-        until = time.monotonic() + self._timeout_s
+        if the topic does not give it within ``timeout_s`` (default: that of the reader)."""
+        limit = self._timeout_s if timeout_s is None else timeout_s
+        until = time.monotonic() + limit
         what = f"version {version} of rule {rule_id!r}"
-        if not self._version_lock.acquire(timeout=self._timeout_s):
+        if not self._version_lock.acquire(timeout=limit):
             raise ConfigUnavailableError(f"{what} could not be read: others are waiting too")
         try:
             why = "no answer in time"
@@ -551,7 +559,7 @@ class ConfigFollower:
 
     def _record_at(self, offset: int, key: Key, timeout_s: float) -> VersionRecord | None:
         if self._version_client is None:
-            self._version_client = self._connect()
+            self._version_client = self._connect(**_ONE_RECORD)
         client, part = self._version_client, self._tp(self.topic, 0, offset)
         msg = self._calls.run(lambda timeout: _read_one(client, part, timeout), timeout_s)
         if msg is None or msg.offset() != offset:

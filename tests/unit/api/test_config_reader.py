@@ -552,6 +552,9 @@ def test_a_version_is_read_by_its_offset(s: _Setup) -> None:
     assert reader.read_version("r", 3)["operation"] == "op3"
     assert reader.read_version("r", 1)["version"] == 1
     assert len(s.log.consumers) == 3  # the start, the reader, and one for all versions
+    # the next jump waits for the request that follows a record: 100 versions took over 10 s
+    waits = [c.conf["fetch.wait.max.ms"] for c in s.log.consumers]
+    assert waits[1] == 100 and waits[2] <= 10
     with pytest.raises(VersionNotFound):
         reader.read_version("r", 4)
 
@@ -587,6 +590,18 @@ def test_reading_a_version_is_bounded_and_the_client_replaced(s: _Setup, how: st
     broken[0] = False
     assert reader.read_version("r", 1)["version"] == 1
     assert reader.hung == (1 if how == "hang" else 0)
+
+
+def test_the_time_to_read_a_version_can_be_shorter(s: _Setup) -> None:
+    s.log.transaction(T, version(1))
+    reader = s.start(timeout_s=30)
+    assert reader.read_version("r", 1, 5)["version"] == 1
+    reader._new_consumer = lambda conf: _refuse(0)
+    reader._version_client = None
+    started = time.monotonic()
+    with pytest.raises(ConfigUnavailableError):
+        reader.read_version("r", 1, 0.2)
+    assert time.monotonic() - started < 10
 
 
 def _hang(timeout: float) -> None:
