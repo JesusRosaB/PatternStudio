@@ -7,14 +7,16 @@ cancelling event arrived. :func:`split_reason` finds such rules, and the worker 
 
 A topic of ``topics`` feeds exactly one stream. A shared topic holds many streams, each named by
 its records (:mod:`patternstudio.runtime.streams`), so all of them meet in one engine. A stream
-that ``topics`` names comes from there; every other stream may be in any shared topic.
+that ``topics`` names comes from there, and also from a shared topic whose default stream it is
+(records without a name); every other stream may be in any shared topic.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 
 from patternstudio.ir.models import AllOf, AnyOf, PatternNode, Rule, SequenceNode
+from patternstudio.runtime.streams import SharedTopic
 
 
 def _streams(node: PatternNode) -> frozenset[str]:
@@ -45,7 +47,11 @@ def split_streams(rule: Rule, *, shared: bool = False) -> list[str]:
     return next((sorted(s) for s in _joined(rule.pattern) if len(s) > 1), [])
 
 
-def split_reason(rule: Rule, topics: Mapping[str, str], shared: Collection[str] = ()) -> str | None:
+def split_reason(
+    rule: Rule,
+    topics: Mapping[str, str],
+    shared: Mapping[str, SharedTopic] | None = None,
+) -> str | None:
     """Why ``rule`` cannot work with ``topics`` (``topic -> stream``) and the ``shared`` topics,
     or ``None``.
 
@@ -54,15 +60,16 @@ def split_reason(rule: Rule, topics: Mapping[str, str], shared: Collection[str] 
     none of whose streams is fed is left alone: it never sees an event here, and the rules topic may
     serve other workers.
     """
+    shared = shared or {}
     fed: dict[str, list[str]] = {}
     for topic, stream in sorted(topics.items()):
         fed.setdefault(stream, []).append(topic)
 
     def sources(streams: frozenset[str]) -> list[str]:
         found = [topic for stream in sorted(streams) for topic in fed.get(stream, [])]
-        if streams - fed.keys():
-            found += sorted(shared)
-        return found
+        unnamed = bool(streams - fed.keys())  # such a stream may be in any shared topic
+        found += [t for t in sorted(shared) if unnamed or shared[t].default in streams]
+        return list(dict.fromkeys(found))
 
     groups = list(_joined(rule.pattern))
     if rule.cooldown_ms > 0:
@@ -70,11 +77,18 @@ def split_reason(rule: Rule, topics: Mapping[str, str], shared: Collection[str] 
     for streams in groups:
         found = sources(streams)
         if len(found) > 1:
-            advice = (
-                "publish them to one shared topic, each record with the name of its stream"
-                if shared
-                else "publish them to one topic (one stream) and tell them apart by a field"
-            )
+            if len(shared.keys() & set(found)) > 1:
+                advice = (
+                    "this worker may consume only one shared topic for this rule, because each "
+                    "of them may hold these streams"
+                )
+            elif shared:
+                advice = (
+                    "publish them to one shared topic, each record with the name of its stream, "
+                    "and feed none of these streams from another topic"
+                )
+            else:
+                advice = "publish them to one topic (one stream) and tell them apart by a field"
             return (
                 f"the rule needs the events of topics {', '.join(map(repr, found))} together, but "
                 f"a worker matches each topic separately: {advice}"

@@ -28,6 +28,12 @@ class SharedTopic:
     default: str = "default"
     field: str | None = None
 
+    def __post_init__(self) -> None:
+        if STREAM_NAME_RE.fullmatch(self.default) is None:
+            raise ValueError(
+                f"the default stream must match {STREAM_NAME_RE.pattern}, got {self.default!r}"
+            )
+
 
 def record_stream(
     headers: Headers, event: Mapping[str, Any], shared: SharedTopic, *, unreadable: bool

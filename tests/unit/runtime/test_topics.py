@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.streams import SharedTopic
 from patternstudio.runtime.topics import split_reason, split_streams
 
 
@@ -40,47 +41,74 @@ def rule(pattern: dict[str, Any], **extra: Any) -> Rule:
 
 
 THREE = seq("order", "payment", "shipment")
+EVENTS = {"events": SharedTopic()}
+TWO = {"a": SharedTopic(), "b": SharedTopic()}
 
 
 def test_all_streams_of_one_shared_topic_are_joined() -> None:
-    assert split_reason(rule(THREE), {}, ("events",)) is None
-    assert split_reason(rule(THREE, cooldown_ms=1), {}, ("events",)) is None
-    assert split_reason(rule(THREE), {"temps": "temp"}, ("events",)) is None
+    assert split_reason(rule(THREE), {}, EVENTS) is None
+    assert split_reason(rule(THREE, cooldown_ms=1), {}, EVENTS) is None
+    assert split_reason(rule(THREE), {"temps": "temp"}, EVENTS) is None
     assert split_streams(rule(THREE), shared=True) == []
     assert split_streams(rule(THREE)) == ["order", "payment", "shipment"]
 
 
 def test_a_shared_topic_and_an_events_topic_cannot_be_joined() -> None:
-    reason = split_reason(rule(THREE), {"orders": "order"}, ("events",))
+    reason = split_reason(rule(THREE), {"orders": "order"}, EVENTS)
     assert reason is not None
     assert "'orders'" in reason and "'events'" in reason
 
 
 def test_two_shared_topics_cannot_be_joined() -> None:
     for pattern in (THREE, window("order")):
-        reason = split_reason(rule(pattern), {}, ("a", "b"))
+        reason = split_reason(rule(pattern), {}, TWO)
         assert reason is not None
         assert "'a'" in reason and "'b'" in reason
-    assert split_reason(rule(ev("order"), cooldown_ms=1), {}, ("a", "b")) is not None
-    assert split_reason(rule(ev("order")), {}, ("a", "b")) is None
+        assert "only one shared topic" in reason
+    assert split_reason(rule(ev("order"), cooldown_ms=1), {}, TWO) is not None
+    assert split_reason(rule(ev("order")), {}, TWO) is None
 
 
 def test_a_stream_of_an_events_topic_comes_from_that_topic() -> None:
     # --events keeps its 2.0 meaning next to a shared topic
     for pattern in (window("order"), seq("order", "order")):
-        assert split_reason(rule(pattern), {"orders": "order"}, ("events",)) is None
+        assert split_reason(rule(pattern), {"orders": "order"}, EVENTS) is None
+
+
+@pytest.mark.parametrize(
+    ("topics", "default", "stream"),
+    [({"temps": "temp"}, "temp", "temp"), ({"sensors": "default"}, "default", "default")],
+)
+def test_the_default_stream_of_a_shared_topic_also_comes_from_it(
+    topics: dict[str, str], default: str, stream: str
+) -> None:
+    shared = {"events": SharedTopic(default)}
+    patterns = (seq(stream, stream), window(stream))
+    for checked in (*map(rule, patterns), rule(ev(stream), cooldown_ms=1)):
+        reason = split_reason(checked, topics, shared)
+        assert reason is not None
+        assert "'events'" in reason and repr(next(iter(topics))) in reason
+        assert "only one shared topic" not in reason
+    assert split_reason(rule(ev(stream)), topics, shared) is None
+
+
+def test_a_default_stream_that_the_rule_does_not_read_splits_nothing() -> None:
+    shared = {"events": SharedTopic("temp")}
+    assert split_reason(rule(window("order")), {"orders": "order"}, shared) is None
+    assert split_reason(rule(window("temp")), {}, shared) is None
+    assert split_reason(rule(seq("temp", "order")), {}, shared) is None
 
 
 def test_any_of_branches_may_be_in_different_topics() -> None:
     pattern = any_of(window("order"), seq("payment", "shipment"))
-    assert split_reason(rule(pattern), {"orders": "order"}, ("events",)) is None
+    assert split_reason(rule(pattern), {"orders": "order"}, EVENTS) is None
 
 
 def test_the_cooldown_joins_the_branches_of_any_of() -> None:
     pattern = any_of(ev("order"), ev("payment"))
     topics = {"orders": "order"}
-    assert split_reason(rule(pattern), topics, ("events",)) is None
-    assert split_reason(rule(pattern, cooldown_ms=1), topics, ("events",)) is not None
+    assert split_reason(rule(pattern), topics, EVENTS) is None
+    assert split_reason(rule(pattern, cooldown_ms=1), topics, EVENTS) is not None
 
 
 @pytest.mark.parametrize(

@@ -34,6 +34,12 @@ def test_the_name_rule_is_the_one_of_the_api() -> None:
     assert api_streams.STREAM_NAME_RE is STREAM_NAME_RE
 
 
+@pytest.mark.parametrize("default", ["", "bad name", "a" * 65, "temp\n"])
+def test_an_invalid_default_stream_is_refused(default: str) -> None:
+    with pytest.raises(ValueError, match="default stream"):
+        SharedTopic(default)
+
+
 def test_the_header_names_the_stream() -> None:
     assert of((header(b"order"),), {}, PLAIN) == "order"
 
