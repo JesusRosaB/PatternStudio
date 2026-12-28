@@ -219,7 +219,7 @@ Triggers: `snapshot_every_events` records (default 1000), `snapshot_every_ms` of
 first two triggers then wait (`checkpoint_pause_ms`): from one save of a partition to the next pass at least 10 times what the last save of each
 partition of the worker took together, but not more than 30 s, or twice what they took if that is longer. What counts is the processor time to make and
 write the snapshots; waiting for a broker does not. So saving takes about a tenth of the time until all partitions together need 3 s, then more, and
-never more than about half. The longer pause has a price: after a crash or a failed flush more events are replayed, and in processing time **a replay
+never more than about half of the processor time. The longer pause has a price: after a crash or a failed flush more events are replayed, and in processing time **a replay
 can alert falsely** ([Watermarks](#watermarks-and-timers), "Replay"). If the flush or the save fails the checkpoint is abandoned
 (`checkpoint_failures`), nothing is committed and it is retried at the next trigger; a failed flush
 also resets every partition processed since its last good checkpoint so their matches are replayed. A
@@ -423,7 +423,7 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     rest of its time has passed after the restart, so later by the downtime. A payment that came too
     late, but while the worker was down, still cancels the alert. Windows and cooldowns are not moved.
   - *Replay.* After a crash or a failed flush the worker reads the events since the last save again, and they too count as happening then: what came
-    in over the whole time since that save becomes a burst. A window, or an `A -> B`, whose length is **shorter than the time between two saves** can then
+    in over the whole time since that save becomes a burst. A window, or an `A -> B`, whose length is **shorter than the time since the last save, downtime included,** can then
     alert although the events were too far apart, and with a `match_id` of its own, so nobody can sort it out as repeated. That time is 5 s
     with little state, and with much state up to `checkpoint_pause_ms`: 30 s, or more if saving everything takes over 15 s. In a test with two rules of
     10 s, whose events always came 15 s apart, a crash gave 15 false alerts with a save every 5 s, and 25 with one every 15 s. A clean stop

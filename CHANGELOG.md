@@ -22,7 +22,7 @@ absences in that test, next to 115 000 real ones, with a limit of 20 s. See [Cap
   watermark allows no longer finds a window that had already ended.
 - **Saving state no longer takes all the time of a worker.** With much state a partition is saved less often, so that saving takes about a tenth of the time:
   after 30 s at the latest, unless saving everything takes more than 15 s. After a crash more events may be replayed. For rules in processing time that are
-  shorter than the pause between two saves, a replay can give false alerts; `--event-time` avoids them.
+  shorter than the time since the last save, downtime included, a replay can give false alerts; `--event-time` avoids them.
 - **A worker could believe that it had every rule change** when the only broker that said how far the rules topic reaches was cut off from the
   others. Now a majority has to say it.
 - **The health check of Kafka in the Compose file** started a Java machine every 5 s: a third of a core on a fast computer, all the time, and
