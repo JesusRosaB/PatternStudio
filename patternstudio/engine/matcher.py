@@ -135,6 +135,14 @@ class Matcher(Protocol[S]):
         """
         ...
 
+    def expires_at(self, state: S) -> int | None:
+        """First watermark at which ``state`` can no longer change what any event gives, so that
+        it is as good as ``new_state()``; ``None``: never, or not before its deadline.
+
+        Asked only for a state that is not empty and has no deadline. The engine then drops the
+        slot. Without it (or with ``None``) such a state stays until the TTL, if there is one."""
+        ...
+
     def snapshot_state(self, state: S) -> dict[str, Any]:
         """JSON-serializable representation of ``state``."""
         ...
@@ -196,6 +204,18 @@ def build_matcher(rule: Rule, node: PatternNode | None = None) -> Matcher[Any]:
     if factory is None:
         raise NotImplementedError(f"{target.kind}: planned")
     return factory(rule, target)
+
+
+CLOCK_MARGIN_MS = 60_000
+
+
+def expiry_margin(length_ms: int, *, event_time: bool, lateness_ms: int) -> int:
+    """How long after its end something of ``length_ms`` can still matter.
+
+    In event time: the allowed lateness. In processing time the clock may be corrected backwards,
+    and the next events then fall into a window that had ended: up to a minute, but never more
+    than the length itself, so that at most twice the state is kept."""
+    return lateness_ms if event_time else min(length_ms, CLOCK_MARGIN_MS)
 
 
 @dataclass(frozen=True)
@@ -269,6 +289,9 @@ class EventMatcher:
 
     def is_empty(self, state: dict[str, Any]) -> bool:
         return True  # stateless: only cooldown memory (engine-owned) can keep a slot alive
+
+    def expires_at(self, state: dict[str, Any]) -> int | None:
+        return None
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {}

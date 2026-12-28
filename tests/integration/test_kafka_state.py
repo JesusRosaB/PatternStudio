@@ -290,7 +290,11 @@ def test_partitions_added_to_the_rules_topic_stop_the_worker(env: _Env) -> None:
     now = [0.0]
     feed = KafkaRuleFeed(BOOTSTRAP, env.state, monotonic=lambda: now[0])
     try:
-        assert feed.poll() == [] and feed.caught_up()
+        end = time.monotonic() + 30  # not every broker request sees a new topic at once
+        while not feed.caught_up():
+            assert feed.poll() == [] and time.monotonic() < end
+            now[0] += 1
+            time.sleep(0.1)
         _add_partitions(env.state, 2)
         now[0] += 61
         with pytest.raises(SourceError, match="from 1 to 2 partitions"):

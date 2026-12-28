@@ -1,5 +1,5 @@
 # PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers, API.
-# Status: 2.0.0.
+# Status: 2.0.1.
 #
 # Verified by hand on 2026-12-25 (Docker Desktop, one broker, state in a topic): workers and API, a clean
 # stop, and the broker killed for half a minute, twice. See docs/runtime.md, "What is NOT verified".
@@ -60,7 +60,7 @@ x-worker: &worker
   security_opt: ["no-new-privileges:true"]
   read_only: true  # only /tmp can be written
   tmpfs: [/tmp]
-  mem_limit: 512m  # raise it if many partitions hold many open runs
+  mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
   logging: *logging
   # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
   # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted
@@ -98,7 +98,13 @@ services:
     ports:
       - "127.0.0.1:29092:29092" # IPv4 only: connect to 127.0.0.1, not to localhost
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      # An ApiVersions request, and the start of the answer. kafka-broker-api-versions.sh asks the same, but starts
+      # a Java machine each time: a third of a core all day on a fast computer, more than one on a small one
+      test:
+        - CMD-SHELL
+        - >-
+          printf '\000\000\000\012\000\022\000\000\000\000\000\001\377\377' | nc -w 3 localhost 9092
+          | head -c 8 | od -An -tx1 | grep -q '00 00 00 01'
       interval: 5s
       timeout: 10s
       retries: 20
@@ -139,7 +145,7 @@ services:
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
-      - --state-ttl-ms=86400000  # a day; no less than your longest window (docs/runtime.md, "State TTL")
+      - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000
@@ -155,7 +161,7 @@ services:
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
-      - --state-ttl-ms=86400000  # a day; no less than your longest window (docs/runtime.md, "State TTL")
+      - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000

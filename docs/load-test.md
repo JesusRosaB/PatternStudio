@@ -149,8 +149,8 @@ exact rules was missing or repeated in either. The knee was not measured again.
   broker restart, no leader change.
 - **Only simple rules.** No regex-heavy or slow rules (the API docs allow a rule up to about 1 s per
   event), no rule changes during load, no dry-runs, webhooks or many SSE clients (one was used).
-- **Bounded state.** 5 000 users: engine state is bounded by design. An unbounded set of keys without
-  `STATE_TTL_MS` would grow memory (documented in `api.md`); not tested here.
+- **Bounded state.** 5 000 users: engine state is bounded by design. Keys that keep coming were not tested here:
+  see [Capacity](runtime.md#capacity) for what they cost in the workers, and `api.md` for the API.
 - **A single 5-minute soak** per mode. A slope of 0.1-0.2 MB/min over 4 minutes excludes a leak of
   megabytes per minute, not a slow one over hours.
 - The ramp stops at the first failing step and soaks at 70 % of the last passing one: the soak is

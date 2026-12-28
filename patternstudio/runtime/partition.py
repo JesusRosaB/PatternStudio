@@ -401,7 +401,8 @@ class PartitionRuntime:
         if rt.skipped_rules:
             engine_snap = _without_rules(engine_snap, rt.skipped_rules)
             rules_version = {k: v for k, v in rules_version.items() if k not in rt.skipped_rules}
-        rt.engine.restore(engine_snap)  # ValueError (pydantic's included) on bad data
+        # ValueError (pydantic's included) on bad data
+        rt.engine.restore(engine_snap, now_ms=saved_at)
         # every rule dict was validated by ``Engine.restore``, so each has a str ``id``
         missing = sorted(r["id"] for r in engine_snap["rules"] if r["id"] not in rules_version)
         if missing:

@@ -30,6 +30,6 @@ predicate classes live in :mod:`patternstudio.ir`.
 from patternstudio.engine import Engine, Match
 from patternstudio.ir import Rule, RuleValidationError, compile_v1
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 __all__ = ["Engine", "Match", "Rule", "RuleValidationError", "__version__", "compile_v1"]

@@ -2,7 +2,8 @@
 
 The aggregate is evaluated on **every** event that passes ``stream`` and ``where`` and a match
 is emitted whenever ``op(agg, value)`` holds (not on window close), so the matcher has no
-deadlines. State is pruned lazily in ``on_event``.
+deadlines. State is pruned lazily in ``on_event``, and dropped by the engine when its newest entry
+has left the window (``expires_at``): a key that never comes back costs one window, not a TTL.
 
 **Out-of-order events** are placed by timestamp, whatever their arrival order. An event is
 evaluated against its own window: sliding, the entries with ``ts - size < t <= ts``; tumbling,
@@ -44,7 +45,7 @@ from typing import Any, ClassVar
 
 from patternstudio.engine.aggregates import aggregate
 from patternstudio.engine.match import RawMatch
-from patternstudio.engine.matcher import MatchContext, register_matcher
+from patternstudio.engine.matcher import MatchContext, expiry_margin, register_matcher
 from patternstudio.engine.predicates import Compiled, check_regex, compare, compile_predicate
 from patternstudio.ir.models import Rule, WindowNode
 
@@ -244,6 +245,21 @@ class WindowMatcher:
         if "buckets" in state:
             return all(not b[1] for b in state["buckets"])
         return all(len(h) > 2 for h in state["history"])  # activity marks alone hold nothing
+
+    def expires_at(self, state: dict[str, Any]) -> int | None:
+        """When the newest entry has left every window that an event can still ask for."""
+        spec = self.node.window
+        if spec.type == "tumbling":
+            length = spec.size_ms or 1
+            end = max(b[0] for b in state["buckets"]) + length
+        elif spec.type == "session":
+            length = spec.gap_ms or 0
+            end = state["history"][-1][0] + length + 1
+        else:
+            length = spec.size_ms or 0
+            end = state["history"][-1][0] + length
+        margin = expiry_margin(length, event_time=self.event_time, lateness_ms=self.lateness)
+        return int(end + margin)
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}

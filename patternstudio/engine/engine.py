@@ -33,12 +33,21 @@ Time model (Task 8):
   (``matcher.is_empty``), unless it holds cooldown memory (``cooldown_ms > 0`` and a previous
   match). So events that leave no trace (e.g. non-matching ones) create no state, and
   ``state_size`` counts only partitions with real state.
-* **TTL** (``state_ttl_ms``). After the deadlines of ``on_watermark(W)`` have fired, a separate
-  pass evicts slots with ``last_seen_ts < W - state_ttl_ms`` (``stats["evicted_partitions"]``),
-  except slots with a pending deadline (``next_deadline`` not None: they are evicted only after
-  it fired, so the effective idle bound is ``max(ttl, within_ms + allowed_lateness_ms)`` for
-  event-time rules and ``max(ttl, within_ms)`` for processing-time ones) or with a cooldown
-  still running at ``W``. Empty per-rule dicts are deleted. A disabled rule normally has no
+* **Release.** A slot without a deadline is also dropped, after the deadlines of
+  ``on_watermark(W)`` have fired, once nothing in it can matter any more: the last window of its
+  key has ended (``matcher.expires_at``) and so has its cooldown. This changes no match and is not
+  counted. So the state is what the keys of the last window need, however many came before. It
+  relies on the promise of the watermark, with a margin (``expiry_margin``): the allowed lateness
+  of an event-time rule, or up to a minute for a clock that steps back.
+* **TTL** (``state_ttl_ms``) limits what has no end of its own, e.g. a sequence without
+  ``within_ms``. The same pass evicts slots with ``last_seen_ts < W - state_ttl_ms``
+  (``stats["evicted_partitions"]``), except slots with a pending deadline (``next_deadline``
+  not None: they are evicted only after it fired, so the effective idle bound is ``max(ttl,
+  within_ms + allowed_lateness_ms)`` for event-time rules and ``max(ttl, within_ms)`` for
+  processing-time ones) or with a cooldown
+  still running at ``W``. Neither looks at slots that are not due: each slot without a deadline is
+  in a second heap per rule, ordered by the earlier of the two times (kept like that of the
+  deadlines). Empty per-rule dicts are deleted. A disabled rule normally has no
   slots: disabling goes through ``add_rule``, which discards the rule's state. Its slots can
   only come from ``restore`` of a snapshot whose rule is disabled but still holds partition
   state. Such slots follow the same TTL pass, so those **without** a pending deadline are
@@ -93,6 +102,7 @@ from patternstudio.engine.matcher import (
     Matcher,
     StatelessMatcher,
     build_matcher,
+    expiry_margin,
 )
 from patternstudio.engine.predicates import Compiled
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
@@ -134,7 +144,7 @@ def partition_key(event: dict[str, Any], fields: Sequence[str]) -> PartitionKey:
     return tuple(normalize_key_part(event.get(f)) for f in fields)
 
 
-@dataclass
+@dataclass(slots=True)
 class PartitionSlot:
     """Engine-owned bookkeeping around one matcher state (one rule x one partition)."""
 
@@ -144,6 +154,7 @@ class PartitionSlot:
     armed: int | None = None  # deadline last pushed on the rule's heap (not snapshotted)
     wm_failures: int = 0  # consecutive failed deadline firings (not snapshotted)
     alert_armed: int | None = None  # as ``armed``, on the rule's alert heap
+    idle: int | None = None  # time of its entry on the rule's idle heap (not snapshotted)
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +201,37 @@ def _alert_deadline(matcher: Matcher[Any], state: Any, deadline: int | None) -> 
         return deadline
     alert: int | None = ask(state)
     return alert
+
+
+def _idle_times(
+    rule: Rule, matcher: Matcher[Any], slot: PartitionSlot, ttl_ms: int | None
+) -> tuple[int | None, int | None]:
+    """The first watermarks at which a slot without a deadline can go: because nothing in it
+    matters any more, and because of the TTL (``None``: never)."""
+    cooldown = rule.cooldown_ms if slot.last_match_ts is not None else 0
+    cooled = (slot.last_match_ts or 0) + cooldown
+    ttl = None
+    if ttl_ms is not None:
+        ttl = slot.last_seen_ts + ttl_ms + 1
+        if cooldown > 0:
+            ttl = max(ttl, cooled)
+    release: int | None = None
+    if not matcher.is_empty(slot.state):
+        expires_at = getattr(matcher, "expires_at", None)  # optional
+        release = None if expires_at is None else expires_at(slot.state)
+        if release is None:
+            return None, ttl
+    if cooldown > 0:
+        event_time = rule.time_semantics == "event"
+        cooled += expiry_margin(
+            cooldown, event_time=event_time, lateness_ms=rule.allowed_lateness_ms
+        )
+        release = cooled if release is None else max(release, cooled)
+    return release, ttl
+
+
+def _earlier(a: int | None, b: int | None) -> int | None:
+    return b if a is None else a if b is None else min(a, b)
 
 
 GroupMember = tuple[int, Rule, EventMatcher]  # (position in the stream's rule order, ...)
@@ -380,6 +422,10 @@ class Engine:
         self._partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
         self._deadlines: dict[str, list[HeapEntry]] = {}
         self._alerts: dict[str, list[HeapEntry]] = {}  # only rules that can alert by time
+        # slots without a deadline, by when they are to be dropped (module doc, Release and TTL)
+        self._idle: dict[str, list[HeapEntry]] = {}
+        self._idle_next: int | None = None  # no entry of those heaps is earlier
+        self._overdue: dict[str, dict[PartitionKey, None]] = {}  # past the TTL, not evicted yet
         self._entries: dict[str, RuleEntry | None] = {}  # per rule, None while disabled
         self._use_index = _threshold_index.INDEX_ENABLED
         # (dispatch, enabled entries); None = stale, rebuilt by ``_tables`` on first use
@@ -433,6 +479,8 @@ class Engine:
         self._partitions.pop(rule_id, None)
         self._deadlines.pop(rule_id, None)
         self._alerts.pop(rule_id, None)
+        self._idle.pop(rule_id, None)
+        self._overdue.pop(rule_id, None)
 
     def state_size(self) -> int:
         """Total number of live partition states across all rules."""
@@ -454,8 +502,9 @@ class Engine:
 
     def next_deadline(self) -> int | None:
         """Earliest time at which ``on_watermark`` changes a state (an absence fires, a run or
-        an ``all_of`` part expires), or None. The TTL eviction is not counted. It can be at or
-        before the watermark (a state restored or shifted into the past)."""
+        an ``all_of`` part expires), or None. Dropping a slot that matters no more (Release) and
+        the TTL eviction are not counted. It can be at or before the watermark (a state restored
+        or shifted into the past)."""
         return self._earliest(self._deadlines, alerts=False)
 
     def next_alert_deadline(self) -> int | None:
@@ -652,13 +701,14 @@ class Engine:
             hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
 
     def on_watermark(self, ts_ms: int, *, evict: bool = True) -> list[Match]:
-        """Advance time to ``ts_ms``: fire due deadlines, then evict idle slots (TTL).
+        """Advance time to ``ts_ms``: fire due deadlines, then drop the slots that can no longer
+        matter and evict the idle ones (TTL).
 
-        ``evict=False`` leaves out the eviction, which looks at every slot: a caller that moves
-        the watermark after each event can run it less often.
+        ``evict=False`` leaves out the eviction: a caller that moves the watermark after each event
+        can run it less often.
 
         ``matcher.on_watermark`` is called for a slot only when ``matcher.next_deadline`` is
-        not None and ``<= ts_ms``. Eviction is a separate pass over copies, outside that loop.
+        not None and ``<= ts_ms``. Dropping slots is a separate pass, outside that loop.
         """
         if self._watermark is not None and ts_ms < self._watermark:
             return []  # monotonic: never moves backwards
@@ -670,8 +720,10 @@ class Engine:
             for entry in enabled:
                 if not entry.stateless:  # stateless rules never hold deadlines
                     out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
-        if evict and self.state_ttl_ms is not None:
-            self._evict(ts_ms)
+        if self._idle_next is not None and self._idle_next <= ts_ms:
+            self._drop_idle(ts_ms)
+        if evict and self._overdue:
+            self._evict_overdue(ts_ms)
         return out
 
     def shift_time(self, ms: int) -> None:
@@ -705,6 +757,11 @@ class Engine:
                 self._rebuild_heap(rule_id, alerts=False)
             if rule_id in self._alerts:
                 self._rebuild_heap(rule_id, alerts=True)
+            for key, slot in list(self._partitions.get(rule_id, {}).items()):
+                slot.idle = None
+                self._idle_safe(rule_id, key, slot)
+            if rule_id in self._partitions:
+                self._rebuild_idle(rule_id)
 
     def _fire_deadlines(self, rule_id: str, rule: Rule, ts_ms: int) -> list[Match]:
         heap = self._deadlines.get(rule_id)
@@ -786,6 +843,8 @@ class Engine:
         if push:
             assert deadline is not None
             self._push(rule_id, key, deadline, alerts=False)
+        if deadline is None:
+            self._arm_idle(rule_id, key, slot)
         entry = self._entries.get(rule_id)
         if entry is None or not entry.alerts_by_time:
             return
@@ -795,6 +854,42 @@ class Engine:
         if push:
             assert alert is not None
             self._push(rule_id, key, alert, alerts=True)
+
+    def _arm_idle(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
+        """Put a slot without a deadline on the idle heap, unless it is there for an earlier time:
+        it is looked at then, and put back if events came since."""
+        rule, matcher = self._rules[rule_id], self._matchers[rule_id]
+        at = _earlier(*_idle_times(rule, matcher, slot, self.state_ttl_ms))
+        if at is None or (slot.idle is not None and slot.idle <= at):
+            return
+        slot.idle = at
+        heap = self._idle.setdefault(rule_id, [])
+        heapq.heappush(heap, (at, next(self._tick), key))
+        if self._idle_next is None or at < self._idle_next:
+            self._idle_next = at
+        if len(heap) > 2 * len(self._partitions[rule_id]) + 64:
+            self._rebuild_idle(rule_id)
+
+    def _idle_safe(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
+        """Look at a slot again; drop it if the matcher cannot inspect it (as in _settle_safe)."""
+        try:
+            if self._matchers[rule_id].next_deadline(slot.state) is None:
+                self._arm_idle(rule_id, key, slot)
+        except Exception:
+            if self.strict:
+                raise
+            self._ctx.incr("rule_errors")
+            self._drop_slot(rule_id, key, slot)
+
+    def _rebuild_idle(self, rule_id: str) -> None:
+        """Replace the rule's idle heap with one entry per slot that has one."""
+        heap: list[HeapEntry] = [
+            (slot.idle, next(self._tick), key)
+            for key, slot in self._partitions[rule_id].items()
+            if slot.idle is not None
+        ]
+        heapq.heapify(heap)
+        self._idle[rule_id] = heap
 
     def _push(self, rule_id: str, key: PartitionKey, deadline: int, *, alerts: bool) -> None:
         heaps = self._alerts if alerts else self._deadlines
@@ -813,33 +908,67 @@ class Engine:
         heapq.heapify(heap)
         (self._alerts if alerts else self._deadlines)[rule_id] = heap
 
-    def _evict(self, ts_ms: int) -> None:
-        assert self.state_ttl_ms is not None
-        cutoff = ts_ms - self.state_ttl_ms
-        evicted = 0
-        for rule_id, parts in list(self._partitions.items()):
-            rule, matcher = self._rules[rule_id], self._matchers[rule_id]
-            for key, slot in list(parts.items()):
-                if slot.last_seen_ts >= cutoff:
-                    continue
+    def _drop_idle(self, ts_ms: int) -> None:
+        """Drop the slots that nothing needs any more; those past the TTL go to ``_overdue``."""
+        for rule_id, heap in list(self._idle.items()):
+            parts = self._partitions[rule_id]
+            while heap and heap[0][0] <= ts_ms:
+                at, _, key = heapq.heappop(heap)
+                slot = parts.get(key)
+                if slot is None or slot.idle != at:
+                    continue  # stale entry: slot dropped, or armed again
+                slot.idle = None
                 try:
-                    pending = matcher.next_deadline(slot.state) is not None
+                    if self._matchers[rule_id].next_deadline(slot.state) is not None:
+                        continue  # armed again once the deadline has fired
+                    release, ttl = _idle_times(
+                        self._rules[rule_id], self._matchers[rule_id], slot, self.state_ttl_ms
+                    )
                 except Exception:  # isolate, as in _settle_safe: drop the slot
                     if self.strict:
                         raise
                     self._ctx.incr("rule_errors")
                     del parts[key]
                     continue
-                if pending:
-                    continue  # pending absence/expiry: evicted only after it fired
-                if (
-                    rule.cooldown_ms > 0
-                    and slot.last_match_ts is not None
-                    and slot.last_match_ts + rule.cooldown_ms > ts_ms
-                ):
-                    continue  # cooldown still running
-                del parts[key]
-                evicted += 1
+                if release is not None and release <= ts_ms:
+                    del parts[key]
+                elif ttl is not None and ttl <= ts_ms:
+                    self._overdue.setdefault(rule_id, {})[key] = None
+                else:
+                    self._arm_idle(rule_id, key, slot)
+                    heap = self._idle[rule_id]  # it may have been rebuilt
+            if not parts:
+                self._drop_rule_state(rule_id)
+            elif not heap:
+                self._idle.pop(rule_id, None)
+        self._idle_next = min((heap[0][0] for heap in self._idle.values() if heap), default=None)
+
+    def _evict_overdue(self, ts_ms: int) -> None:
+        """Evict the slots past the TTL, except those that got events or a deadline since."""
+        evicted = 0
+        overdue, self._overdue = self._overdue, {}
+        for rule_id, keys in overdue.items():
+            rule, matcher = self._rules[rule_id], self._matchers[rule_id]
+            parts = self._partitions[rule_id]
+            for key in keys:
+                slot = parts.get(key)
+                if slot is None:
+                    continue
+                try:
+                    if matcher.next_deadline(slot.state) is not None:
+                        continue
+                    ttl = _idle_times(rule, matcher, slot, self.state_ttl_ms)[1]
+                except Exception:  # isolate, as in _settle_safe: drop the slot
+                    if self.strict:
+                        raise
+                    self._ctx.incr("rule_errors")
+                    del parts[key]
+                    continue
+                if ttl is not None and ttl <= ts_ms:
+                    del parts[key]
+                    evicted += 1
+                else:
+                    self._arm_idle(rule_id, key, slot)
             if not parts:
                 self._drop_rule_state(rule_id)
         if evicted:
@@ -903,7 +1032,7 @@ class Engine:
             "partitions": partitions,
         }
 
-    def restore(self, snap: dict[str, Any]) -> None:
+    def restore(self, snap: dict[str, Any], *, now_ms: int | None = None) -> None:
         """Replace this engine's rules and state with those of ``snap`` (atomically).
 
         Everything is rebuilt and validated into locals first (rules, matchers, partition
@@ -912,17 +1041,21 @@ class Engine:
         invalid rule; ``ValueError("invalid snapshot: ...")`` for malformed data) the engine
         is left exactly as it was.
 
+        ``now_ms``: the clock when ``snap`` was taken. With it, slots that its watermark had made
+        useless are left out (2.0.0 kept them until the TTL). The watermark alone does not say so:
+        after a step back of the clock it is ahead of events that still count.
+
         ``stats``: counters missing from the snapshot's ``stats`` start at 0 (every name in
         ``STAT_NAMES`` is always present after ``restore``); counters the engine does not know
         are kept as they are.
         """
         try:
-            built = _build_restore(snap)
+            built = _build_restore(snap, self.state_ttl_ms, now_ms)
         except ValueError:
             raise
         except Exception as exc:  # malformed snapshot data of any shape
             raise ValueError(f"invalid snapshot: {type(exc).__name__}: {exc}") from exc
-        rules, matchers, partitions, deadlines, alerts, tick, watermark, stats = built
+        rules, matchers, partitions, deadlines, alerts, idle, tick, watermark, stats = built
         # before any mutation
         entries = {rule_id: _make_entry(rule, matchers[rule_id]) for rule_id, rule in rules.items()}
         table = _build_dispatch(entries.values(), self._use_index)
@@ -933,6 +1066,9 @@ class Engine:
         self._partitions = partitions
         self._deadlines = deadlines
         self._alerts = alerts
+        self._idle = idle
+        self._idle_next = min((heap[0][0] for heap in idle.values()), default=None)
+        self._overdue = {}
         self._tick = tick
         self._watermark = self._ctx.watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
@@ -967,6 +1103,7 @@ _Restored = tuple[
     dict[str, dict[PartitionKey, PartitionSlot]],
     dict[str, list[HeapEntry]],
     dict[str, list[HeapEntry]],
+    dict[str, list[HeapEntry]],
     "itertools.count[int]",
     int | None,
     dict[str, int],
@@ -985,13 +1122,14 @@ def _check_int(value: Any, what: str, optional: bool = False) -> None:
         raise ValueError(f"invalid snapshot: {what} must be {kind}, got {value!r}")
 
 
-def _build_restore(snap: dict[str, Any]) -> _Restored:
+def _build_restore(snap: dict[str, Any], ttl_ms: int | None, now_ms: int | None) -> _Restored:
     """Rebuild and validate the content of ``snap`` without touching any engine."""
     if not isinstance(snap, dict) or snap.get("version") != SNAPSHOT_VERSION:
         version = snap.get("version") if isinstance(snap, dict) else None
         raise ValueError(f"unsupported snapshot version: {version!r}")
     watermark = snap["watermark"]
     _check_int(watermark, "watermark", optional=True)
+    useless = None if now_ms is None or watermark is None else min(watermark, now_ms)
     # missing counters start at 0 (the hot path increments them without ``get``); unknown
     # counters of the snapshot (e.g. from a newer engine or a matcher's ``ctx.incr``) are kept
     stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
@@ -1008,6 +1146,7 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
     partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
     deadlines: dict[str, list[HeapEntry]] = {}
     alerts: dict[str, list[HeapEntry]] = {}
+    idles: dict[str, list[HeapEntry]] = {}
     tick = itertools.count()
     for rule_id, entries in snap["partitions"].items():
         matcher = matchers.get(rule_id)
@@ -1018,6 +1157,7 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
         heap: list[HeapEntry] = []
         alert_heap: list[HeapEntry] = []
         alerts_by_time = _alerts_by_time(matcher)
+        idle: list[HeapEntry] = []
         for e in entries:
             if not isinstance(e["key"], list):
                 msg = f"invalid snapshot: partition key must be a list, got {e['key']!r}"
@@ -1039,6 +1179,13 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
                 _check_int(deadline, f"deadline of a {rule_id!r} partition")
                 slot.armed = deadline
                 heap.append((deadline, next(tick), key))
+            else:
+                release, ttl = _idle_times(rule, matcher, slot, ttl_ms)
+                if release is not None and useless is not None and release <= useless:
+                    continue
+                slot.idle = _earlier(release, ttl)
+                if slot.idle is not None:
+                    idle.append((slot.idle, next(tick), key))
             alert = _alert_deadline(matcher, slot.state, deadline) if alerts_by_time else None
             if alert is not None:
                 _check_int(alert, f"alert deadline of a {rule_id!r} partition")
@@ -1053,4 +1200,7 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
         if alert_heap:
             heapq.heapify(alert_heap)
             alerts[rule_id] = alert_heap
-    return rules, matchers, partitions, deadlines, alerts, tick, watermark, stats
+        if idle:
+            heapq.heapify(idle)
+            idles[rule_id] = idle
+    return rules, matchers, partitions, deadlines, alerts, idles, tick, watermark, stats

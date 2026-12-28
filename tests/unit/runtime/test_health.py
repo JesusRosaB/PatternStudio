@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,6 +14,7 @@ from patternstudio.runtime import SourceError
 from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka import KafkaRuleFeed, check_topic_keeps_everything
 from patternstudio.runtime.kafka_probe import Answer, KafkaProbe, View
+from patternstudio.runtime.process_memory import MemoryUse, read_memory
 from tests.unit.runtime.fakes import (
     FakeCluster,
     FakeConsumer,
@@ -128,6 +131,14 @@ class _Feed:
         where = {tp: "k1:9092"}
         self.feed.offer(View(self.time.now, conclusive, {tp: end}, where, topic_id, proven=proven))
 
+    def probe(self, answers: dict[str, Answer | None], seconds: float = 0.1) -> list[str]:
+        """What the feed reads after a look of the real probe."""
+        self.time.now += seconds
+        probe = _probe(answers, "k1:9092,k2:9092,k3:9092")
+        probe._monotonic = self.time
+        self.feed.offer(probe.look(self.feed.wanted()))
+        return [u.rule_id for u in self.feed.poll()]
+
     def start(self) -> None:
         assert [u.rule_id for u in self.feed.poll()] == ["a"]
         assert not self.feed.caught_up() and self.asked == 1  # nobody confirmed it yet
@@ -178,6 +189,48 @@ def test_a_worker_does_not_start_with_the_rules_of_a_broker_that_is_cut_off() ->
     f.look()
     f.feed.poll()
     assert f.feed.caught_up()
+
+
+def test_a_feed_does_not_believe_the_end_of_one_broker() -> None:
+    """The old leader is cut off, the new one does not answer, and the third cannot tell the end."""
+    f = _Feed()
+    f.new.produce("rules", 0, b"b", _rule_json("b"))
+    answers: dict[str, Answer | None] = {
+        "k1:9092": None,
+        "k2:9092": Answer(ALL, {RULES: 1}, "id"),
+        "k3:9092": Answer(ALL, {}, "id"),
+    }
+    assert [u.rule_id for u in f.feed.poll()] == ["a"]
+    for _ in range(29):
+        assert f.probe(answers, 1) == [] and not f.feed.caught_up()
+    f.probe(answers, 2)
+    assert "not known" in (f.feed.trouble() or "")
+    answers["k1:9092"] = Answer(ALL, {RULES: 2}, "id")
+    assert f.probe(answers) + f.probe(answers, 3) + f.probe(answers) == ["b"]
+    f.probe(answers)
+    assert f.feed.trouble() is None
+
+
+def test_a_feed_follows_the_higher_end_of_a_minority() -> None:
+    f = _Feed()
+    f.start()
+    f.new.produce("rules", 0, b"b", _rule_json("b"))
+    answers = {"k1:9092": Answer(ALL, {RULES: 2}, "id"), "k2:9092": None}
+    answers["k3:9092"] = Answer(ALL, {}, "id")
+    assert f.probe(answers) + f.probe(answers, 3) + f.probe(answers) == ["b"]
+    f.probe(answers, 31)
+    assert "not known" in (f.feed.trouble() or "")
+
+
+def test_the_end_of_one_broker_is_no_sign_of_a_new_topic() -> None:
+    """A snapshot asks for a version that the only broker with an end does not know."""
+    f = _Feed()
+    f.start()
+    assert not f.feed.require(2)
+    answers = {"k1:9092": None, "k2:9092": Answer(ALL, {RULES: 1}, "id")}
+    answers["k3:9092"] = Answer(ALL, {}, "id")
+    for _ in range(5):
+        f.probe(answers, 1)
 
 
 def test_a_feed_that_nobody_confirms_starts_after_a_while_but_says_so(
@@ -371,6 +424,93 @@ def test_troubles_of_the_worker_count_after_a_minute() -> None:
     assert monitor.why() is None
     reading.bad["t", 3] = (60_000, "its state cannot be saved")
     assert monitor.why() == "events: no progress: t[3] its state cannot be saved (for 60 s)"
+
+
+def test_a_worker_that_does_not_keep_up_is_not_healthy(caplog: pytest.LogCaptureFixture) -> None:
+    """The 24 h run of 2.0.0 fell hours behind, and only the lag in the metrics said so."""
+    ends = {("t", 0): 5, ("t", 1): 100_000}
+    monitor, reading, time = _monitor(ends)
+
+    def work(seconds: int, produced: int, processed: int) -> None:
+        for _ in range(seconds // 5):
+            done = reading.at["t", 1][0]
+            ends["t", 1] += produced * 5
+            reading.at["t", 1] = (min(ends["t", 1], done + processed * 5), ends["t", 1])
+            _rounds(monitor, time, 5)
+
+    work(1200, 200, 220)  # catches up slowly
+    assert monitor.why() is None
+    work(590, 200, 200)
+    assert monitor.why() is None
+    work(30, 200, 200)
+    assert "does not keep up: t[1] 7" in (monitor.why() or "")
+    work(60, 200, 2000)
+    assert monitor.why() is None
+    assert [r.levelno for r in caplog.records] == [logging.ERROR, logging.WARNING]
+
+
+def test_a_partition_that_was_set_back_starts_anew() -> None:
+    """A reset makes the lag larger than ever, but the worker catches up all the time."""
+    ends = {("t", 0): 5, ("t", 1): 1_090_000}
+    monitor, reading, time = _monitor(ends)
+    done = 1_000_000
+    for i in range(300):
+        done += 5000 - (300_000 if i == 12 else 0)
+        ends["t", 1] += 4000
+        reading.at["t", 1] = (done, ends["t", 1])
+        _rounds(monitor, time, 5)
+        assert monitor.why() is None
+
+
+def test_a_lag_of_seconds_is_not_behind() -> None:
+    ends = {("t", 0): 5, ("t", 1): 5000}
+    monitor, reading, time = _monitor(ends)
+    reading.at["t", 1] = (0, 5000)
+    for _ in range(300):  # 1000 records a second, always five seconds late
+        ends["t", 1] += 5000
+        reading.at["t", 1] = (ends["t", 1] - 5000, ends["t", 1])
+        _rounds(monitor, time, 5)
+    assert monitor.why() is None
+
+
+def test_a_worker_that_fills_its_memory_is_not_healthy() -> None:
+    monitor, _, time = _monitor({("t", 0): 5, ("t", 1): 9})
+    use = MemoryUse(449 << 20, 500 << 20)
+    monitor._memory = lambda: use
+    _rounds(monitor, time, 120)
+    assert monitor.why() is None
+    use = MemoryUse(460 << 20, 500 << 20)
+    _rounds(monitor, time, 50)
+    assert monitor.why() is None  # a peak
+    _rounds(monitor, time, 20)
+    assert (monitor.why() or "").startswith("memory: 460 of 500 MiB used")
+    use = MemoryUse(460 << 20, None)
+    monitor.round()
+    assert monitor.why() is None
+
+
+@pytest.mark.skipif(not hasattr(os, "sysconf"), reason="needs a POSIX system")
+@pytest.mark.parametrize(
+    ("file", "text", "limit"),
+    [
+        ("memory.max", "536870912\n", 512 << 20),
+        ("memory.max", "max\n", None),
+        ("memory/memory.limit_in_bytes", "536870912\n", 512 << 20),
+        ("memory/memory.limit_in_bytes", "9223372036854771712\n", None),
+        ("other", "", None),
+    ],
+)
+def test_the_memory_limit_of_a_container(
+    tmp_path: Path, file: str, text: str, limit: int | None
+) -> None:
+    statm = tmp_path / "proc/self/statm"
+    statm.parent.mkdir(parents=True)
+    statm.write_text("900 100 50 1 0 80 0")
+    path = tmp_path / "sys/fs/cgroup" / file
+    path.parent.mkdir(parents=True)
+    path.write_text(text)
+    assert read_memory(str(tmp_path)) == MemoryUse(50 * os.sysconf("SC_PAGE_SIZE"), limit)
+    assert read_memory(str(tmp_path / "nothing")) is None
 
 
 def test_a_check_that_hangs_is_not_healthy() -> None:

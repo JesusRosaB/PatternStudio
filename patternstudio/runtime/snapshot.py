@@ -40,12 +40,11 @@ def _check_keys(data: Any) -> None:
     Each container is visited once (by ``id``), so a cycle does not loop here and shared
     sub-objects are not re-walked; ``json.dumps`` then reports a cycle as ``ValueError``.
     """
-    stack = [data]
+    containers = (dict, list, tuple)
+    stack = [data] if isinstance(data, containers) else []
     seen: set[int] = set()
     while stack:
         node = stack.pop()
-        if not isinstance(node, (dict, list, tuple)):
-            continue
         if id(node) in seen:
             continue
         seen.add(id(node))
@@ -54,9 +53,10 @@ def _check_keys(data: Any) -> None:
                 if not isinstance(key, str):
                     msg = f"snapshot object key must be a str, got {key!r}"
                     raise ValueError(msg)  # noqa: TRY004  (stores report bad data as ValueError)
-                stack.append(value)
+                if isinstance(value, containers):
+                    stack.append(value)
         else:
-            stack.extend(node)
+            stack.extend([value for value in node if isinstance(value, containers)])
 
 
 def _dumps(data: Any) -> str:

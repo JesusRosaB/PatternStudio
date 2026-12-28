@@ -222,6 +222,17 @@ class CompositeMatcher:
             c.is_empty(state["children"][i]) for i, c in enumerate(self.children)
         )
 
+    def expires_at(self, state: dict[str, Any]) -> int | None:
+        if any(r is not None for r in state["last"]):
+            return None  # remembered without a limit; with one there is a deadline
+        ends = [
+            c.expires_at(state["children"][i])
+            for i, c in enumerate(self.children)
+            if not c.is_empty(state["children"][i])
+        ]
+        known = [end for end in ends if end is not None]
+        return max(known) if known and len(known) == len(ends) else None
+
     # --------------------------------------------------------------- snapshot
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {

@@ -33,6 +33,7 @@ class _Control:
 
     raise_on: set[str] = field(default_factory=set)
     wm_calls: int = 0
+    arms: bool = True  # whether an event sets a deadline
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ class _StubMatcher:
     ) -> list[RawMatch]:
         if "on_event" in self.control.raise_on:
             raise RuntimeError("on_event boom")
-        state["deadline"] = ts_ms + 100
+        state["deadline"] = ts_ms + 100 if self.control.arms else None
         return []
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
@@ -148,11 +149,12 @@ def test_quarantine_after_is_configurable(control: _Control) -> None:
 
 
 def test_evict_survives_raising_next_deadline(control: _Control) -> None:
+    control.arms = False  # a slot with a deadline is not looked at before it
     engine = Engine(state_ttl_ms=10)
     engine.add_rule(_rule())
     engine.on_event({"sensor_id": "s1", "temp": 90}, 0)
     control.raise_on.add("next_deadline")
-    engine.on_watermark(50)  # deadline 100 not due; the TTL pass (cutoff 40) asks it
+    engine.on_watermark(50)  # the TTL pass (cutoff 40) asks it
     assert engine.state_size() == 0  # dropped, not crashed
     assert engine.stats["rule_errors"] == 1
     assert engine.stats["evicted_partitions"] == 0
