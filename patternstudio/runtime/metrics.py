@@ -97,7 +97,7 @@ _HELP: dict[str, str] = {
     "partition_backoffs": "Partition rebuilds delayed by a backoff.",
     "snapshot_corrupt": "Corrupt snapshots (open runs lost).",
     "snapshot_rules_skipped": "Rules left out of a restored snapshot: validation refuses them.",
-    "checkpoint_ms": "Milliseconds spent on successful checkpoints.",
+    "checkpoint_ms": "Milliseconds of processor time to make and write snapshots.",
     "checkpoint_pause_ms": "Least time between two checkpoints of a partition.",
     "process_memory_bytes": "Resident memory of the worker.",
     "process_memory_limit_bytes": "Memory limit of its container.",

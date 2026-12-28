@@ -126,10 +126,12 @@ the reconcile is skipped (``metrics["rules_reconcile_skipped"]``, logged).
 of clock time passed since that attempt and records were processed since the last successful
 checkpoint, on revoke, and on :meth:`Worker.stop` (and at the end of :meth:`Worker.run`). A snapshot
 holds the whole state of its partition, so with much state it takes long: the first two triggers
-wait until ``CKPT_SHARE`` times the time that the last checkpoints of all partitions took has
-passed (at most ``MAX_CKPT_PAUSE_MS``), so that saving leaves most of the time for events. After a
-crash more is replayed then. ``metrics["checkpoint_ms"]`` counts the time spent. The
-order is fixed: (1) ``sink.flush()`` if the sink has one, (2) ``store.save`` of the partition
+wait until ``CKPT_SHARE`` times the time that the last snapshots of all partitions took has
+passed (at most ``MAX_CKPT_PAUSE_MS``, or twice that time if it is longer), so that saving leaves
+most of the time for events. After a crash more is replayed then. This is the processor time of
+the thread to make and write the snapshot, without waiting for a broker: a broker that was away
+for some seconds says nothing about the size of the state. ``metrics["checkpoint_ms"]`` counts it.
+The order is fixed: (1) ``sink.flush()`` if the sink has one, (2) ``store.save`` of the partition
 snapshot (which holds ``next_offset``), (3) ``source.commit({tp: next_offset})`` with the
 runtime's ``next_offset`` (never the source position, which may be further ahead inside a
 batch). A failing flush or save (any ``Exception``) abandons the checkpoint: nothing is
@@ -384,8 +386,11 @@ class _Failures:
 CKPT_SHARE = 10
 """Of the time of the worker, at most about one part in this many goes to saving state."""
 
-MAX_CKPT_PAUSE_MS = 300_000
-"""But a partition with new records is saved at least this often."""
+MAX_CKPT_PAUSE_MS = 30_000
+"""But a partition with new records is saved at least this often, unless saving everything takes
+more than half of it: then half of the time goes to saving. A replay reads what came in that
+time in a burst, and in processing time it can then alert falsely, so this is short. It is reached
+when saving everything once takes 3 s, which is about what fits in 512 MB on a fast computer."""
 
 QUIET_SAVE_MS = 60_000
 """Longest time between two saves of a partition without new records and a pending deadline."""
@@ -564,7 +569,7 @@ class Worker:
         self._pending: set[TopicPartition] = set()  # owned, runtime missing: retried each step
         self._since: dict[TopicPartition, int] = {}  # records since the last checkpoint attempt
         self._last_ckpt_ms: dict[TopicPartition, int] = {}  # clock of that attempt
-        self._ckpt_took: dict[TopicPartition, int] = {}  # ms of the last successful one
+        self._ckpt_took: dict[TopicPartition, int] = {}  # ms of work of the last good one
         self._quiet_ms: dict[TopicPartition, int] = {}  # wait before the next quiet save
         self._dirty: set[TopicPartition] = set()  # records since the last successful save
         self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
@@ -594,6 +599,7 @@ class Worker:
         # watermark moves after every record
         self._event_time = getattr(config.watermark, "event_time", False) is True
         self._metrics_text = ""
+        self._cpu: Callable[[], float] = time.thread_time  # what saving the state costs
         self._monotonic: Callable[[], float] = time.monotonic  # lag time budget (wall time)
         self._metrics_published_ms: int | None = None
         # stalls (module doc); without a limit the clock is never found to have jumped
@@ -1132,6 +1138,7 @@ class Worker:
             self.metrics["checkpoint_skipped"] += 1
             return False
         self._beat()
+        began = self._cpu()
         try:
             self.store.save(rt.topic, rt.partition, rt.snapshot(self._last_ckpt_ms[tp]))
         except Exception as exc:
@@ -1143,7 +1150,7 @@ class Worker:
         rt.shift_ms = 0
         self._stopped.pop(tp, None)
         self.metrics["checkpoints"] += 1
-        took = max(0, self.clock.now_ms() - self._last_ckpt_ms[tp])
+        took = round((self._cpu() - began) * 1000)
         self._ckpt_took[tp] = took
         self.metrics["checkpoint_ms"] += took
         self._progress(tp, "flush")
@@ -1170,7 +1177,8 @@ class Worker:
     def checkpoint_pause_ms(self) -> int:
         """The least time from one checkpoint of a partition to the next (module doc,
         Checkpoints)."""
-        return min(MAX_CKPT_PAUSE_MS, CKPT_SHARE * sum(self._ckpt_took.values()))
+        took = sum(self._ckpt_took.values())
+        return min(max(MAX_CKPT_PAUSE_MS, 2 * took), CKPT_SHARE * took)
 
     # -- health -----------------------------------------------------------------------------
 
