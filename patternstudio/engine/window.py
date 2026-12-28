@@ -40,7 +40,7 @@ import math
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from operator import itemgetter
-from typing import Any
+from typing import Any, ClassVar
 
 from patternstudio.engine.aggregates import aggregate
 from patternstudio.engine.match import RawMatch
@@ -65,6 +65,8 @@ def _to_number(value: Any) -> float | None:
 
 @dataclass(frozen=True)
 class WindowMatcher:
+    alerts_by_time: ClassVar[bool] = False
+
     node: WindowNode
     event_time: bool = False
     lateness: int = 0  # allowed_lateness_ms of event-time rules
@@ -230,6 +232,9 @@ class WindowMatcher:
         ]
 
     def next_deadline(self, state: dict[str, Any]) -> int | None:
+        return None
+
+    def next_alert_deadline(self, state: dict[str, Any]) -> int | None:
         return None
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:

@@ -26,7 +26,9 @@ Time model (Task 8):
   re-checked against the slot's current deadline). Stale entries are compacted away when a
   heap exceeds ``2 * slots + 64`` (bounded even if no watermark ever comes). It is not
   snapshotted; ``restore`` rebuilds
-  it from the slots.
+  it from the slots. Rules that can alert by time have a second heap of the same kind, over
+  ``matcher.next_alert_deadline``. ``next_deadline`` and ``next_alert_deadline`` of the engine
+  read the tops, so their cost does not grow with the number of open runs.
 * **Slot retention.** A slot is dropped right after a matcher call that leaves its state empty
   (``matcher.is_empty``), unless it holds cooldown memory (``cooldown_ms > 0`` and a previous
   match). So events that leave no trace (e.g. non-matching ones) create no state, and
@@ -141,6 +143,7 @@ class PartitionSlot:
     last_match_ts: int | None = None
     armed: int | None = None  # deadline last pushed on the rule's heap (not snapshotted)
     wm_failures: int = 0  # consecutive failed deadline firings (not snapshotted)
+    alert_armed: int | None = None  # as ``armed``, on the rule's alert heap
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +159,7 @@ class RuleEntry:
     time_semantics: str
     allowed_lateness_ms: int
     stateless: bool  # matcher is a StatelessMatcher and the rule has no cooldown
+    alerts_by_time: bool  # a deadline of this rule can raise an alert
 
 
 def _make_entry(rule: Rule, matcher: Matcher[Any]) -> RuleEntry | None:
@@ -171,7 +175,21 @@ def _make_entry(rule: Rule, matcher: Matcher[Any]) -> RuleEntry | None:
         time_semantics=rule.time_semantics,
         allowed_lateness_ms=rule.allowed_lateness_ms,
         stateless=getattr(matcher, "stateless", False) is True and rule.cooldown_ms == 0,
+        alerts_by_time=_alerts_by_time(matcher),
     )
+
+
+def _alerts_by_time(matcher: Matcher[Any]) -> bool:
+    return bool(getattr(matcher, "alerts_by_time", True))
+
+
+def _alert_deadline(matcher: Matcher[Any], state: Any, deadline: int | None) -> int | None:
+    """``matcher.next_alert_deadline``; without it, ``deadline`` (its ``next_deadline``)."""
+    ask = getattr(matcher, "next_alert_deadline", None)
+    if deadline is None or ask is None:
+        return deadline
+    alert: int | None = ask(state)
+    return alert
 
 
 GroupMember = tuple[int, Rule, EventMatcher]  # (position in the stream's rule order, ...)
@@ -361,6 +379,7 @@ class Engine:
         self._matchers: dict[str, Matcher[Any]] = {}
         self._partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
         self._deadlines: dict[str, list[HeapEntry]] = {}
+        self._alerts: dict[str, list[HeapEntry]] = {}  # only rules that can alert by time
         self._entries: dict[str, RuleEntry | None] = {}  # per rule, None while disabled
         self._use_index = _threshold_index.INDEX_ENABLED
         # (dispatch, enabled entries); None = stale, rebuilt by ``_tables`` on first use
@@ -413,6 +432,7 @@ class Engine:
     def _drop_rule_state(self, rule_id: str) -> None:
         self._partitions.pop(rule_id, None)
         self._deadlines.pop(rule_id, None)
+        self._alerts.pop(rule_id, None)
 
     def state_size(self) -> int:
         """Total number of live partition states across all rules."""
@@ -431,6 +451,37 @@ class Engine:
         return any(
             slot.armed is not None for parts in self._partitions.values() for slot in parts.values()
         )
+
+    def next_deadline(self) -> int | None:
+        """Earliest time at which ``on_watermark`` changes a state (an absence fires, a run or
+        an ``all_of`` part expires), or None. The TTL eviction is not counted. It can be at or
+        before the watermark (a state restored or shifted into the past)."""
+        return self._earliest(self._deadlines, alerts=False)
+
+    def next_alert_deadline(self) -> int | None:
+        """Earliest time at which ``on_watermark`` can return a match, or None.
+
+        No ``on_watermark`` below it returns one, as long as no event is offered and no rule
+        changes. A cooldown, or the other parts of an ``all_of``, can still keep the alert back.
+        """
+        return self._earliest(self._alerts, alerts=True)
+
+    def _earliest(self, heaps: dict[str, list[HeapEntry]], *, alerts: bool) -> int | None:
+        """The least live top of ``heaps``; stale entries met on the way are dropped."""
+        best: int | None = None
+        for rule_id, heap in heaps.items():
+            if self._entries.get(rule_id) is None:
+                continue  # disabled: its deadlines are not fired
+            parts = self._partitions.get(rule_id, {})
+            while heap:
+                deadline, _, key = heap[0]
+                slot = parts.get(key)
+                if slot is not None and (slot.alert_armed if alerts else slot.armed) == deadline:
+                    if best is None or deadline < best:
+                        best = deadline
+                    break
+                heapq.heappop(heap)
+        return best
 
     # ------------------------------------------------------------------ input
     def on_event(
@@ -643,13 +694,17 @@ class Engine:
                 try:
                     matcher.shift_state(slot.state, ms)
                     slot.armed = matcher.next_deadline(slot.state)
+                    if slot.alert_armed is not None:
+                        slot.alert_armed = _alert_deadline(matcher, slot.state, slot.armed)
                 except Exception:  # isolate, as in _settle_safe: drop the slot
                     if self.strict:
                         raise
                     self._ctx.incr("rule_errors")
                     self._drop_slot(rule_id, key, slot)
             if rule_id in self._deadlines:
-                self._rebuild_heap(rule_id)
+                self._rebuild_heap(rule_id, alerts=False)
+            if rule_id in self._alerts:
+                self._rebuild_heap(rule_id, alerts=True)
 
     def _fire_deadlines(self, rule_id: str, rule: Rule, ts_ms: int) -> list[Match]:
         heap = self._deadlines.get(rule_id)
@@ -730,20 +785,33 @@ class Engine:
         slot.armed = deadline
         if push:
             assert deadline is not None
-            heap = self._deadlines.setdefault(rule_id, [])
-            heapq.heappush(heap, (deadline, next(self._tick), key))
-            if len(heap) > 2 * len(parts) + 64:
-                self._rebuild_heap(rule_id)  # caller never advances the watermark
+            self._push(rule_id, key, deadline, alerts=False)
+        entry = self._entries.get(rule_id)
+        if entry is None or not entry.alerts_by_time:
+            return
+        alert = _alert_deadline(matcher, slot.state, deadline)
+        push = alert is not None and alert != slot.alert_armed
+        slot.alert_armed = alert
+        if push:
+            assert alert is not None
+            self._push(rule_id, key, alert, alerts=True)
 
-    def _rebuild_heap(self, rule_id: str) -> None:
+    def _push(self, rule_id: str, key: PartitionKey, deadline: int, *, alerts: bool) -> None:
+        heaps = self._alerts if alerts else self._deadlines
+        heap = heaps.setdefault(rule_id, [])
+        heapq.heappush(heap, (deadline, next(self._tick), key))
+        if len(heap) > 2 * len(self._partitions[rule_id]) + 64:
+            self._rebuild_heap(rule_id, alerts=alerts)  # nobody advances the watermark or asks
+
+    def _rebuild_heap(self, rule_id: str, *, alerts: bool) -> None:
         """Replace the rule's heap with one live entry per armed slot (drops stale entries)."""
-        heap: list[HeapEntry] = [
-            (slot.armed, next(self._tick), key)
-            for key, slot in self._partitions[rule_id].items()
-            if slot.armed is not None
-        ]
+        heap: list[HeapEntry] = []
+        for key, slot in self._partitions[rule_id].items():
+            armed = slot.alert_armed if alerts else slot.armed
+            if armed is not None:
+                heap.append((armed, next(self._tick), key))
         heapq.heapify(heap)
-        self._deadlines[rule_id] = heap
+        (self._alerts if alerts else self._deadlines)[rule_id] = heap
 
     def _evict(self, ts_ms: int) -> None:
         assert self.state_ttl_ms is not None
@@ -854,7 +922,7 @@ class Engine:
             raise
         except Exception as exc:  # malformed snapshot data of any shape
             raise ValueError(f"invalid snapshot: {type(exc).__name__}: {exc}") from exc
-        rules, matchers, partitions, deadlines, tick, watermark, stats = built
+        rules, matchers, partitions, deadlines, alerts, tick, watermark, stats = built
         # before any mutation
         entries = {rule_id: _make_entry(rule, matchers[rule_id]) for rule_id, rule in rules.items()}
         table = _build_dispatch(entries.values(), self._use_index)
@@ -864,6 +932,7 @@ class Engine:
         self._table = table
         self._partitions = partitions
         self._deadlines = deadlines
+        self._alerts = alerts
         self._tick = tick
         self._watermark = self._ctx.watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
@@ -896,6 +965,7 @@ _Restored = tuple[
     dict[str, Rule],
     dict[str, Matcher[Any]],
     dict[str, dict[PartitionKey, PartitionSlot]],
+    dict[str, list[HeapEntry]],
     dict[str, list[HeapEntry]],
     "itertools.count[int]",
     int | None,
@@ -937,6 +1007,7 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
     matchers = {rule_id: build_matcher(rule) for rule_id, rule in rules.items()}
     partitions: dict[str, dict[PartitionKey, PartitionSlot]] = {}
     deadlines: dict[str, list[HeapEntry]] = {}
+    alerts: dict[str, list[HeapEntry]] = {}
     tick = itertools.count()
     for rule_id, entries in snap["partitions"].items():
         matcher = matchers.get(rule_id)
@@ -945,6 +1016,8 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
         rule = rules[rule_id]
         parts: dict[PartitionKey, PartitionSlot] = {}
         heap: list[HeapEntry] = []
+        alert_heap: list[HeapEntry] = []
+        alerts_by_time = _alerts_by_time(matcher)
         for e in entries:
             if not isinstance(e["key"], list):
                 msg = f"invalid snapshot: partition key must be a list, got {e['key']!r}"
@@ -966,10 +1039,18 @@ def _build_restore(snap: dict[str, Any]) -> _Restored:
                 _check_int(deadline, f"deadline of a {rule_id!r} partition")
                 slot.armed = deadline
                 heap.append((deadline, next(tick), key))
+            alert = _alert_deadline(matcher, slot.state, deadline) if alerts_by_time else None
+            if alert is not None:
+                _check_int(alert, f"alert deadline of a {rule_id!r} partition")
+                slot.alert_armed = alert
+                alert_heap.append((alert, next(tick), key))
             parts[key] = slot
         if parts:
             partitions[rule_id] = parts
         if heap:
             heapq.heapify(heap)
             deadlines[rule_id] = heap
-    return rules, matchers, partitions, deadlines, tick, watermark, stats
+        if alert_heap:
+            heapq.heapify(alert_heap)
+            alerts[rule_id] = alert_heap
+    return rules, matchers, partitions, deadlines, alerts, tick, watermark, stats

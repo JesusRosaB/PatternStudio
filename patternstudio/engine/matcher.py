@@ -109,6 +109,20 @@ class Matcher(Protocol[S]):
         """
         ...
 
+    @property
+    def alerts_by_time(self) -> bool:
+        """False if ``on_watermark`` never returns a match, whatever the state."""
+        ...
+
+    def next_alert_deadline(self, state: S) -> int | None:
+        """Earliest time at which ``on_watermark`` can return a match for ``state``, or None.
+
+        Never later than that match and never earlier than ``next_deadline``, which also counts
+        work that alerts nobody (expiry). A matcher that has neither this nor ``alerts_by_time``
+        is taken to alert at each of its deadlines.
+        """
+        ...
+
     def on_watermark(self, state: S, ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
         """Time reached a deadline of this partition (timeouts / absence); return matches."""
         ...
@@ -194,6 +208,7 @@ class EventMatcher:
     """
 
     stateless: ClassVar[bool] = True
+    alerts_by_time: ClassVar[bool] = False
 
     node: EventNode
     where: Compiled = field(init=False, repr=False, compare=False)  # compiled once
@@ -244,6 +259,9 @@ class EventMatcher:
         ]
 
     def next_deadline(self, state: dict[str, Any]) -> int | None:
+        return None
+
+    def next_alert_deadline(self, state: dict[str, Any]) -> int | None:
         return None
 
     def on_watermark(self, state: dict[str, Any], ts_ms: int, ctx: MatchContext) -> list[RawMatch]:
