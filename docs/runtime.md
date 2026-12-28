@@ -920,9 +920,12 @@ most, and closes any further one.
   `records_discarded`, `checkpoints`, `checkpoint_ms` (processor time to make and write the snapshots), `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
-  `stalls`, `append_time_steps_back` (the clock of a broker went back by more than 10 s).
+  `stalls`, `append_time_steps_back` (the clock of a broker went back by more than 10 s),
+  `time_markers_written` and `time_marker_errors` (records without a value, with which a worker asks a quiet partition for the time
+  when an absence is due).
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
-  the append times of the log), `partitions_create_time` (their last record had no append time), `checkpoint_pause_ms`, `process_memory_bytes`,
+  the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
+  (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
   `process_memory_limit_bytes` (see [Capacity](#capacity)), `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per

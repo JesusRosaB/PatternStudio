@@ -14,7 +14,8 @@ It models the parts of Kafka the worker relies on:
   assigned partition resumes from the committed offset (or 0), so uncommitted records are
   redelivered; :meth:`MemorySource.seek` overrides the position; a member that does not own a
   partition (revoked, crashed or left) cannot commit it (:class:`CommitFailedError`);
-* a compacted rules log: last write per ``rule_id`` wins, tombstones are kept.
+* a compacted rules log: last write per ``rule_id`` wins, tombstones are kept;
+* time markers (:class:`MemoryMarkerWriter`), stored at once with the time of the broker's clock.
 
 Topics created after a member joined with ``topics=None`` are picked up at the next rebalance.
 """
@@ -27,6 +28,7 @@ from dataclasses import dataclass, field
 
 from patternstudio.engine.match import Match
 from patternstudio.runtime.contracts import (
+    TIME_HEADER,
     CommitFailedError,
     Headers,
     RebalanceCallback,
@@ -370,6 +372,33 @@ class MemoryRuleFeed:
         """True when every update published so far has been returned by :meth:`poll`
         (the read offset reached the end of the rules log)."""
         return self._offset >= self._broker._rules_end
+
+
+class MemoryMarkerWriter:
+    """Writes time markers to a :class:`MemoryBroker` (implements ``MarkerWriter``). ``now_ms`` is
+    the clock of the broker."""
+
+    def __init__(self, broker: MemoryBroker, now_ms: Callable[[], int]) -> None:
+        self._broker = broker
+        self._now_ms = now_ms
+
+    def write(self, topic: str, partition: int, done: Callable[[str | None], None]) -> None:
+        self._broker.produce(
+            topic,
+            None,
+            b"",
+            self._now_ms(),
+            partition=partition,
+            append_time=True,
+            headers=((TIME_HEADER, b"1"),),
+        )
+        done(None)
+
+    def serve(self) -> None:
+        """Nothing waits."""
+
+    def close(self) -> None:
+        """Nothing to close."""
 
 
 class MemorySink:

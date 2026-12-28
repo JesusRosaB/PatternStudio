@@ -24,6 +24,11 @@ librdkafka properties of one client go through ``--consumer-config`` (events), `
 **Refused events** (not JSON, a bad timestamp, too far ahead of the clock) are counted and skipped.
 With ``--dead-letter-topic`` they are also kept in that topic, with the reason in a header.
 
+**Time markers.** Without ``--event-time``, and once the events topic has append times
+(``message.timestamp.type=LogAppendTime``), the worker writes a record without a value to a quiet
+partition when an absence is due there (:mod:`patternstudio.runtime.markers`). It needs the
+permission ``Write`` on the events topic for that, and connects as the other producers do.
+
 **Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
 that needs events of two topics together (a sequence, a window, ``all_of``, a cooldown) is rejected
 when it arrives (``rule_rejected`` and the log). Publish such events to one topic and tell them
@@ -264,7 +269,10 @@ def build_parser() -> argparse.ArgumentParser:
     for flag, what in (
         ("--consumer-config", "the event consumer"),
         ("--rules-config", "the rule feed consumer (e.g. security/SASL)"),
-        ("--producer-config", "the producers of alerts and dead letters"),
+        (
+            "--producer-config",
+            "the producers of alerts and dead letters, and its connection for time markers",
+        ),
     ):
         w.add_argument(
             flag,
@@ -464,6 +472,7 @@ def run(
         KafkaSource,
         KafkaUnavailableError,
     )
+    from patternstudio.runtime.kafka_markers import KafkaMarkerWriter
     from patternstudio.runtime.kafka_state import KafkaSnapshotStore
 
     sleep = time.sleep if idle_sleep is None else idle_sleep
@@ -513,6 +522,13 @@ def run(
                 beat=watchdog.beat,
                 consumer_factory=consumer_factory,
                 producer_factory=producer_factory,
+            )
+        )
+        marker_writer = (
+            None
+            if args.event_time
+            else KafkaMarkerWriter(
+                args.bootstrap, producer_config, producer_factory=producer_factory
             )
         )
     except KafkaUnavailableError as exc:
@@ -608,6 +624,7 @@ def run(
             config,
             dead_letter,
             beat=watchdog.beat,
+            marker_writer=marker_writer,
         )
         monitor.worker = worker
         if server is not None:
@@ -636,6 +653,7 @@ def run(
             getattr(source, "close", None),
             kafka_sink.close,
             getattr(dead_letter, "close", None),
+            getattr(marker_writer, "close", None),
             feed.close,
             getattr(state, "close", None),
         ):
