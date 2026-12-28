@@ -256,6 +256,8 @@ class PartitionRuntime:
         if self.stopped_ms is not None:
             start.append(self.stopped_ms)
             self._end_pause(max(0, now_ms - self.stopped_ms))
+            # asleep it got no watermark, so windows and cooldowns that are over are still there
+            self.engine.release(append_ms - 1)
         if self.engine.restart_time():
             self.watermark = None
             start = [append_ms]

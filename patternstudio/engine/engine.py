@@ -735,6 +735,13 @@ class Engine:
             self._evict_overdue(ts_ms)
         return out
 
+    def release(self, ts_ms: int) -> None:
+        """Drop the states that no event after ``ts_ms`` can need (module doc, Release), as
+        ``on_watermark(ts_ms)`` does, but fire no deadline, evict nothing and keep the watermark.
+        """
+        if self._idle_next is not None and self._idle_next <= ts_ms:
+            self._drop_idle(ts_ms)
+
     def restart_time(self) -> bool:
         """Forget what time it is, if no state is left that depends on it; returns whether.
 

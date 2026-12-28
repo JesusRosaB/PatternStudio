@@ -53,7 +53,10 @@ partition (an idle partition is not re-saved every tick; see Downtime for the ex
 partition, for good: from then on the log says what time it is, and the same log gives the same
 matches however it is read. Only if the partition has open state at the switch, where that time
 starts still depends on the clock of the worker (:meth:`PartitionRuntime.enter_broker_time`):
-records that were waiting count then.
+records that were waiting count then. After a crash the clock would say something else, so a
+partition with open state, or with unsaved records from before, is saved right after the record that
+switched it. If that save fails, the next one is made as usual, and a crash before it repeats the
+switch.
 
 Each record with an append time, also one that is no event, first moves the partition to that time,
 which fires what was due before it (:meth:`PartitionRuntime.advance_to`); then its event is
@@ -606,6 +609,7 @@ class Worker:
         self._create_time: set[TopicPartition] = set()
         # partitions whose broker clock went back: for how many s that is known, and by how many ms
         self._clock_back: dict[TopicPartition, tuple[float, int]] = {}
+        self._save_switch: set[TopicPartition] = set()  # to be saved after the current record
         self._no_save_time_logged = False
         self._wm_errors_logged: dict[TopicPartition, set[str]] = {}  # rate-limited logging
         # event-time rules under processing time (bounded, oldest forgotten first)
@@ -957,6 +961,7 @@ class Worker:
         self._asleep.pop(tp, None)
         self._waiting.discard(tp)
         self._create_time.discard(tp)
+        self._save_switch.discard(tp)
         self._clock_back.pop(tp, None)
         self._wm_errors_logged.pop(tp, None)
         self._rule_errors_seen.pop(tp, None)
@@ -1694,6 +1699,8 @@ class Worker:
             rt.enter_broker_time(arrival, rec.ts_ms)
             clock = rt.clock
             assert clock is not None
+            if tp in self._dirty or rt.engine.state_size():
+                self._save_switch.add(tp)
         steps, watermark = clock.steps_back, rt.watermark
         n_matches = 0
         try:
@@ -1777,6 +1784,7 @@ class Worker:
         asleep = self._asleep
         event_time = self._event_time
         create_time = self._create_time
+        save_switch = self._save_switch
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
@@ -1894,8 +1902,11 @@ class Worker:
                     wm = self._next_watermark(tp, rt, self._wm_policies[tp], event_ts, now)
                     if wm is not None and not self._apply_watermark(tp, rt, wm):
                         continue  # reset: the rest of the batch is redelivered
+                if save_switch and tp in save_switch:
+                    save_switch.discard(tp)
+                    self._checkpoint(tp)
                 # (below 0: the clock jumped backwards)
-                if n >= every and not (
+                elif n >= every and not (
                     0 <= clock_ms() - self._last_ckpt_ms[tp] < self.checkpoint_pause_ms()
                 ):
                     self._checkpoint(tp)

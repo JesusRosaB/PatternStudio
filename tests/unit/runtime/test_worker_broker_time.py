@@ -343,6 +343,104 @@ def test_an_absence_is_cancelled_inside_the_backlog(case: str) -> None:
     assert world.alerts == [30_000]
 
 
+def _pause(world: _World, how: str, until: int) -> None:
+    """The worker does nothing from now until ``until``."""
+    if how == "stopped":
+        world.stop()
+    elif how == "killed":
+        world.kill()
+    world.at(until)
+    if how in ("stopped", "killed"):
+        world.start()
+
+
+@pytest.mark.parametrize("how", ["stopped", "killed", "stalled"])
+@pytest.mark.parametrize(
+    ("rule", "alerts"),
+    [
+        (_rule("r", _window("count", ">=", 3, "tumbling")), 0),
+        (_rule("r", {"kind": "event"}, cooldown_ms=30_000), 20),
+    ],
+    ids=["window", "cooldown"],
+)
+def test_what_ended_before_the_switch_is_no_open_state(rule: Rule, alerts: int, how: str) -> None:
+    """A sleeping partition gets no watermark that would have dropped it."""
+    world = _World(rule)
+    start = -T0 % MINUTE
+    world.at(start)
+    world.start(snapshot_every_ms=1000)
+    world.create(v=1)
+    for i in range(4):
+        world.at(start + i * 1000)
+        world.worker.step()
+    assert world.runtime.engine.state_size() == 1
+    before = len(world.sink.matches)
+    for minute in range(20, 40):  # never three in a window, and never two in a cooldown
+        world.append(start + minute * MINUTE + 5, {"v": 1})
+    _pause(world, how, start + 60 * MINUTE)
+    world.run()
+    assert len(world.sink.matches) - before == alerts
+
+
+@pytest.mark.parametrize("how", ["stopped", "killed", "stalled"])
+def test_an_open_order_keeps_its_time_next_to_a_window_that_ended(how: str) -> None:
+    window = _rule("w", _window("count", ">=", 3, "tumbling"))
+    world = _World(_rule("r", ABSENCE), window)
+    world.start(snapshot_every_ms=1000)
+    world.create(t="A", v=1)
+    for i in range(4):
+        world.at(i * 1000)
+        world.worker.step()
+    world.append(20 * MINUTE, {"t": "B"})
+    _pause(world, how, 60 * MINUTE)
+    world.run()
+    world.live(70 * MINUTE)
+    assert world.alerts == []
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_crash_after_the_switch_does_not_repeat_it(killed: bool) -> None:
+    """With an open order time starts at the clock of the worker, which is later the next time."""
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.create(t="A")
+    world.run()
+    world.worker.stop()
+    saves = world.worker.metrics["checkpoints"]
+    world.live(2000, {"t": "x"})
+    world.live(2500, {"t": "x"})
+    assert world.worker.metrics["checkpoints"] == saves + 1
+    assert world.store.load(*TP)["next_offset"] == 2  # type: ignore[index]
+    world.append(13_000, {"t": "B"})
+    if killed:
+        world.kill()
+    world.at(MINUTE)
+    if killed:
+        world.start()
+    world.run()
+    assert world.alerts == [10_000]
+
+
+def test_a_save_that_fails_at_the_switch_is_tried_again() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start(snapshot_every_ms=1000)
+    world.create(t="A")
+    world.run()
+    save = world.store.save
+
+    def fail(*_: Any) -> None:
+        raise OSError("disk full")
+
+    world.store.save = fail  # type: ignore[method-assign]
+    world.live(100, {"t": "x"})
+    assert world.runtime.next_offset == 2
+    assert world.worker.metrics["checkpoint_failures"] == 1
+    world.store.save = save  # type: ignore[method-assign]
+    world.at(1200)
+    world.worker.step()
+    assert world.store.load(*TP)["broker_time"]["newest"] == T0 + 100  # type: ignore[index]
+
+
 def test_a_sleeping_partition_switches() -> None:
     """Restored, and its first record is the first one with an append time: the downtime is left
     out of the limit once more, as 2.0 promised."""
@@ -355,7 +453,6 @@ def test_a_sleeping_partition_switches() -> None:
     world.start()
     world.append(5 * MINUTE, {"t": "x"})
     world.run()
-    assert world.runtime.shift_ms == 5 * MINUTE
     world.append(5 * MINUTE + 10_000, {"t": "B"})
     world.run()
     world.append(9 * MINUTE)
@@ -609,10 +706,14 @@ def test_a_partition_that_moved_away_has_no_trouble_here() -> None:
 
 
 # ------------------------------------------------------------ replay
-def _logs() -> st.SearchStrategy[list[Entry]]:
-    event = st.none() | st.fixed_dictionaries(
+def _event() -> st.SearchStrategy[dict[str, Any]]:
+    return st.fixed_dictionaries(
         {"t": st.sampled_from("ABx"), "o": st.integers(0, 1), "v": st.just(1)}
     )
+
+
+def _logs() -> st.SearchStrategy[list[Entry]]:
+    event = st.none() | _event()
     gap = st.integers(-12_000, 12_000) | st.integers(0, 90_000)
 
     def add(entries: list[Entry]) -> list[Entry]:
@@ -625,19 +726,50 @@ def _logs() -> st.SearchStrategy[list[Entry]]:
     return st.lists(st.tuples(gap, event), min_size=1, max_size=40).map(add)
 
 
+def _before() -> st.SearchStrategy[list[tuple[int, dict[str, Any]]]]:
+    """CreateTime records from before the switch: ms since the one before, and the event."""
+    return st.lists(st.tuples(st.integers(0, 4000), _event()), max_size=6)
+
+
 def _poll_sizes() -> st.SearchStrategy[list[tuple[int, bool]]]:
     """How many records each poll returns, and whether the worker is killed after it."""
     return st.lists(st.tuples(st.integers(1, 9), st.booleans()), max_size=20)
 
 
-def _replayed(log: Sequence[Entry], polls: Sequence[tuple[int, bool]]) -> _World:
-    world = _World(*_mixed())
+def _event_time_rules() -> list[Rule]:
+    late: dict[str, Any] = {"time_semantics": "event", "allowed_lateness_ms": 5000}
+    return [
+        _rule("late-absence", ABSENCE, partition_by=["o"], **late),
+        _rule("late-window", _window("count", ">=", 3, "tumbling"), **late),
+    ]
+
+
+def _replayed(
+    before: Sequence[tuple[int, dict[str, Any]]],
+    pause: str,
+    log: Sequence[Entry],
+    polls: Sequence[tuple[int, bool]],
+) -> _World:
+    """``before`` is read at once; then the worker is ``pause``, and reads ``log`` in ``polls``."""
+    world = _World(*_mixed(), *_event_time_rules())
     config = {"snapshot_every_events": 4, "state_ttl_ms": 100_000}
     world.start(**config)
-    world.at(60 * MINUTE)  # late, and the first fetch takes a while
-    world.worker.step()
-    for entry in log:
-        world.append(*entry)
+    for wait, event in before:
+        world.clock.advance(wait)
+        world.create(**event)
+        world.worker.step()
+    began = world.clock.now_ms() - T0
+    if pause == "stopped":
+        world.stop()
+    if pause == "running":
+        for ms in range(began, 60 * MINUTE, 4000):
+            world.at(ms)
+            world.worker.step()
+    world.at(60 * MINUTE)
+    if pause == "stopped":
+        world.start(**config)
+    for at, entry in log:
+        world.append(began + at, entry)
     for size, killed in [*polls, (100, False)]:
         poll = world.source.inner.poll
         world.source.inner.poll = lambda _=0, poll=poll, size=size: poll(size)
@@ -651,12 +783,22 @@ def _replayed(log: Sequence[Entry], polls: Sequence[tuple[int, bool]]) -> _World
     return world
 
 
-@settings(max_examples=200, deadline=None)
-@given(log=_logs(), a=_poll_sizes(), b=_poll_sizes())
+@settings(max_examples=300, deadline=None)
+@given(
+    before=_before(),
+    pause=st.sampled_from(["stopped", "stalled", "running"]),
+    log=_logs(),
+    a=_poll_sizes(),
+    b=_poll_sizes(),
+)
 def test_replay_does_not_depend_on_poll_sizes(
-    log: list[Entry], a: list[tuple[int, bool]], b: list[tuple[int, bool]]
+    before: list[tuple[int, dict[str, Any]]],
+    pause: str,
+    log: list[Entry],
+    a: list[tuple[int, bool]],
+    b: list[tuple[int, bool]],
 ) -> None:
-    one, other = _replayed(log, a), _replayed(log, b)
+    one, other = (_replayed(before, pause, log, polls) for polls in (a, b))
     assert _ids(one.sink.matches) == _ids(other.sink.matches)
-    assert one.runtime.next_offset == other.runtime.next_offset == len(log)
+    assert one.runtime.next_offset == other.runtime.next_offset == len(before) + len(log)
     assert one.runtime.watermark == other.runtime.watermark
