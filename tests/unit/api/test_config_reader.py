@@ -250,6 +250,101 @@ def test_the_end_that_a_stale_leader_names_confirms_nothing(s: _Setup) -> None:
     assert "created again" not in (reader.problem() or "")
 
 
+def test_the_end_of_one_broker_confirms_nothing(s: _Setup) -> None:
+    """The old leader is cut off, the new one does not answer, and the third broker does, but cannot
+    ask the leader for the end."""
+    s.log.transaction(T, stream("a"))
+    s.log.cut_off("k1:9092")
+    s.log.transaction(T, stream("b"))
+    silent, endless = {"k2:9092"}, {"k3:9092"}
+    s.look = s.log.real_probe(T, s.clock, silent=silent, endless=endless)
+    reader = s.follower()
+    reader.start()
+    until(lambda: s.state.position == 2)
+    s.more_looks()
+    assert not reader.wait_loaded(0)
+    s.clock.now += 31
+    s.more_looks()
+    assert "not known" in (reader.problem() or "")
+    endless.clear()  # two of three name an end now
+    s.more_looks()
+    s.clock.now += 2.1
+    assert reader.wait_loaded(10) and set(s.state.streams()) == {"a", "b"}
+
+
+def test_an_instance_that_was_up_to_date_notices_that_one_broker_is_left(s: _Setup) -> None:
+    silent: set[str] = set()
+    endless: set[str] = set()
+    s.look = s.log.real_probe(T, s.clock, silent=silent, endless=endless)
+    s.log.transaction(T, stream("a"))
+    reader = s.start()
+    s.log.cut_off("k1:9092")
+    s.log.transaction(T, stream("b"))
+    silent.add("k2:9092")
+    endless.add("k3:9092")
+    s.more_looks()
+    s.clock.now += 31
+    s.more_looks()
+    assert reader.confirmed_age_s() >= 31 and "not known" in (reader.problem() or "")
+
+
+def test_a_higher_end_of_a_minority_is_followed(s: _Setup) -> None:
+    silent: set[str] = set()
+    endless: set[str] = set()
+    s.look = s.log.real_probe(T, s.clock, silent=silent, endless=endless)
+    s.log.transaction(T, stream("a"))
+    reader = s.start()
+    s.log.cut_off("k1:9092")
+    s.log.transaction(T, stream("b"))
+    silent.add("k1:9092")
+    endless.add("k3:9092")  # only k2 knows it
+    s.more_looks()
+    s.clock.now += 2.1
+    until(lambda: s.state.position == 4)
+    s.clock.now += 31
+    s.more_looks()
+    assert reader.confirmed_age_s() > 30  # read, but not confirmed
+
+
+def test_the_first_answers_with_an_old_end_are_no_sign_of_a_new_topic(s: _Setup) -> None:
+    s.log.transaction(T, stream("a"))
+    s.log.transaction(T, stream("b"))
+    real = s.look
+    s.log.silent = True
+    s.look = lambda parts: _with(real(parts), ends={(T, 0): 2})
+    reader = s.follower()
+    reader.start()
+    until(lambda: s.state.position == 4)
+    s.more_looks()
+    s.log.silent = False
+    s.more_looks(5)
+    assert reader.problem() is None and not reader.wait_loaded(0)
+    s.look = real
+    assert reader.wait_loaded(5)
+
+
+@pytest.mark.parametrize("end", ["commit", "abort"])
+def test_a_leader_that_is_cut_off_during_an_open_transaction_is_left(s: _Setup, end: str) -> None:
+    s.look = s.log.real_probe(T, s.clock)
+    s.log.transaction(T, stream("a"))
+    reader = s.start()
+    s.log.transaction(T, stream("b"), end=None)
+    s.more_looks()
+    s.clock.now += 5
+    s.more_looks()
+    s.log.cut_off("k1:9092")
+    s.more_looks()
+    assert s.readers() == 1  # another broker does not show the open transaction either
+    s.log.end(T, end)
+    s.log.transaction(T, stream("c"))
+    s.more_looks()
+    s.clock.now += 2.1  # not 22 s: the leader does not know the new end
+    assert reader.wait_for(6, 10) and s.readers() == 2
+    assert set(s.state.streams()) == ({"a", "b", "c"} if end == "commit" else {"a", "c"})
+    until(lambda: reader.confirmed_age_s() == 0)
+    assert reader.problem() is None
+
+
 def test_an_open_transaction_is_no_reason_to_replace_the_reader(s: _Setup) -> None:
     s.log.transaction(T, stream("a"))
     reader = s.start()

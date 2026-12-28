@@ -1137,13 +1137,14 @@ class KafkaRuleFeed:
         end = view.ends.get((self.topic, 0))
         if end is None:
             return
+        proven = (self.topic, 0) in view.proven
         if end > self._pos:
             _, _, pos, since, _ = self._behind or (0, "", self._pos, self._monotonic(), None)
-            started = view.started if view.conclusive else None
+            started = view.started if proven else None
             self._behind = (end, view.where[self.topic, 0], pos, since, started)
-        elif view.conclusive:
+        elif proven:
             self._confirmed_at = max(self._confirmed_at, view.started)
-        if not view.conclusive:
+        if not proven:
             return
         # The id says it better than the end, which may come from a broker that is cut off
         needed = asked_at if view.topic_id is None else 0

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from patternstudio.runtime.kafka import KAFKA_ERROR_CODES, OFFSET_BEGINNING
-from patternstudio.runtime.kafka_probe import View
+from patternstudio.runtime.kafka_probe import Answer, KafkaProbe, View
 from tests.unit.runtime.fakes import FakeError, FakeKafkaException, FakeMessage
 
 FENCED = -144  # _FENCED
@@ -246,9 +246,35 @@ class FakeLog:
                 there = [(t, p) for t, p in parts if t in self.topics]
                 ends = {(t, p): len(self.topics[t].logs[p]) for t, p in there}
                 topic_id = self.topics[there[0][0]].id if there else None
-            return View(started, True, ends, dict.fromkeys(ends, address), topic_id)
+            where = dict.fromkeys(ends, address)
+            return View(started, True, ends, where, topic_id, proven=frozenset(ends))
 
         return look
+
+    def real_probe(
+        self,
+        topic: str,
+        monotonic: Callable[[], float],
+        *,
+        silent: Collection[str] = (),
+        endless: Collection[str] = (),
+    ) -> Callable[[Collection[tuple[str, int]]], View]:
+        """The real ``KafkaProbe``, with a scripted answer of each broker: ``silent`` ones do not
+        answer, ``endless`` ones cannot tell an end, and those cut off tell the one they know.
+        The collections may change later."""
+        brokers = frozenset(BOOTSTRAP.split(","))
+
+        def ask(address: str, parts: Collection[tuple[str, int]]) -> Answer:
+            if address in silent:
+                raise kafka_error(KAFKA_ERROR_CODES["_TRANSPORT"], "_TRANSPORT")
+            conf = {"bootstrap.servers": address}
+            with self.changed:
+                ends = (
+                    {} if address in endless else {tp: len(self._view(conf, *tp)) for tp in parts}
+                )
+                return Answer(brokers, ends, self.topics[topic].id)
+
+        return KafkaProbe(BOOTSTRAP, ask, monotonic=monotonic).look
 
     # -- inside -------------------------------------------------------------------------------
 

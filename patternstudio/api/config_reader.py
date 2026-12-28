@@ -7,8 +7,8 @@ of the first record of that transaction.
 
 **Is that all?** The leader that the reader is connected to may be cut off from the others and not
 know of newer changes (:mod:`patternstudio.runtime.kafka_probe`). So a thread asks the brokers every
-few seconds how far the topic reaches. When more than half of them answered, and the reader has read
-up to the end that they named, the state was complete at the time of the question:
+few seconds how far the topic reaches. When more than half of them named an end, and the reader has
+read up to the highest, the state was complete at the time of the question:
 :meth:`ConfigFollower.confirmed_age_s` counts from there. If the reader does not get there, it is
 connected again, starting at a broker that has the rest, unless the rest is hidden by an open
 transaction.
@@ -434,7 +434,10 @@ class ConfigFollower:
 
     def _judge(self, view: View, asked_at: int) -> None:
         end = view.ends.get((self.topic, 0))
-        if view.conclusive and self._is_other_topic(view.topic_id, end, asked_at):
+        proven = end is not None and (self.topic, 0) in view.proven
+        if view.conclusive and self._is_other_topic(
+            view.topic_id, end if proven else None, asked_at
+        ):
             return
         if end is None:
             return
@@ -444,22 +447,22 @@ class ConfigFollower:
                 _, _, pos, since = self._late or (0, "", self.state.position, self._monotonic())
                 self._late = (end, address, pos, since)
         # a leader whose end was passed before the question is one that does not know the newest
-        if view.conclusive and end >= asked_at:
+        if proven and end >= asked_at:
             self._pending.append((end, view.started))
 
     def _is_other_topic(self, topic_id: str | None, end: int | None, asked_at: int) -> bool:
-        """Whether the answer speaks of another topic of the same name. The id says it better than
-        the end, which may come from a leader that is cut off."""
-        if self._topic_id is not None:
-            if topic_id is None:
-                return False
-            why = "it has another id than before" if topic_id != self._topic_id else None
-        elif end is None:
+        """Whether the answer speaks of another topic of the same name. The end counts only when
+        no broker has ever given an id: it may come from a leader that is cut off."""
+        why = None
+        if topic_id is not None:
+            if self._topic_id is None:
+                self._topic_id = topic_id
+            if topic_id != self._topic_id:
+                why = "it has another id than before"
+        elif self._topic_id is not None or end is None:
             return False
         elif end < asked_at:
             why = f"it ends at {end}, but {asked_at} was read before"
-        else:
-            self._topic_id, why = topic_id, None
         if why is None:
             self._other_topic = 0
             return False

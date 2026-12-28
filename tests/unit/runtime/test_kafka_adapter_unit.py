@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -1020,6 +1021,99 @@ def test_feed_waits_for_an_open_transaction() -> None:
     for _ in range(31):  # longer than the broker allows: something else is wrong
         step(1)
     assert feed.replaced == 1 and "changes are missing" in (feed.trouble() or "")
+
+
+def _probed_feed(
+    log: FakeLog, now: list[float], **brokers: set[str]
+) -> tuple[KafkaRuleFeed, Callable[[float], list[str]]]:
+    feed = KafkaRuleFeed(
+        BOOTSTRAP, "rules", consumer_factory=log.consumer, monotonic=lambda: now[0]
+    )
+    feed.check_with(lambda: None)
+    look = log.real_probe("rules", lambda: now[0], **brokers)
+
+    def step(seconds: float) -> list[str]:
+        now[0] += seconds
+        feed.offer(look(feed.wanted()))
+        return [u.rule_id for u in feed.poll()]
+
+    return feed, step
+
+
+def test_feed_does_not_believe_the_end_of_one_broker() -> None:
+    """The old leader is cut off, the new one does not answer, and the third cannot tell the end."""
+    now, log = [0.0], FakeLog()
+    log.create("rules")
+    log.transaction("rules", (b"a", _rule_json("a")))
+    log.cut_off("k1:9092")
+    log.transaction("rules", (b"b", _rule_json("b")))
+    silent, endless = {"k2:9092"}, {"k3:9092"}
+    feed, step = _probed_feed(log, now, silent=silent, endless=endless)
+    assert [u.rule_id for u in feed.poll()] == ["a"]
+    for _ in range(29):
+        assert step(1) == [] and not feed.caught_up()
+    step(2)
+    assert "not known" in (feed.trouble() or "")
+    silent.clear()
+    assert step(1) + step(3) + step(1) == ["b"]
+    step(1)
+    assert feed.trouble() is None
+
+
+def test_feed_follows_the_higher_end_of_a_minority() -> None:
+    now, log = [0.0], FakeLog()
+    log.create("rules")
+    log.transaction("rules", (b"a", _rule_json("a")))
+    silent: set[str] = set()
+    endless: set[str] = set()
+    feed, step = _probed_feed(log, now, silent=silent, endless=endless)
+    feed.poll()
+    step(1)
+    assert feed.caught_up()
+    log.cut_off("k1:9092")
+    log.transaction("rules", (b"b", _rule_json("b")))
+    silent.add("k1:9092")
+    endless.add("k3:9092")
+    assert step(1) + step(3) + step(1) == ["b"]
+    step(31)
+    assert "not known" in (feed.trouble() or "")
+
+
+def test_the_end_of_one_broker_is_no_sign_of_a_new_topic() -> None:
+    """A snapshot asks for a version that the only broker with an end does not know."""
+    now, log = [0.0], FakeLog()
+    log.create("rules")
+    log.transaction("rules", (b"a", _rule_json("a")))
+    log.cut_off("k1:9092")
+    log.transaction("rules", (b"b", _rule_json("b")))
+    feed, step = _probed_feed(log, now, silent={"k2:9092"}, endless={"k3:9092"})
+    feed.poll()
+    assert not feed.require(2)
+    for _ in range(5):
+        step(1)
+
+
+@pytest.mark.parametrize("end", ["commit", "abort"])
+def test_feed_leaves_a_leader_that_is_cut_off_during_an_open_transaction(end: str) -> None:
+    now, log = [0.0], FakeLog()
+    log.create("rules")
+    log.transaction("rules", (b"a", _rule_json("a")))
+    feed, step = _probed_feed(log, now)
+    feed.poll()
+    step(1)
+    log.transaction("rules", (b"b", _rule_json("b")), end=None)
+    for _ in range(4):
+        assert step(1) == []
+    log.cut_off("k1:9092")
+    for _ in range(4):
+        assert step(1) == []
+    assert feed.replaced == 0  # another broker does not show the open transaction either
+    log.end("rules", end)
+    log.transaction("rules", (b"c", _rule_json("c")))
+    # not 22 s: the leader does not know the new end
+    assert step(1) + step(3) + step(1) == (["b", "c"] if end == "commit" else ["c"])
+    step(1)
+    assert feed.replaced == 1 and feed.trouble() is None
 
 
 def test_match_to_dict_schema() -> None:
