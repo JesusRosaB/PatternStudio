@@ -400,23 +400,25 @@ file sets `sensor_id`, which v1 rules and the templates need.
 
 With `--events-topic` the topic is one stream and the workers match each topic separately, so a sequence, window or `all_of`
 that names several streams never matches there. The same requests answer 409 `streams_not_joinable`
-for such a rule (branches of an `any_of` are independent and may differ). Publish the events to one
-stream and tell them apart by a field instead. The template `order_payment_join`, tagged
-`embedded-only`, is such a rule.
+for such a rule (branches of an `any_of` are independent and may differ). Use a shared topic, or publish the events to one
+stream and tell them apart by a field.
 
 With `--shared-events-topic TOPIC[=DEFAULT_STREAM]` the topic holds many streams. Events of any stream are taken, and
 the API names the stream of each one, also of the default one, in the Kafka header `patternstudio-stream`. A rule may
-then join streams if its `partition_by` has every event key field, so all these streams need the same key fields. A
+then join streams if its `partition_by` has every event key field, so all these streams need the same key fields. The
+template `order_payment_join` is such a rule: put the key fields in its `partition_by` first, which is empty. A
 rule with a stream name that no event can have (other than 1 to 64 letters without accents, digits, `_`, `.` and `-`)
 answers 409 `stream_name_invalid`. **Every worker must already run 2.1 with `--shared-events` for that topic**: others take
 all its events for one stream and give wrong alerts, and nothing detects it. The compose file starts both this way.
 If the workers also have `--events OTHER=STREAM`, do not send events of `STREAM` through this API: unless it is the default
-stream of the shared topic, they go to the dead letter.
+stream of the shared topic, they go to the dead letter. More in
+[Several streams in one topic](runtime.md#several-streams-in-one-topic).
 
 - **Changing the key fields later is not safe by itself.** At the next start the stored rules that no
   longer fit are marked `failed`, but their last published version keeps running in the workers, on
   wrongly split events, until each is fixed, disabled or deleted.
-- Other producers of the events topic must use the same keys and librdkafka's CRC32 partitioner.
+- Other producers of the events topic must use the same keys and librdkafka's CRC32 partitioner, which is not that of Java
+  clients. [The key format and examples in Python and Java](runtime.md#producing-without-the-api).
 - With `--events-topic` the topic carries one stream; events for another one are rejected by index.
 - With a database, one API instance should own the rules topic (for more, see
   [Several instances](#several-instances)). If the rule database is lost, rules left in the topic
@@ -693,7 +695,7 @@ leave out other directories: v1 code and some tests have older errors (92 with `
 
 ## What is not done
 
-- Reference tables and joins between streams.
+- Reference tables.
 - The evaluation set for AI generation, the work on its prompt, and the step where the user confirms
   the explanation.
 - MQTT, and WebSocket ingestion.

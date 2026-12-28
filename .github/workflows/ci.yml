@@ -85,6 +85,23 @@ jobs:
             ui/playwright-report
             ui/test-results
 
+  # the producers of examples/ against a real broker: the one in Python and the one in Java must choose the
+  # partitions of the API
+  producer-examples:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      - run: docker compose -f docker-compose.runtime.yml up -d --wait kafka
+      - run: docker pull eclipse-temurin:21
+      - run: python -m pytest -m integration tests/integration/test_shared_topic.py -k producers
+        env:
+          PATTERNSTUDIO_KAFKA: 127.0.0.1:29092
+
   # the versions that pyproject.toml promises to support
   lower-bounds:
     runs-on: ubuntu-latest

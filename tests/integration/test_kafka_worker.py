@@ -144,7 +144,7 @@ def _worker(
     cmd = [
         sys.executable, "-m", "patternstudio.runtime", "worker",
         "--bootstrap", BOOTSTRAP,
-        "--events", f"{topics['events']}=default",
+        topics.get("events_option", "--events"), f"{topics['events']}=default",
         "--rules-topic", topics["rules"],
         "--alerts-topic", topics["alerts"],
         "--group", topics["group"],
