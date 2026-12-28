@@ -10,9 +10,11 @@ import pytest
 
 from patternstudio.runtime import ManualClock, Record
 from patternstudio.runtime.__main__ import EXIT_USAGE, build_parser, run
+from patternstudio.runtime.contracts import Headers
 from patternstudio.runtime.kafka import KafkaDeadLetter, KafkaSink
 from patternstudio.runtime.kafka_config import connection_config, refused_config
 from patternstudio.runtime.kafka_logs import LogLimit, _LimitFilter, _TakeoverFilter, client_logger
+from patternstudio.runtime.streams import STREAM_HEADER
 from tests.unit.runtime.fakes import FakeError
 
 SECRET = "hunter2-Secret"
@@ -268,6 +270,21 @@ def test_dead_letter_keeps_the_record_and_says_why() -> None:
     kw["on_delivery"](None, None)
     kw["on_delivery"](FakeError(3, "UNKNOWN_TOPIC_OR_PART"), None)
     assert dl.metrics() == {"delivered": 1, "undelivered": 1}
+
+
+def test_dead_letter_keeps_the_stream_of_the_record() -> None:
+    """Sent again without it, the event would be one of the default stream."""
+    producer = Producer({})
+    dl = KafkaDeadLetter("b:1", "dead", producer_factory=lambda conf: producer)
+    named: Headers = ((STREAM_HEADER, b"doors"), (STREAM_HEADER, b"\xff"), (STREAM_HEADER, None))
+    dl.put(Record("t", 0, 7, b"k", b"{}", 1, headers=(("trace", b"1"), *named)), "why")
+    headers = producer.sent[0][1]["headers"]
+    assert [h for h in headers if h[0] == STREAM_HEADER] == list(named)
+    assert "trace" not in dict(headers)
+    # one that is too large is found by its position: a long header must not lose that too
+    producer.sent.pop()[1]["on_delivery"](FakeError(10, "MSG_SIZE_TOO_LARGE"), None)
+    left = dict(producer.sent[0][1]["headers"])
+    assert left["offset"] == b"7" and STREAM_HEADER not in left
 
 
 class _KafkaException(Exception):

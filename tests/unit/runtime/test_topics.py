@@ -8,7 +8,7 @@ import pytest
 
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.streams import SharedTopic
-from patternstudio.runtime.topics import split_reason, split_streams
+from patternstudio.runtime.topics import split_reason, split_streams, unnamable_streams
 
 
 def ev(stream: str) -> dict[str, Any]:
@@ -51,6 +51,19 @@ def test_all_streams_of_one_shared_topic_are_joined() -> None:
     assert split_reason(rule(THREE), {"temps": "temp"}, EVENTS) is None
     assert split_streams(rule(THREE), shared=True) == []
     assert split_streams(rule(THREE)) == ["order", "payment", "shipment"]
+
+
+@pytest.mark.parametrize("name", ["pay ments", "x" * 65, "café"])
+def test_a_stream_that_no_record_can_name_is_refused(name: str) -> None:
+    """Its events never come, so an absence of them would always alert."""
+    for pattern in (seq("order", name), ev(name), any_of(ev("order"), ev(name))):
+        reason = split_reason(rule(pattern), {}, EVENTS)
+        assert reason is not None and repr(name) in reason
+        assert unnamable_streams(rule(pattern)) == [name]
+    assert split_reason(rule(ev(name)), {"t": name}, EVENTS) is None  # a topic of its own
+    assert unnamable_streams(rule(ev(name)), {name}) == []
+    assert split_reason(rule(ev(name)), {"t": "temps"}) is None  # as in 2.0
+    assert unnamable_streams(rule(THREE)) == []
 
 
 def test_a_shared_topic_and_an_events_topic_cannot_be_joined() -> None:

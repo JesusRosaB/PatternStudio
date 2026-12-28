@@ -222,6 +222,14 @@ def test_an_events_topic_ignores_the_header_but_tells(caplog: pytest.LogCaptureF
     assert "'t'" in warnings[0] and "doors" in warnings[0] and "--shared-events" in warnings[0]
 
 
+def test_the_warning_suggests_no_option_that_is_refused(caplog: pytest.LogCaptureFixture) -> None:
+    w = _World(topics={"t": "temp room"}, shared_topics={})
+    w.send("doors", topic="t")
+    w.run()
+    assert "doors" in caplog.text and "--shared-events" in caplog.text
+    assert "t=temp room" not in caplog.text
+
+
 def test_both_kinds_of_topics_together() -> None:
     w = _World(THREE, _single("temp", "temps"), topics={"t": "temps"})
     w.send(topic="t")
@@ -279,6 +287,12 @@ def test_rules_deployed_while_the_worker_runs() -> None:
         w.send(stream, o=1)
     w.run()
     assert w.fired == ["three"]
+
+
+def test_an_absence_of_a_stream_that_no_record_can_name_is_rejected() -> None:
+    w = _World(_join("typo", _on("orders"), _on("pay ments", mode="not")))
+    w.run()
+    assert "'pay ments'" in w.worker.rejected_rules()["typo"]
 
 
 # ------------------------------------------------------------ time

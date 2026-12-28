@@ -8,15 +8,16 @@ cancelling event arrived. :func:`split_reason` finds such rules, and the worker 
 A topic of ``topics`` feeds exactly one stream. A shared topic holds many streams, each named by
 its records (:mod:`patternstudio.runtime.streams`), so all of them meet in one engine. A stream
 that ``topics`` names comes from there, and also from a shared topic whose default stream it is
-(records without a name); every other stream may be in any shared topic.
+(records without a name); every other stream may be in any shared topic, unless no record can
+name it (:func:`unnamable_streams`): its events never come, and their absence would always alert.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 
 from patternstudio.ir.models import AllOf, AnyOf, PatternNode, Rule, SequenceNode
-from patternstudio.runtime.streams import SharedTopic
+from patternstudio.runtime.streams import STREAM_NAME_RE, SharedTopic
 
 
 def _streams(node: PatternNode) -> frozenset[str]:
@@ -47,6 +48,14 @@ def split_streams(rule: Rule, *, shared: bool = False) -> list[str]:
     return next((sorted(s) for s in _joined(rule.pattern) if len(s) > 1), [])
 
 
+def unnamable_streams(rule: Rule, fed: Collection[str] = ()) -> list[str]:
+    """The streams of ``rule`` that no record of a shared topic can name, because the name is not
+    valid (``STREAM_NAME_RE``). ``fed``: streams with a topic of their own, whose names are free."""
+    return sorted(
+        s for s in _streams(rule.pattern) if s not in fed and STREAM_NAME_RE.fullmatch(s) is None
+    )
+
+
 def split_reason(
     rule: Rule,
     topics: Mapping[str, str],
@@ -58,9 +67,17 @@ def split_reason(
     Refused: a stateful part whose streams come from more than one topic (one stream fed by two
     topics, or by two shared topics, included), or only some of whose streams are fed. A part
     none of whose streams is fed is left alone: it never sees an event here, and the rules topic may
-    serve other workers.
+    serve other workers. With a shared topic, also refused: a rule with a stream that no record can
+    name (:func:`unnamable_streams`).
     """
     shared = shared or {}
+    if shared:
+        unnamable = unnamable_streams(rule, set(topics.values()))
+        if unnamable:
+            return (
+                f"no record can name stream {', '.join(map(repr, unnamable))}, so its events never "
+                f"come: a stream name must match {STREAM_NAME_RE.pattern}"
+            )
     fed: dict[str, list[str]] = {}
     for topic, stream in sorted(topics.items()):
         fed.setdefault(stream, []).append(topic)

@@ -371,7 +371,12 @@ from patternstudio.runtime.decode import (
 from patternstudio.runtime.markers import Markers, MarkerWriter
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.snapshot import SnapshotStore
-from patternstudio.runtime.streams import STREAM_HEADER, SharedTopic, record_stream
+from patternstudio.runtime.streams import (
+    STREAM_HEADER,
+    STREAM_NAME_RE,
+    SharedTopic,
+    record_stream,
+)
 from patternstudio.runtime.topics import split_reason
 from patternstudio.runtime.watermark import ProcessingTimeWatermark, WatermarkPolicy
 
@@ -2114,18 +2119,22 @@ class Worker:
         if rec.topic in self._foreign_logged:
             return
         self._foreign_logged.add(rec.topic)
+        option = f"--shared-events {rec.topic}={stream}"
+        if STREAM_NAME_RE.fullmatch(stream) is None:
+            option = (
+                f"--shared-events and a default stream whose name matches {STREAM_NAME_RE.pattern}"
+            )
         logger.warning(
             "topic %r partition %d offset %d: the record names stream %r, but this worker takes "
             "every event of the topic for stream %r. If the topic holds several streams, start "
-            "every worker with --shared-events %s=%s (logged once per topic, counted in "
+            "every worker with %s (logged once per topic, counted in "
             "metrics['foreign_stream_events'])",
             rec.topic,
             rec.partition,
             rec.offset,
             named[:64].decode("utf-8", "replace"),
             stream,
-            rec.topic,
-            stream,
+            option,
         )
 
     def _seek_gap(self, tp: TopicPartition, rt: PartitionRuntime, rec: Record) -> bool:
