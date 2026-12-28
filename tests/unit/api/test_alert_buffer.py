@@ -133,6 +133,7 @@ def test_alert_larger_than_the_buffer_leaves_a_stub_in_the_ring(
     buf = AlertBuffer(100, max_bytes=1_000)
     sub = buf.subscribe()
     ident = {"match_id": "m", "rule_id": "r", "rule_name": "R", "severity": "low", "ts_ms": 7}
+    ident["emitted_at_ms"] = 9
     buf.publish(alert(1))
     buf.publish({**ident, "events": {"e": ["x" * 2_000]}})
     buf.publish(alert(3))

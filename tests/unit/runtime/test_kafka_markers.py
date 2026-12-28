@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from patternstudio.runtime import ManualClock
+from patternstudio.runtime import markers as markers_module
 from patternstudio.runtime.__main__ import build_parser, run
 from patternstudio.runtime.kafka_markers import KafkaMarkerWriter
 
@@ -235,7 +236,10 @@ class _Cluster(FakeCluster):
 
 
 @pytest.mark.parametrize("event_time", [False, True])
-def test_a_quiet_partition_of_the_command(tmp_path: Path, event_time: bool) -> None:
+def test_a_quiet_partition_of_the_command(
+    tmp_path: Path, event_time: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(markers_module, "MIN_INTERVAL_S", 0)  # it is real time here
     clock = ManualClock(T0)
     cluster = _Cluster(clock)
     rule = _absence("r", ABSENCE)
@@ -286,7 +290,9 @@ def test_a_quiet_partition_of_the_command(tmp_path: Path, event_time: bool) -> N
     assert code == 0
     markers = [m for p in producers for m in p.sent if m.topic() == "t"]
     alerts = [m for p in producers for m in p.sent if m.topic() == "patternstudio.alerts"]
-    assert (len(markers), len(alerts)) == ((0, 0) if event_time else (1, 1))
+    assert (len(markers), len(alerts)) == ((0, 0) if event_time else (2, 1))
     if not event_time:
-        assert json.loads(alerts[0].value() or b"")["ts_ms"] == T0 + 10_000
-        assert cluster.committed["g1"] == {("t", 0): 2}
+        alert = json.loads(alerts[0].value() or b"")
+        assert alert["ts_ms"] == T0 + 10_000
+        assert T0 + 10_200 < alert["emitted_at_ms"] < T0 + 11_000  # by the clock of the worker
+        assert cluster.committed["g1"] == {("t", 0): 3}

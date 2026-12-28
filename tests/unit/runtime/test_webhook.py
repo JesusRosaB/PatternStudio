@@ -73,7 +73,9 @@ def test_webhook_posts_match_json_with_headers() -> None:
     [(url, headers, body, timeout)] = fake.calls
     assert url == URL and timeout == 2.5
     assert headers == {"Content-Type": "application/json", "X-Key": "v"}
-    assert body == match_to_json(match())
+    sent = json.loads(body)
+    assert abs(sent.pop("emitted_at_ms") - time.time() * 1000) < 60_000
+    assert sent == json.loads(match_to_json(match()))
     assert sink.stats()["sent"] == 1
 
 
@@ -348,7 +350,7 @@ def test_default_transport_posts_and_reports_the_status(receiver: Receiver) -> N
     sink.close()
     assert sink.stats()["sent"] == 1
     [(path, headers, body)] = receiver.requests
-    assert path == "/in?q=1" and body == match_to_json(match())
+    assert path == "/in?q=1" and json.loads(body)["match_id"] == match().match_id
     assert headers["Content-Type"] == "application/json" and headers["X-Key"] == "v"
     receiver.status = 503
     assert post_json(url, {}, b"{}", 5) == 503

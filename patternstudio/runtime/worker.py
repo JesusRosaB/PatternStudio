@@ -126,11 +126,15 @@ Whatever the source, the watermark is never ahead of the clock before the last p
 nothing about events that arrived in it.
 
 **Timestamps ahead of the clock.** An event whose time is more than
-``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead of the worker's
-clock goes to the dead-letter path instead of the engine (``metrics["future_timestamps"]``, also in
+``WorkerConfig.max_future_skew_ms`` (default one hour, ``None``: no limit) ahead goes to the
+dead-letter path instead of the engine (``metrics["future_timestamps"]``, also in
 ``metrics["dead_lettered"]``). Accepting it would move an event-time watermark ahead of every other
-producer: all their events would be late, also after a restart, since the watermark is saved. The
-check depends on the clock, so a replay long after may accept what the first run refused.
+producer: all their events would be late, also after a restart, since the watermark is saved. Ahead
+of what: of the append time of its record, so the answer is the same whenever the record is read and
+an event without a ``timestamp`` is never refused. In broker time, of the largest append time read
+so far, or a broker whose clock went back would make good events disappear. A record without an
+append time is compared with the clock of the worker: a replay long after may accept what the first
+run refused, and a worker whose clock is behind by more than the limit refuses good events.
 
 **Rule versions.** The worker mirrors :meth:`PartitionRuntime.apply_rule`: an update older
 than the remembered version of its ``rule_id`` is ignored, and so is a same-version tombstone
@@ -477,7 +481,7 @@ class WorkerConfig:
     ``state_ttl_ms`` and ``max_run_events`` (positive int: the most events one sequence run may
     bind; a run that needs more is dropped and counted in the engine's ``runs_capped``) are
     passed to every partition engine. ``max_future_skew_ms`` (int ``>= 0`` or ``None``) is how far
-    ahead of the clock an event may be before it is dead-lettered (see the module doc).
+    ahead an event may be before it is dead-lettered (see the module doc).
     ``snapshot_every_events`` / ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max``
     (records per poll) are positive ints. ``watermark`` is the watermark policy prototype
     (default: a fresh
@@ -1914,7 +1918,11 @@ class Worker:
                     try:
                         event, ts_ms = decode_record(rec)
                         decoded = True
-                        check_future_skew(ts_ms, arrival, max_skew)
+                        reference = arrival
+                        if rec.append_time:  # not ``arrival``: its clock may be wrong
+                            newest = None if rt.clock is None else rt.clock.newest_ms
+                            reference = rec.ts_ms if newest is None else newest
+                        check_future_skew(ts_ms, reference, max_skew)
                     except DecodeError as exc:
                         if decoded:
                             self.metrics["future_timestamps"] += 1

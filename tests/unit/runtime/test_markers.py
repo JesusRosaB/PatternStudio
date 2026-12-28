@@ -23,9 +23,8 @@ from patternstudio.runtime.metrics import Metrics
 
 from .test_processing_time import ABSENCE, T0, _window
 from .test_stalls import _Member
-from .test_worker_broker_time import MARKER, TP, _ids, _rule, _World
+from .test_worker_broker_time import HOUR, MARKER, MINUTE, TP, _ids, _rule, _World
 
-HOUR = 3_600_000
 DEADLINE = T0 + 10_000  # an alert is due if nothing came up to here, this ms included
 DUE = DEADLINE + 1 + 200
 
@@ -51,11 +50,20 @@ class _Writer:
 class _Bench:
     """:class:`Markers` alone. ``ahead``: the clock of the broker minus that of the worker."""
 
-    def __init__(self, ahead: int = 0) -> None:
-        self.now, self.ahead = T0, ahead
+    def __init__(self, ahead: int = 0, *, new: bool = False) -> None:
+        """``new``: no own marker was read yet. Else one was, an hour ago, and the clocks agreed."""
+        self.now, self.ahead = T0 - HOUR, 0
         self.writer = _Writer()
         self.markers = Markers(self.writer, lambda: self.now, lambda: self.now / 1000)
         self.written_at: list[int] = []
+        if not new:
+            assert self.at(self.now) == 1
+            self.read()
+            self.writer.calls.clear()
+            self.writer.done.clear()
+            self.written_at.clear()
+            self.markers.written = 0
+        self.now, self.ahead = T0, ahead
 
     def at(self, now: int, deadline: int | None = DEADLINE) -> int:
         """How many markers have been written once the worker has polled at ``now``."""
@@ -71,6 +79,26 @@ class _Bench:
         self.writer.done[-1](None, offset)
         self.markers.read_back(TP, self.now + self.ahead, offset)
         return self.now + self.ahead
+
+
+def test_the_first_marker_does_not_wait() -> None:
+    """Until one was read, nothing says how far behind the clock of the worker is."""
+    bench = _Bench(new=True)
+    assert bench.at(T0, None) == 0
+    assert bench.at(T0) == 1
+    assert bench.at(T0 + 5000) == 1
+    bench.now = T0
+    bench.read()
+    assert bench.at(DUE - 1) == 1
+    assert bench.at(DUE) == 2
+
+
+def test_a_first_marker_that_was_refused_is_tried_again() -> None:
+    bench = _Bench(new=True)
+    bench.writer.answer = "refused"
+    for ms in range(0, 3000, 100):
+        bench.at(T0 + ms)
+    assert bench.written_at == [T0, T0 + 1000, T0 + 2000]
 
 
 def test_waits_200_ms_for_a_normal_record() -> None:
@@ -142,7 +170,7 @@ def test_a_marker_that_is_never_read_is_written_again() -> None:
 
 # ------------------------------------------------------------ the clocks
 def test_learns_the_difference(caplog: pytest.LogCaptureFixture) -> None:
-    bench = _Bench()
+    bench = _Bench(new=True)
     assert bench.markers.difference_ms() is None
     for _ in range(3):
         bench.markers.read_back(TP, bench.now + 7000, 1)
@@ -375,7 +403,8 @@ class _Quiet(_World):
 
 
 def _order(*rules: Rule) -> _Quiet:
-    """An order at T0, whose payment has 10 s."""
+    """An order at T0, whose payment has 10 s. The worker asks for the time at once: ``markers``
+    starts with 0."""
     world = _Quiet(*(rules or (_rule("r", ABSENCE, partition_by=["o"]),)))
     world.start()
     world.live(0, {"t": "A", "o": 1})
@@ -385,15 +414,15 @@ def _order(*rules: Rule) -> _Quiet:
 def test_absence_fires_when_the_marker_is_read() -> None:
     world = _order()
     world.wait(10_200)
-    assert world.markers == []
+    assert world.markers == [0]
     world.at(10_201)
     world.worker.step()
-    assert world.markers == [10_201]
+    assert world.markers == [0, 10_201]
     assert world.sink.matches == []
     world.worker.step()
     assert world.alerts == [10_000]
     world.wait(60_000)
-    assert world.markers == [10_201]
+    assert world.markers == [0, 10_201]
     assert world.alerts == [10_000]
 
 
@@ -415,7 +444,7 @@ def test_a_normal_record_makes_the_marker_unnecessary() -> None:
     world.live(10_100, {"t": "x"})
     world.wait(60_000)
     assert world.alerts == [10_000]
-    assert world.markers == []
+    assert world.markers == [0]
 
 
 @pytest.mark.parametrize("change", ["removed", "disabled"])
@@ -443,7 +472,7 @@ def test_marker_of_the_former_owner_is_harmless() -> None:
         world.wait(10_200)
         world.at(10_201)
         world.worker.step()
-        assert len(world.markers) == 1
+        assert len(world.markers) == 2
         if two_owners:  # its marker is in the log, and another one comes later
             former = world.writer
             world.kill()
@@ -551,7 +580,43 @@ def test_a_quiet_partition_of_a_worker_whose_clock_is_an_hour_behind(how: str) -
     assert world.alerts == []
     world.wait(10_500 - HOUR)
     assert world.alerts == [10_000]
-    assert len(world.markers) == 2  # one of them asked for the time
+    assert len(world.markers) == 3  # the first one, one that asked for the time, and the one due
+
+
+@pytest.mark.parametrize("slow", [HOUR - 10_000, HOUR + 10_000])
+def test_a_slow_clock_makes_no_false_absence(slow: int) -> None:
+    """The payment has no ``timestamp``, so its time is the append time: more than an hour ahead of
+    the clock of the worker, which once made it a dead letter."""
+    world = _order()
+    world.wait(1000)
+    world.stop()
+    world.ahead = slow
+    world.at(1000 - slow)
+    world.start()
+    world.append(5000, {"t": "B", "o": 1})  # in time
+    world.wait(20_000 - slow)
+    assert world.alerts == []
+    assert world.dead_letters.records == []
+
+
+@pytest.mark.parametrize("slow", [0, MINUTE, 20 * MINUTE])
+def test_a_slow_clock_after_a_long_quiet_time_delays_no_absence(slow: int) -> None:
+    """The last append time is older than the clock of the worker, and so does not show that it is
+    behind. The first marker does."""
+    pattern = {**ABSENCE, "within_ms": 2 * HOUR}
+    world = _Quiet(_rule("r", pattern, partition_by=["o"]))
+    world.start()
+    world.live(0, {"t": "A", "o": 1})
+    world.wait(1000)
+    world.stop()
+    world.ahead = slow
+    world.at(30 * MINUTE - slow)
+    world.start()
+    world.wait(2 * HOUR - slow, every=1000)
+    assert world.alerts == []
+    world.wait(2 * HOUR + 3000 - slow, every=1000)
+    assert world.alerts == [2 * HOUR]
+    assert len(world.markers) == 3  # the first of each worker, and the one at the deadline
 
 
 def test_a_worker_without_a_writer_warns_once(caplog: pytest.LogCaptureFixture) -> None:
@@ -593,7 +658,7 @@ def test_several_partitions_each_get_their_own() -> None:
     world.wait(30_000)
     assert world.alerts == [10_000] * 2
     ends = [world.broker.end_offset("t", p) for p in range(3)]
-    assert ends == [2, 1, 2]
+    assert ends == [3, 1, 3]  # the first marker, and the one at the deadline
 
 
 def test_a_partition_without_alerts_to_come_gets_none() -> None:
@@ -635,7 +700,7 @@ def test_a_topic_that_was_set_back_is_asked_once_a_minute() -> None:
 
     world.writer.write = write  # type: ignore[method-assign]
     world.wait(130_000)
-    assert world.markers == [10_300, 70_300]
+    assert world.markers == [0, 10_300, 70_300]
     assert world.sink.matches == []
     right = True
     world.wait(131_000)
@@ -657,7 +722,7 @@ def test_a_refusal_is_a_trouble_until_a_marker_is_stored(caplog: pytest.LogCaptu
     world.wait(73_000)
     assert world.worker.troubles() == {}
     assert world.alerts == [10_000]
-    assert world.worker.metrics["time_markers_written"] == 1
+    assert world.worker.metrics["time_markers_written"] == 2
     assert world.worker.metrics["time_marker_errors"] > 50
 
 
@@ -681,7 +746,7 @@ def test_a_stalled_worker_writes_none_before_its_ownership_is_confirmed() -> Non
     world.at(60_000)
     for _ in range(5):
         world.worker.step()
-    assert world.markers == []
+    assert world.markers == [0]
     world.source.lost = False
     world.wait(61_000)
     assert world.alerts == [10_000]
@@ -701,7 +766,7 @@ def test_a_sink_that_fails_at_the_marker_gets_the_alert_once_it_works() -> None:
     world.sink.emit = fail  # type: ignore[method-assign]
     world.wait(30_000)
     assert world.alerts == [10_000]
-    assert len(world.markers) == 1  # it is read again
+    assert len(world.markers) == 2  # it is read again
 
 
 def test_the_writer_is_served_each_step() -> None:
@@ -721,11 +786,11 @@ def test_the_writer_is_served_each_step() -> None:
 def test_metrics() -> None:
     world = _order()
     shown = Metrics.from_worker(world.worker).snapshot()
-    assert shown["time_markers_written"] == shown["time_marker_errors"] == 0
-    assert "broker_clock_difference_ms" not in shown  # nothing is known yet
+    assert (shown["time_markers_written"], shown["time_marker_errors"]) == (1, 0)
+    assert "broker_clock_difference_ms" not in shown  # it was not read yet
     world.wait(12_000)
     shown = Metrics.from_worker(world.worker).snapshot()
-    assert shown["time_markers_written"] == 1
+    assert shown["time_markers_written"] == 2
     assert shown["broker_clock_difference_ms"] == 0
 
 
