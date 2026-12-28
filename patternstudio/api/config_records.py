@@ -258,13 +258,26 @@ def decode(key: bytes, value: bytes | None) -> tuple[Key, Any]:
     return found, _decode_value(found, value)
 
 
+def readable_rule(head: RuleHead) -> StoredRule:
+    """``head`` as the rule stores give it; raises :class:`UnreadableRule`. A change in this mode
+    is published in the same transaction, so it is always deployed."""
+    return StoredRule(
+        _parse_rule(json.dumps(head.document, ensure_ascii=False), head.rule_id),
+        head.version,
+        head.created_at_ms,
+        head.updated_at_ms,
+        "deployed",
+        None,
+        head.generation,
+    )
+
+
 def stored_rule(head: RuleHead) -> StoredRule | InvalidRule:
-    """``head`` as the rule stores give it. A change in this mode is published in the same
-    transaction, so it is always deployed."""
-    text = json.dumps(head.document, ensure_ascii=False)
+    """The same for a list, which holds an :class:`InvalidRule` instead of the error."""
     try:
-        rule = _parse_rule(text, head.rule_id)
+        return readable_rule(head)
     except UnreadableRule as exc:
+        text = json.dumps(head.document, ensure_ascii=False)
         return InvalidRule(
             head.rule_id,
             _document(text, head.rule_id, exc),
@@ -275,27 +288,23 @@ def stored_rule(head: RuleHead) -> StoredRule | InvalidRule:
             "deployed",
             None,
         )
-    return StoredRule(
-        rule,
-        head.version,
-        head.created_at_ms,
-        head.updated_at_ms,
-        "deployed",
-        None,
-        head.generation,
-    )
+
+
+def readable_version(record: VersionRecord) -> RuleVersion:
+    """Raises :class:`UnreadableRule`."""
+    rule = _parse_rule(json.dumps(record.document, ensure_ascii=False), record.rule_id)
+    return RuleVersion(record.version, rule, record.created_at_ms, record.note)
 
 
 def stored_version(record: VersionRecord) -> RuleVersion | InvalidVersion:
-    text = json.dumps(record.document, ensure_ascii=False)
     try:
-        rule = _parse_rule(text, record.rule_id)
+        return readable_version(record)
     except UnreadableRule as exc:
+        text = json.dumps(record.document, ensure_ascii=False)
         document = _document(text, record.rule_id, exc)
         return InvalidVersion(
             record.version, document, exc.reason, record.created_at_ms, record.note
         )
-    return RuleVersion(record.version, rule, record.created_at_ms, record.note)
 
 
 class ConfigState:
@@ -416,6 +425,11 @@ class ConfigState:
         with self._lock:
             head = self._rules.get(rule_id)
         return None if head is None else _copy_head(head)
+
+    def rule_names(self) -> dict[str, str]:
+        """Id to name, without copies of the rules."""
+        with self._lock:
+            return {rule_id: head.name for rule_id, head in self._rules.items()}
 
     def newest_rules_offset(self) -> int:
         """The highest offset in the rules topic that a current rule names; -1 without one."""

@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
@@ -246,31 +246,103 @@ def test_streams_and_webhooks_do_not_wait_for_a_rule_change() -> None:
         t.join(30)
 
 
+class Watched:
+    """A store or registry of the context. ``work`` must not touch it: it would see another state
+    than its ``Change``."""
+
+    in_work = False
+    touched: ClassVar[list[str]] = []
+
+    def __init__(self, real: Any) -> None:
+        self.real = real
+
+    def __getattr__(self, name: str) -> Any:
+        if Watched.in_work:
+            Watched.touched.append(name)
+        return getattr(self.real, name)
+
+
 class Repeating(LocalChanges):
-    """Runs ``work`` twice, as a writer that was fenced does: first on a state that nobody will
-    ever see, whatever comes out of it, and then for good."""
+    """Runs ``work`` twice, as a writer that was fenced does: first on a copy of the state that
+    nobody will ever see, whatever comes out of it, and then for good."""
 
     discarded = 0
+
+    def __init__(self, store: Any, deployer: Any, streams: Any, webhooks: Any, **kw: Any) -> None:
+        self._real = store.real, streams.real, webhooks.real
+        super().__init__(store.real, deployer, streams.real, webhooks.real, **kw)
 
     def run(
         self, work: Callable[[Change], Any], *, wait_forever: bool = False, rules: bool = True
     ) -> Done[Any]:
         scratch = Local()
-        for stored in super().run(lambda change: change.rules.list()).value:
+        store, streams, webhooks = self._real
+        for stored in store.list():
             assert isinstance(stored, StoredRule)
             scratch.store.create(stored.rule)
-        with suppress(Exception):  # its answer is thrown away, also when it is an error
-            scratch.changes.run(work, rules=rules)
-        scratch.webhooks.stop(0)
-        type(self).discarded += 1
-        return super().run(work, wait_forever=wait_forever, rules=rules)
+        for name, schema in streams.list():
+            scratch.streams.put(name, schema)
+        for webhook in webhooks.list():
+            scratch.webhooks.register(webhook.definition)
+        Watched.in_work = True
+        try:
+            with suppress(Exception):  # its answer is thrown away, also when it is an error
+                scratch.changes.run(work, rules=rules)
+            type(self).discarded += 1
+            return super().run(work, wait_forever=wait_forever, rules=rules)
+        finally:
+            Watched.in_work = False
+            scratch.webhooks.stop(0)
 
 
-def test_every_change_of_the_routes_can_be_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def repeating(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("patternstudio.api.app.LocalChanges", Repeating)
     monkeypatch.setattr(Repeating, "discarded", 0)
+    monkeypatch.setattr(Watched, "touched", [])
+
+
+def watched_client(deployer: Any, **settings: Any) -> TestClient:
+    app = create_app(
+        Settings(tokens=(TOKEN,), **settings),
+        store=Watched(MemoryRuleStore()),  # type: ignore[arg-type]
+        streams=Watched(MemoryStreamRegistry()),  # type: ignore[arg-type]
+        deployer=deployer,
+        webhooks=Watched(WebhookRegistry(resolver=public, sender=Recorder())),  # type: ignore[arg-type]
+    )
+    return TestClient(app, raise_server_exceptions=False, headers=H)
+
+
+def test_reading_the_context_in_a_change_is_noticed(repeating: None) -> None:
+    local = Local()
+    parts = [Watched(p) for p in (local.store, local.streams, local.webhooks)]
+    changes = Repeating(parts[0], local.deployer, parts[1], parts[2], timeout_s=5)
+    parts[0].count()
+    assert Watched.touched == []
+    changes.run(lambda change: parts[0].count())
+    assert Watched.touched == ["count", "count"]
+
+
+def test_the_discarded_run_finds_a_copy_of_the_state(repeating: None) -> None:
+    local = Local()
+    local.store.create(rule(threshold()))
+    local.streams.put("s", StreamSchema())
+    added = local.webhooks.add(URL)
+    parts = [Watched(p) for p in (local.store, local.streams, local.webhooks)]
+    changes = Repeating(parts[0], local.deployer, parts[1], parts[2], timeout_s=5)
+    outcomes: list[Any] = []
+
+    def work(change: Change) -> None:
+        change.webhooks.remove(added.id)
+        outcomes.append((change.rules.ids(), change.streams.delete("s")))
+
+    changes.run(work)
+    assert outcomes == [([threshold()["id"]], True)] * 2
+
+
+def test_every_change_of_the_routes_can_be_repeated(repeating: None) -> None:
     deployer = SpyDeployer()
-    c = client(deployer, max_rules=1)
+    c = watched_client(deployer, max_rules=1)
     doc = threshold()
     one = f"/v2/rules/{doc['id']}"
 
@@ -306,6 +378,7 @@ def test_every_change_of_the_routes_can_be_repeated(monkeypatch: pytest.MonkeyPa
     assert len(c.get("/v2/webhooks").json()["webhooks"]) == 1
     assert status("DELETE", hook) == (204, None)
     assert Repeating.discarded == 14
+    assert Watched.touched == []
 
 
 # ------------------------------------------------- R3: the state changes only through changes
@@ -337,13 +410,18 @@ def _is_run(node: ast.AST) -> bool:
 
 def changes_outside_run(source: str) -> list[str]:
     """What a route module does to the state other than through the ``Change`` of a function that
-    it gives to ``changes.run``. Inside of one, the state of the context may not be read either."""
+    it gives to ``changes.run``. Inside of one, the state of the context may not be read either,
+    nor by the functions of the module that it calls."""
     found: list[str] = []
+    calls: dict[ast.AST, list[ast.AST]] = {}  # a function, and those of the module that it names
     works: dict[ast.AST, str] = {}  # a function given to run, and the name of its parameter
 
     def collect(scope: ast.AST, local: dict[str, ast.AST]) -> None:
         body = list(ast.iter_child_nodes(scope))
         local = local | {n.name: n for n in body if isinstance(n, FUNCTIONS[:2])}
+        if isinstance(scope, FUNCTIONS):
+            names = {n.id for n in ast.walk(scope) if isinstance(n, ast.Name)}
+            calls[scope] = [local[name] for name in names if name in local]
         for node in body:
             if _is_run(node):
                 assert isinstance(node, ast.Call)
@@ -366,9 +444,23 @@ def changes_outside_run(source: str) -> list[str]:
         for child in ast.iter_child_nodes(node):
             check(child, change)
 
+    def check_helpers() -> None:
+        todo, seen = [h for work in works for h in calls[work]], set(works)
+        while todo:
+            helper = todo.pop()
+            if helper in seen:
+                continue
+            seen.add(helper)
+            todo += calls[helper]
+            for node in ast.walk(helper):
+                read = isinstance(node, ast.Attribute) and node.attr in STATE
+                if read and _root(node.value) == "ctx":
+                    found.append(f"{node.lineno}: ctx.{node.attr} in a helper of a change")
+
     tree = ast.parse(source)
     collect(tree, {})
     check(tree, None)
+    check_helpers()
     return found
 
 
@@ -407,6 +499,15 @@ def test_routes_change_state_only_through_changes() -> None:
             1,
         ),
         ("ctx.changes.run(make())", 1),
+        # what a change calls
+        ("def h(): return ctx.store.get(1)\nctx.changes.run(lambda c: h())", 1),
+        (
+            "def h(): return ctx.streams.list()\ndef g(): return h()\n"
+            + "def r():\n def work(c): return g()\n ctx.changes.run(work)",
+            1,
+        ),
+        ("def h(rules): return rules.get(1)\nctx.changes.run(lambda c: h(c.rules))", 0),
+        ("def h(): return ctx.store.get(1)\ndef r():\n h()\n ctx.changes.run(lambda c: 1)", 0),
     ],
 )
 def test_the_check_of_the_routes_finds_changes(source: str, bad: int) -> None:
