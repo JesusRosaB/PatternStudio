@@ -234,7 +234,7 @@ class PartitionRuntime:
         if self.stopped_ms is None and self.clock is None:
             self.stopped_ms = since_ms
 
-    def enter_broker_time(self, now_ms: int, append_ms: int) -> None:
+    def enter_broker_time(self, now_ms: int, append_ms: int, *, release: bool = True) -> None:
         """Take the time from the log from now on (module doc); ``now_ms`` is the wall time and
         ``append_ms`` the append time of the record that is read. No-op when it already does.
 
@@ -249,7 +249,9 @@ class PartitionRuntime:
         Else it starts where no open run or window is ahead of it: records that were still
         unread count at that time, as in 2.0, and not before the events they follow. The watermark
         alone does not say it, since it is older than the last events, and neither does the clock,
-        which may have been set back. What is due by then fires with the next :meth:`advance_to`."""
+        which may have been set back. What is due by then fires with the next :meth:`advance_to`.
+
+        ``release=False``: this partition gets no watermarks, so nothing in it is ever over."""
         if self.clock is not None:
             return
         start = [now_ms]
@@ -257,7 +259,8 @@ class PartitionRuntime:
             start.append(self.stopped_ms)
             self._end_pause(max(0, now_ms - self.stopped_ms))
             # asleep it got no watermark, so windows and cooldowns that are over are still there
-            self.engine.release(append_ms - 1)
+            if release:
+                self.engine.release(append_ms - 1)
         if self.engine.restart_time():
             self.watermark = None
             start = [append_ms]

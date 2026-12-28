@@ -17,7 +17,8 @@ job of the deployment layer (Plan 3 Task 7).
   ``dead_letter_failures``, ``records_quarantined``, ``unknown_topic``, ``partition_resets``,
   ``partition_backoffs``, ``checkpoints``, ``checkpoint_failures``, ``commit_failures``,
   ``snapshot_corrupt``, ``assign_failures``, ``watermarks``, ``watermark_errors``,
-  ``semantics_mismatch``, ``append_time_steps_back``, ...);
+  ``semantics_mismatch``, ``append_time_steps_back``, ``time_markers_written``,
+  ``time_marker_errors``, ...);
 * gauges summed over the engines of the currently owned partitions (they follow the
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_runs_evicted`` and
@@ -37,6 +38,8 @@ job of the deployment layer (Plan 3 Task 7).
 * ``partitions_broker_time`` (they take the time from the append times of their log) and
   ``partitions_create_time`` (their last record had no append time: the worker's clock is used, or,
   if the partition was in broker time, its time stands still). Both are 0 with an event-time policy;
+* ``broker_clock_difference_ms``: the clock of the broker minus that of the worker, the largest over
+  the partitions; left out while it is not known (:mod:`patternstudio.runtime.markers`);
 * per partition (labels ``topic``, ``partition``): ``partition_next_offset`` (partitions with
   a runtime) and, when the source has an ``end_offset(topic, partition)`` method,
   ``partition_lag`` = log end offset (the source's optional ``cached_end_offset``, else
@@ -105,6 +108,9 @@ _HELP: dict[str, str] = {
     "process_memory_bytes": "Resident memory of the worker.",
     "process_memory_limit_bytes": "Memory limit of its container.",
     "append_time_steps_back": "Times that the clock of a broker went back by more than 10 s.",
+    "time_markers_written": "Time markers stored in quiet partitions with an alert due.",
+    "time_marker_errors": "Time markers that could not be written.",
+    "broker_clock_difference_ms": "Clock of the broker minus clock of the worker (the largest).",
     "partitions_broker_time": "Partitions that take the time from the append times of their log.",
     "partitions_create_time": "Partitions whose last record had no append time.",
     "checkpoint_failures": "Checkpoints abandoned (flush or save failed).",
@@ -238,6 +244,9 @@ class Metrics:
         in_broker_time = sum(rt.clock is not None for rt in runtimes.values())
         m.set_gauge("partitions_broker_time", in_broker_time)
         m.set_gauge("partitions_create_time", len(worker.create_time_partitions()))
+        difference = worker.broker_clock_difference_ms()
+        if difference is not None:
+            m.set_gauge("broker_clock_difference_ms", difference)
         m.set_gauge("checkpoint_pause_ms", worker.checkpoint_pause_ms())
         memory = read_memory()
         if memory is not None:

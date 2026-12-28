@@ -107,3 +107,11 @@ def test_stuck_ends_when_the_clock_must_have_caught_up() -> None:
     assert clock.stuck_for(86_400.0) == 0.0
     _read(clock, 84_000)
     assert clock.stuck_for(86_410.0) == 10.0
+
+
+def test_last_append_time() -> None:
+    clock = BrokerClock(1000, 900)
+    assert clock.last_ms == 900
+    clock.read(2000)
+    clock.read(1500)
+    assert (clock.last_ms, clock.newest_ms) == (1500, 2000)
