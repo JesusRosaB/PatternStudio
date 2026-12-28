@@ -34,6 +34,7 @@ from patternstudio.runtime.__main__ import (
     run,
 )
 from patternstudio.runtime.kafka import KafkaSource
+from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_state import (
     COOLDOWN_S,
     KafkaSnapshotStore,
@@ -790,7 +791,7 @@ def _cli(
     def consumer(conf: dict[str, Any]) -> Any:
         if confs is not None:
             confs.append(conf)
-        if "isolation.level" in conf:
+        if "-state-reader-" in conf["group.id"]:
             return _Reader(conf, state)
         c = FakeConsumer(conf, cluster)
         if conf["group.id"] == "g":
@@ -894,7 +895,7 @@ def test_connection_options_of_one_client_reach_the_state_store() -> None:
         )
         == EXIT_OK
     )
-    readers = [c for c in confs if "isolation.level" in c]
+    readers = [c for c in confs if "-state-reader-" in c.get("group.id", "")]
     [producer] = [c for c in confs if "transactional.id" in c]
     assert len(readers) == 2
     for conf in (*readers, producer):
@@ -924,3 +925,17 @@ def test_the_cli_removes_one_snapshot(capsys: pytest.CaptureFixture[str]) -> Non
     assert _store(state).load("t", 0) is None and _store(state).load("t", 1) == _doc(2)
     assert forget("other") == EXIT_FAILURE
     assert "no snapshot" in capsys.readouterr().err
+
+
+def test_bounded_calls_give_the_answer_the_error_or_up() -> None:
+    calls, never = BoundedCalls(0.05), threading.Event()
+    assert calls.run(lambda timeout: timeout * 2, 0.01) == 0.02
+    with pytest.raises(KeyError):
+        calls.run(lambda timeout: {}["x"], 0.01)
+    assert calls.hung == 0
+    try:
+        with pytest.raises(ClientHungError, match="did not return"):
+            calls.run(lambda timeout: never.wait(), 0.01)
+    finally:
+        never.set()
+    assert calls.hung == 1

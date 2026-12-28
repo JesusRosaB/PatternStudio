@@ -41,6 +41,7 @@ from patternstudio.runtime.kafka import (
     _TopicPartition,
     parse_rule_document,
 )
+from tests.unit.api.fake_log import BOOTSTRAP, FakeLog
 
 from .fakes import (
     FakeCluster,
@@ -981,6 +982,46 @@ def test_rule_feed_refuses_a_topic_with_several_partitions() -> None:
 
 
 # ------------------------------------------------------------------------------ sink
+def test_feed_reads_committed() -> None:
+    _, consumer = _feed(FakeCluster())
+    assert consumer.conf["isolation.level"] == "read_committed"
+    _, consumer = _feed(FakeCluster(), config={"isolation.level": "read_uncommitted"})
+    assert consumer.conf["isolation.level"] == "read_committed"
+
+
+def test_feed_waits_for_an_open_transaction() -> None:
+    now = [0.0]
+    log = FakeLog()
+    log.create("rules")
+    log.transaction("rules", (b"a", _rule_json("a")))
+    feed = KafkaRuleFeed(
+        BOOTSTRAP, "rules", consumer_factory=log.consumer, monotonic=lambda: now[0]
+    )
+    feed.check_with(lambda: None)
+    look = log.probe(lambda: now[0])
+
+    def step(seconds: float) -> list[str]:
+        now[0] += seconds
+        feed.offer(look(feed.wanted()))
+        return [u.rule_id for u in feed.poll()]
+
+    feed.poll()
+    step(0.1)
+    assert feed.caught_up()
+    log.transaction("rules", (b"b", _rule_json("b")), end=None)
+    for _ in range(20):  # transaction.timeout.ms, and until the broker looks for such ones
+        assert step(1) == []
+        assert feed.replaced == 0 and feed.trouble() is None
+    log.end("rules", "abort")
+    log.transaction("rules", (b"c", _rule_json("c")))
+    assert step(1) == ["c"] and feed.replaced == 0
+
+    log.transaction("rules", (b"d", _rule_json("d")), end=None)
+    for _ in range(31):  # longer than the broker allows: something else is wrong
+        step(1)
+    assert feed.replaced == 1 and "changes are missing" in (feed.trouble() or "")
+
+
 def test_match_to_dict_schema() -> None:
     m = _match(avg=float("nan"), hi=float("inf"), tags={"b", "a"}, pair=(1, 2), obj=object)
     doc = match_to_dict(m)

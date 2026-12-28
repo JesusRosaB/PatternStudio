@@ -64,14 +64,12 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
-import threading
 import time
 import uuid
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 
 from patternstudio.runtime.contracts import SourceError, TopicPartition
 from patternstudio.runtime.kafka import (
@@ -88,11 +86,11 @@ from patternstudio.runtime.kafka import (
     _merge_config,
     check_topic_keeps_everything,
 )
+from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.snapshot import FORMAT, _check_tp, _dumps, _loads
 
 logger = logging.getLogger(__name__)
-_T = TypeVar("_T")
 
 __all__ = ["KafkaSnapshotStore", "SnapshotNotSavedError", "SnapshotUnavailableError"]
 
@@ -114,10 +112,6 @@ class SnapshotUnavailableError(RuntimeError):
     """The topic could not be read completely: try again (after ``retry_ms``, if that is known)."""
 
     retry_ms: int | None = None
-
-
-class _ClientHungError(RuntimeError):
-    """The client did not come back; it must not be called again."""
 
 
 class Owner(Protocol):
@@ -175,14 +169,12 @@ class KafkaSnapshotStore:
         self.group = group
         self.chunk_bytes = chunk_bytes
         self.timeout_s = timeout_s
-        self.grace_s = grace_s
+        self._calls = BoundedCalls(grace_s)
         self.settle_s = settle_s
         self.retry_s = retry_s
         self.fail_after_s = fail_after_s
         self.corrupt_count = 0
-        self._counts = dict.fromkeys(
-            ("saves", "save_failures", "saved_bytes", "loads", "hung_calls"), 0
-        )
+        self._counts = dict.fromkeys(("saves", "save_failures", "saved_bytes", "loads"), 0)
         self._monotonic = monotonic
         self._sleep = sleep
         self._owner: Owner | None = None
@@ -350,7 +342,7 @@ class KafkaSnapshotStore:
         reports only that it threw the record away, and tells the reason when asked to commit."""
         if _code(err) in _THROWN_AWAY:
             try:
-                self._bounded(producer.commit_transaction, 1.0)
+                self._calls.run(producer.commit_transaction, 1.0)
             except Exception as exc:  # noqa: BLE001 - its text is the answer
                 err = _kafka_error(exc) or err
         return SnapshotNotSavedError(f"not stored: {self._explained(err, 'Write')}")
@@ -546,7 +538,7 @@ class KafkaSnapshotStore:
         while True:
             self._beat()
             try:
-                self._bounded(call, self._left(deadline))
+                self._calls.run(call, self._left(deadline))
                 return
             except Exception as exc:
                 err = _kafka_error(exc)
@@ -554,34 +546,11 @@ class KafkaSnapshotStore:
                     raise
             self._sleep(0.05)
 
-    def _bounded(self, call: Callable[[float], _T], timeout_s: float) -> _T:
-        """``call(timeout_s)``, also if the client does not keep to the timeout (module doc)."""
-        answer: queue.SimpleQueue[tuple[_T | None, BaseException | None]] = queue.SimpleQueue()
-
-        def run() -> None:
-            try:
-                answer.put((call(timeout_s), None))
-            except BaseException as exc:  # noqa: BLE001 - raised below
-                answer.put((None, exc))
-
-        threading.Thread(target=run, name="state-transaction", daemon=True).start()
-        try:
-            result, error = answer.get(timeout=timeout_s + self.grace_s)
-        except queue.Empty:
-            self._counts["hung_calls"] += 1
-            raise _ClientHungError(
-                f"the Kafka client did not return in {timeout_s + self.grace_s:.0f} s; "
-                "it is replaced by a new one"
-            ) from None
-        if error is not None:
-            raise error
-        return result  # type: ignore[return-value]
-
     def _connected(self) -> Any:
         if self._producer is None:
             producer = self._new_producer(dict(self._producer_conf))
             # also ends what a former one left open
-            self._bounded(producer.init_transactions, self.timeout_s)
+            self._calls.run(producer.init_transactions, self.timeout_s)
             self._producer = producer
         return self._producer
 
@@ -594,14 +563,14 @@ class KafkaSnapshotStore:
             isinstance(exc, SnapshotNotSavedError) or _yes(err, "txn_requires_abort")
         ):
             try:
-                self._bounded(producer.abort_transaction, self.timeout_s)
+                self._calls.run(producer.abort_transaction, self.timeout_s)
                 return
             except Exception as abort_exc:  # noqa: BLE001 - replaced below
                 logger.warning("a transaction could not be aborted: %s", abort_exc)
                 exc = abort_exc
         self._producer = None
         self._down_until = self._monotonic() + COOLDOWN_S
-        if producer is not None and not isinstance(exc, _ClientHungError):
+        if producer is not None and not isinstance(exc, ClientHungError):
             try:
                 producer.purge()  # or its destructor waits for what is queued
             except Exception:
@@ -737,7 +706,7 @@ class KafkaSnapshotStore:
                 client.poll(0)
 
     def metrics(self) -> dict[str, int]:
-        return dict(self._counts)
+        return {**self._counts, "hung_calls": self._calls.hung}
 
     def close(self) -> None:
         self._producer = None
