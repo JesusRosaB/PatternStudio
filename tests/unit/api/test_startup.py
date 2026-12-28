@@ -429,6 +429,18 @@ def test_an_instance_that_runs_goes_on_when_another_one_shares_the_topic(
     cluster.start(expected=shared)
 
 
+def test_an_instance_with_the_option_is_never_told_to_get_it(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not even if something else writes the old settings again."""
+    client = cluster.start(expected=dataclasses.replace(META, shared=True))
+    made: Replica = client.app.state.replica  # type: ignore[attr-defined]
+    cluster.log.append(CONFIG, encode_key(("meta",)), encode_value(META))
+    eventually(lambda: made.state.meta == META)
+    assert made._check_shared() is False
+    assert "Restart it" not in caplog.text
+
+
 def newer(cluster: Instances) -> None:
     meta = dataclasses.replace(META, format=FORMAT + 1)
     cluster.log.append(CONFIG, encode_key(("meta",)), encode_value(meta))

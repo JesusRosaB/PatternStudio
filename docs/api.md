@@ -116,9 +116,15 @@ and default stream and nothing else different. This works in one direction only.
 2. Restart the API instances with `--shared-events-topic T=S`, one by one. The first one writes the change into the
    config topic and logs a warning. If several start at the same time, one writes it and the others find it done.
 3. Only when all instances have the option, send events of other streams and create rules that join streams.
+4. If the workers need `--stream-field`, add it only now, when they have also read all events that were stored before step 2 was
+   complete. An instance without the option writes events without the header, and with `--stream-field` a field of the
+   event would then decide its stream, instead of `S`.
+
+With a database (`--db`) the same order holds, for its one API process. There nothing guards the way back: an API that is started
+again with `--events-topic` is not refused, although it does not name streams and marks the rules that join them as `failed`.
 
 Between the first and the last restart, an instance without the option goes on. It takes events of stream `S`, which
-count for the same stream and the same keys, and rejects those of other streams: they are not in `failed`, so a client
+count for the same stream (without `--stream-field`) and have the same keys, and rejects those of other streams: they are not in `failed`, so a client
 that sends them too early loses them. For a rule that joins streams it answers 409 `streams_not_joinable`, but
 it lists, disables and deletes those that others created. It logs once that it must be restarted with the option. Without it,
 **it does not start again** (exit code 1), also after a crash; nor does any other instance without it.
@@ -404,6 +410,8 @@ then join streams if its `partition_by` has every event key field, so all these 
 rule with a stream name that no event can have (other than 1 to 64 letters without accents, digits, `_`, `.` and `-`)
 answers 409 `stream_name_invalid`. **Every worker must already run 2.1 with `--shared-events` for that topic**: others take
 all its events for one stream and give wrong alerts, and nothing detects it. The compose file starts both this way.
+If the workers also have `--events OTHER=STREAM`, do not send events of `STREAM` through this API: unless it is the default
+stream of the shared topic, they go to the dead letter.
 
 - **Changing the key fields later is not safe by itself.** At the next start the stored rules that no
   longer fit are marked `failed`, but their last published version keeps running in the workers, on

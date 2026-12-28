@@ -202,8 +202,14 @@ services:
       - --db=/data/rules.db
       - --bootstrap=kafka:9092
       # the API names the stream of every event, and only workers that run with --shared-events read
-      # that name: a worker of 2.0 takes every event for one stream and gives wrong alerts. When you
-      # upgrade, replace all workers first (those of other machines too), and then the API
+      # that name: a worker of 2.0 takes every event for one stream and gives wrong alerts. So upgrade in
+      # this order (with docker-compose.cluster.yml, name both files in 1 and 3):
+      #   1. the workers here:
+      #        docker compose -f docker-compose.runtime.yml up -d --build --no-deps worker-1 worker-2
+      #   2. the workers of every other machine, with as many as it had:
+      #        docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+      #   3. only then the API:
+      #        docker compose -f docker-compose.runtime.yml up -d --build --no-deps api
       - --shared-events-topic=patternstudio.events=default
       - --rules-topic=patternstudio.rules
       - --alerts-topic=patternstudio.alerts

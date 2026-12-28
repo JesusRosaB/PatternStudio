@@ -203,7 +203,7 @@ class Replica:
     def _check_shared(self) -> bool:
         """Whether it was said that this instance needs the option of the others."""
         meta = self.state.meta
-        if meta is None or meta.shared == self.expected.shared:
+        if meta is None or not meta.shared or self.expected.shared:
             return False
         log.warning(
             "another instance has made events topic %r a shared one. This instance goes on with "

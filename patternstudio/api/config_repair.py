@@ -200,9 +200,11 @@ def check_meta(topic: str, found: Meta, expected: Meta) -> None:
     would send the events of one key to different partitions, or the rules to different workers.
 
     No reason to refuse: the topic had one stream and is a shared one for this instance, and nothing
-    else differs. Instances that still run without the option do no harm: they take events of the
-    default stream only, and write them without a name, which means the same stream, with the same
-    keys. The other way round is refused, as there may be rules that join streams by then."""
+    else differs. Instances that still run without the option take events of the default stream only
+    and write them without a name, with the same keys. That means the same stream, **unless the
+    workers have --stream-field**: then a field of the event names another one. So that option must
+    wait until every instance has this one, and the workers have read what was written before. The
+    other way round is refused, as there may be rules that join streams by then."""
     names = {
         "event_key_fields": "event key fields (PATTERNSTUDIO_API_EVENT_KEY_FIELDS)",
         "events_topic": "events topic (--events-topic or --shared-events-topic)",
