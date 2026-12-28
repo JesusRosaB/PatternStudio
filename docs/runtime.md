@@ -196,8 +196,9 @@ offset was committed; the same match may be emitted more than once.
   (an LRU of the most recent `capacity` ids, default 100 000; an id evicted from the LRU is
   forwarded again if it reappears; it is per process and not persisted). The CLI wraps the Kafka
   sink in it. **Sizing:** the capacity must exceed the number of distinct ids emitted by all owned
-  partitions during the replay window, roughly matches per record x `snapshot_every_events` x owned
-  partitions; a smaller LRU lets replayed duplicates through. `DedupSink` only covers in-process
+  partitions during the replay window: matches per record x the records between two saves of all owned partitions. Those are
+  `snapshot_every_events` for each partition while the state is small, and with much state what comes in during `checkpoint_pause_ms`
+  (30 s, or more: [Checkpoint order](#checkpoint-order)), so 30 000 records at 1000 events/s. A smaller LRU lets replayed duplicates through. `DedupSink` only covers in-process
   resets (a partition rebuilt after a failure); it does not cover a crash or a rebalance, where
   another process replays. Cross-process deduplication is the consumer's job, by the `match_id`
   key. Downstream consumers that need a stronger guarantee must deduplicate by `match_id`
@@ -215,9 +216,11 @@ For each partition: **flush the sink, then save the snapshot, then commit the of
 `source.commit({tp: next_offset})` with the runtime's `next_offset`, never the source position.
 Triggers: `snapshot_every_events` records (default 1000), `snapshot_every_ms` of clock time (default
 5000) with unsaved work, revoke, `stop`. A snapshot holds the whole state of the partition, so with much state a save takes long. The
-first two triggers then wait: from one save of a partition to the next pass at least 10 times what the last save of each partition of the worker
-took together, and at most 5 minutes (`checkpoint_pause_ms`). Saving thus takes about a tenth of the time, and after a crash more events are
-replayed. If the flush or the save fails the checkpoint is abandoned
+first two triggers then wait (`checkpoint_pause_ms`): from one save of a partition to the next pass at least 10 times what the last save of each
+partition of the worker took together, but not more than 30 s, or twice what they took if that is longer. What counts is the processor time to make and
+write the snapshots; waiting for a broker does not. So saving takes about a tenth of the time until all partitions together need 3 s, then more, and
+never more than about half. The longer pause has a price: after a crash or a failed flush more events are replayed, and in processing time **a replay
+can alert falsely** ([Watermarks](#watermarks-and-timers), "Replay"). If the flush or the save fails the checkpoint is abandoned
 (`checkpoint_failures`), nothing is committed and it is retried at the next trigger; a failed flush
 also resets every partition processed since its last good checkpoint so their matches are replayed. A
 failed commit is counted (`commit_failures`); the saved snapshot remains the restore point. On
@@ -281,7 +284,7 @@ kafka-topics.sh --bootstrap-server HOST:PORT --create --topic patternstudio.stat
   useless, not dangerous: every record tells how many partitions there were at the first save, the workers go on
   using those, and the log says so. To use more, stop every worker and make a new topic; the state starts from zero.
 - **Size.** Each save writes the whole state of a partition, compressed, and by default a busy partition is
-  saved every 1000 events or 5 s. The segment settings make Kafka clean up soon. Watch
+  saved every 1000 events or 5 s, with much state less often ([Checkpoint order](#checkpoint-order)). The segment settings make Kafka clean up soon. Watch
   `state_saved_bytes`; if it is too much, raise `--snapshot-every-events` and `--snapshot-every-ms`, which
   makes the replay after a crash longer.
 - **Message size.** Snapshots are cut into parts of 500 000 bytes, so the default limit of the brokers is enough.
@@ -375,7 +378,7 @@ used the old rules all the time, without any error.
 
 So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches. If any of them has
 more than the worker has read for 2 s, the worker reads on from that broker. The log says
-`rule changes are late`, and `rule_feed_reconnects` grows. If no majority of these brokers answers, the worker cannot know
+`rule changes are late`, and `rule_feed_reconnects` grows. If no majority of these brokers can say how far the topic reaches, the worker cannot know
 whether it has every change: after 30 s it is [not healthy](#is-a-worker-healthy). It goes on with the rules
 that it has. It never starts with old rules in silence: at the start it waits up to 30 s for the answer of the majority, then it logs an error.
 
@@ -419,6 +422,12 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     does not alert if the payment waits in the topic. An absence that nothing cancels alerts when the
     rest of its time has passed after the restart, so later by the downtime. A payment that came too
     late, but while the worker was down, still cancels the alert. Windows and cooldowns are not moved.
+  - *Replay.* After a crash or a failed flush the worker reads the events since the last save again, and they too count as happening then: what came
+    in over the whole time since that save becomes a burst. A window, or an `A -> B`, whose length is **shorter than the time between two saves** can then
+    alert although the events were too far apart, and with a `match_id` of its own, so nobody can sort it out as repeated. That time is 5 s
+    with little state, and with much state up to `checkpoint_pause_ms`: 30 s, or more if saving everything takes over 15 s. In a test with two rules of
+    10 s, whose events always came 15 s apart, a crash gave 15 false alerts with a save every 5 s, and 25 with one every 15 s. A clean stop
+    saves first, so it does not cause this. With `--event-time` no rule is affected.
   - *Hosts whose clocks disagree.* If a partition moves to a host whose clock is behind, or the clock is set
     back while the worker is down, the open sequences move back by the difference and keep the time they had
     left. Alerts are not lost, but absence alerts wait until the clock passes the time that the
@@ -429,7 +438,7 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
     its first fetch arrives, so a partition whose log holds unread records, or whose log end is unknown,
     waits up to 10 s for its first record. From then on the events that cancel a run must be read within the rest of its `within_ms`.
   - *After a crash* the time since the last snapshot counts as downtime too. A partition with new events
-    is saved every 5 s (`snapshot_every_ms`). One without, but with pending deadlines, is saved after 5 s, then
+    is saved every 5 s (`snapshot_every_ms`), or with much state after `checkpoint_pause_ms` if that is longer. One without, but with pending deadlines, is saved after 5 s, then
     after 10 s, 20 s and so on, up to once a minute. So its absence alerts can come up to a minute later.
   - *When the clock steps back* in a running worker (a correction), windows, `all_of` and cooldowns continue with the new
     time: a window starts to fill again and a cooldown lasts at most its own length from there. A sequence
@@ -442,7 +451,7 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
       If the broker did not tell the log end at the restore, a real absence waits those 10 s too.
     - *A worker that keeps crashing.* Each restart continues from the last save, so the end of every life is
       lost and absences alert later: up to about three times `within_ms`, plus the downtime. If no life
-      lasts longer than `--snapshot-every-ms` (5 s), or than the first fetch above, the timers never advance
+      lasts longer than the time to the next save (5 s, or `checkpoint_pause_ms`), or than the first fetch above, the timers never advance
       and absences **never alert** until the crashes stop. A clean stop saves, so it does not count.
     - *A pause of less than 5 s* counts against `within_ms`; a longer one does not (see
       [A worker that stood still](#a-worker-that-stood-still)).
@@ -533,7 +542,7 @@ without `within_ms`: then a day of their keys must fit.
 ### Capacity
 
 What a worker can do depends on the **state that is open at the same time**, more than on the events per second. For each rule, count the keys
-that are open: new keys per second x how long each stays (the window plus up to a minute, or the `within_ms` of a sequence that nothing completes).
+that are open: new keys per second x how long each stays (twice the window, but at most a minute more than the window; or the `within_ms` of a sequence that nothing completes).
 Measured in the image of the workers (x86-64, Python 3.12, one rule, events with three fields):
 
 | One key of | Memory | Time in each save |
@@ -545,16 +554,24 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
 
 - **Memory.** A worker without state takes about 60 MB. While it saves a partition it needs 1.3 times the state of that partition on top. So with
   the limit of 512 MB of the compose files and two partitions of equal size, some 180 000 keys of such a window fit in one worker, or 90 000 open
-  sequences. For more, raise `mem_limit`, or start more workers and give the topic more partitions **before the first start**.
+  sequences. For more, set `PATTERNSTUDIO_WORKER_MEMORY` (for instance `1536m`; the default is `512m`) for `docker compose`, in the terminal or in
+  `.env`, on every machine with workers. Or start more workers and give the topic more partitions **before the first start**.
   **Catching up after a stop needs much more.** Events that waited count as happening when the worker reads them, so in processing time the
   windows of a longer time are open at once, up to those of all that waited. The events in the queue of the worker take some 60 MB as well.
   In the run below, a worker that caught up at ten times the normal rate had up to 330 000 windows open instead of 36 500, and used
-  800 MB. With 512 MB it was stopped by the system (exit code 137) five times, went on from its last save each time, and
-  caught up; many alerts were sent again with the same `match_id`, none was missing for that reason. Memory can grow faster than `memory: ...` says so
-  (a minute). Raise `mem_limit` before a long backlog is read, for instance when you update a 2.0.0 that fell behind.
+  800 MB. Memory can grow faster than `memory: ...` says so (a minute).
+- **Updating a 2.0.0 that fell behind.** Do one of these two **before the first start of 2.0.1**:
+  - Set `PATTERNSTUDIO_WORKER_MEMORY=1536m`, and set it back when the workers have caught up. That was enough for the worker above: it
+    read all 3.3 million events without a stop, and every alert came once.
+  - Or, if the events that wait do not matter any more, start with new topics and another group: the state and the backlog of 2.0.0 stay behind.
+
+  With 512 MB the update of the saturated worker below ended in a loop: the system stopped it (exit code 137) five times in 8 minutes, and each time it
+  went on from its last save. It did catch up, but some 229 000 orders gave their alerts again (same `match_id`). With any limit, orders that are open
+  during the change can alert falsely, because their next event waits behind the backlog: 187 false absences here, next to 115 000 real ones, with a limit of 20 s.
 - **Time.** Everything in a worker runs on one core. A save is all of a partition at once, and no event is processed meanwhile: 100 000 windows in
   one partition stop it for 1.7 s here, and for longer on a small computer. Up to 5 s are no problem for the group; after that the worker checks that it
-  still owns its partitions (`stalls`). So prefer more partitions to larger ones. Saves together take about a tenth of the time, whatever the state.
+  still owns its partitions (`stalls`). So prefer more partitions to larger ones. Saves together take about a tenth of the time up to 3 s for all partitions (some 175 000 windows
+  here), and then more: a third at 10 s.
 - **Events.** How many a second depends on the rules: [load-test.md](load-test.md) has figures for five simple ones, on a fast computer.
 
 A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
@@ -833,7 +850,7 @@ do nothing. It answers 503
   never got closer. One that is catching up is healthy;
 - when a partition makes no progress for a minute: it cannot be taken over, its alerts cannot be written, its state or its offset
   cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get. A failed save
-  is repeated after `--snapshot-every-ms`: if that is longer than a minute, the worker is unhealthy from the second failure on.
+  is repeated after `--snapshot-every-ms`, or after `checkpoint_pause_ms` if that is longer: if it is more than a minute, the worker is unhealthy from the second failure on.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
@@ -891,7 +908,7 @@ most, and closes any further one.
   `rules_reconciled`, `dead_lettered`, `future_timestamps`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
   `partitions_assigned`, `partitions_revoked`, `assign_failures`, `assign_existing`,
   `snapshots_restored`, `snapshot_corrupt`, `snapshot_rules_skipped`, `partition_resets`, `partition_backoffs`,
-  `records_discarded`, `checkpoints`, `checkpoint_ms` (time they took), `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
+  `records_discarded`, `checkpoints`, `checkpoint_ms` (processor time to make and write the snapshots), `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
   `stalls`.
@@ -924,7 +941,7 @@ the volume `kafka-data`. All ports are published on
 says what to add before opening them. **Use Docker 28 or newer:** with older releases, computers in the same
 network segment can reach ports that are published on `127.0.0.1`, [as Docker says](https://docs.docker.com/engine/network/port-publishing/). Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
 refuses everything but its health check and the files of the [web console](api.md#authentication), which is at
-<http://127.0.0.1:8000/ui/>. Each service has a memory limit (`mem_limit`), the workers
+<http://127.0.0.1:8000/ui/>. Each service has a memory limit (`mem_limit`; for the workers `PATTERNSTUDIO_WORKER_MEMORY`), the workers
 can write only to `/tmp`, and the API to its volume and `/tmp`. Docker keeps up to 30 MB of log for each service. The workers have a
 [health check](#is-a-worker-healthy). The images are pinned by digest: update the digests to get
 security fixes of the base images. The workers forget what has no end of its own after a day without events ([State TTL](#state-ttl)).

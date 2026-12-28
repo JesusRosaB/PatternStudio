@@ -6,8 +6,13 @@ Update from 2.0.0 if you run the Kafka workers with rules partitioned by values 
 2.0.0 gets slower for hours, until its alerts come late and its memory is full. In our run of 24 h no alert was false or repeated, but a fifth
 of them had not come yet at the end. When events wait longer than the `within_ms` of an absence, there can also be false ones.
 
-Saved state of 2.0.0 is read. Update every worker of a group at the same time. If the workers have fallen
-behind, raise their `mem_limit` until they have caught up ([Capacity](docs/runtime.md#capacity) says why).
+Saved state of 2.0.0 is read. Update every worker of a group at the same time.
+
+**If the workers have fallen behind, set `PATTERNSTUDIO_WORKER_MEMORY=1536m` before the first start of 2.0.1**, until they have caught up.
+In our test with the old limit of 512 MB the system stopped the worker (exit code 137) five times in a loop before it caught up, and some
+229 000 orders gave their alerts again, with the same `match_id`. With 1.5 GB a worker read the same events without a stop. If the waiting events do not
+matter, start with new topics and another group instead. Either way, orders that are open during the change can alert falsely: 187 false
+absences in that test, next to 115 000 real ones, with a limit of 20 s. See [Capacity](docs/runtime.md#capacity).
 
 ### Fixed
 
@@ -15,14 +20,18 @@ behind, raise their `mem_limit` until they have caught up ([Capacity](docs/runti
   (a day in the Compose files). It now goes when it is over, a minute later at most in processing time. The alerts are the same. With
   `--event-time`, there is one exception for rules in processing time: an event that comes later than the
   watermark allows no longer finds a window that had already ended.
-- **Saving state no longer takes all the time of a worker.** With much state a partition is saved less often, so that saving takes about a tenth of the time.
-  After a crash more events may be replayed.
+- **Saving state no longer takes all the time of a worker.** With much state a partition is saved less often, so that saving takes about a tenth of the time:
+  after 30 s at the latest, unless saving everything takes more than 15 s. After a crash more events may be replayed. For rules in processing time that are
+  shorter than the pause between two saves, a replay can give false alerts; `--event-time` avoids them.
+- **A worker could believe that it had every rule change** when the only broker that said how far the rules topic reaches was cut off from the
+  others. Now a majority has to say it.
 - **The health check of Kafka in the Compose file** started a Java machine every 5 s: a third of a core on a fast computer, all the time, and
   more on a small one. It now sends the same question without Java.
 - The guide for several machines says how to load `.env` for `curl`: step 6 answered 401 in a new terminal.
 
 ### Added
 
+- `PATTERNSTUDIO_WORKER_MEMORY`: the memory limit of the workers in the Compose files (512 MB if it is not set).
 - `/healthz` of a worker answers 503, and the log says it, when the worker uses 90 percent of the memory of its container for a minute, or
   does not keep up with its events for ten minutes.
 - Metrics of the workers: `checkpoint_ms`, `checkpoint_pause_ms`, `process_memory_bytes`, `process_memory_limit_bytes`.
