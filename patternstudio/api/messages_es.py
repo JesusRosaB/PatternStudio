@@ -184,6 +184,7 @@ ES = {
     "at most {n} rules can be stored": "Se pueden guardar {n} reglas como mucho.",
     "another rule change is taking too long; nothing was changed": "Otro cambio de reglas está tardando demasiado; no se ha cambiado nada.",
     "Kafka did not confirm the change in time: it may have been made or not": "Kafka no confirmó el cambio a tiempo: puede que esté hecho y puede que no.",
+    "a deleted rule had this id, and the server cannot read one of its old versions: choose another id": "Una regla borrada tenía este id, y el servidor no puede leer una de sus versiones anteriores. Elige otro id.",
     "Kafka did not take the change; nothing was changed": "Kafka no aceptó el cambio; no se ha cambiado nada.",
     "Kafka did not give the old versions of the rule in time": "Kafka no devolvió a tiempo las versiones anteriores de la regla.",
     "the rule is too large for the broker": "La regla es demasiado grande para el broker.",

@@ -18,12 +18,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
-from typing import Any
+from types import FrameType
+from typing import TYPE_CHECKING, Any
 
 import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from patternstudio.api.sse import AlertStreams
+
+if TYPE_CHECKING:
+    from patternstudio.api.replica import Replica
 
 log = logging.getLogger("patternstudio.api")
 
@@ -153,6 +157,9 @@ class ApiServer(uvicorn.Server):
     ``head_timeout_s``, or its body within ``body_timeout_s``, and when it leaves a full send
     buffer, or the rest of a connection that is being closed, unread for ``read_timeout_s``.
     This needs uvicorn's h11 protocol (``http="h11"``); with another one a warning is logged.
+
+    A stop signal also ends the start of a :class:`~patternstudio.api.replica.Replica`, which can
+    wait for minutes: uvicorn itself looks at a signal only after the start.
     """
 
     def __init__(
@@ -167,13 +174,20 @@ class ApiServer(uvicorn.Server):
         self._timeouts = (head_timeout_s, body_timeout_s, read_timeout_s)
         if config.timeout_graceful_shutdown is None:
             config.timeout_graceful_shutdown = GRACEFUL_SHUTDOWN_S
-        streams = getattr(getattr(config.app, "state", None), "alert_streams", None)
+        state = getattr(config.app, "state", None)
+        self._replica: Replica | None = getattr(state, "replica", None)
+        streams = getattr(state, "alert_streams", None)
         self._streams = streams if isinstance(streams, AlertStreams) else None
         if self._streams is None:
             log.warning(
                 "the served app does not expose its alert streams (pass the app object itself): "
                 "open streams will delay shutdown until the graceful timeout"
             )
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        super().handle_exit(sig, frame)
+        if self._replica is not None:
+            self._replica.cancel()
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         protocol = self.config.http_protocol_class

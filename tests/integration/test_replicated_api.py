@@ -1,0 +1,212 @@
+"""Three instances of the API with their state in Kafka, over a real broker.
+
+Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server; see ``replicated.py`` for
+``PATTERNSTUDIO_CLUSTER``. The broker may create topics by itself, which is its default.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = pytest.mark.integration
+
+if not os.environ.get("PATTERNSTUDIO_KAFKA"):
+    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
+pytest.importorskip("confluent_kafka")
+pytest.importorskip("fastapi")
+
+import shared_writer as sw
+from replicated import BOOTSTRAP, Api, ThreeApis, documents, rule, wait
+from test_kafka_worker import _worker
+
+
+def _state(api: Api) -> list[Any]:
+    paths = ("/v2/rules", "/v2/rules/a/versions", "/v2/streams", "/v2/webhooks")
+    return [documents(api.http.get(path)) for path in paths]
+
+
+def _alerts(api: Api, rule_id: str) -> set[int]:
+    answer = documents(api.http.get("/v2/alerts", params={"rule_id": rule_id, "limit": 1000}))
+    return {next(iter(a["events"].values()))[0]["n"] for a in answer["alerts"]}
+
+
+def _records(three: ThreeApis) -> list[tuple[bytes, bytes]]:
+    topic = three.topics["rules"]
+    sw.wait_until_settled(BOOTSTRAP, topic)
+    end = sw.high_watermark(BOOTSTRAP, topic)
+    return sw.read_all(BOOTSTRAP, topic, "read_committed", upto=end)[0]
+
+
+def test_three_instances_are_one_api(three_apis: ThreeApis, tmp_path: Path) -> None:
+    one, two, three = three_apis
+    worker = _worker("worker", three_apis.topics.names, tmp_path / "state", tmp_path)
+    try:
+        assert one.http.post("/v2/rules", json=rule("a", "A")).status_code == 201
+        wait(lambda: two.http.get("/v2/rules/a").status_code == 200, "the rule is on instance 2")
+        changed = rule("a", "A", description="second")
+        assert two.http.put("/v2/rules/a", json=changed).json()["version"] == 2
+        assert three.http.post("/v2/rules", json=rule("off", "A")).status_code == 201
+        assert one.http.post("/v2/rules/off/disable").status_code == 200
+        fields = {"fields": {"t": "string"}}
+        assert two.http.put("/v2/streams/default", json=fields).status_code == 201
+        hook = {"url": "http://127.0.0.1:9/hook", "headers": {"X-Key": "secret"}}
+        assert three.http.post("/v2/webhooks", json=hook).status_code == 201
+
+        n = 0
+
+        def seen_everywhere() -> bool:
+            """Events go to one instance until an alert came: the worker loads the rule first."""
+            nonlocal n
+            n += 1
+            sent = two.http.post("/v2/events", json={"events": [{"t": "A", "k": "x", "n": n}]})
+            assert sent.status_code == 202 and sent.json()["accepted"] == 1, sent.text
+            return all(_alerts(api, "a") for api in three_apis)
+
+        wait(seen_everywhere, "an alert on every instance")
+        assert not any(_alerts(api, "off") for api in three_apis)
+
+        wait(lambda: _state(one) == _state(two) == _state(three), "all say the same")
+        before, records = _state(one), _records(three_apis)
+        assert [v["version"] for v in before[1]["versions"]] == [2, 1]
+        assert len(before[3]["webhooks"]) == 1
+
+        three_apis.stop()
+        three_apis.start()
+        assert [_state(api) for api in three_apis] == [before] * 3
+        assert _records(three_apis) == records  # nothing was published again
+        for api in three_apis:
+            assert api.metric("config_foreign_rule_records_total") == 0
+        last = n
+        wait(seen_everywhere, "an alert after the restart")
+        assert max(_alerts(one, "a")) > last
+    finally:
+        worker.terminate()
+        try:
+            worker.wait(60)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+
+
+def test_many_versions_and_a_large_one_on_another_instance(three_apis: ThreeApis) -> None:
+    one, two, _ = three_apis
+    large = "x" * 100_000  # more than one fetch of the client that reads single versions
+    texts = [f"text {i}" for i in range(100)]
+    texts[40] = large
+    first = rule("a", "A") | _with_text(texts[0])
+    assert one.http.post("/v2/rules", json=first).status_code == 201
+    for text in texts[1:]:
+        answer = one.http.put("/v2/rules/a", json=rule("a", "A") | _with_text(text))
+        assert answer.status_code == 200, answer.text
+    wait(lambda: two.http.get("/v2/rules/a").json().get("version") == 100, "version 100")
+    began = time.monotonic()
+    versions = documents(two.http.get("/v2/rules/a/versions", params={"limit": 100}))["versions"]
+    print(f"100 versions were read in {time.monotonic() - began:.2f} s")
+    assert [v["version"] for v in versions] == list(range(100, 0, -1))
+    assert [_text(v["rule"]) for v in reversed(versions)] == texts
+    restored = two.http.post("/v2/rules/a/versions/41/restore")
+    assert restored.status_code == 200, restored.text
+    assert _text(restored.json()["rule"]) == large
+
+
+def _with_text(text: str) -> dict[str, Any]:
+    values = [text[i : i + 1000] for i in range(0, len(text), 1000)]
+    where = {"kind": "cmp", "field": "t", "op": "in", "value": values}
+    return {"pattern": {"kind": "event", "where": where}}
+
+
+def _text(document: dict[str, Any]) -> str:
+    return "".join(document["pattern"]["where"]["value"])
+
+
+def test_a_foreign_record_is_counted_and_replaced_at_the_next_start(
+    three_apis: ThreeApis,
+) -> None:
+    one, topics = three_apis[0], three_apis.topics
+    assert one.http.post("/v2/rules", json=rule("a", "A")).status_code == 201
+    good = dict(_records(three_apis))
+    topics.write("rules", "a", b'{"id": "a"}')
+    topics.write("rules", "x", b'{"id": "x"}')
+    name = "config_foreign_rule_records_total"
+    for api in three_apis:
+        wait(lambda api=api: api.metric(name) == 2, "both are counted")  # type: ignore[misc]
+    assert dict(_records(three_apis))[b"a"] == b'{"id": "a"}'
+    one.stop()
+    one.start()
+    one.wait_started()
+    newest = dict(_records(three_apis))
+    assert newest[b"a"] == good[b"a"] and not newest[b"x"]
+    assert one.metric(name) == 2
+
+
+def test_other_settings_are_refused(three_apis: ThreeApis, tmp_path: Path) -> None:
+    other = Api("other", three_apis.topics, tmp_path, PATTERNSTUDIO_API_EVENT_KEY_FIELDS="u")
+    other.start()
+    assert other.process is not None
+    try:
+        assert other.process.wait(60) == 1
+    finally:
+        other.kill()
+        other.http.close()
+    log = other.logged()
+    assert "event key fields" in log and "is 'k' there and 'u' here" in log, log
+    assert "Traceback" not in log
+
+
+def test_another_rules_topic_is_refused(three_apis: ThreeApis, tmp_path: Path) -> None:
+    three_apis.topics.create("rules2")
+    other = Api("other", three_apis.topics, tmp_path, rules="rules2")
+    other.start()
+    assert other.process is not None
+    try:
+        assert other.process.wait(60) == 1
+    finally:
+        other.kill()
+        other.http.close()
+    assert "rules topic (--rules-topic) is" in other.logged(), other.logged()
+
+
+def test_live_rules_beside_a_config_topic_without_any_are_kept(three_apis: ThreeApis) -> None:
+    one, topics = three_apis[0], three_apis.topics
+    one.stop()
+    for rule_id in ("a", "b"):
+        topics.write("rules", rule_id, json.dumps(rule(rule_id, "A")).encode())
+    before = dict(_records(three_apis))
+    one.start()
+    assert one.process is not None and one.process.wait(120) == 1
+    assert "holds no rule, but rules topic" in one.logged() and "(a, b)" in one.logged()
+    assert dict(_records(three_apis)) == before
+
+
+def test_a_config_topic_that_is_deleted_is_never_filled_again(three_apis: ThreeApis) -> None:
+    one, topics = three_apis[0], three_apis.topics
+    assert one.http.post("/v2/rules", json=rule("a", "A")).status_code == 201
+    wait(
+        lambda: all(api.http.get("/v2/rules/a").status_code == 200 for api in three_apis),
+        "the rule is everywhere",
+    )
+    topics.delete("config")
+
+    def refused() -> None:
+        for api in three_apis:
+            answer = api.http.post("/v2/rules", json=rule("b", "B"))
+            assert answer.status_code == 503, answer.text
+            assert api.http.get("/v2/rules/a").status_code == 200
+
+    refused()
+    assert not topics.exists("config")
+    topics.create("config")
+    refused()
+    refused()
+    one.stop()
+    one.start()
+    assert one.process is not None and one.process.wait(120) == 1
+    assert "holds no rule, but rules topic" in one.logged()
+    committed = sw.committed_values(BOOTSTRAP, topics["config"])
+    assert committed == []

@@ -24,14 +24,18 @@ from patternstudio.api.__main__ import (
     SafeFormatter,
     build_backend,
     build_parser,
+    build_replica,
     graceful_timeout_s,
     main,
     serve,
 )
+from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
 
 from ..envs import clean_env
 from .conftest import TOKEN
+from .fake_log import FakeLog
+from .kafka_changes import replica
 from .live_rules import threshold
 
 # Windows has no SIGTERM to send: Ctrl+Break, which reaches the whole process group
@@ -258,6 +262,55 @@ def test_bad_kafka_options_exit_2_without_their_values(variable: str, shown: str
     assert "hunter2" not in out.stderr and "Traceback" not in out.stderr
 
 
+def test_a_stop_signal_ends_a_start_that_waits_for_kafka(tmp_path: Path) -> None:
+    pytest.importorskip("confluent_kafka")
+    log = tmp_path / "api.log"
+    options = ["--port", "0", "--bootstrap", "127.0.0.1:1", "--config-topic", "cfg"]
+    with log.open("wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "patternstudio.api", "serve", *options],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env(),
+            cwd=tmp_path,
+            creationflags=NEW_GROUP,
+        )
+    try:
+        deadline = time.monotonic() + 60
+        while "trying again" not in log.read_text(errors="replace"):  # it has asked once
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+        proc.send_signal(STOP)
+        assert proc.wait(30) == 0, log.read_text(errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(20)
+    text = log.read_text(errors="replace")
+    assert "stopped before the start was complete" in text and "cannot start" not in text
+
+
+def test_a_signal_before_uvicorn_listens_for_it_ends_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uvicorn has handlers of its own, but only from its start on."""
+    handlers: dict[int, Any] = {}
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+    monkeypatch.setattr("patternstudio.api.__main__.signal.signal", handlers.__setitem__)
+    made = replica(FakeLog())
+    monkeypatch.setattr("patternstudio.api.__main__.build_replica", lambda *_: made)
+    monkeypatch.setattr("patternstudio.api.__main__.build_backend", lambda *_: EmbeddedBackend())
+
+    def run(server: Any) -> None:
+        handlers[signal.SIGINT](signal.SIGINT, None)
+        assert made.cancelled
+        raise SystemExit(3)  # as uvicorn does when the start fails
+
+    monkeypatch.setattr("patternstudio.api.server.ApiServer.run", run)
+    args = build_parser().parse_args(["serve", *REPLICATED])
+    assert serve(args, Settings(tokens=("t" * 32,))) == 0
+
+
 def test_unusable_database_exits_1_without_its_path(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -294,6 +347,69 @@ def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     build_backend(args, Settings())
     assert (seen["events_topic"], seen["stream"]) == ("patternstudio.events", "default")
     assert build_backend(build_parser().parse_args(["serve", "--embedded"]), Settings()) is None
+
+
+REPLICATED = ["--bootstrap", "k:9092", "--config-topic", "cfg"]
+
+
+@pytest.mark.parametrize(
+    ("args", "extra", "shown"),
+    [
+        (["--embedded", "--config-topic", "cfg"], {}, "needs --bootstrap"),
+        ([*REPLICATED, "--db", "rules.db"], {}, "--db"),
+        ([*REPLICATED, "--db", ":memory:"], {}, "--db"),
+        (REPLICATED, {"PATTERNSTUDIO_API_DB": "rules.db"}, "PATTERNSTUDIO_API_DB"),
+        (["--bootstrap", "k:9092", "--config-topic", "a b"], {}, "a topic must match"),
+        ([*REPLICATED, "--webhooks-topic", "a b"], {}, "a topic must match"),
+        ([*REPLICATED, "--rules-topic", "cfg"], {}, "--rules-topic name the same topic"),
+        ([*REPLICATED, "--events-topic", "cfg=s"], {}, "--events-topic name the same topic"),
+        ([*REPLICATED, "--webhooks-topic", "cfg"], {}, "--webhooks-topic name the same topic"),
+    ],
+)
+def test_a_config_topic_that_does_not_fit_exits_2(
+    args: list[str],
+    extra: dict[str, str],
+    shown: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("patternstudio.api.__main__.serve", lambda *_: 0)
+    monkeypatch.delenv("PATTERNSTUDIO_API_DB", raising=False)
+    for name, value in extra.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as info:
+        main(["serve", *args])
+    assert info.value.code == EXIT_USAGE and shown in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("db", [None, "", ":memory:"])
+def test_a_config_topic_without_a_database_is_accepted(
+    db: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr("patternstudio.api.__main__.serve", lambda args, _: seen.append(args) or 0)
+    monkeypatch.delenv("PATTERNSTUDIO_API_DB", raising=False)
+    if db is not None:
+        monkeypatch.setenv("PATTERNSTUDIO_API_DB", db)
+    assert main(["serve", *REPLICATED]) == 0
+    assert (seen[0].config_topic, seen[0].webhooks_topic) == ("cfg", "patternstudio.webhooks")
+
+
+def test_config_flags_reach_the_replica(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def connect(bootstrap: str, **kw: Any) -> str:
+        seen.update(kw, bootstrap=bootstrap)
+        return "made"
+
+    monkeypatch.setattr("patternstudio.api.replica.connect", connect)
+    argv = ["serve", *REPLICATED, "--events-topic", "ev=alarms", "--rules-topic", "ru"]
+    settings = Settings(event_key_fields=("k",), max_rule_versions=7, rule_lock_timeout_s=3)
+    assert build_replica(build_parser().parse_args(argv), settings) == "made"
+    names = ("bootstrap", "config_topic", "rules_topic", "events_topic", "default_stream")
+    assert [seen[n] for n in names] == ["k:9092", "cfg", "ru", "ev", "alarms"]
+    assert (seen["event_key_fields"], seen["max_versions"], seen["timeout_s"]) == (("k",), 7, 3)
+    assert build_replica(build_parser().parse_args(["serve", "--embedded"]), settings) is None
 
 
 @pytest.mark.parametrize(

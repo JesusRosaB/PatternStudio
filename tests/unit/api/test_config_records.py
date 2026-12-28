@@ -49,7 +49,15 @@ def document(rule_id: str = "r1", **kw: Any) -> dict[str, Any]:
     return data
 
 
-META = Meta(FORMAT, ("user_id", "shop"), "patternstudio.events", "default", True, None)
+META = Meta(
+    FORMAT,
+    ("user_id", "shop"),
+    "patternstudio.events",
+    "patternstudio.rules",
+    "default",
+    True,
+    None,
+)
 
 
 def head(rule_id: str = "r1", version: int = 1, operation: str = "op-head", **kw: Any) -> RuleHead:
@@ -89,7 +97,7 @@ SCHEMA = StreamSchema({"temp": "number"}, "sensors")
 
 ROUND_TRIPS: list[tuple[tuple[str | int, ...], Any]] = [
     (("meta",), META),
-    (("meta",), Meta(FORMAT, ("k",), "t", "s", False, "2026-12-28")),
+    (("meta",), Meta(FORMAT, ("k",), "t", "r", "s", False, "2026-12-28")),
     (("rule", "r1"), head()),
     (("rule", "r1"), head(rules_offset=None, enabled=False)),
     (("version", "r1", 7), version(number=7)),
@@ -337,6 +345,33 @@ def test_bad_records_are_counted_and_drop_their_key(caplog: pytest.LogCaptureFix
     assert "s3cret" not in caplog.text and "offset 8" in caplog.text
 
 
+def test_what_counts_as_empty() -> None:
+    state = ConfigState()
+    assert state.empty and not state.holds_rules
+    put(state, 0, ("meta",), META)
+    put(state, 1, ("barrier",), Barrier("x"))
+    assert state.empty and not state.holds_rules
+    state.apply(2, b"o1", b"{}")  # as the rules topic has it: no key of this topic
+    assert not state.empty and not state.holds_rules
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        (("rule", "a"), encode_value(head("a"))),
+        (("version", "a", 1), encode_value(version("a", 1))),
+        (("rule", "a"), b"{"),
+        (("version", "a", 1), b"{"),
+    ],
+)
+def test_a_state_that_holds_rules(key: tuple[str | int, ...], value: bytes) -> None:
+    state = ConfigState()
+    state.apply(0, encode_key(key), value)
+    assert state.holds_rules
+    state.apply(1, encode_key(key), None)
+    assert not state.holds_rules
+
+
 def test_bad_meta_is_not_taken_for_an_empty_topic() -> None:
     state = ConfigState()
     put(state, 0, ("meta",), META)
@@ -457,7 +492,7 @@ def record(key: tuple[str | int, ...], n: int) -> tuple[bytes, bytes | None]:
         return encode_key(key), b"{}"
     value: Any
     if key[0] == "meta":
-        value = Meta(FORMAT, ("k",), f"t{n}", "s", False, None)
+        value = Meta(FORMAT, ("k",), f"t{n}", "r", "s", False, None)
     elif key[0] == "rule":
         value = head(str(key[1]), version=n)
     elif key[0] == "version":

@@ -21,7 +21,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, TypedDict
+from typing import Any, Protocol, TypedDict
 
 from patternstudio.api.alerts import Subscription, TooManySubscribers
 from patternstudio.api.backend import AlertFeed
@@ -84,6 +84,27 @@ def describe(definition: WebhookDefinition, stats: dict[str, int] | None = None)
         "created_at_ms": definition.created_at_ms,
         "stats": dict.fromkeys((*WEBHOOK_OUTCOMES, "queue_depth"), 0) if stats is None else stats,
     }
+
+
+class Described(Protocol):
+    def describe(self) -> WebhookOut: ...
+
+
+class Webhooks(Protocol):
+    """What the routes and the app need: a :class:`WebhookRegistry`, or webhooks in Kafka."""
+
+    def define(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        rule_ids: Sequence[str] = (),
+        description: str = "",
+    ) -> WebhookDefinition: ...
+    def get(self, webhook_id: str) -> Described: ...
+    def list(self) -> Sequence[Described]: ...
+    def start(self, feed: AlertFeed) -> None: ...
+    def stop(self) -> None: ...
 
 
 def _redact(url: str) -> str:

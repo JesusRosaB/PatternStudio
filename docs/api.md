@@ -34,7 +34,8 @@ resolve to `::1` first, where the broker does not listen.
 `serve` options: `--host` (127.0.0.1), `--port` (8000), `--db`, and for Kafka `--events-topic
 TOPIC[=STREAM]` (`patternstudio.events=default`), `--rules-topic` (`patternstudio.rules`),
 `--alerts-topic` (`patternstudio.alerts`). Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
-memory and lost on exit.
+memory and lost on exit. `--config-topic` takes the place of the database: see
+[Several instances](#several-instances).
 
 Exit codes: 0 clean stop, 1 failure, 2 invalid arguments or environment, 3 missing extra.
 
@@ -55,11 +56,55 @@ On a stop signal `serve` waits for open requests for the dry-run timeout or `ING
 is longer, plus 5 s (15 s by default) and then stops the backend and the webhooks. In Kafka mode this takes up to `INGEST_TIMEOUT_S` for the
 messages that are left, 10 s for the reader of the alerts and 2 s for the webhooks. So the grace period of
 a container must be longer than `max(DRYRUN_TIMEOUT_S, INGEST_TIMEOUT_S) + INGEST_TIMEOUT_S + 17` seconds:
-45 s with the defaults, 80 s with `INGEST_TIMEOUT_S=30`.
+45 s with the defaults, 80 s with `INGEST_TIMEOUT_S=30`. With `--config-topic`, a signal that comes before the start is
+complete ends it too, with exit code 0; it takes about 10 s if Kafka does not answer.
 
 **Run one API process per database file.** The rule write lock, the embedded engine, the alert
 buffer and the webhooks live in the process, so two processes on one file end up running different
 rules.
+
+### Several instances
+
+With `--config-topic TOPIC` rules, their versions, streams and webhooks are in a Kafka topic instead of a
+database, and any number of API processes can serve them. Each one takes changes, and the others have them
+a moment later. A change writes the config topic and the rules topic in one transaction, so a stored rule is
+always deployed: `deploy_status` is always `deployed`, and 502 `deploy_failed` does not occur.
+
+```
+kafka-topics.sh --create --topic patternstudio.config --partitions 1 --replication-factor 3 \
+    --config cleanup.policy=compact --config min.insync.replicas=2 --bootstrap-server ...
+python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-topic patternstudio.config
+```
+
+- The topic must have **one partition** and be compacted. The rules topic must have one partition too.
+  `--config-topic` needs `--bootstrap`, and excludes `--db` and `PATTERNSTUDIO_API_DB` (exit code 2).
+- **All instances need the same settings**: event key fields, events topic, rules topic and default stream. The first one
+  writes them into the topic, and they cannot be changed afterwards. One with other settings ends with code 1, and
+  its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.
+- **At the start** an instance reads both topics and does not publish every rule again. It writes only those
+  whose record in the rules topic is missing or is not the one that the config topic names, and logs their ids.
+  If a topic cannot be read or written, it ends with code 1 after one to a few minutes; the log names a missing
+  permission with topic, operation and user. [Permissions](runtime.md#permissions) lists what the user needs.
+- **Only the API may write the rules topic.** A record that comes from elsewhere, for example from an API of
+  2.0 that still runs, is used by the workers. The API logs it and counts it in
+  `patternstudio_config_foreign_rule_records_total`. The next start of an instance replaces it, and so does a
+  change of that rule.
+- **A config topic without any rule next to a rules topic with rules refuses the start**: the instance would take
+  these rules away from the workers. This is so if the config topic was deleted, or if the rules belong to an API
+  with a database. There is no import from a database yet. To start without these rules, use a new config topic and
+  a new rules topic, or write a tombstone for each rule into the rules topic.
+- **A rule whose config record cannot be read** is left alone: the start does not compare what the rules topic has
+  for it, and the log names it.
+- **If the config topic is deleted or made again while instances run**, they refuse every change (503
+  `backend_unavailable`), go on answering reads and taking events, and never fill the new topic. The same holds
+  when a newer release has written a format that this one does not know. Stop all of them before you start one
+  with a new topic.
+- **A change can answer 503 `outcome_unknown`**: Kafka did not confirm it in time, and it may have been made or
+  not. This can also happen without a fault, when several instances make changes at the same time. Read the
+  object before you repeat the request. After `rules_busy` and `backend_unavailable` nothing was changed.
+- **Not shared yet:** the alerts in memory and their `seq` numbers, the limits of the assistant and of
+  dry-runs, connections and metrics are those of one instance. **Webhooks are stored but not delivered** in
+  this mode; the log says so at the start. `--webhooks-topic` is reserved for that.
 
 ## Authentication
 
@@ -106,6 +151,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Text value or key in an event | 256 characters | `MAX_EVENT_STRING_LEN` | event rejected by index |
 | Nesting of an event | 64 levels | fixed | event rejected by index |
 | Rule JSON | 262 144 bytes | `MAX_RULE_BYTES` | 413 `rule_too_large` |
+| One record in Kafka (`--config-topic`) | the limit of the topic, 1 MiB by default | `max.message.bytes` of the topic | 413 `rule_too_large`; for a stream or webhook 413 `payload_too_large`. Nothing was changed |
 | Stored rules | 1 000 | `MAX_RULES` | 409 `rule_limit` |
 | Versions kept per rule | 100, the current one included | `MAX_RULE_VERSIONS` | the oldest are deleted |
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
@@ -169,7 +215,7 @@ itself.
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
-| 503 | `backend_unavailable`, `ingest_busy` (with `Retry-After`), `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
+| 503 | `backend_unavailable`, `ingest_busy` (with `Retry-After`), `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `outcome_unknown` (the change may have been made or not, see [Several instances](#several-instances)), `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
 For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
 entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
@@ -337,7 +383,8 @@ stream and tell them apart by a field instead. The template `order_payment_join`
   wrongly split events, until each is fixed, disabled or deleted.
 - Other producers of the events topic must use the same keys and librdkafka's CRC32 partitioner.
 - The events topic carries one stream; events for another one are rejected by index.
-- One API instance should own the rules topic. If the rule database is lost, rules left in the topic
+- With a database, one API instance should own the rules topic (for more, see
+  [Several instances](#several-instances)). If the rule database is lost, rules left in the topic
   keep running and the API cannot list or delete them.
 - **TLS and SASL.** The options come from `PATTERNSTUDIO_KAFKA_*` variables or from a file
   (`--kafka-config-file` or `PATTERNSTUDIO_KAFKA_CONFIG_FILE`), the same ones for the API and the workers:
@@ -365,7 +412,8 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
   `EventSource` cannot send the token; use `fetch` or another client.
 - `POST /v2/webhooks` registers a URL that gets every alert, or those of `rule_ids`.
 
-**The alert buffer and the webhook registry belong to one API process and are lost when it stops.**
+**The alert buffer and the webhook registry belong to one API process and are lost when it stops.** (With
+`--config-topic` the webhooks are kept, but not delivered yet.)
 Behind a load balancer each instance has its own `seq` numbers and its own webhooks, so a client can
 miss alerts or webhooks when its requests reach another instance. In Kafka mode the durable record is
 the alerts topic; in embedded mode there is none.
@@ -528,7 +576,10 @@ Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 `patternstudio_`: `http_requests_total`, `http_request_duration_seconds`, `ingest_events_total`,
 `alerts_emitted_total`, `ai_generate_attempts_total`, `ai_generate_failures_total`,
 `rules{deploy_status}`, `webhook_events{outcome}`, `webhook_queue_depth`, `sse_subscribers`,
-`sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change.
+`sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change. With `--config-topic` also
+`config_foreign_rule_records_total`: alert on any increase, and `config_reader_up{topic="config"|"rules"}`: alert on 0.
+Then this instance no longer knows what is new in that topic, for example because the topic was made again: with
+`config` it refuses changes, with `rules` it no longer finds foreign records. The log says why.
 
 - Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read there are no `rules`
   samples, and an error is in the log, so alert on `absent(patternstudio_rules)` too.

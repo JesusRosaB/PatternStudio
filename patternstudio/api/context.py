@@ -24,12 +24,13 @@ from patternstudio.api.store import (
     VersionNotFound,
 )
 from patternstudio.api.streams import StreamRegistry
-from patternstudio.api.webhooks import WebhookRegistry
+from patternstudio.api.webhooks import Webhooks
 from patternstudio.ir.models import Rule
 from patternstudio.nl.provider import NLProvider
 
 if TYPE_CHECKING:
     from patternstudio.api.changes import Changes
+    from patternstudio.api.replica import Replica
 
 log = logging.getLogger("patternstudio.api")
 
@@ -44,9 +45,10 @@ class ApiContext:
     changes: Changes
     streams: StreamRegistry
     backend: Backend
-    webhooks: WebhookRegistry
+    webhooks: Webhooks
     alert_streams: AlertStreams
     nl: NLProvider | None = None
+    replica: Replica | None = None  # with the state in the config topic
     metrics: Metrics = field(default_factory=Metrics)
 
 
