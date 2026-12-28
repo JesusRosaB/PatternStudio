@@ -59,7 +59,8 @@ class Record:
 
     ``ts_ms`` is the broker/producer timestamp; ``append_time`` is true when it is the time at
     which the leader broker appended the record (``LogAppendTime``). A record without a value
-    has ``value == b""``.
+    has ``value == b""``. ``headers_unreadable`` is true when the record has headers that the
+    client cannot decode: ``headers`` is then empty, and what they said is not known.
     """
 
     topic: str
@@ -70,6 +71,7 @@ class Record:
     ts_ms: int
     append_time: bool = False
     headers: Headers = ()
+    headers_unreadable: bool = False
 
     @property
     def is_time_marker(self) -> bool:

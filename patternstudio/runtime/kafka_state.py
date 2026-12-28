@@ -745,10 +745,19 @@ class KafkaSnapshotStore:
         self._ends.close()
 
 
+def _headers_of(msg: Any) -> dict[str, Any]:
+    """The headers of a record; none if the client cannot decode them (a name that is not UTF-8
+    makes it raise ``SystemError``). The message is not asked a second time."""
+    try:
+        return dict(msg.headers() or ())
+    except Exception:  # noqa: BLE001 - one record must not end the worker
+        return {}
+
+
 def _placed_with(msg: Any) -> int | None:
     """How many partitions the state topic had for the writer of this record."""
     try:
-        return int(dict(msg.headers() or ())["of"]) or None
+        return int(_headers_of(msg)["of"]) or None
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -757,7 +766,7 @@ def _parse(msg: Any) -> _Part | None:
     value = msg.value()
     if value is None:
         return None
-    headers = dict(msg.headers() or ())
+    headers = _headers_of(msg)
     try:
         return bytes(headers["snapshot"]), int(headers["parts"]), bytes(value)
     except (KeyError, TypeError, ValueError):

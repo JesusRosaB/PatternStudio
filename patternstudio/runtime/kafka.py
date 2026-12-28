@@ -208,6 +208,7 @@ from patternstudio.ir.models import Rule
 from patternstudio.runtime.contracts import (
     CommitFailedError,
     FatalSinkError,
+    Headers,
     RebalanceCallback,
     Record,
     RuleUpdate,
@@ -561,6 +562,7 @@ class KafkaSource:
         self._assigned_cb: RebalanceCallback | None = None
         self._closed = False
         self._member: Any | None = None
+        self._header_logs = LogLimit()
         self._consumer = factory(conf)
         self._consumer.subscribe(
             self.topics,
@@ -662,6 +664,7 @@ class KafkaSource:
                 continue
             value = msg.value()
             ts_type, ts = msg.timestamp()
+            headers, unreadable = self._headers_of(msg)
             out.append(
                 Record(
                     msg.topic(),
@@ -670,8 +673,9 @@ class KafkaSource:
                     msg.key(),
                     b"" if value is None else bytes(value),
                     ts if ts_type != _TIMESTAMP_NOT_AVAILABLE and ts >= 0 else 0,
-                    ts_type == _TIMESTAMP_LOG_APPEND_TIME,
-                    tuple(msg.headers() or ()),
+                    ts_type == _TIMESTAMP_LOG_APPEND_TIME and ts >= 0,
+                    headers,
+                    unreadable,
                 )
             )
         owned = self._owned
@@ -681,6 +685,27 @@ class KafkaSource:
             for r in out
             if (r.topic, r.partition) in owned and (r.topic, r.partition) not in pending
         ]
+
+    def _headers_of(self, msg: Any) -> tuple[Headers, bool]:
+        """The headers of a message, and whether they could not be read.
+
+        Any producer can write a header name that is not UTF-8, and the client then raises
+        (``SystemError``). It must be asked only once: after a failure the message is not in a
+        state to be asked again."""
+        try:
+            return tuple(msg.headers() or ()), False
+        except Exception as exc:  # noqa: BLE001 - one record must not end the worker
+            skipped = self._header_logs.check("headers")
+            if skipped is not None:
+                logger.warning(
+                    "the headers of %s[%d] offset %d cannot be read (%s)%s",
+                    msg.topic(),
+                    msg.partition(),
+                    msg.offset(),
+                    type(exc).__name__,
+                    left_out(skipped),
+                )
+            return (), True
 
     def _handle_error(self, err: Any) -> None:
         code = _code(err)

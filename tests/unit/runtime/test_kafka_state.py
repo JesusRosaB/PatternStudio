@@ -451,6 +451,21 @@ def test_damaged_data_counts_as_corrupt_and_gives_nothing(
     assert _store(state).load("t", 0) == _doc(2)
 
 
+def test_headers_that_cannot_be_read_count_as_corrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = _State(partitions=1)
+    _store(state).save("t", 0, _doc(1))
+
+    def unreadable(self: _Msg) -> Any:
+        raise SystemError("returned a result with an exception set")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Msg, "headers", unreadable)
+        store = _store(state)
+        assert store.load("t", 0) is None and store.corrupt_count == 1
+    store.save("t", 0, _doc(2))
+    assert _store(state).load("t", 0) == _doc(2)
+
+
 def test_keys_of_others_in_the_topic_are_ignored() -> None:
     state = _State(partitions=1)
     store = _store(state)
