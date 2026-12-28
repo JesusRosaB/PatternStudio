@@ -647,3 +647,366 @@ def test_runtime_package_has_no_transport_imports() -> None:
         for banned in ("kafka", "confluent", "fastapi", "requests"):
             assert f"import {banned}" not in source
             assert f"from {banned}" not in source
+
+
+# ------------------------------------------------------------------ broker time
+KEYS_2_0 = {
+    "v",
+    "topic",
+    "partition",
+    "next_offset",
+    "engine",
+    "rules_version",
+    "watermark",
+    "saved_at_ms",
+}
+FIVE_MIN = 300_000
+
+
+def _absence(within_ms: int = 600) -> dict[str, Rule]:
+    rule = _absent_rule().model_dump(mode="json")
+    rule["pattern"]["within_ms"] = within_ms
+    return {"absent": Rule.model_validate(rule)}
+
+
+def _brokered(rules: dict[str, Rule], ttl: int | None = None) -> PartitionRuntime:
+    rt = PartitionRuntime(TOPIC, PART, rules, ttl)
+    rt.enter_broker_time(0)
+    return rt
+
+
+def _feed(rt: PartitionRuntime, append_ms: int, t: str = "-", k: str = "x") -> list[Match]:
+    """One record, as the worker takes it: what was due before it, then the event."""
+    now, out = rt.advance_to(append_ms)
+    event_id = f"{rt.topic}:{rt.partition}:{rt.next_offset}"
+    out = out + rt.engine.on_event({"t": t, "k": k, "v": 1}, now, event_id=event_id, now_ms=now)
+    rt.next_offset += 1
+    return out
+
+
+def _shifts(rt: PartitionRuntime, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    shifts: list[int] = []
+    real = rt.engine.shift_time
+
+    def shift_time(ms: int) -> None:
+        shifts.append(ms)
+        real(ms)
+
+    monkeypatch.setattr(rt.engine, "shift_time", shift_time)
+    return shifts
+
+
+def _restore(rt: PartitionRuntime, now_ms: int, ttl: int | None = None) -> PartitionRuntime:
+    return PartitionRuntime.restore(_json_roundtrip(rt.snapshot(now_ms)), {}, ttl)
+
+
+def test_event_at_the_limit_cancels() -> None:
+    rt = _brokered(_absence(600))
+    _feed(rt, 1000, "A")
+    assert rt.advance_to(1600) == (1600, [])
+    assert _feed(rt, 1600, "B") == []
+    assert rt.advance_to(10_000)[1] == []
+
+
+def test_one_later_does_not() -> None:
+    rt = _brokered(_absence(600))
+    _feed(rt, 1000, "A")
+    now, (match,) = rt.advance_to(1601)
+    assert (now, match.ts_ms) == (1601, 1600)
+
+
+def test_a_record_with_an_older_append_time_counts_at_the_partition_time() -> None:
+    rt = _brokered(_absence(600))
+    _feed(rt, 1000, "A")
+    assert len(_feed(rt, 1700)) == 1
+    assert rt.advance_to(1500) == (1700, [])
+    assert rt.watermark == 1699
+
+
+def test_advance_to_needs_broker_time() -> None:
+    with pytest.raises(RuntimeError, match="broker time"):
+        PartitionRuntime(TOPIC, PART, {}, None).advance_to(1)
+
+
+def test_snapshot_without_broker_time_has_the_keys_of_2_0() -> None:
+    saved = json.loads(Path(__file__).with_name("snapshot_2_0_0.json").read_text("utf-8"))
+    rt = PartitionRuntime(TOPIC, PART, _all_rules(), None)
+    assert rt.clock is None
+    assert set(rt.snapshot()) == KEYS_2_0 == set(saved["snapshot"])
+
+
+def test_round_trip_in_broker_time() -> None:
+    rt = _brokered(_absence())
+    _feed(rt, 5000, "A")
+    snap = _json_roundtrip(rt.snapshot(9000))
+    assert snap["v"] == 1
+    assert set(snap) == KEYS_2_0 | {"broker_time"}
+    assert snap["broker_time"] == {"t": 5000, "newest": 5000}
+    back = PartitionRuntime.restore(snap, {}, None)
+    assert back.clock is not None
+    assert back.clock.time_ms == 5000
+    assert back.snapshot(9000) == snap
+
+
+def test_broker_time_starts_after_the_watermark() -> None:
+    rt = PartitionRuntime(TOPIC, PART, _absence(), None)
+    rt.advance_watermark(10_000)
+    rt.enter_broker_time(9000)
+    clock = rt.clock
+    assert clock is not None
+    assert clock.time_ms == 10_001
+    rt.enter_broker_time(20_000)
+    assert rt.clock is clock
+    assert rt.advance_to(4000) == (10_001, [])  # the worker was behind
+    assert clock.steps_back == 0
+
+
+def test_snapshot_right_after_the_switch() -> None:
+    rt = PartitionRuntime(TOPIC, PART, {}, None)
+    rt.enter_broker_time(7)
+    assert rt.snapshot(8)["broker_time"] == {"t": 7, "newest": None}
+    assert _restore(rt, 8).snapshot(8) == rt.snapshot(8)
+
+
+def _asleep(rules: dict[str, Rule]) -> PartitionRuntime:
+    """An order at 1000, saved at 2000, and the worker is down until 302 000."""
+    old = PartitionRuntime(TOPIC, PART, rules, None)
+    _drive(old, [("event", 1000, {"t": "A", "k": "x"}), ("wm", 2000, {})])
+    rt = _restore(old, 2000)
+    rt.enter_broker_time(302_000)
+    return rt
+
+
+def test_a_payment_of_the_downtime_cancels_the_absence() -> None:
+    rt = _asleep(_absence(600_000))
+    assert _feed(rt, 10_000, "B") == []  # the order now stands at 301 000
+    assert _feed(rt, 2_000_000) == []
+
+
+def test_a_payment_of_the_downtime_completes_the_sequence() -> None:
+    rt = _asleep({"seq": _seq_rule(within=600_000)})
+    assert [m.rule_id for m in _feed(rt, 10_000, "B")] == ["seq"]
+
+
+def test_a_payment_in_the_same_poll_as_the_switch_cancels_the_absence() -> None:
+    """The watermark is the clock before the poll, so it is behind the events of that poll."""
+    rt = PartitionRuntime(TOPIC, PART, _absence(600), None)
+    _drive(rt, [("wm", 100_000, {}), ("event", 100_050, {"t": "A", "k": "x"})])
+    rt.enter_broker_time(100_051)
+    assert _feed(rt, 100_020, "B") == []
+    assert _feed(rt, 200_000) == []
+
+
+def test_what_was_due_by_the_clock_at_the_switch_fires_with_the_first_record() -> None:
+    """As in 2.0: a payment that was read after the limit does not cancel the absence."""
+    payment = {"t": "B", "k": "x"}
+    old = PartitionRuntime(TOPIC, PART, _absence(600), None)
+    _drive(old, [("event", 1000, {"t": "A", "k": "x"}), ("wm", 1500, {})])
+    rt = _restore(old, 1500)
+    rt.start_timers(1500)
+    rt.enter_broker_time(1700)
+    assert rt.watermark == 1500
+    now, (match,) = rt.advance_to(1590)
+    assert (now, match.ts_ms, rt.watermark) == (1700, 1600, 1699)
+    assert [m.ts_ms for m in _drive(old, [("event", 1700, payment), ("wm", 1700, {})])] == [1600]
+
+
+def test_the_clock_of_the_new_host_is_behind_the_last_poll_of_the_old_one() -> None:
+    old = PartitionRuntime(TOPIC, PART, _absence(6000), None)
+    _drive(old, [("wm", 10_000, {}), ("event", 10_050, {"t": "A", "k": "x"})])
+    rt = _restore(old, 10_100)
+    rt.enter_broker_time(9100)
+    assert _feed(rt, 9500, "B") == []
+    assert _feed(rt, 50_000) == []
+
+
+def _count_rule() -> dict[str, Rule]:
+    rule = _window_rule().model_dump(mode="json")
+    rule["pattern"] |= {"agg": "count", "op": ">=", "value": 3}
+    rule["pattern"]["window"]["size_ms"] = 60_000
+    return {"win": Rule.model_validate(rule)}
+
+
+def test_a_window_goes_on_over_the_switch() -> None:
+    rt = PartitionRuntime(TOPIC, PART, _count_rule(), None)
+    event = {"t": "A", "k": "x", "v": 1}
+    assert _drive(rt, [("wm", 100_000, {}), *[("event", 100_050, event)] * 2]) == []
+    rt.enter_broker_time(100_060)
+    assert len(_feed(rt, 100_020)) == 1
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_the_clock_of_the_worker_was_set_back_before_the_switch(restored: bool) -> None:
+    """Neither the watermark nor the clock covers the last events then."""
+    rt = PartitionRuntime(TOPIC, PART, _absence(600) | _count_rule(), None)
+    event = {"t": "A", "k": "x", "v": 1}
+    _drive(rt, [("wm", 100_000, {}), *[("event", 100_050, event)] * 2])
+    if restored:
+        rt = _restore(rt, 90_000)
+        assert rt.stopped_ms == 90_000
+    rt.enter_broker_time(90_000)
+    assert [m.rule_id for m in _feed(rt, 90_010, "B")] == ["win"]
+    assert rt.clock is not None
+    assert rt.clock.time_ms == 100_050
+    assert _feed(rt, 200_000) == []
+
+
+def test_runs_moved_by_an_earlier_pause_are_not_after_the_switch() -> None:
+    old = PartitionRuntime(TOPIC, PART, _absence(6000), None)
+    _drive(old, [("wm", 10_000, {}), ("event", 10_050, {"t": "A", "k": "x"})])
+    rt = _restore(old, 9000)  # its clock had been set back
+    rt.start_timers(12_000)  # the order now stands at 13 050
+    rt.enter_broker_time(12_000)
+    assert _feed(rt, 11_000, "B") == []
+    assert _feed(rt, 50_000) == []
+
+
+def test_a_step_back_is_known_after_a_restart() -> None:
+    rt = _brokered(_absence())
+    _feed(rt, 4_000_000, "A")
+    _feed(rt, 400_000)
+    back = _restore(rt, 1)
+    assert back.clock is not None
+    assert (back.clock.time_ms, back.clock.newest_ms) == (4_000_000, 4_000_000)
+    _feed(back, 401_000)
+    assert (back.clock.steps_back, back.clock.behind_ms) == (1, 3_599_000)
+
+
+def test_switch_after_a_2_0_snapshot_shifts_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = PartitionRuntime(TOPIC, PART, _absence(600_000), None)
+    _drive(old, [("event", 1000, {"t": "A", "k": "x"}), ("wm", 2000, {})])
+    rt = _restore(old, 2000)
+    shifts = _shifts(rt, monkeypatch)
+    awake = 2000 + FIVE_MIN
+    rt.enter_broker_time(awake)
+    assert _feed(rt, awake) == []
+    assert shifts == [FIVE_MIN]
+    assert rt.stopped_since(awake) == awake - FIVE_MIN  # if it is restored from the old snapshot
+
+    again = _restore(rt, awake)
+    shifts = _shifts(again, monkeypatch)
+    assert again.stopped_ms is None
+    again.enter_broker_time(awake + FIVE_MIN)
+    again.stop_timers(awake)
+    again.start_timers(awake + FIVE_MIN)
+    assert again.stopped_ms is None
+    assert shifts == []
+    # the order had 599 s left when the worker went down, and has them from the switch on
+    assert again.advance_to(601_000 + FIVE_MIN)[1] == []
+    assert len(again.advance_to(601_001 + FIVE_MIN)[1]) == 1
+
+
+def test_a_clock_that_is_behind_the_snapshot_takes_no_time_from_open_runs() -> None:
+    """Partition time does not step back with it, so the runs must not either."""
+    old = PartitionRuntime(TOPIC, PART, _absence(6000), None)
+    _drive(old, [("event", 10_000, {"t": "A", "k": "x"}), ("wm", 14_000, {})])
+    rt = _restore(old, 14_000)
+    rt.enter_broker_time(11_000)
+    assert rt.shift_ms == 0
+    assert _feed(rt, 11_000) == []
+    assert _feed(rt, 16_000, "B") == []
+    assert rt.advance_to(20_000)[1] == []
+
+
+def test_a_deadline_before_the_saved_time_fires_with_the_first_record() -> None:
+    """The runs were moved back by a clock that was behind, before the switch."""
+    old = PartitionRuntime(TOPIC, PART, _absence(6000), None)
+    _drive(old, [("event", 10_000, {"t": "A", "k": "x"}), ("wm", 14_000, {})])
+    for restored in (False, True):
+        rt = _restore(old, 14_000)
+        rt.start_timers(11_000)  # the deadline is now 13_000
+        rt.enter_broker_time(11_000)
+        if restored:
+            rt = _restore(rt, 11_000)
+        now, matches = rt.advance_to(13_500)
+        assert (now, [m.ts_ms for m in matches]) == (14_001, [13_000])
+        assert rt.advance_to(13_600) == (14_001, [])
+
+
+def test_finished_windows_are_released_in_broker_time() -> None:
+    """No rule has a deadline and there is no TTL: time alone frees the keys."""
+    rt = _brokered({"win": _window_rule()})
+    for i in range(500):
+        _feed(rt, 1000 * i, k=f"k{i}")
+    assert rt.engine.state_size() <= 6
+    rt.advance_to(1_000_000)
+    assert rt.engine.state_size() == 0
+
+
+def test_the_ttl_evicts_in_broker_time() -> None:
+    endless = _seq_rule().model_dump(mode="json")
+    endless["pattern"]["within_ms"] = None
+    rt = _brokered({"seq": Rule.model_validate(endless)}, ttl=10_000)
+    _feed(rt, 1000, "A")
+    rt.advance_to(11_000)
+    assert rt.engine.state_size() == 1
+    rt.advance_to(12_001)
+    assert rt.engine.state_size() == 0
+    assert rt.engine.stats["evicted_partitions"] == 1
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    log=st.lists(
+        st.tuples(st.integers(-15_000, 4000), st.sampled_from("ABC"), st.sampled_from("xyz")),
+        max_size=40,
+    ),
+    split=st.integers(0, 40),
+    ttl=st.sampled_from([None, 2500]),
+)
+def test_restore_in_broker_time_equals_uninterrupted_run(
+    log: list[tuple[int, str, str]], split: int, ttl: int | None
+) -> None:
+    late = _seq_rule("late").model_dump(mode="json")
+    late |= {"time_semantics": "event", "allowed_lateness_ms": 500}
+    rules = _all_rules() | {"late": Rule.model_validate(late)}
+    records, append = [], 100_000
+    for step, t, k in [*log, (4000, "C", "x"), (30_000, "C", "x")]:
+        append += step
+        records.append((append, t, k))
+
+    def run(rt: PartitionRuntime, part: list[tuple[int, str, str]]) -> list[Any]:
+        return [sorted(_view(_feed(rt, *record))) for record in part]
+
+    live = _brokered(rules, ttl)
+    expected = run(live, records)
+    first = _brokered(rules, ttl)
+    got = run(first, records[:split])
+    # the wall clock of the worker, far behind or ahead, changes nothing
+    second = _restore(first, split * 50_000, ttl) if split else first
+    got += run(second, records[split:])
+    assert got == expected
+    assert second.snapshot() == live.snapshot()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        5,
+        [],
+        {},
+        {"t": 1},
+        {"t": None, "newest": 1},
+        {"t": True, "newest": 1},
+        {"t": 1.0, "newest": 1},
+        {"t": 2**63, "newest": 1},
+        {"t": 1, "newest": "1"},
+        {"t": 1, "newest": 2**63},
+        {"t": 1, "newest": 1, "x": 1},
+    ],
+)
+def test_restore_rejects_a_malformed_broker_time(value: Any) -> None:
+    snap = _json_roundtrip(PartitionRuntime(TOPIC, PART, {}, None).snapshot())
+    with pytest.raises(ValueError, match="broker_time"):
+        PartitionRuntime.restore({**snap, "broker_time": value}, {}, None)
+
+
+def test_restored_time_is_never_behind_the_watermark_or_the_newest_record() -> None:
+    rt = _brokered({})
+    rt.advance_to(5000)
+    snap = _json_roundtrip(rt.snapshot())
+    for newest, time in ((None, 5000), (6000, 6000)):
+        broker_time = {"t": 10, "newest": newest}
+        back = PartitionRuntime.restore({**snap, "broker_time": broker_time}, {}, None)
+        assert back.advance_to(20) == (time, [])

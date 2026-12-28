@@ -107,6 +107,22 @@ def test_the_alerts_go_on_as_in_2_0_0(old: dict[str, Any], tmp_path: Path) -> No
     assert len(old["after"]) > 300
 
 
+def test_the_alerts_go_on_when_the_partition_switches_to_broker_time(old: dict[str, Any]) -> None:
+    """With append times equal to the times at which 2.0.0 read the events."""
+    runtime = PartitionRuntime.restore(old["snapshot"], rules(), TTL)
+    runtime.enter_broker_time(START + (HALF - 1) * 1000)
+    out = []
+    for i in range(HALF, STEPS):
+        key = i // 4 if i % 3 else i % 7
+        event = {"o": key, "t": "ABC"[(i * i + i // 5) % 3], "n": i}
+        now, due = runtime.advance_to(START + i * 1000)
+        out += sorted(m.match_id for m in due)
+        matches = runtime.engine.on_event(event, now, event_id=f"events:0:{i}", now_ms=now)
+        out += [m.match_id for m in matches]
+    out += sorted(m.match_id for m in runtime.advance_to(START + (STEPS - 1) * 1000 + 1)[1])
+    assert out == old["after"]
+
+
 def test_the_state_that_no_longer_matters_is_not_taken_over(old: dict[str, Any]) -> None:
     saved = {k: len(v) for k, v in old["snapshot"]["engine"]["partitions"].items()}
     runtime = PartitionRuntime.restore(old["snapshot"], rules(), TTL)
