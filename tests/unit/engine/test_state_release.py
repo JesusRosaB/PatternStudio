@@ -272,3 +272,49 @@ def test_the_alerts_are_the_same_as_without_the_release(
     old, old_size = _play(seed, ttl)
     assert new == old
     assert size <= old_size
+
+
+@pytest.mark.parametrize("kind", ["any_of", "all_of"])
+def test_a_child_that_does_not_say_when_it_is_over_keeps_the_state(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``expires_at`` is optional for a matcher of a plugin, also inside a composite."""
+
+    class _Silent:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "expires_at":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    engine = Engine(strict=True)
+    engine.add_rule(_rule("r", {"kind": kind, "items": [_window(1000), _window(2000)]}))
+    composite: Any = engine._matchers["r"]
+    children = (_Silent(composite.children[0]), composite.children[1])
+    object.__setattr__(composite, "children", children)  # it is frozen
+    engine.on_event({"t": "C", "v": 1, "o": 1}, 1000)
+    engine.on_watermark(10**9)
+    assert engine.state_size() == 1
+
+
+def test_release_drops_what_is_over_and_nothing_else() -> None:
+    engine = _engine(
+        _rule("window", _window(1000)),
+        _rule("cooldown", _ev("C"), cooldown_ms=1000),
+        _rule("open", _sequence("C", absent="B", within_ms=1000)),
+        _rule("endless", _sequence("C", "B")),
+        ttl=10_000,
+    )
+    engine.on_event({"t": "C", "v": 1, "o": 1}, START)
+    before = engine.snapshot()
+    engine.release(START + 1999)  # a window stays for its length more
+    assert engine.snapshot() == before
+    engine.release(START + 2001)
+    after = engine.snapshot()
+    assert {k for k, parts in after["partitions"].items() if parts} == {"open", "endless"}
+    engine.release(START + 10**6)  # past the TTL, which is not its business
+    assert engine.snapshot() == after
+    assert (after["watermark"], after["stats"]) == (before["watermark"], before["stats"])
+    assert len(engine.on_watermark(START + 2001)) == 1  # its deadline had not fired

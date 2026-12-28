@@ -225,11 +225,12 @@ class CompositeMatcher:
     def expires_at(self, state: dict[str, Any]) -> int | None:
         if any(r is not None for r in state["last"]):
             return None  # remembered without a limit; with one there is a deadline
-        ends = [
-            c.expires_at(state["children"][i])
+        asks = [
+            (getattr(c, "expires_at", None), state["children"][i])  # optional, as in the engine
             for i, c in enumerate(self.children)
             if not c.is_empty(state["children"][i])
         ]
+        ends = [None if ask is None else ask(child) for ask, child in asks]
         known = [end for end in ends if end is not None]
         return max(known) if known and len(known) == len(ends) else None
 

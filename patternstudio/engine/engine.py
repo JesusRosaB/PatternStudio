@@ -728,11 +728,29 @@ class Engine:
             for entry in enabled:
                 if not entry.stateless:  # stateless rules never hold deadlines
                     out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
+            self._earliest(self._alerts, alerts=True)  # drops the entries that are over now
         if self._idle_next is not None and self._idle_next <= ts_ms:
             self._drop_idle(ts_ms)
         if evict and self._overdue:
             self._evict_overdue(ts_ms)
         return out
+
+    def release(self, ts_ms: int) -> None:
+        """Drop the states that no event after ``ts_ms`` can need (module doc, Release), as
+        ``on_watermark(ts_ms)`` does, but fire no deadline, evict nothing and keep the watermark.
+        """
+        if self._idle_next is not None and self._idle_next <= ts_ms:
+            self._drop_idle(ts_ms)
+
+    def restart_time(self) -> bool:
+        """Forget what time it is, if no state is left that depends on it; returns whether.
+
+        For a caller that goes on with another clock: the watermark of the old one would make events
+        late and hold back deadlines and the release of states."""
+        if self.state_size():
+            return False
+        self._watermark = self._ctx.watermark = self.newest_ms = None
+        return True
 
     def shift_time(self, ms: int) -> None:
         """Leave a pause of ``ms`` out of the time limits of processing-time rules.

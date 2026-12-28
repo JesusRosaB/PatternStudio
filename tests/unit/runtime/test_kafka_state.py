@@ -305,13 +305,14 @@ def test_groups_and_topics_that_share_the_state_topic_do_not_mix() -> None:
 @pytest.mark.parametrize("compacted", [False, True])
 def test_a_large_snapshot_is_cut_and_a_smaller_one_removes_the_rest(compacted: bool) -> None:
     state = _State()
-    store = _store(state, chunk_bytes=100)
-    store.save("t", 0, _doc(1, 2000))
-    assert len(state.rows()) > 10 and all(len(r.value or b"") <= 100 for r in state.rows())
+    # the large one takes 20 parts and the small one a single part with any zlib
+    store = _store(state, chunk_bytes=1000)
+    store.save("t", 0, _doc(1, 20_000))
+    assert len(state.rows()) >= 20 and all(len(r.value or b"") <= 1000 for r in state.rows())
     if compacted:
         state.compact()
-    fresh = _store(state, chunk_bytes=100)  # it learns from the load how many parts there are
-    assert fresh.load("t", 0) == _doc(1, 2000)
+    fresh = _store(state, chunk_bytes=1000)  # it learns from the load how many parts there are
+    assert fresh.load("t", 0) == _doc(1, 20_000)
     fresh.save("t", 0, _doc(2))
     if compacted:
         state.compact()

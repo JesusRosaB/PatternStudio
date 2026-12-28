@@ -110,7 +110,7 @@ def test_the_alerts_go_on_as_in_2_0_0(old: dict[str, Any], tmp_path: Path) -> No
 def test_the_alerts_go_on_when_the_partition_switches_to_broker_time(old: dict[str, Any]) -> None:
     """With append times equal to the times at which 2.0.0 read the events."""
     runtime = PartitionRuntime.restore(old["snapshot"], rules(), TTL)
-    runtime.enter_broker_time(START + (HALF - 1) * 1000)
+    runtime.enter_broker_time(START + (HALF - 1) * 1000, START + HALF * 1000)
     out = []
     for i in range(HALF, STEPS):
         key = i // 4 if i % 3 else i % 7
