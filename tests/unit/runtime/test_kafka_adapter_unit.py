@@ -28,6 +28,7 @@ from patternstudio.runtime import (
     match_to_dict,
 )
 from patternstudio.runtime import kafka as kafka_module
+from patternstudio.runtime.contracts import TIME_HEADER
 from patternstudio.runtime.kafka import (
     CONSUMER_TOLERATED,
     KAFKA_ERROR_CODES,
@@ -300,6 +301,89 @@ def test_poll_values_timestamps_and_tombstones() -> None:
         (b"k", _ev(n=1), 1000),
         (b"k", b"", 1001),
     ]
+
+
+def test_poll_says_which_timestamps_are_append_times() -> None:
+    cluster = FakeCluster()
+    for ts_type in (0, 1, 2):  # not available, create time, log append time
+        cluster.produce("t", 0, None, _ev(n=ts_type), ts_type=ts_type)
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert [(r.append_time, r.ts_ms) for r in src.poll(10)] == [
+        (False, 0),
+        (False, 1001),
+        (True, 1002),
+    ]
+
+
+def test_append_time_type_matches_confluent_kafka_when_installed() -> None:
+    try:
+        import confluent_kafka
+    except ImportError:
+        pytest.skip("confluent_kafka not installed")
+    assert confluent_kafka.TIMESTAMP_LOG_APPEND_TIME == 2
+
+
+def test_poll_keeps_headers_in_order_with_repeated_names() -> None:
+    cluster = FakeCluster()
+    headers = [("b", b"2"), ("a", None), ("b", b"1")]
+    cluster.produce("t", 0, None, _ev(n=1), headers=headers)
+    cluster.produce("t", 0, None, _ev(n=2))  # msg.headers() is None
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert [r.headers for r in src.poll(10)] == [(("b", b"2"), ("a", None), ("b", b"1")), ()]
+
+
+def test_only_a_record_without_value_and_with_the_header_is_a_time_marker() -> None:
+    cluster = FakeCluster()
+    marker = [(TIME_HEADER, b"1")]
+    cluster.produce("t", 0, None, None, headers=marker)
+    cluster.produce("t", 0, None, None)  # a tombstone
+    cluster.produce("t", 0, None, None, headers=[("other", b"1")])
+    cluster.produce("t", 0, None, _ev(n=1), headers=marker)  # an event, whatever its headers
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0)])
+    assert TIME_HEADER == "patternstudio-time"
+    assert [r.is_time_marker for r in src.poll(10)] == [True, False, False, False]
+
+
+class _UnreadableHeaders(FakeMessage):
+    """A header name that is not UTF-8: confluent-kafka raises ``SystemError`` from ``headers``."""
+
+    calls = 0
+
+    def headers(self) -> Any:
+        self.calls += 1
+        raise SystemError("returned a result with an exception set")
+
+
+def test_headers_that_cannot_be_read_do_not_stop_the_poll(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cluster = FakeCluster()
+    cluster.produce("t", 0, None, _ev(n=1), headers=[("a", b"1")])
+    src, consumer = _source(cluster)
+    consumer.rebalance("assign", [("t", 0), ("t", 1)])
+    bad = [_UnreadableHeaders("t", 1, i, b"k", _ev(n=0)) for i in range(3)]
+    consumer.errors.extend(bad)
+    recs = src.poll(10)
+    assert [(r.partition, r.offset, r.headers, r.headers_unreadable) for r in recs] == [
+        (1, 0, (), True),
+        (1, 1, (), True),
+        (1, 2, (), True),
+        (0, 0, (("a", b"1"),), False),
+    ]
+    assert recs[0].value == _ev(n=0)
+    assert [m.calls for m in bad] == [1, 1, 1]  # a second call is not safe
+    logged = [r for r in caplog.records if "headers" in r.getMessage()]
+    assert len(logged) == 1  # rate limited
+
+
+def test_an_append_time_without_a_time_is_not_one() -> None:
+    src, consumer = _source(FakeCluster({("t", 0): []}))
+    consumer.rebalance("assign", [("t", 0)])
+    consumer.errors.append(FakeMessage("t", 0, 0, None, _ev(n=1), _ts=(2, -1)))
+    assert [(r.append_time, r.ts_ms) for r in src.poll(10)] == [(False, 0)]
 
 
 TOLERATED_NAMES = (

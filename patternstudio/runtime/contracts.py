@@ -18,6 +18,12 @@ TopicPartition = tuple[str, int]
 
 RebalanceCallback = Callable[[set[TopicPartition]], None]
 
+Headers = tuple[tuple[str, bytes | None], ...]
+"""Record headers in the order of the log; a name may repeat."""
+
+TIME_HEADER = "patternstudio-time"
+"""Header of a time marker: a record without a value that states only the broker's time."""
+
 
 class SourceError(RuntimeError):
     """The source cannot deliver records (a non-transient consumer error, e.g. Kafka's
@@ -49,7 +55,13 @@ class CommitFailedError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class Record:
-    """One record of a partitioned log. ``ts_ms`` is the broker/producer timestamp."""
+    """One record of a partitioned log.
+
+    ``ts_ms`` is the broker/producer timestamp; ``append_time`` is true when it is the time at
+    which the leader broker appended the record (``LogAppendTime``). A record without a value
+    has ``value == b""``. ``headers_unreadable`` is true when the record has headers that the
+    client cannot decode: ``headers`` is then empty, and what they said is not known.
+    """
 
     topic: str
     partition: int
@@ -57,6 +69,14 @@ class Record:
     key: bytes | None
     value: bytes
     ts_ms: int
+    append_time: bool = False
+    headers: Headers = ()
+    headers_unreadable: bool = False
+
+    @property
+    def is_time_marker(self) -> bool:
+        """No value and the :data:`TIME_HEADER` header: not an event."""
+        return not self.value and any(name == TIME_HEADER for name, _ in self.headers)
 
 
 @dataclass(frozen=True, slots=True)

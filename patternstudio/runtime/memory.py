@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from patternstudio.engine.match import Match
 from patternstudio.runtime.contracts import (
     CommitFailedError,
+    Headers,
     RebalanceCallback,
     Record,
     RuleUpdate,
@@ -85,15 +86,28 @@ class MemoryBroker:
         """A copy of the partition's log."""
         return list(self._partition_log(topic, partition))
 
-    def produce(self, topic: str, key: bytes | None, value: bytes, ts_ms: int = 0) -> Record:
+    def produce(
+        self,
+        topic: str,
+        key: bytes | None,
+        value: bytes,
+        ts_ms: int = 0,
+        *,
+        partition: int | None = None,
+        append_time: bool = False,
+        headers: Headers = (),
+    ) -> Record:
+        """Append a record. An explicit ``partition`` wins over the key's."""
         parts = self._log(topic)
-        if key is None:
+        if partition is not None:
+            pass
+        elif key is None:
             partition = self._unkeyed_rr[topic] % len(parts)
             self._unkeyed_rr[topic] += 1
         else:
             partition = partition_for_key(key, len(parts))
-        log = parts[partition]
-        rec = Record(topic, partition, len(log), key, value, ts_ms)
+        log = self._partition_log(topic, partition)
+        rec = Record(topic, partition, len(log), key, value, ts_ms, append_time, headers)
         log.append(rec)
         return rec
 
