@@ -432,6 +432,9 @@ class Engine:
         self._table: tuple[Dispatch, tuple[RuleEntry, ...]] | None = ({}, ())
         self._tick = itertools.count()
         self._watermark: int | None = None
+        # No state of a processing-time rule is later than this (``None``: there was none). Not
+        # snapshotted: ``restore`` takes it from the slots.
+        self.newest_ms: int | None = None
         self.stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
         self._ctx = MatchContext(self.stats, max_run_events=max_run_events)
@@ -603,7 +606,12 @@ class Engine:
                     key = partition_key(event, entry.partition_by)  # only when matched
                     hits.append((pos, self._emit_stateless(rule, key, raw, event_id)))
                 continue
-            ts_ms = event_ts if now_ms is None or entry.time_semantics == "event" else now_ms
+            if entry.time_semantics == "event":
+                ts_ms = event_ts
+            else:
+                ts_ms = event_ts if now_ms is None else now_ms
+                if self.newest_ms is None or ts_ms > self.newest_ms:
+                    self.newest_ms = ts_ms
             key = partition_key(event, entry.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
             slot = parts.get(key)
@@ -737,6 +745,8 @@ class Engine:
             raise ValueError(f"shift_time needs an int, got {ms!r}")
         if ms == 0:
             return
+        if self.newest_ms is not None:
+            self.newest_ms += max(0, ms)  # windows do not move back
         for rule_id, parts in list(self._partitions.items()):
             if self._rules[rule_id].time_semantics == "event":
                 continue
@@ -1071,6 +1081,15 @@ class Engine:
         self._overdue = {}
         self._tick = tick
         self._watermark = self._ctx.watermark = watermark
+        self.newest_ms = max(
+            (
+                slot.last_seen_ts
+                for rule_id, parts in partitions.items()
+                if rules[rule_id].time_semantics != "event"
+                for slot in parts.values()
+            ),
+            default=None,
+        )
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update(stats)
 

@@ -33,7 +33,8 @@ pauses either: the timers never sleep.
 
 **Snapshot.** ``{"v": 1, "topic", "partition", "next_offset", "engine": Engine.snapshot(),
 "rules_version": {rule_id: version}, "watermark": int | None, "saved_at_ms": int | None}``, and
-in broker time ``"broker_time": {"t": int}``, the partition time. 2.0 rejects that key and loses the
+in broker time ``"broker_time": {"t": int, "newest": int | None}``: the partition time, and the
+largest append time read (``None`` before the first). 2.0 rejects that key and loses the
 open runs, so it is only there once the partition has switched.
 ``saved_at_ms`` may be missing or ``None`` (an older release, or a caller without a clock): the
 downtime is then unknown and counts as none. ``watermark`` was added in
@@ -178,7 +179,7 @@ class PartitionRuntime:
         self.stopped_ms: int | None = None  # asleep since (wall time); ``None``: timers running
         self.shift_ms = 0  # how far the runs were moved for pauses since the last save
         self.clock: BrokerClock | None = None  # ``None``: not in broker time
-        self._first_advance = False  # deadlines at or before the watermark may be waiting
+        self._first_advance = False  # something may be due although time stands still
         self.engine = Engine(
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
         )
@@ -232,20 +233,29 @@ class PartitionRuntime:
         if self.stopped_ms is None and self.clock is None:
             self.stopped_ms = since_ms
 
-    def enter_broker_time(self, now_ms: int | None = None) -> None:
-        """Take the time from the log from now on (module doc). No-op when it already does.
+    def enter_broker_time(self, now_ms: int) -> None:
+        """Take the time from the log from now on (module doc); ``now_ms`` is the wall time. No-op
+        when it already does.
 
-        Partition time goes on from :attr:`watermark`. A runtime that is asleep wakes up first, for
-        the last time, and needs ``now_ms`` (wall time; ``ValueError`` without it): as in
-        :meth:`start_timers`, except that a clock that is behind moves nothing back. Partition time
-        does not go back with it, so the open runs would only lose time."""
+        A runtime that is asleep wakes up first, for the last time: as in :meth:`start_timers`,
+        except that a clock that is behind moves nothing back. Partition time does not go back
+        with it, so the open runs would only lose time.
+
+        Partition time starts where no open run or window is ahead of it: records that were still
+        unread count at that time, as in 2.0, and not before the events they follow. The watermark
+        alone does not say it, since it is older than the last events, and neither does the clock,
+        which may have been set back. What is due by then fires with the next :meth:`advance_to`."""
         if self.clock is not None:
             return
+        start = [now_ms]
         if self.stopped_ms is not None:
-            if now_ms is None:
-                raise ValueError("a partition that is asleep needs now_ms to enter broker time")
+            start.append(self.stopped_ms)
             self._end_pause(max(0, now_ms - self.stopped_ms))
-        self.clock = BrokerClock(None if self.watermark is None else self.watermark + 1)
+        if self.watermark is not None:
+            start.append(self.watermark + 1)
+        if self.engine.newest_ms is not None:  # after the shift
+            start.append(self.engine.newest_ms)
+        self.clock = BrokerClock(max(start))
         self._first_advance = True
 
     def advance_to(self, append_ms: int) -> tuple[int, list[Match]]:
@@ -257,12 +267,12 @@ class PartitionRuntime:
         before = self.clock.time_ms
         now = self.clock.read(append_ms)
         first, self._first_advance = self._first_advance, False
-        if now != before:
+        if now == before and not first:
+            return now, []
+        if self.watermark is None or now - 1 > self.watermark:
             return now, self.advance_watermark(now - 1, every_event=True)
-        if first and self.watermark is not None:
-            # runs that ``start_timers`` moved back can be due although time stands still
-            return now, self.engine.on_watermark(self.watermark, evict=False)
-        return now, []
+        # runs that ``start_timers`` moved back can be due although time stands still
+        return now, self.engine.on_watermark(self.watermark, evict=False)
 
     def stopped_since(self, now_ms: int) -> int:
         """The wall time from which to count downtime if this runtime is dropped at ``now_ms`` and
@@ -354,8 +364,8 @@ class PartitionRuntime:
             "watermark": self.watermark,
             "saved_at_ms": now_ms if self.stopped_ms is None else self.stopped_ms,
         }
-        if self.clock is not None and self.clock.time_ms is not None:  # no time yet: no switch yet
-            data["broker_time"] = {"t": self.clock.time_ms}
+        if self.clock is not None:
+            data["broker_time"] = {"t": self.clock.time_ms, "newest": self.clock.newest_ms}
         return data
 
     @classmethod
@@ -403,9 +413,10 @@ class PartitionRuntime:
         Validating and atomic: malformed data (``v`` not exactly the int 1, missing/extra
         keys (``watermark``, ``saved_at_ms`` and ``broker_time`` may be missing), bad types,
         ``partition``/``next_offset`` outside ``0..2**63-1``, a ``watermark`` or ``saved_at_ms``
-        neither ``None`` nor an int64, a ``broker_time`` that is not ``{"t": int64}``, a negative or
-        non-int version, an engine rule without a version, an invalid engine snapshot)
-        raises ``ValueError`` and no runtime is built. Do not mutate ``data`` afterwards:
+        neither ``None`` nor an int64, a ``broker_time`` that is not
+        ``{"t": int64, "newest": int64 | None}``, a negative or non-int version, an engine rule
+        without a version, an invalid engine snapshot) raises ``ValueError``; no runtime is built.
+        Do not mutate ``data`` afterwards:
         restored matcher states may keep references to its event objects.
         """
         if not isinstance(data, Mapping):
@@ -424,10 +435,13 @@ class PartitionRuntime:
         broker_time = data.get("broker_time")
         if "broker_time" in data and not (
             isinstance(broker_time, dict)
-            and set(broker_time) == {"t"}
+            and set(broker_time) == {"t", "newest"}
             and is_watermark(broker_time["t"])
+            and (broker_time["newest"] is None or is_watermark(broker_time["newest"]))
         ):
-            raise _invalid(f"broker_time must be {{'t': int64}}: {broker_time!r}")
+            raise _invalid(
+                f"broker_time must be {{'t': int64, 'newest': int64 | None}}: {broker_time!r}"
+            )
         topic, partition, next_offset = data["topic"], data["partition"], data["next_offset"]
         if not isinstance(topic, str):
             raise _invalid(f"topic must be a str, got {topic!r}")
@@ -474,8 +488,10 @@ class PartitionRuntime:
         if broker_time is None:
             rt.stopped_ms = saved_at
         else:
-            start = broker_time["t"]
-            rt.clock = BrokerClock(start if watermark is None else max(start, watermark + 1))
+            start, newest = broker_time["t"], broker_time["newest"]
+            if watermark is not None:
+                start = max(start, watermark + 1)
+            rt.clock = BrokerClock(start if newest is None else max(start, newest), newest)
             rt._first_advance = True
         rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)
