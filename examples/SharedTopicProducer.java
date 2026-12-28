@@ -10,6 +10,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32;
@@ -85,7 +86,8 @@ public final class SharedTopicProducer {
         throw new IllegalArgumentException("a key field must be a text, a number, true, false or null");
     }
 
-    /** As Python writes it: 1.0 is 1, and 0.00001 is 1e-05. (Below 1e-307 a digit can differ.) */
+    /** As Python writes it: 1.0 is 1, and 0.00001 is 1e-05. (Below 1e-307 a digit can differ.)
+     * Locale.ROOT, because some locales have digits of their own. */
     private static String number(double value) {
         if (value == Math.rint(value)) {
             BigInteger whole = new BigDecimal(value).toBigInteger();
@@ -99,7 +101,7 @@ public final class SharedTopicProducer {
         String all = digits.unscaledValue().abs().toString();
         String fraction = all.length() > 1 ? "." + all.substring(1) : "";
         String sign = value < 0 ? "-" : "";
-        return sign + all.charAt(0) + fraction + String.format("e-%02d", -exponent);
+        return sign + all.charAt(0) + fraction + String.format(Locale.ROOT, "e-%02d", -exponent);
     }
 
     private static String quoted(String text) {
@@ -113,7 +115,8 @@ public final class SharedTopicProducer {
                 case '\t' -> out.append("\\t");
                 case '\b' -> out.append("\\b");
                 case '\f' -> out.append("\\f");
-                default -> out.append(c < 0x20 ? String.format("\\u%04x", (int) c) : String.valueOf(c));
+                default -> out.append(
+                        c < 0x20 ? String.format(Locale.ROOT, "\\u%04x", (int) c) : String.valueOf(c));
             }
         }
         return out.append('"').toString();

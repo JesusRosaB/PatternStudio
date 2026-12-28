@@ -100,6 +100,7 @@ jobs:
       - run: docker pull eclipse-temurin:21
       - run: python -m pytest -m integration tests/integration/test_shared_topic.py -k producers
         env:
+          PATTERNSTUDIO_NO_SKIPS: "1"
           PATTERNSTUDIO_KAFKA: 127.0.0.1:29092
 
   # the versions that pyproject.toml promises to support

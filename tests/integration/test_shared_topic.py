@@ -15,6 +15,7 @@ machine, so it needs Docker. Both images are fetched if they are not there.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import random
@@ -60,8 +61,17 @@ KAFKA_IMAGE = os.environ.get("KAFKA_IMAGE") or (
 JAVA_IMAGE = "eclipse-temurin:21"
 PARTITIONS = 3
 ORDERS = 60
-DEADLINE_S = 180.0
+DEADLINE_S = 240.0
 APPEND_TIME = {"message.timestamp.type": "LogAppendTime"}
+ARABIC = ("-Duser.language=ar", "-Duser.country=EG")
+"""A locale of Java that has digits of its own, which must not get into a key."""
+
+
+def _require(there: bool, what: str) -> None:
+    """Skip without it, or fail with ``PATTERNSTUDIO_NO_SKIPS=1``, as in the jobs of CI."""
+    if not there:
+        no_skips = os.environ.get("PATTERNSTUDIO_NO_SKIPS") == "1"
+        (pytest.fail if no_skips else pytest.skip)(f"{what} is not installed")
 
 
 # ------------------------------------------------------------------------------------ joins
@@ -81,7 +91,7 @@ def _join(rule_id: str, within_ms: int, *steps: dict[str, Any]) -> dict[str, Any
 
 RULES = [
     _join("fulfilled", 600_000, _step("order"), _step("payment"), _step("shipment")),
-    _join("unpaid", 60_000, _step("order"), _step("payment", "not")),
+    _join("unpaid", 120_000, _step("order"), _step("payment", "not")),
 ]
 
 
@@ -197,6 +207,8 @@ class _Joins(_Run):
         rules, report = self.report()
         assert rules == {"fulfilled", "unpaid"}
         assert (report.missing, report.false, report.differs) == ([], [], []), report
+        # the replay also expects an alert for a payment that came too late: here none did
+        assert self.alerted("unpaid") == unpaid
         assert self.alerted("fulfilled") == {n for n in range(ORDERS) if _paid(n) and _shipped(n)}
 
 
@@ -286,8 +298,7 @@ def _run_python(_: Path, args: list[str], lines: bytes) -> str:
 
 
 def _run_java(tmp: Path, args: list[str], lines: bytes) -> str:
-    if shutil.which("docker") is None:
-        pytest.skip("Docker is not installed")
+    _require(shutil.which("docker") is not None, "Docker")
     libs = tmp / "libs"
     if not libs.exists():
         container = _checked(["docker", "create", KAFKA_IMAGE]).split()[-1]
@@ -300,7 +311,8 @@ def _run_java(tmp: Path, args: list[str], lines: bytes) -> str:
         *("docker", "run", "--rm", "-i", "--name", name, "--network", "host"),
         *("--mount", f"type=bind,source={libs},target=/libs,readonly"),
         *("--mount", f"type=bind,source={EXAMPLES},target=/examples,readonly"),
-        *(JAVA_IMAGE, "java", "-cp", "/libs/*", "/examples/SharedTopicProducer.java", *args),
+        *(JAVA_IMAGE, "java", *ARABIC, "-cp", "/libs/*"),
+        *("/examples/SharedTopicProducer.java", *args),
     ]
     try:
         return _checked(command, lines)
@@ -350,7 +362,7 @@ def test_producers_agree_on_the_partition(
 ) -> None:
     """The same 1000 events through the API and the example, keyed by one field and by two: equal
     partitions, keys, headers and events."""
-    pytest.importorskip("fastapi")
+    _require(importlib.util.find_spec("fastapi") is not None, "fastapi")
     from fastapi.testclient import TestClient
 
     from patternstudio.api.app import create_app

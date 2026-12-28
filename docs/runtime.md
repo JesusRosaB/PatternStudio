@@ -841,13 +841,18 @@ such as `kafka-console-producer.sh` and Kafka Connect, choose the partition as i
 ### What to know
 
 - **Order.** Two events meet in the order in which they are in the partition. If different producers send an order and its payment at the same
-  moment, either can be first, and a sequence "order, then payment" does not match when the payment is. If that can happen, use an
-  `all_of`, which takes any order, or send both from one producer, the second after the first.
+  moment, either can be first. If the payment is, a sequence "order, then payment" does not match, and **"order without payment" gives a false
+  alert**. If that can happen, send both from one producer, the second after the first. For a rule that waits for both events, an `all_of`,
+  which takes any order, is another way; for an absence there is none.
 - **Misspelled names.** `paymnet` is a valid name that matches nothing. Look at the metric `events_without_rule`, and at `stream_events`, which counts
   the events of each stream. The API answers with a warning if the stream is not registered and any other is.
-- **Give every worker of the group `--shared-events` before you create rules that join streams.** One without it rejects such a rule,
-  so its partitions give no alerts of it, and when it takes a partition over it removes the rule and its open sequences from the saved state. It also takes all events of the topic for one stream. It counts
-  those with another name in the header (`foreign_stream_events`) and logs a warning; a worker of 2.0 does neither.
+- **Give every worker of the group `--shared-events` before you create rules that join streams.** One without it takes all events
+  of the topic for its own stream, so joins are lost, and absences can alert falsely, even after the partition has moved to a worker with the option:
+  - if the rule uses the stream of that worker, it rejects the rule, and removes it with its open sequences from the saved state of each partition it takes over;
+  - if not, it **accepts the rule without a word** and keeps the open sequences, but never sees the events that continue or cancel them.
+
+  So `rule_rejected` does not show every case. Watch `foreign_stream_events`, which must stay at 0: it counts the events whose header names another
+  stream, and the log has a warning. A worker of 2.0 has neither.
 - **With `--event-time`, all streams of a partition have one watermark.** A stream whose timestamps are behind those of the others is late
   and can be dropped, so set `--max-out-of-orderness-ms` for the slowest. Events of streams that no rule reads, or with a misspelled name, move the watermark too.
 - **Sending a dead letter again:** copy its header `patternstudio-stream`, or the event counts for the default stream.
@@ -864,13 +869,14 @@ active until the worker restarts. Rejected are rules in which a sequence, a wind
 - covers a stream that this worker is fed and another one that it is not.
 
 Branches of an `any_of` are independent, so each may use its own topic. A rule none of whose streams is
-fed is accepted and does nothing here, since other workers may share the rules topic.
+fed is accepted and does nothing here, since other workers may share the rules topic. If its topic is in truth a shared one, that
+loses joins ([What to know](#what-to-know)).
 
 - `--events TOPIC=STREAM` gives one topic to one stream and ignores the header. With `--events-topic` the API answers 409
   `streams_not_joinable` for any sequence, window or `all_of` over several streams. Two kinds of events in one stream can still be told apart by
   a field (`type == "order"`, `type == "payment"`).
-- **A worker with two shared topics** rejects every rule that keeps state, a cooldown included, because each stream may be in both. Only rules whose
-  streams all have a topic of their own in `--events` are accepted. Use one shared topic, or one group of workers for each.
+- **A worker with two shared topics** rejects a rule that keeps state, a cooldown included, unless all streams of the rule have a topic
+  of their own in `--events`: any other stream may be in both shared topics. Use one shared topic, or one group of workers for each.
 
 ## CLI
 
