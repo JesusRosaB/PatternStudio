@@ -9,6 +9,9 @@ line per event: ``run``, ``number``, ``stream``, ``key``, ``outcome`` and ``time
 it was sent). ``outcome`` is ``stored`` (confirmed: it must be in the events topic), ``refused``
 or ``unknown`` (no answer: it may or may not be there). ``compare_alerts.py`` reads the journal.
 
+It prints how many events had each outcome and the rate it reached, and fails (exit code 1) if the
+journal does not hold every event, if a request thread failed, or if nothing was stored.
+
 The API token is read from ``PATTERNSTUDIO_API_TOKEN``. With ``--target kafka`` the records go to
 the topic directly, with the stream header and the key and partitioner of the API; connections with
 TLS or SASL take ``--kafka-config-file`` or ``PATTERNSTUDIO_KAFKA_*``.
@@ -17,6 +20,7 @@ TLS or SASL take ``--kafka-config-file`` or ``PATTERNSTUDIO_KAFKA_*``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -26,7 +30,8 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TextIO
@@ -48,6 +53,17 @@ FLUSH_S = 60.0
 
 Item = tuple[int, str, dict[str, Any]]  # (number, key, event)
 Done = Callable[[int, str], None]
+
+
+class GeneratorError(Exception):
+    """The journal cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class Result:
+    total: int
+    rate: float  # events a second that were handed to the target
+    counts: Counter[str]
 
 
 class Target(Protocol):
@@ -91,10 +107,23 @@ class ApiTarget:
         )
         self._pool = ThreadPoolExecutor(IN_FLIGHT)
         self._free = threading.BoundedSemaphore(IN_FLIGHT)
+        self._errors: list[BaseException] = []
 
     def send(self, stream: str, batch: list[Item], done: Done) -> None:
         self._free.acquire()
-        self._pool.submit(self._post, stream, batch, done)
+        self._check()
+        self._pool.submit(self._post, stream, batch, done).add_done_callback(self._ended)
+
+    def _ended(self, future: Future[None]) -> None:
+        error = future.exception()
+        if error is not None:
+            self._errors.append(error)
+
+    def _check(self) -> None:
+        if self._errors:
+            error = self._errors[0]
+            text = f"a request thread failed: {type(error).__name__}: {error}"
+            raise GeneratorError(text) from error
 
     def _post(self, stream: str, batch: list[Item], done: Done) -> None:
         try:
@@ -117,6 +146,7 @@ class ApiTarget:
     def close(self) -> None:
         self._pool.shutdown(wait=True)
         self._http.close()
+        self._check()
 
 
 class KafkaTarget:
@@ -179,8 +209,8 @@ def generate(
     rng: random.Random | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-) -> Counter[str]:
-    """Send ``rate * seconds`` events, ``rate`` a second; returns how many had each outcome."""
+) -> Result:
+    """Send ``rate * seconds`` events, ``rate`` a second, and journal the outcome of each."""
     rng = rng or random.Random()
     total = int(rate * seconds)
     counts: Counter[str] = Counter()
@@ -198,30 +228,39 @@ def generate(
 
     start = monotonic()
     number = 0
-    while number < total:
-        due = min(total, int((monotonic() - start) * rate))
-        last = min(due, number + MAX_BATCH)
-        batches: dict[str, list[Item]] = {}
-        for n in range(number + 1, last + 1):
-            key = f"k{rng.randrange(keys)}"
-            event = {
-                "run": run,
-                "number": n,
-                key_field: key,
-                "type": rng.choice(TYPES),
-                "amount": rng.randrange(1, 1000),
-            }
-            batches.setdefault(streams[rng.randrange(len(streams))], []).append((n, key, event))
-        number = max(number, last)
-        for stream, batch in batches.items():
-            at = time.time_ns() // 1_000_000
-            with lock:
-                sent.update({n: (stream, key, at) for n, key, _ in batch})
-            target.send(stream, batch, done)
-        if number >= due:
-            sleep(TICK_S)
+    try:
+        while number < total:
+            due = min(total, int((monotonic() - start) * rate))
+            last = min(due, number + MAX_BATCH)
+            batches: dict[str, list[Item]] = {}
+            for n in range(number + 1, last + 1):
+                key = f"k{rng.randrange(keys)}"
+                event = {
+                    "run": run,
+                    "number": n,
+                    key_field: key,
+                    "type": rng.choice(TYPES),
+                    "amount": rng.randrange(1, 1000),
+                }
+                batches.setdefault(streams[rng.randrange(len(streams))], []).append((n, key, event))
+            number = max(number, last)
+            for stream, batch in batches.items():
+                at = time.time_ns() // 1_000_000
+                with lock:
+                    sent.update({n: (stream, key, at) for n, key, _ in batch})
+                target.send(stream, batch, done)
+            if number >= due:
+                sleep(TICK_S)
+    except BaseException:
+        with contextlib.suppress(Exception):  # the first error is the one to report
+            target.close()
+        raise
+    elapsed = max(monotonic() - start, TICK_S)
     target.close()
-    return counts
+    written = sum(counts.values())
+    if written != total or sent:
+        raise GeneratorError(f"the journal holds {written} of {total} events")
+    return Result(total, round(total / elapsed, 1), counts)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -240,38 +279,47 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _target(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Target:
+    if args.target == "api":
+        token = os.environ.get(TOKEN_VARIABLE, "")
+        if not token:
+            parser.error(f"set {TOKEN_VARIABLE}")
+        return ApiTarget(args.url, token)
+    if not args.bootstrap:
+        parser.error("--target kafka needs --bootstrap")
+    from confluent_kafka import Producer
+
+    conf = {
+        **connection_config(args.kafka_config_file),
+        "bootstrap.servers": args.bootstrap,
+        "acks": "all",
+        "enable.idempotence": True,
+        "partitioner": "consistent",  # as the API
+    }
+    return KafkaTarget(Producer(conf), args.events_topic, args.key_field)
+
+
+def main(argv: Sequence[str] | None = None, *, target: Target | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     streams = [s for s in args.streams.split(",") if s]
     if args.rate <= 0 or args.seconds <= 0 or args.keys < 1 or not streams:
         parser.error("--rate, --seconds, --keys and --streams must not be empty or zero")
-    target: Target
-    if args.target == "api":
-        token = os.environ.get(TOKEN_VARIABLE, "")
-        if not token:
-            parser.error(f"set {TOKEN_VARIABLE}")
-        target = ApiTarget(args.url, token)
-    else:
-        if not args.bootstrap:
-            parser.error("--target kafka needs --bootstrap")
-        from confluent_kafka import Producer
-
-        conf = {
-            **connection_config(args.kafka_config_file),
-            "bootstrap.servers": args.bootstrap,
-            "acks": "all",
-            "enable.idempotence": True,
-            "partitioner": "consistent",  # as the API
-        }
-        target = KafkaTarget(Producer(conf), args.events_topic, args.key_field)
+    target = target or _target(parser, args)
     run = uuid.uuid4().hex[:12]
-    with args.journal.open("a", encoding="utf-8") as journal:
-        counts = generate(
-            target, journal, rate=args.rate, seconds=args.seconds, streams=streams, run=run,
-            keys=args.keys, key_field=args.key_field,
-        )  # fmt: skip
-    print(json.dumps({"run": run, **counts}))
+    try:
+        with args.journal.open("a", encoding="utf-8") as journal:
+            result = generate(
+                target, journal, rate=args.rate, seconds=args.seconds, streams=streams, run=run,
+                keys=args.keys, key_field=args.key_field,
+            )  # fmt: skip
+    except (GeneratorError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"run": run, "total": result.total, "rate": result.rate, **result.counts}))
+    if not result.counts["stored"]:
+        print("error: nothing was stored", file=sys.stderr)
+        return 1
     return 0
 
 

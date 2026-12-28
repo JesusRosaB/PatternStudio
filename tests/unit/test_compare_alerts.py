@@ -94,7 +94,7 @@ def changes(*rules: Rule) -> list[cmp.RuleChange]:
 def test_four_numbers() -> None:
     r = cmp.compare({"a": A, "b": B}, [A, A, C], late_ms=60_000)
     assert (r.missing, r.false, r.repeated) == (["b"], ["c"], 1)
-    assert r.late == 0 and r.lost_events == []
+    assert r.late is None and r.unmeasured == 2 and r.lost_events == []
 
 
 def test_late_counts_from_ts_ms_to_emitted_at_ms() -> None:
@@ -239,11 +239,17 @@ def test_rules_file_with_changes_at_a_time() -> None:
             {"rule_id": "single", "rule": None, "at_ms": T0 + 99, "version_only": True},
         ]
     )
-    log = [record(0, ORDER, T0), record(1, ORDER, T0 + 1), marker(0, T0 + 1, partition=1)]
-    first, added, removed = cmp.read_rules(text, log)
+    first, added, removed = cmp.read_rules(text)
     assert (first.rule_id, first.offsets, first.version_only) == ("no-pay", 0, False)
-    assert added.offsets == {0: 1, 1: 0}
-    assert removed.rule is None and removed.offsets == {} and removed.version_only
+    assert added.at_ms == T0 + 1
+    assert removed.rule is None and removed.at_ms == T0 + 99 and removed.version_only
+
+
+def test_a_change_at_a_time_applies_from_the_first_record_of_that_time() -> None:
+    log = [record(0, ORDER, T0), record(1, ORDER, T0 + 5), record(2, ORDER, T0 + 3)]
+    rules = [cmp.RuleChange("single", single(), at_ms=T0 + 5)]
+    found = cmp.replay(rules, log)  # once applied, it stays, though time steps back
+    assert sorted(a["event_ids"][0] for a in found.values()) == ["events:0:1", "events:0:2"]
 
 
 def test_alert_log_of_a_webhook_receiver_and_of_a_stream_client() -> None:
@@ -259,7 +265,9 @@ def test_alert_log_of_a_webhook_receiver_and_of_a_stream_client() -> None:
         "event: gap",
         'data: {"oldest_seq": 3}',
     ]
-    assert [a["match_id"] for a in cmp.read_alert_log(lines)] == ["a", "b", "c", "a"]
+    alerts, skipped = cmp.read_alert_log(lines)
+    assert [a["match_id"] for a in alerts] == ["a", "b", "c", "a"]
+    assert skipped == 1  # the gap
 
 
 def test_a_broken_line_of_an_alert_log_is_not_passed_over() -> None:
@@ -300,13 +308,14 @@ class _Message:
 class _Consumer:
     def __init__(self, messages: list, high: int) -> None:
         self.messages, self.high, self.closed, self.read = list(messages), high, False, 0
+        self.low = 0
 
     def list_topics(self, topic: str, timeout: float) -> object:
         meta = type("Topic", (), {"partitions": {0: None}, "error": None})()
         return type("Cluster", (), {"topics": {topic: meta}})()
 
     def get_watermark_offsets(self, tp: object, timeout: float) -> tuple[int, int]:
-        return 0, self.high
+        return self.low, self.high
 
     def assign(self, partitions: list) -> None:
         pass
@@ -339,25 +348,39 @@ def test_dump_stops_with_an_error_if_it_cannot_reach_the_end() -> None:
     consumer = _Consumer([_Message(0, b"{}", 2)], high=5)
     ticks = iter(range(0, 1000, 10))
     with pytest.raises(cmp.CompareError, match="end"):
-        cmp.dump_topic(consumer, "events", tp=lambda *a: a, monotonic=lambda: next(ticks))
+        list(cmp.dump_topic(consumer, "events", tp=lambda *a: a, monotonic=lambda: next(ticks)))
 
 
 # ------------------------------------------------------------------------------ the command
-def _run(tmp_path, events: list, alerts: list, *extra: str) -> tuple[int, dict]:
-    rules = tmp_path / "rules.json"
-    rules.write_text(json.dumps([single().model_dump(mode="json")]))
+def _run(
+    tmp_path,
+    events: list,
+    alerts: list,
+    *extra: str,
+    rules: list[Rule] | None = None,
+    now_ms: int = T0 + 1_000,
+) -> tuple[int, dict]:
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps([r.model_dump(mode="json") for r in rules or [single()]]))
     values = [
-        cmp.DumpRecord("alerts", 0, n, None, json.dumps(a).encode(), T0)
+        cmp.DumpRecord(
+            "alerts", 0, n, None, a if isinstance(a, bytes) else json.dumps(a).encode(), T0
+        )
         for n, a in enumerate(alerts)
     ]
     out = io.StringIO()
     code = cmp.main(
-        ["--bootstrap", "x:1", "--events-topic", "events", "--rules", str(rules),
+        ["--bootstrap", "x:1", "--events-topic", "events", "--rules", str(path),
          "--alerts-topic", "alerts", *extra],
         dump=lambda args, topic: events if topic == "events" else values,
         out=out,
+        now_ms=lambda: now_ms,
     )  # fmt: skip
     return code, json.loads(out.getvalue())
+
+
+def _expected(events: list, rule: Rule | None = None) -> dict:
+    return next(iter(cmp.replay(changes(rule or single()), events).values()))
 
 
 def test_exit_code_and_report(tmp_path) -> None:
@@ -365,7 +388,10 @@ def test_exit_code_and_report(tmp_path) -> None:
     alert = next(iter(cmp.replay(changes(single()), events).values()))
     code, report = _run(tmp_path, events, [alert, alert])
     assert code == 0 and report["expected"] == 1
-    assert report["sources"]["alerts"] == {"missing": [], "false": [], "repeated": 1, "late": 0}
+    assert report["sources"]["alerts"] == {
+        "missing": [], "false": [], "repeated": 1, "late": None, "unmeasured": 1,
+        "differs": [], "skipped_lines": 0,
+    }  # fmt: skip
 
     code, report = _run(tmp_path, events, [])
     assert code == 1 and report["sources"]["alerts"]["missing"] == [alert["match_id"]]
@@ -395,6 +421,181 @@ def test_nothing_to_compare_is_not_a_success(tmp_path) -> None:
         out=io.StringIO(),
     )  # fmt: skip
     assert code == 2
+
+
+# ------------------------------------------------------------------- nothing compared is no success
+def test_nothing_expected_is_inconclusive(tmp_path) -> None:
+    events = [record(0, PAY, T0)]
+    code, report = _run(tmp_path, events, [])
+    assert code == 2 and report["expected_by_rule"] == {"single": 0}
+    assert any("expected" in reason for reason in report["inconclusive"])
+    code, report = _run(tmp_path, events, [], "--allow-empty")
+    assert code == 0 and report["inconclusive"] == []
+
+
+def test_the_expected_alerts_are_counted_per_rule(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    code, report = _run(tmp_path, events, [_expected(events)], rules=[single(), absence()])
+    assert code == 0 and report["expected_by_rule"] == {"single": 1, "no-pay": 0}
+
+
+def test_a_deadline_that_only_the_end_of_the_run_passes_is_overdue(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]  # nobody wrote the marker
+    rules = [single(), absence()]
+    alert = _expected(events)
+    code, report = _run(tmp_path, events, [alert], rules=rules, now_ms=T0 + 100_000)
+    assert code == 1 and len(report["overdue"]) == 1
+    # not yet due: within the margin in which the worker may still write
+    code, report = _run(tmp_path, events, [alert], rules=rules, now_ms=T0 + 70_000)
+    assert code == 0 and report["overdue"] == []
+
+
+def test_the_end_of_the_run_is_at_least_the_newest_append_time(tmp_path) -> None:
+    events = [record(0, ORDER, T0), marker(0, T0 + 200_000, partition=1)]
+    code, report = _run(tmp_path, events, [_expected(events)], rules=[single(), absence()])
+    assert code == 1 and len(report["overdue"]) == 1
+
+
+def test_an_overdue_alert_that_did_arrive_is_not_also_false(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    late = _expected([*events, marker(1, T0 + 20_000)], absence())
+    code, report = _run(tmp_path, events, [late], rules=[absence()], now_ms=T0 + 100_000)
+    assert code == 1 and report["sources"]["alerts"]["false"] == []
+
+
+def test_a_rule_removed_after_the_last_event_is_not_overdue() -> None:
+    events = [record(0, ORDER, T0)]
+    rules = [*changes(absence()), cmp.RuleChange("no-pay", None, offsets={}, at_ms=T0 + 5_000)]
+    assert cmp.replay_to_end(rules, events, T0 + 100_000) == ({}, {})
+    rules[1] = cmp.RuleChange("no-pay", None, offsets={}, at_ms=T0 + 50_000)
+    assert len(cmp.replay_to_end(rules, events, T0 + 100_000)[1]) == 1
+
+
+def test_a_journal_without_a_stored_event_is_inconclusive(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("")
+    code, report = _run(tmp_path, events, [_expected(events)], "--journal", str(journal))
+    assert code == 2 and report["journal"] == {}
+    journal.write_text(json.dumps(_line(1, "unknown")) + "\n")
+    code, report = _run(tmp_path, events, [_expected(events)], "--journal", str(journal))
+    assert code == 2 and report["journal"] == {"unknown": 1}
+    journal.write_text(json.dumps(_line(1, "stored")) + "\n")
+    code, report = _run(tmp_path, events, [_expected(events)], "--journal", str(journal))
+    assert code == 0 and report["journal"] == {"stored": 1}
+
+
+@pytest.mark.parametrize("junk", [b"not json", b'{"rule_id": "single"}', b"", b"[1]", b"\xff"])
+def test_junk_in_the_alerts_topic_is_false(tmp_path, junk: bytes) -> None:
+    events = [record(0, ORDER, T0)]
+    code, report = _run(tmp_path, events, [_expected(events), junk])
+    assert code == 1
+    assert report["sources"]["alerts"]["false"] == ["no match_id at partition 0 offset 1"]
+
+
+def test_skipped_lines_of_a_receiver_are_counted(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    hook = tmp_path / "hook.log"
+    hook.write_text(json.dumps(_expected(events)) + '\n{"status": "up"}\n')
+    code, report = _run(tmp_path, events, [_expected(events)], "--webhook-log", str(hook))
+    assert code == 0 and report["sources"]["webhook"]["skipped_lines"] == 1
+
+
+def test_late_is_unknown_without_emitted_at_ms() -> None:
+    measured = A | {"emitted_at_ms": T0 + 61_000}
+    r = cmp.compare({"a": A, "b": B}, [measured, B], 60_000)
+    assert (r.late, r.unmeasured) == (1, 1)
+    assert cmp.compare({"b": B}, [B], 60_000).late is None
+
+
+def test_time_and_values_of_an_alert_are_compared() -> None:
+    a = A | {"details": {"count": 3, "value": 0.1 + 0.2, "agg": "sum"}}
+    same = a | {"details": {"count": 3, "value": 0.3}}
+    assert cmp.compare({"a": a}, [same], 1).differs == []
+    assert cmp.compare({"a": a}, [a | {"ts_ms": T0 + 1}], 1).differs == ["a"]
+    assert cmp.compare({"a": a}, [a | {"details": {"count": 4, "value": 0.3}}], 1).differs == ["a"]
+    assert cmp.compare({"a": a}, [a | {"details": {"count": 3, "value": 1.0}}], 1).differs == ["a"]
+    cut = {k: v for k, v in a.items() if k != "details"} | {"truncated": True}
+    assert cmp.compare({"a": a}, [cut], 1).differs == []
+
+
+def test_an_alert_with_another_time_fails_the_run(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    alert = _expected(events) | {"ts_ms": T0 + 5}
+    code, report = _run(tmp_path, events, [alert])
+    assert code == 1 and report["sources"]["alerts"]["differs"] == [alert["match_id"]]
+
+
+# ------------------------------------------------------------------------------ large runs
+class _Counted:
+    """A record that says how many of its kind are alive."""
+
+    alive = 0
+    most = 0
+    key, append_time, topic, partition = None, True, "events", 0
+    headers = (("patternstudio-stream", b"a"),)
+
+    def __init__(self, offset: int) -> None:
+        self.offset, self.ts_ms = offset, T0 + offset
+        self.value = json.dumps({"type": "order", "run": "x", "number": offset}).encode()
+        _Counted.alive += 1
+        _Counted.most = max(_Counted.most, _Counted.alive)
+
+    def __del__(self) -> None:
+        _Counted.alive -= 1
+
+
+def test_the_command_does_not_hold_the_dump_in_memory(tmp_path) -> None:
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps([absence().model_dump(mode="json")]))
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("".join(json.dumps(_line(n, "stored")) + "\n" for n in range(2_000)))
+    out = io.StringIO()
+    cmp.main(
+        ["--bootstrap", "x:1", "--events-topic", "events", "--rules", str(rules),
+         "--alerts-topic", "alerts", "--journal", str(journal)],
+        dump=lambda args, topic: (_Counted(n) for n in range(2_000 if topic == "events" else 0)),
+        out=out,
+        now_ms=lambda: T0,
+    )  # fmt: skip
+    report = json.loads(out.getvalue())
+    assert report["events"] == 2_000 and report["lost_events"] == []
+    assert _Counted.most <= 3
+
+
+def test_replay_refuses_records_out_of_order() -> None:
+    replayer = cmp.Replay(changes(single()))
+    replayer.feed(record(1, ORDER, T0))
+    with pytest.raises(cmp.CompareError, match="order"):
+        replayer.feed(record(0, ORDER, T0))
+
+
+# ------------------------------------------------------------------------------ old records
+def test_dump_refuses_a_topic_that_lost_its_old_records() -> None:
+    consumer = _Consumer([_Message(3, b"{}", 2)], high=4)
+    consumer.low = 3
+    with pytest.raises(cmp.CompareError, match="--allow-trimmed"):
+        list(cmp.dump_topic(consumer, "events", tp=lambda *a: a))
+    consumer = _Consumer([_Message(3, b"{}", 2)], high=4)
+    consumer.low = 3
+    assert len(list(cmp.dump_topic(consumer, "events", tp=lambda *a: a, allow_trimmed=True))) == 1
+
+
+@pytest.mark.parametrize("code", [-140, 1])  # auto offset reset, offset out of range
+def test_dump_fails_when_records_vanish_while_it_reads(code: int) -> None:
+    error = type("Error", (), {"code": lambda self: code})()
+    message = type("Message", (), {"error": lambda self: error})()
+    consumer = _Consumer([], high=4)
+    consumer.poll = lambda timeout: message
+    with pytest.raises(cmp.CompareError, match="removed"):
+        list(cmp.dump_topic(consumer, "events", tp=lambda *a: a))
+
+
+def test_the_consumer_never_jumps_to_another_offset_on_its_own() -> None:
+    args = cmp._parser().parse_args(
+        ["--bootstrap", "x:1", "--events-topic", "e", "--rules", "r", "--alerts-topic", "a"]
+    )
+    assert cmp.consumer_config(args)["auto.offset.reset"] == "error"
 
 
 # ------------------------------------------------------------------------------ generator
@@ -509,3 +710,71 @@ def test_api_target_posts_to_the_api_and_records_what_it_answered() -> None:
         server.server_close()
     assert outcomes == {1: "stored", 2: "refused"}
     assert seen == [("/v2/events", "Bearer secret", "a")]
+
+
+# ------------------------------------------------------------------- failures of the generator
+class _Silent:
+    def send(self, stream: str, batch: list, done) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class _Refusing(_Silent):
+    def send(self, stream: str, batch: list, done) -> None:
+        for number, _, _ in batch:
+            done(number, "refused")
+
+
+def _generate(target, out, **more) -> object:
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    return gen.generate(
+        target, out, rate=10, seconds=1, streams=["a"], run="x",
+        monotonic=lambda: now[0], sleep=sleep, **more,
+    )  # fmt: skip
+
+
+def test_generator_fails_when_the_journal_does_not_add_up() -> None:
+    with pytest.raises(gen.GeneratorError, match="0 of 10"):
+        _generate(_Silent(), io.StringIO())
+
+
+def test_generator_reports_the_rate_it_reached() -> None:
+    result = _generate(_Refusing(), io.StringIO())
+    assert result.total == 10 and result.counts == {"refused": 10}
+    assert 0 < result.rate <= 10
+
+
+def test_generator_command_fails_when_nothing_was_stored(tmp_path, capsys) -> None:
+    argv = [
+        "--target", "api", "--rate", "100", "--seconds", "0.1",
+        "--journal", str(tmp_path / "journal.jsonl"),
+    ]  # fmt: skip
+    assert gen.main(argv, target=_Refusing()) == 1
+    out = capsys.readouterr()
+    assert json.loads(out.out)["refused"] == 10 and "rate" in json.loads(out.out)
+    assert "nothing was stored" in out.err
+
+
+class _Full(io.StringIO):
+    def write(self, text: str) -> int:
+        raise OSError("disk full")
+
+
+def test_an_error_of_a_request_thread_reaches_the_caller() -> None:
+    target = gen.ApiTarget("http://127.0.0.1:9", "secret")
+    target._http.post = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+
+    def done(number: int, outcome: str) -> None:
+        raise OSError("disk full")
+
+    target.send("a", [(1, "k", {"number": 1})], done)
+    with pytest.raises(gen.GeneratorError, match="disk full"):
+        target.close()
+    with pytest.raises(gen.GeneratorError):
+        _generate(gen.ApiTarget("http://127.0.0.1:9", "secret"), _Full())
