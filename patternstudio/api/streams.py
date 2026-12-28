@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import builtins
 import json
-import re
 import sqlite3
 import threading
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from patternstudio.runtime import streams as runtime_streams
+
 FieldType = Literal["number", "string", "boolean", "any"]
 FIELD_TYPES: tuple[str, ...] = ("number", "string", "boolean", "any")
-STREAM_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+STREAM_NAME_RE = runtime_streams.STREAM_NAME_RE
 MAX_STREAMS = 200
 MAX_FIELDS = 500
 
