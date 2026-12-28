@@ -735,6 +735,16 @@ class Engine:
             self._evict_overdue(ts_ms)
         return out
 
+    def restart_time(self) -> bool:
+        """Forget what time it is, if no state is left that depends on it; returns whether.
+
+        For a caller that goes on with another clock: the watermark of the old one would make events
+        late and hold back deadlines and the release of states."""
+        if self.state_size():
+            return False
+        self._watermark = self._ctx.watermark = self.newest_ms = None
+        return True
+
     def shift_time(self, ms: int) -> None:
         """Leave a pause of ``ms`` out of the time limits of processing-time rules.
 

@@ -51,8 +51,9 @@ partition (an idle partition is not re-saved every tick; see Downtime for the ex
 **Broker time.** The first record that carries the time at which the broker appended it
 (``Record.append_time``, topic setting ``message.timestamp.type=LogAppendTime``) switches its
 partition, for good: from then on the log says what time it is, and the same log gives the same
-matches however it is read. Only where that time starts still depends on the clock of the worker
-(:meth:`PartitionRuntime.enter_broker_time`): records that were waiting at the switch count then.
+matches however it is read. Only if the partition has open state at the switch, where that time
+starts still depends on the clock of the worker (:meth:`PartitionRuntime.enter_broker_time`):
+records that were waiting count then.
 
 Each record with an append time, also one that is no event, first moves the partition to that time,
 which fires what was due before it (:meth:`PartitionRuntime.advance_to`); then its event is
@@ -1690,7 +1691,7 @@ class Worker:
         if clock is None:
             self._asleep.pop(tp, None)
             self._waiting.discard(tp)
-            rt.enter_broker_time(arrival)
+            rt.enter_broker_time(arrival, rec.ts_ms)
             clock = rt.clock
             assert clock is not None
         steps, watermark = clock.steps_back, rt.watermark

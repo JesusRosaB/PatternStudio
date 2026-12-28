@@ -18,7 +18,8 @@ later cannot bring the rule back. Versions are ints ``>= 0``.
 
 **Watermark.** :meth:`PartitionRuntime.advance_watermark` is the only way the worker moves
 time: it calls ``engine.on_watermark`` only with a value strictly greater than the last one
-(:attr:`PartitionRuntime.watermark`, ``None`` before the first), so it never moves backwards.
+(:attr:`PartitionRuntime.watermark`, ``None`` before the first), so it never moves backwards. Only a
+partition that enters broker time without open state starts again without one.
 
 **Timers.** The time a partition had no worker does not count against ``within_ms``. A snapshot
 holds the wall time it stands for (``saved_at_ms``); :attr:`stopped_ms` of the restored runtime is
@@ -233,15 +234,19 @@ class PartitionRuntime:
         if self.stopped_ms is None and self.clock is None:
             self.stopped_ms = since_ms
 
-    def enter_broker_time(self, now_ms: int) -> None:
-        """Take the time from the log from now on (module doc); ``now_ms`` is the wall time. No-op
-        when it already does.
+    def enter_broker_time(self, now_ms: int, append_ms: int) -> None:
+        """Take the time from the log from now on (module doc); ``now_ms`` is the wall time and
+        ``append_ms`` the append time of the record that is read. No-op when it already does.
 
         A runtime that is asleep wakes up first, for the last time: as in :meth:`start_timers`,
         except that a clock that is behind moves nothing back. Partition time does not go back
         with it, so the open runs would only lose time.
 
-        Partition time starts where no open run or window is ahead of it: records that were still
+        Without open state (a new partition, or everything in it is over) partition time starts at
+        ``append_ms``, whatever the watermark was: a backlog gives the same alerts as if it had been
+        read at once.
+
+        Else it starts where no open run or window is ahead of it: records that were still
         unread count at that time, as in 2.0, and not before the events they follow. The watermark
         alone does not say it, since it is older than the last events, and neither does the clock,
         which may have been set back. What is due by then fires with the next :meth:`advance_to`."""
@@ -251,6 +256,9 @@ class PartitionRuntime:
         if self.stopped_ms is not None:
             start.append(self.stopped_ms)
             self._end_pause(max(0, now_ms - self.stopped_ms))
+        if self.engine.restart_time():
+            self.watermark = None
+            start = [append_ms]
         if self.watermark is not None:
             start.append(self.watermark + 1)
         if self.engine.newest_ms is not None:  # after the shift

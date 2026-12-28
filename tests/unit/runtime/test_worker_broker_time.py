@@ -283,6 +283,66 @@ def test_first_append_time_record_switches_for_good(caplog: pytest.LogCaptureFix
     assert world.alerts == []
 
 
+def _late(case: str, *rules: Rule) -> _World:
+    """A worker an hour late, whose partition holds no open state for one of four reasons."""
+    world = _World(*rules)
+    world.start()
+    world.at(60 * MINUTE)
+    if case == "corrupt":
+        world.stop()
+        world.store.save("t", 0, {"topic": "t", "partition": 0})
+        world.start()
+    if case == "over":
+        world.create(t="x", v=1)
+        world.run()
+        for i in range(200):
+            world.at(60 * MINUTE + i * 1000)
+            world.worker.step()
+        assert world.runtime.engine.state_size() == 0
+    for _ in range(3):
+        world.worker.step()  # the first fetch has not arrived
+    assert world.runtime.watermark is not None
+    return world
+
+
+CASES = ["new", "corrupt", "killed", "over"]
+
+
+def _read_late(world: _World, case: str) -> None:
+    world.run()
+    if case == "killed":  # before the first save
+        assert world.store.load(*TP) is None
+        first = _ids(world.sink.matches)
+        world.kill()
+        world.clock.advance(MINUTE)
+        world.start()
+        world.run()
+        assert _ids(world.sink.matches) == first
+        world.sink.matches = world.sink.matches[len(first) :]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_a_backlog_of_three_windows_without_open_state(case: str) -> None:
+    world = _late(case, _rule("r", _window("count", ">=", 3, "tumbling")))
+    start = -T0 % MINUTE
+    at = [start + w * MINUTE + i * 1000 for w in range(3) for i in range(3)]
+    for ms in at:
+        world.append(ms, {"v": 1})
+    _read_late(world, case)
+    assert world.alerts == at[2::3]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_an_absence_is_cancelled_inside_the_backlog(case: str) -> None:
+    world = _late(case, _rule("r", ABSENCE, partition_by=["o"]))
+    world.append(0, {"t": "A", "o": 1})
+    world.append(9000, {"t": "B", "o": 1})
+    world.append(20_000, {"t": "A", "o": 2})
+    world.append(31_000, {"t": "B", "o": 2})  # too late
+    _read_late(world, case)
+    assert world.alerts == [30_000]
+
+
 def test_a_sleeping_partition_switches() -> None:
     """Restored, and its first record is the first one with an append time: the downtime is left
     out of the limit once more, as 2.0 promised."""
@@ -322,9 +382,10 @@ def test_the_switch_says_from_when_time_goes_on(
 ) -> None:
     """A worker whose clock was ahead, or that was behind: time stands still until then."""
     caplog.set_level(logging.INFO)
-    world = _World()
+    world = _World(_rule("r", ABSENCE))
     world.start()
     world.at(ahead)
+    world.create(t="A")  # open, at that time
     world.append(0, {"t": "x"})
     world.append(1, {"t": "x"})
     world.run()
@@ -573,9 +634,9 @@ def _replayed(log: Sequence[Entry], polls: Sequence[tuple[int, bool]]) -> _World
     world = _World(*_mixed())
     config = {"snapshot_every_events": 4, "state_ttl_ms": 100_000}
     world.start(**config)
-    world.live(*log[0])
-    world.worker.stop()  # saved in broker time
-    for entry in log[1:]:
+    world.at(60 * MINUTE)  # late, and the first fetch takes a while
+    world.worker.step()
+    for entry in log:
         world.append(*entry)
     for size, killed in [*polls, (100, False)]:
         poll = world.source.inner.poll
