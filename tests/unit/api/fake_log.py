@@ -24,6 +24,7 @@ from tests.unit.runtime.fakes import FakeError, FakeKafkaException, FakeMessage
 
 FENCED = -144  # _FENCED
 STATE = -172  # _STATE
+PURGE_QUEUE = -152  # _PURGE_QUEUE
 AUTO_OFFSET_RESET = -140  # _AUTO_OFFSET_RESET
 BOOTSTRAP = "k1:9092,k2:9092,k3:9092"
 
@@ -120,6 +121,7 @@ class FakeLog:
         self._stops: dict[str, list[Stop]] = {}
         self._errors: deque[LogError] = deque()
         self._failures: dict[str, deque[tuple[Exception, bool]]] = {}
+        self._refusals: deque[FakeKafkaException] = deque()
 
     # -- what a test does ---------------------------------------------------------------------
 
@@ -184,6 +186,12 @@ class FakeLog:
     def fail_at(self, step: str, error: Exception, *, done: bool = False) -> None:
         """The next call of ``step`` raises. ``done``: it is carried out all the same."""
         self._failures.setdefault(step, deque()).append((error, done))
+
+    def refuse(self, reason: FakeKafkaException) -> None:
+        """The records that are sent next are thrown away. Their delivery reports say only that;
+        the commit tells the reason. A record above ``max.message.bytes`` of its topic is refused
+        without this."""
+        self._refusals.append(reason)
 
     def report(self, code: int, name: str) -> None:
         """A consumer that polls gets this error instead of a record."""
@@ -328,6 +336,7 @@ class Producer:
         self._epoch: int | None = None
         self._open = False
         self._fatal = False
+        self._failed: FakeKafkaException | None = None  # until the transaction is aborted
         self._queue: list[tuple[str, int, Entry, Any]] = []
 
     @property
@@ -388,20 +397,32 @@ class Producer:
                 return
             self._check()
             writer = self._writer
-            reports = []
+            reports: list[tuple[Any, LogError | None, FakeMessage]] = []
+            if self._log._refusals:
+                self._failed = self._log._refusals.popleft()
             for topic, partition, entry, report in queue:
+                limit = int(self._log.topics[topic].config.get("max.message.bytes", 1_048_588))
+                error = None
+                if self._failed is not None:
+                    error = LogError(PURGE_QUEUE, "_PURGE_QUEUE")
+                elif len(entry.value or b"") > limit:
+                    error = LogError(KAFKA_ERROR_CODES["MSG_SIZE_TOO_LARGE"], "MSG_SIZE_TOO_LARGE")
+                    self._failed = FakeKafkaException(error)
+                if error is not None:
+                    lost = FakeMessage(topic, partition, -1001, entry.key, entry.value)
+                    reports.append((report, error, lost))
+                    continue
                 if writer.txn is None:
                     self._log._next_txn += 1
                     writer.txn = self._log._next_txn
                 entry.txn = writer.txn
                 writer.touched.add((topic, partition))
                 offset = self._log._append(topic, partition, entry)
-                reports.append(
-                    (report, FakeMessage(topic, partition, offset, entry.key, entry.value))
-                )
-        for report, message in reports:
+                stored = FakeMessage(topic, partition, offset, entry.key, entry.value)
+                reports.append((report, None, stored))
+        for report, error, message in reports:
             if report is not None:
-                report(None, message)
+                report(error, message)
 
     def poll(self, timeout: float = 0) -> int:
         self._send()
@@ -420,6 +441,9 @@ class Producer:
             self._check()
             if not self._open:
                 raise kafka_error(STATE, "_STATE")
+            if how == "commit" and self._failed is not None:
+                raise self._failed
+            self._failed = None
             self._log._end(self._writer, how)
             self._open = False
 
