@@ -68,9 +68,10 @@ and is not saved while it is quiet. The next section and Downtime are about the 
 So that an absence alerts although no record comes, the worker writes a time marker to the partition
 when an alert is due and nothing has passed that time, and reads it back
 (:mod:`patternstudio.runtime.markers`). It needs a ``marker_writer`` for that: **without one, the
-absences of a quiet partition in broker time wait for its next record.** A partition whose markers
-cannot be written for a minute is a trouble (:meth:`Worker.troubles`): its absences come late, never
-wrong. ``metrics["time_markers_written"]`` and ``metrics["time_marker_errors"]`` count them.
+absences of a quiet partition in broker time wait for its next record**, which is logged once. A
+partition whose markers cannot be written for a minute is a trouble (:meth:`Worker.troubles`): its
+absences come late, never wrong. ``metrics["time_markers_written"]`` and
+``metrics["time_marker_errors"]`` count them.
 
 A record without an append time then counts at the time that the partition has reached. If the topic
 was set back, that time stands still, which is logged. The times that the clock of a broker went
@@ -648,7 +649,9 @@ class Worker:
         self._metrics_published_ms: int | None = None
         self._marker_writer = marker_writer
         self._markers: Markers | None = None
-        if marker_writer is not None and config.watermark is not None and not self._event_time:
+        needs_markers = config.watermark is not None and not self._event_time
+        self._no_marker_writer = needs_markers and marker_writer is None  # not warned yet
+        if marker_writer is not None and needs_markers:
             self._markers = Markers(marker_writer, clock.now_ms, lambda: self._monotonic())
         # stalls (module doc); without a limit the clock is never found to have jumped
         self._stall_ms: float = getattr(source, "stall_ms", None) or math.inf
@@ -1287,9 +1290,19 @@ class Worker:
         """Ask for a time marker for each partition in broker time that has an alert due."""
         markers = self._markers
         if markers is None:
+            if self._no_marker_writer and any(rt.clock for rt in self._runtimes.values()):
+                self._no_marker_writer = False
+                logger.warning(
+                    "partitions take the time from the log, but this Worker has no marker_writer: "
+                    "in a quiet partition an absence only alerts when the next record comes"
+                )
             return
+        now = self.clock.now_ms()
         for tp, rt in self._runtimes.items():
-            if rt.clock is not None and rt.topic in self.config.topics and tp not in self._lost:
+            clock = rt.clock
+            if clock is not None and rt.topic in self.config.topics and tp not in self._lost:
+                if clock.last_ms is not None and clock.last_ms > now:
+                    markers.seen(tp, clock.last_ms)
                 markers.consider(tp, rt.engine.next_alert_deadline())
         self.metrics["time_markers_written"] = markers.written
         self.metrics["time_marker_errors"] = markers.errors
@@ -1736,8 +1749,6 @@ class Worker:
                 )
             return clock.time_ms
         self._create_time.discard(tp)
-        if self._markers is not None and rec.ts_ms > arrival:
-            self._markers.seen(tp, rec.ts_ms)
         switched = clock is None
         if clock is None:
             self._asleep.pop(tp, None)
@@ -1896,7 +1907,7 @@ class Worker:
                     pass  # quarantined poison record: already dead-lettered, consumed
                 elif not rec.value and rec.is_time_marker:
                     if rec.append_time and self._markers is not None:
-                        self._markers.read_back(tp, rec.ts_ms)
+                        self._markers.read_back(tp, rec.ts_ms, rec.offset)
                 else:
                     decoded = False
                     try:

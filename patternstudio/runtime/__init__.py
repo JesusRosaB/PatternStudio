@@ -19,7 +19,7 @@ from patternstudio.runtime.contracts import (
 )
 from patternstudio.runtime.deadletter import DeadLetterSink, MemoryDeadLetter
 from patternstudio.runtime.decode import DecodeError, decode_record
-from patternstudio.runtime.markers import MarkerWriter
+from patternstudio.runtime.markers import MarkerDone, MarkerWriter
 from patternstudio.runtime.memory import (
     MemoryBroker,
     MemoryMarkerWriter,
@@ -50,6 +50,7 @@ __all__ = [
     "FatalSinkError",
     "FileSnapshotStore",
     "ManualClock",
+    "MarkerDone",
     "MarkerWriter",
     "MemoryBroker",
     "MemoryDeadLetter",

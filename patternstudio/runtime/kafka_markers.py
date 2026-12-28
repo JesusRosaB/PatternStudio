@@ -20,6 +20,7 @@ from patternstudio.runtime.contracts import TIME_HEADER
 from patternstudio.runtime.kafka import ClientFactory, _clients, _error_text, _is_fatal
 from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_config import connection_options, refused_config
+from patternstudio.runtime.markers import MarkerDone
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ class _Pending:
 
     __slots__ = ("done", "since")
 
-    def __init__(self, done: Callable[[str | None], None], since: float) -> None:
+    def __init__(self, done: MarkerDone, since: float) -> None:
         self.done = done
         self.since = since
 
@@ -59,10 +60,11 @@ class KafkaMarkerWriter:
         }
         self._monotonic = monotonic
         self._producer: Any = None
+        self._current: object = None  # stands for the producer in its own callback
         self._broken: str | None = None  # why the producer must be replaced
         self._pending: set[_Pending] = set()
 
-    def write(self, topic: str, partition: int, done: Callable[[str | None], None]) -> None:
+    def write(self, topic: str, partition: int, done: MarkerDone) -> None:
         pending = _Pending(done, self._monotonic())
         self._pending.add(pending)
         try:
@@ -73,8 +75,10 @@ class KafkaMarkerWriter:
                 value=None,
                 partition=partition,
                 headers=[(TIME_HEADER, b"1")],
-                on_delivery=lambda err, msg: self._answer(
-                    pending, None if err is None else _error_text(err)
+                on_delivery=lambda err, msg: (
+                    self._answer(pending, None, msg.offset())
+                    if err is None
+                    else self._answer(pending, _error_text(err))
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - the caller tries again
@@ -84,18 +88,20 @@ class KafkaMarkerWriter:
             self._answer(pending, why)
 
     def _connect(self) -> Any:
+        # not the producer itself: it would then hold itself, and end when the garbage collector
+        # finds it, on whatever thread that is
+        current = self._current = object()
+
         def on_error(err: Any) -> None:
-            if _is_fatal(err) and self._producer is producer:
+            if _is_fatal(err) and self._current is current:
                 self._broken = _error_text(err)
 
-        producer: Any = None
-        producer = self._factory({**self._config, "error_cb": on_error})
-        return producer
+        return self._factory({**self._config, "error_cb": on_error})
 
-    def _answer(self, pending: _Pending, error: str | None) -> None:
+    def _answer(self, pending: _Pending, error: str | None, offset: int | None = None) -> None:
         if pending in self._pending:  # else the producer was replaced meanwhile
             self._pending.remove(pending)
-            pending.done(error)
+            pending.done(error, offset)
 
     def serve(self) -> None:
         if self._producer is None:
@@ -110,12 +116,12 @@ class KafkaMarkerWriter:
 
     def _replace(self, why: str) -> None:
         logger.warning("the producer of the time markers is replaced: %s", why)
-        old, self._producer, self._broken = self._producer, None, None
+        holder = [self._producer]  # the only reference, for the thread to drop
+        self._producer = self._current = self._broken = None
         for pending in list(self._pending):
             self._answer(pending, why)
         # its destructor waits for what is queued, and may never return
-        threading.Thread(target=_discard, args=([old],), name="kafka-discard", daemon=True).start()
-        del old
+        threading.Thread(target=_discard, args=(holder,), name="kafka-discard", daemon=True).start()
 
     def close(self) -> None:
         """Wait a moment for what is queued. Not to be used again."""

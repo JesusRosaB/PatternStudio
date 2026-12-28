@@ -36,6 +36,7 @@ from patternstudio.runtime.contracts import (
     RuleUpdate,
     TopicPartition,
 )
+from patternstudio.runtime.markers import MarkerDone
 
 
 def partition_for_key(key: bytes, partitions: int) -> int:
@@ -382,8 +383,8 @@ class MemoryMarkerWriter:
         self._broker = broker
         self._now_ms = now_ms
 
-    def write(self, topic: str, partition: int, done: Callable[[str | None], None]) -> None:
-        self._broker.produce(
+    def write(self, topic: str, partition: int, done: MarkerDone) -> None:
+        rec = self._broker.produce(
             topic,
             None,
             b"",
@@ -392,7 +393,7 @@ class MemoryMarkerWriter:
             append_time=True,
             headers=((TIME_HEADER, b"1"),),
         )
-        done(None)
+        done(None, rec.offset)
 
     def serve(self) -> None:
         """Nothing waits."""

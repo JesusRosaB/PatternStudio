@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -19,7 +18,7 @@ from patternstudio.runtime import (
     Worker,
     WorkerConfig,
 )
-from patternstudio.runtime.markers import CLOCK_DIFFERENCE_MS, Markers
+from patternstudio.runtime.markers import CLOCK_DIFFERENCE_MS, MarkerDone, Markers
 from patternstudio.runtime.metrics import Metrics
 
 from .test_processing_time import ABSENCE, T0, _window
@@ -35,14 +34,14 @@ DUE = DEADLINE + 1 + 200
 class _Writer:
     def __init__(self) -> None:
         self.calls: list[tuple[str, int]] = []
-        self.done: list[Callable[[str | None], None]] = []
+        self.done: list[MarkerDone] = []
         self.answer: str | None = "never"
 
-    def write(self, topic: str, partition: int, done: Callable[[str | None], None]) -> None:
+    def write(self, topic: str, partition: int, done: MarkerDone) -> None:
         self.calls.append((topic, partition))
         self.done.append(done)
         if self.answer != "never":
-            done(self.answer)
+            done(self.answer, 0)
 
     def serve(self) -> None: ...
 
@@ -68,8 +67,9 @@ class _Bench:
 
     def read(self) -> int:
         """The last marker is stored and read at once; the time that it states."""
-        self.writer.done[-1](None)
-        self.markers.read_back(TP, self.now + self.ahead)
+        offset = len(self.writer.done)
+        self.writer.done[-1](None, offset)
+        self.markers.read_back(TP, self.now + self.ahead, offset)
         return self.now + self.ahead
 
 
@@ -145,7 +145,7 @@ def test_learns_the_difference(caplog: pytest.LogCaptureFixture) -> None:
     bench = _Bench()
     assert bench.markers.difference_ms() is None
     for _ in range(3):
-        bench.markers.read_back(TP, bench.now + 7000)
+        bench.markers.read_back(TP, bench.now + 7000, 1)
     assert bench.markers.difference_ms() == 7000
     assert len([r for r in caplog.records if "7.0 s ahead" in r.getMessage()]) == 1
 
@@ -171,24 +171,59 @@ def test_a_marker_that_is_read_late_says_nothing_about_the_clock(answered_first:
     append = DUE + 5
     bench.now = DUE + 600_000
     if answered_first:
-        bench.writer.done[0](None)
-    bench.markers.read_back(TP, append)
+        bench.writer.done[0](None, 7)
+    bench.markers.read_back(TP, append, 7)
     if not answered_first:
-        bench.writer.done[0](None)
+        bench.writer.done[0](None, 7)
     assert abs(bench.markers.difference_ms() or 0) <= 5
 
 
 def test_the_answer_may_come_after_the_marker() -> None:
     bench = _Bench(ahead=-3000)
     bench.at(DUE)
-    bench.markers.read_back(TP, bench.now - 3000)
-    bench.writer.done[0](None)
+    bench.markers.read_back(TP, bench.now - 3000, 7)
+    bench.writer.done[0](None, 7)
     assert bench.markers.difference_ms() == -3000
+    assert bench.at(DUE + 3000) == 2  # the first one is no longer under way
+
+
+@pytest.mark.parametrize("answer_after", [0, 1, 2, 3])
+def test_markers_of_others_in_a_backlog(
+    answer_after: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Of a former owner or of another group. They are no answer to ours, whenever that comes."""
+    bench = _Bench()
+    bench.at(DUE)
+    reads = [(T0 - HOUR, 3), (DUE - 30_000, 5), (DUE + 5, 7)]  # the last one is ours
+    for i, (append, offset) in enumerate(reads):
+        if i == answer_after:
+            bench.writer.done[0](None, 7)
+        assert bench.at(DUE + (i + 1) * 1000) == 1  # ours is still under way
+        bench.markers.read_back(TP, append, offset)
+        assert abs(bench.markers.difference_ms() or 0) <= 5
+    if answer_after == 3:
+        bench.writer.done[0](None, 7)
+    assert abs(bench.markers.difference_ms() or 0) <= 5
+    assert bench.at(DUE + 4000) == 2
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("answered_first", [True, False])
+def test_a_later_marker_shows_that_the_own_one_was_lost(answered_first: bool) -> None:
+    bench = _Bench()
+    bench.at(DUE)
+    if answered_first:
+        bench.writer.done[0](None, 7)
+    bench.markers.read_back(TP, DUE - HOUR, 8)
+    if not answered_first:
+        bench.writer.done[0](None, 7)
+    assert not bench.markers.difference_ms()
+    assert bench.at(DUE + 1000) == 2
 
 
 def test_old_markers_of_others_say_nothing_about_the_clock() -> None:
     bench = _Bench()
-    bench.markers.read_back(TP, T0 - HOUR)
+    bench.markers.read_back(TP, T0 - HOUR, 1)
     assert not bench.markers.difference_ms()
     assert bench.at(DUE) == 1
 
@@ -198,8 +233,38 @@ def test_a_record_from_the_future_says_that_the_clock_of_the_worker_is_behind() 
     bench.markers.seen(TP, T0 + 7000)
     bench.markers.seen(TP, T0 + 1000)  # it was only read later
     assert bench.markers.difference_ms() == 7000
-    assert bench.at(DUE - 7001) == 0
-    assert bench.at(DUE - 7000) == 1
+    assert bench.at(T0 + 1, None) == 0
+
+
+def test_an_old_record_from_the_future_asks_for_the_exact_difference() -> None:
+    """It only says that the clock of the worker is behind by this or more."""
+    bench = _Bench(ahead=20_000)
+    deadline = DEADLINE + HOUR
+    bench.markers.seen(TP, T0 + 7000)
+    assert bench.at(T0, deadline) == 1
+    bench.read()
+    assert bench.markers.difference_ms() == 20_000
+    bench.markers.seen(TP, T0 + 20_000)
+    due = DUE + HOUR - 20_000
+    assert bench.at(due - 1, deadline) == 1
+    assert bench.at(due, deadline) == 2
+
+
+def test_small_differences_ask_for_nothing() -> None:
+    bench = _Bench()
+    bench.markers.seen(TP, T0 + 200)
+    assert bench.markers.difference_ms() == 200
+    assert bench.at(T0) == 0
+
+
+def test_an_append_time_that_was_wrong_costs_one_marker() -> None:
+    """The clock of the broker was an hour ahead when it stored the last record before a restart."""
+    bench = _Bench()
+    bench.markers.seen(TP, T0 + HOUR)
+    assert bench.at(T0) == 1
+    bench.read()
+    assert bench.markers.difference_ms() == 0
+    assert bench.at(DUE - 1) == 1
 
 
 def test_a_corrected_clock_delays_a_marker_by_a_minute_at_most() -> None:
@@ -220,8 +285,8 @@ def test_a_corrected_clock_delays_a_marker_by_a_minute_at_most() -> None:
 
 def test_the_difference_goes_with_the_partition() -> None:
     bench = _Bench()
-    bench.markers.read_back(TP, T0 + 100)
-    bench.markers.read_back(("t", 1), T0 - 1)
+    bench.markers.read_back(TP, T0 + 100, 1)
+    bench.markers.read_back(("t", 1), T0 - 1, 1)
     assert bench.markers.difference_ms() == 100
     bench.markers.forget(TP)
     assert not bench.markers.difference_ms()
@@ -384,7 +449,7 @@ def test_marker_of_the_former_owner_is_harmless() -> None:
             world.kill()
             world.start()
             world.wait(11_000)
-            former.write(*TP, lambda error: None)
+            former.write(*TP, lambda error, offset=None: None)
         world.wait(60_000)
         return _ids(world.sink.matches)
 
@@ -422,6 +487,99 @@ def test_clocks_that_differ_delay_no_absence(ahead: int) -> None:
     assert len(world.markers) <= 5
     shown = Metrics.from_worker(world.worker).snapshot()["broker_clock_difference_ms"]
     assert abs(shown - ahead) <= 200
+
+
+@pytest.mark.parametrize("latency", [0, 1, 2])
+def test_a_backlog_with_markers_of_others(latency: int, caplog: pytest.LogCaptureFixture) -> None:
+    """Read after a restart, for a minute, by a worker whose clock is right."""
+    world = _Quiet(_rule("r", ABSENCE, partition_by=["o"]))
+    for s in range(3600):
+        world.append(s * 1000, {"t": "A", "o": s} if s % 60 == 0 else {"t": "x"})
+        if s % 60 == 11:
+            world.append(s * 1000)
+    world.at(HOUR)
+    world.start(poll_max=12)
+    write, late = world.writer.write, []
+
+    def serve() -> None:
+        for entry in list(late):
+            entry[0] -= 1
+            if entry[0] <= 0:
+                late.remove(entry)
+                entry[1]()
+
+    def write_slowly(topic: str, partition: int, done: MarkerDone) -> None:
+        def answer(error: str | None, offset: int | None = None) -> None:
+            late.append([latency, lambda: done(error, offset)])
+
+        write(topic, partition, answer if latency else done)
+
+    world.writer.write = write_slowly  # type: ignore[method-assign]
+    world.writer.serve = serve  # type: ignore[method-assign]
+    ms = HOUR
+    world.worker.step()
+    while world.runtime.next_offset < world.broker.end_offset(*TP):
+        ms += 200
+        world.at(ms)
+        world.worker.step()
+        assert abs(world.worker.broker_clock_difference_ms() or 0) <= 200
+    assert ms > HOUR + 30_000
+    alerts = len(world.alerts)
+    world.wait(ms + 5000)
+    world.live(ms + 5000, {"t": "A", "o": "new"})
+    world.wait(ms + 15_600)
+    assert len(world.alerts) == alerts + 1
+    assert not [r for r in caplog.records if "clock" in r.getMessage()]
+
+
+@pytest.mark.parametrize("how", ["stopped", "killed", "set back"])
+def test_a_quiet_partition_of_a_worker_whose_clock_is_an_hour_behind(how: str) -> None:
+    """The log has nothing new to show it, but the last append time is known."""
+    world = _order()
+    world.wait(5000)
+    if how == "stopped":
+        world.stop()
+    elif how == "killed":
+        world.worker.stop()  # saved
+        world.kill()
+    world.ahead = HOUR
+    world.at(5000 - HOUR)
+    if how != "set back":
+        world.start()
+    world.worker._monotonic = lambda: (world.clock.now_ms() + HOUR) / 1000
+    world.wait(9900 - HOUR)
+    assert world.alerts == []
+    world.wait(10_500 - HOUR)
+    assert world.alerts == [10_000]
+    assert len(world.markers) == 2  # one of them asked for the time
+
+
+def test_a_worker_without_a_writer_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    def warned() -> int:
+        return len([r for r in caplog.records if "marker_writer" in r.getMessage()])
+
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.create(t="A")
+    world.run()
+    assert warned() == 0
+    for ms in (1000, 2000):
+        world.live(ms, {"t": "x"})
+    assert warned() == 1
+    world.stop()
+    world.start()  # in broker time from the start
+    world.worker.step()
+    assert warned() == 2
+
+
+@pytest.mark.parametrize("watermark", [None, EventTimeWatermark()], ids=["none", "event-time"])
+def test_no_warning_where_no_marker_is_needed(
+    watermark: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start(watermark=watermark)
+    world.live(1000, {"t": "A"})
+    assert "marker_writer" not in caplog.text
 
 
 def test_several_partitions_each_get_their_own() -> None:
@@ -470,10 +628,10 @@ def test_a_topic_that_was_set_back_is_asked_once_a_minute() -> None:
     world = _order()
     broker, right = world.broker, False
 
-    def write(topic: str, partition: int, done: Callable[[str | None], None]) -> None:
+    def write(topic: str, partition: int, done: MarkerDone) -> None:
         now = world.clock.now_ms()
-        broker.produce(topic, None, b"", now, partition=0, append_time=right, headers=MARKER)
-        done(None)
+        rec = broker.produce(topic, None, b"", now, partition=0, append_time=right, headers=MARKER)
+        done(None, rec.offset)
 
     world.writer.write = write  # type: ignore[method-assign]
     world.wait(130_000)

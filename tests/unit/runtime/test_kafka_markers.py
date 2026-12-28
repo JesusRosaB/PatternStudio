@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import threading
 import time
@@ -42,6 +43,7 @@ class _Setup:
         self.producers: list[_Producer] = []
         self.now = 0.0
         self.answers: list[str | None] = []
+        self.offsets: list[int | None] = []
         self.writer = KafkaMarkerWriter(
             "b:1", config, producer_factory=self.make, monotonic=lambda: self.now
         )
@@ -51,7 +53,11 @@ class _Setup:
         return self.producers[-1]
 
     def write(self, partition: int = 3) -> None:
-        self.writer.write("events", partition, self.answers.append)
+        self.writer.write("events", partition, self.done)
+
+    def done(self, error: str | None, offset: int | None = None) -> None:
+        self.answers.append(error)
+        self.offsets.append(offset)
 
 
 def test_record() -> None:
@@ -63,6 +69,7 @@ def test_record() -> None:
     sent = [(m.topic(), m.partition(), m.key(), m.value(), m.headers()) for m in producer.sent]
     assert sent == [("events", 3, None, None, [("patternstudio-time", b"1")])]
     assert setup.answers == [None]
+    assert setup.offsets == [0]
     assert set(producer.polls) == {0}
 
 
@@ -124,7 +131,7 @@ def test_a_client_that_cannot_be_made_is_an_answer() -> None:
         raise RuntimeError("secret-value")
 
     writer = KafkaMarkerWriter("b:1", producer_factory=make)
-    writer.write("events", 0, answers.append)
+    writer.write("events", 0, lambda error, offset=None: answers.append(error))
     writer.serve()
     writer.close()
     assert len(answers) == 1
@@ -156,6 +163,34 @@ def test_fatal_error_or_silence_replaces_the_producer(how: str) -> None:
     setup.write()
     assert len(setup.producers) == 2
     assert old.purged.wait(5)
+
+
+def test_a_replaced_producer_ends_on_another_thread() -> None:
+    """Its destructor may wait for ever, so the thread of the worker must not run it, nor may the
+    garbage collector on that thread."""
+    ended: list[str] = []
+
+    class Producer(_Producer):
+        def purge(self) -> None:
+            time.sleep(0.05)  # the worker has gone on
+
+        def __del__(self) -> None:
+            ended.append(threading.current_thread().name)
+
+    now = 0.0
+    writer = KafkaMarkerWriter("b:1", producer_factory=Producer, monotonic=lambda: now)
+    writer.write("events", 0, lambda error, offset=None: None)
+    writer._producer.silent = True
+    gc.disable()
+    try:
+        now = 1000.0
+        writer.serve()
+        limit = time.monotonic() + 5
+        while not ended and time.monotonic() < limit:
+            time.sleep(0.01)
+    finally:
+        gc.enable()
+    assert ended == ["kafka-discard"]
 
 
 def test_a_transient_error_keeps_the_producer() -> None:
@@ -216,9 +251,13 @@ def test_a_quiet_partition_of_the_command(tmp_path: Path, event_time: bool) -> N
             producers.append(self)
 
         def _deliver(self, msg: Any, cb: Any) -> None:
-            super()._deliver(msg, cb)
-            if msg.topic() == "t":
-                cluster.append(msg.value(), msg.headers())
+            if msg.topic() != "t":
+                super()._deliver(msg, cb)
+                return
+            cluster.append(msg.value(), msg.headers())
+            msg._offset = len(cluster.logs["t", 0]) - 1
+            self.sent.append(msg)
+            cb(None, msg)
 
     def consumer(conf: dict[str, Any]) -> FakeConsumer:
         made = FakeConsumer(conf, cluster)

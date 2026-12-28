@@ -40,12 +40,23 @@ CLOCK_DIFFERENCE_MS = 5_000
 """A larger difference between the clocks of broker and worker is logged."""
 
 
+MAX_READ = 1000
+"""Markers of others that are remembered until the answer to the own one says which is which."""
+
+
+class MarkerDone(Protocol):
+    """The answer to one marker: ``None`` and its offset when it is stored, else the error."""
+
+    def __call__(self, error: str | None, offset: int | None = None) -> None: ...
+
+
 class MarkerWriter(Protocol):
     """Writes markers for one worker, on whose thread every method is called."""
 
-    def write(self, topic: str, partition: int, done: Callable[[str | None], None]) -> None:
+    def write(self, topic: str, partition: int, done: MarkerDone) -> None:
         """Queue one marker, without waiting. ``done`` is called once, now or during a later
-        :meth:`serve`: with ``None`` when the marker is stored, else with the error."""
+        :meth:`serve`. Without an offset a marker cannot be recognised when it is read: it then
+        teaches less, and keeps the next one back for ``FAILING_S``."""
         ...
 
     def serve(self) -> None:
@@ -56,26 +67,37 @@ class MarkerWriter(Protocol):
 
 
 class _Marker:
-    """One that was written. ``read_ms``: append time of the last marker that was read before the
-    answer to this one."""
+    """One that was written. ``read``: offsets and append times of the markers that were read
+    before the answer to this one, which may be among them."""
 
-    __slots__ = ("answered", "at_ms", "read_ms")
+    __slots__ = ("answered", "at_ms", "offset", "read")
 
     def __init__(self, at_ms: int) -> None:
         self.at_ms = at_ms
         self.answered = False
-        self.read_ms: int | None = None
+        self.offset: int | None = None
+        self.read: dict[int, int] = {}
 
 
 class _Partition:
-    __slots__ = ("difference", "error", "failing_since", "known", "last", "last_s", "under_way")
+    __slots__ = (
+        "difference",
+        "error",
+        "failing_since",
+        "inexact",
+        "known",
+        "last",
+        "last_s",
+        "under_way",
+    )
 
     def __init__(self) -> None:
         self.difference = 0  # broker minus worker clock, in ms
         self.known = False  # whether anything was learnt about it
+        self.inexact = False  # the clock of the worker is behind, by the difference or by more
         self.last: _Marker | None = None
         self.last_s = -math.inf  # when it was written (monotonic)
-        self.under_way = False  # it was neither read nor refused
+        self.under_way = False  # neither both stored and read, nor refused
         self.failing_since: float | None = None  # first marker since the last success (monotonic)
         self.error = ""
 
@@ -114,7 +136,7 @@ class Markers:
         # an append time at the deadline is still too early: an event then would be in time
         overdue_ms = now - (deadline_ms + 1 + GRACE_MS)
         doubtful = overdue_ms >= FAILING_S * 1000 and since_last >= FAILING_S
-        if overdue_ms + state.difference < 0 and not doubtful:
+        if overdue_ms + state.difference < 0 and not doubtful and not state.inexact:
             state.failing_since = None
             return
         if since_last < (FAILING_S if state.under_way else MIN_INTERVAL_S):
@@ -127,15 +149,18 @@ class Markers:
         if state.failing_since is None:
             state.failing_since, state.error = now_s, ""
 
-        def done(error: str | None) -> None:
+        def done(error: str | None, offset: int | None = None) -> None:
             if marker.answered:
                 return
             marker.answered = True
             if error is None:
                 self.written += 1
                 state.failing_since = None
-                if marker.read_ms is not None:
-                    self._learn(state, -math.inf, marker.read_ms - marker.at_ms)
+                marker.offset = offset
+                read, marker.read = marker.read, {}
+                if read and offset is not None and state.last is marker:
+                    ours = offset if offset in read else max(read)
+                    self._compare(state, marker, ours, read[ours])
                 return
             self.errors += 1
             state.error = error
@@ -152,28 +177,44 @@ class Markers:
         except Exception as exc:  # noqa: BLE001 - tried again like any other failure
             done(f"{type(exc).__name__}: {exc}")
 
-    def read_back(self, tp: TopicPartition, append_ms: int) -> None:
-        """A marker with this append time was read from ``tp``."""
+    def read_back(self, tp: TopicPartition, append_ms: int, offset: int) -> None:
+        """A marker with this append time was read from ``tp`` at ``offset``. It may be of another
+        worker: one that had the partition before, or of another group."""
         state = self._partitions.setdefault(tp, _Partition())
-        marker, least = state.last, append_ms - self._now_ms()
-        most = math.inf
-        if marker is not None and not marker.answered:
-            marker.read_ms = append_ms  # it may be older than ours, which may not even be stored
-        elif marker is not None and state.under_way:
-            # ours. (Or an older one of another worker, but then ours follows and corrects this.)
-            most = append_ms - marker.at_ms
-        state.under_way = False
-        self._learn(state, least, most)
+        self._learn(state, append_ms - self._now_ms(), math.inf)
+        marker = state.last
+        if marker is None or not state.under_way:
+            return
+        if marker.offset is not None:
+            self._compare(state, marker, offset, append_ms)
+        elif not marker.answered:
+            marker.read[offset] = append_ms
+            if len(marker.read) > MAX_READ:
+                del marker.read[next(iter(marker.read))]
+
+    def _compare(self, state: _Partition, marker: _Marker, offset: int, append_ms: int) -> None:
+        """What a marker that was read says about our last one, which is stored."""
+        if marker.offset is None or offset < marker.offset:
+            return  # an older one, of another worker
+        state.under_way = False  # read, or lost by its leader if this is a later one
+        if offset == marker.offset:
+            state.inexact = False
+            self._learn(state, -math.inf, append_ms - marker.at_ms)
 
     def seen(self, tp: TopicPartition, append_ms: int) -> None:
-        """Another record of ``tp`` has an append time ahead of the clock of the worker."""
-        self._learn(
-            self._partitions.setdefault(tp, _Partition()), append_ms - self._now_ms(), math.inf
-        )
+        """The last record of ``tp`` has this append time, which is ahead of the clock of the
+        worker. The record may be old, so the clock is behind by this or more: if it is news, the
+        next :meth:`consider` with a deadline writes a marker, which tells the exact difference."""
+        state = self._partitions.setdefault(tp, _Partition())
+        least = append_ms - self._now_ms()
+        if least > state.difference + GRACE_MS:
+            state.inexact = True
+        self._learn(state, least, math.inf)
 
     def _learn(self, state: _Partition, least: float, most: float) -> None:
-        """A record was stored before it was read, and after it was written: so the difference is at
-        ``least`` and at ``most`` this. What was believed before is kept as far as it fits."""
+        """A record is stored before it is read, and after it is written, which is only known of an
+        own marker: so the difference is at ``least`` and at ``most`` this. What was believed before
+        is kept as far as it fits."""
         difference = int(min(max(state.difference, least), most))
         if difference == state.difference and (state.known or most == math.inf):
             return

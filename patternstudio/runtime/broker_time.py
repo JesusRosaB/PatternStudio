@@ -26,6 +26,7 @@ class BrokerClock:
         self.steps_back = 0  # large ones; one lasts until an append time reaches the old maximum
         self.behind_ms = 0  # how far the last record was behind, during a large step back
         self.newest_ms = newest_ms
+        self.last_ms = newest_ms  # of the last record read; after a restart the largest stands in
         self._reads_behind = 0
         # what ``stuck_for`` last saw: steps_back, _reads_behind, since when, until when, behind_ms
         self._noticed: tuple[int, int, float, float, int] | None = None
@@ -40,6 +41,7 @@ class BrokerClock:
 
     def read(self, append_ms: int) -> int:
         """Partition time at a record that was appended at ``append_ms``."""
+        self.last_ms = append_ms
         if self.newest_ms is None or append_ms >= self.newest_ms:
             self.newest_ms = append_ms
             self.behind_ms = 0
