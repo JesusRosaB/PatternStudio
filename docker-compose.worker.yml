@@ -35,7 +35,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true  # only /tmp can be written
     tmpfs: [/tmp]
-    mem_limit: 512m  # raise it if many partitions hold many open runs
+    mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
     logging: *logging
     # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
     # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted

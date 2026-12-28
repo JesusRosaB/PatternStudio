@@ -89,6 +89,13 @@ def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
     assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
 
 
+def test_the_memory_of_the_workers_can_be_set_without_editing_a_file() -> None:
+    limit = "${PATTERNSTUDIO_WORKER_MEMORY:-512m}"
+    for name in ("docker-compose.runtime.yml", "docker-compose.worker.yml"):
+        assert f"mem_limit: {limit}" in (ROOT / name).read_text(encoding="utf-8")
+    assert "PATTERNSTUDIO_WORKER_MEMORY" in (ROOT / "docs/runtime.md").read_text(encoding="utf-8")
+
+
 def test_the_compose_files_publish_on_this_computer_only() -> None:
     """Other machines reach one port, the one with a password, and only if an address is given."""
     ports = []
