@@ -3,12 +3,15 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "30 2 * * *"  # UTC; only for the integration jobs
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +30,7 @@ jobs:
 
   # the web console; its built files are committed, so that users need no Node.js
   ui:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -55,6 +59,7 @@ jobs:
   # the committed console in real browsers, against scripts/console_demo.py; one job each, so
   # that the three engines do not make the workflow take longer
   browser:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +92,7 @@ jobs:
 
   # the versions that pyproject.toml promises to support
   lower-bounds:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,3 +107,64 @@ jobs:
           pytest tests/unit -W default
           --deselect tests/unit/api/test_metrics_openapi.py::test_committed_openapi_is_current
           --deselect tests/unit/api/test_metrics_openapi.py::test_export_script_matches_committed_file
+
+  # Kafka tests with the three brokers of tests/integration/docker-compose.three.yml, over the plain
+  # listener. GitHub runs a schedule only from the default branch.
+  integration:
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PATTERNSTUDIO_CLUSTER: "1"
+      PATTERNSTUDIO_KAFKA: 127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
+      PATTERNSTUDIO_NO_SKIPS: "1"
+      PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      - run: docker compose -f tests/integration/docker-compose.three.yml up -d
+      - run: python tests/integration/cluster.py
+      - run: python -m pytest -m integration tests/integration --durations=20
+      - name: Logs of the brokers
+        if: failure()
+        run: docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > kafka.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: kafka-log
+          path: kafka.log
+
+  # The same with Kafka 4. Its result is reported, but it does not fail the workflow.
+  integration-kafka4:
+    if: github.event_name == 'schedule'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      KAFKA_IMAGE: apache/kafka:4.1.0
+      PATTERNSTUDIO_CLUSTER: "1"
+      PATTERNSTUDIO_KAFKA: 127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
+      PATTERNSTUDIO_NO_SKIPS: "1"
+      PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      - run: docker compose -f tests/integration/docker-compose.three.yml up -d
+      - run: python tests/integration/cluster.py
+      - run: python -m pytest -m integration tests/integration --durations=20
+      - name: Logs of the brokers
+        if: failure()
+        run: docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > kafka.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: kafka4-log
+          path: kafka.log

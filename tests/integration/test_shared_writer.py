@@ -91,6 +91,7 @@ ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
 import shared_writer as sw
+from cluster import REPLICAS, wait_known
 from shared_writer import BARRIER, CALL_S, Call, attempt, must_write, open_writer, write
 
 E = ck.KafkaError
@@ -101,13 +102,16 @@ FENCED = {  # codes that say: this producer is not the newest writer
     E.INVALID_PRODUCER_ID_MAPPING,
     E.UNKNOWN_PRODUCER_ID,
 }
-IMAGE = "apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069"
+IMAGE = (
+    os.environ.get("KAFKA_IMAGE")
+    or "apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069"
+)
 
 
 class _Topics:
     """A compacted config topic, a plain rules topic, and the id of their writers."""
 
-    def __init__(self, bootstrap: str) -> None:
+    def __init__(self, bootstrap: str, replicas: int) -> None:
         run = uuid.uuid4().hex[:8]
         self.bootstrap = bootstrap
         self.config, self.rules = f"ps-sw-config-{run}", f"ps-sw-rules-{run}"
@@ -115,11 +119,13 @@ class _Topics:
         self.admin = admin_mod.AdminClient({"bootstrap.servers": bootstrap})
         compacted = {"cleanup.policy": "compact"}
         new = [
-            admin_mod.NewTopic(self.config, 1, 1, config=compacted),
-            admin_mod.NewTopic(self.rules, 1, 1),
+            admin_mod.NewTopic(self.config, 1, replicas, config=compacted),
+            admin_mod.NewTopic(self.rules, 1, replicas),
         ]
         for future in self.admin.create_topics(new).values():
             future.result(timeout=30)
+        if replicas > 1:
+            wait_known()
 
     def delete(self) -> None:
         for future in self.admin.delete_topics([self.config, self.rules]).values():
@@ -157,7 +163,7 @@ class _Topics:
 
 @pytest.fixture
 def topics() -> Iterator[_Topics]:
-    made = _Topics(BOOTSTRAP)
+    made = _Topics(BOOTSTRAP, REPLICAS)
     yield made
     made.delete()
 
@@ -429,7 +435,7 @@ def forgetful() -> Iterator[str]:
 @pytest.mark.parametrize("next_writer", ["before", "between", "none"])
 def test_forgotten_id(forgetful: str, next_writer: str) -> None:
     """``next_writer``: before A writes again, between A's failed commit and its abort, or none."""
-    topics = _Topics(forgetful)
+    topics = _Topics(forgetful, 1)
     try:
         a = topics.open_writer()
         topics.change(a, "old")

@@ -28,11 +28,11 @@ pytestmark = pytest.mark.integration
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
     pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-CLUSTER = os.environ.get("PATTERNSTUDIO_CLUSTER") == "1"
 ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
 import shared_writer as sw
+from cluster import CLUSTER, REPLICAS, wait_known
 
 from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import ConfigState, RuleHead, VersionRecord, decode
@@ -62,9 +62,10 @@ class _Topics:
         settings = {"cleanup.policy": "compact", "max.message.bytes": "400000"}
         if CLUSTER:
             settings["min.insync.replicas"] = "2"
-        new = [admin_mod.NewTopic(name, 1, 3 if CLUSTER else 1, config=settings) for name in names]
+        new = [admin_mod.NewTopic(name, 1, REPLICAS, config=settings) for name in names]
         for future in self.admin.create_topics(new).values():
             future.result(timeout=30)
+        wait_known()
 
     def exist(self) -> bool:
         """Whether both do. Asked without a name, which never creates one."""
@@ -269,8 +270,11 @@ def test_a_rules_topic_that_is_deleted(topics: _Topics) -> None:
         while topics.exist():
             assert time.monotonic() < deadline
             time.sleep(0.1)
+        # The error is that of the last attempt. That one can begin some milliseconds before the time
+        # is up, and then it only says that its first question, for the config topic, timed out.
+        why = f"{topics.rules}|{topics.config}.*_TIMED_OUT"
         for _ in range(2):  # with the old producer, and with a new one
-            with pytest.raises(WriterUnavailable, match=topics.rules):
+            with pytest.raises(WriterUnavailable, match=why):
                 writer.run(_increment, LIMIT_S)
         assert not topics.exist()
         topics.create(topics.rules)
