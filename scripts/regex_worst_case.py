@@ -32,6 +32,8 @@ from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
 
 HARD_TIMEOUT_S = 20.0
+PACED_TIMEOUT_S = 60.0  # when the machine may be several times slower than the reference one
+REFERENCE = ("a*a*$b", 0.0155)  # a search and its seconds on the reference machine
 NOISE_S = 0.002  # shorter searches are not compared with their estimate
 ROUND = 60  # accepted patterns after which the climb starts again from nothing
 
@@ -188,7 +190,36 @@ def time_search(pattern: str) -> tuple[float, str]:
 
 def slowness() -> float:
     """How much slower than the reference machine this one is now (at least 1)."""
-    return max(1.0, time_search("a*a*$b")[0] / 0.0155)
+    return max(1.0, time_search(REFERENCE[0])[0] / REFERENCE[1])
+
+
+def paced(kind: str, job: Any) -> tuple[float, str]:
+    """Time a search ``(pattern, text)`` or a rule, in seconds of the reference machine.
+
+    Windows can run a background process several times slower than the one next to it, and change
+    that at any moment. So the reference search runs in this same process, just before and just
+    after. The faster of the two counts and the lowest attempt wins: a change of speed in between
+    can only make an attempt look too slow, and then another one decides.
+    """
+    reference = re.compile(REFERENCE[0])
+
+    def seconds(compiled: re.Pattern[str], text: str) -> float:
+        started = time.perf_counter()
+        compiled.search(text)
+        return time.perf_counter() - started
+
+    def pace() -> float:
+        fastest = min(seconds(reference, "a" * MAX_STRING_LEN) for _ in range(2))
+        return max(1.0, fastest / REFERENCE[1])
+
+    best = float("inf")
+    before = pace()
+    for _ in range(5):
+        took = seconds(re.compile(job[0]), job[1]) if kind == "search" else time_rule(job)[0]
+        after = pace()
+        best = min(best, took / min(before, after))
+        before = after
+    return best, job[1]
 
 
 def rule_of(patterns: list[str]) -> Rule:
@@ -268,14 +299,18 @@ def search_checks(seconds: float, seed: int) -> tuple[int, int, float, list[str]
 
 def _child(conn: Any) -> None:
     while True:
-        kind, job = conn.recv()
-        conn.send(time_search(job) if kind == "search" else time_rule(job))
+        kind, job, in_pace = conn.recv()
+        if in_pace:
+            conn.send(paced(kind, job))
+        else:
+            conn.send(time_search(job) if kind == "search" else time_rule(job))
 
 
 class Timer:
     """Runs timings in a child process, replaced after each one that exceeds the hard timeout."""
 
-    def __init__(self) -> None:
+    def __init__(self, timeout_s: float = HARD_TIMEOUT_S) -> None:
+        self.timeout_s = timeout_s
         self._start()
 
     def _start(self) -> None:
@@ -284,9 +319,9 @@ class Timer:
         self.process = context.Process(target=_child, args=(other,), daemon=True)
         self.process.start()
 
-    def run(self, kind: str, job: Any) -> tuple[float, str]:
-        self.conn.send((kind, job))
-        if self.conn.poll(HARD_TIMEOUT_S):
+    def run(self, kind: str, job: Any, in_pace: bool = False) -> tuple[float, str]:
+        self.conn.send((kind, job, in_pace))
+        if self.conn.poll(self.timeout_s):
             result: tuple[float, str] = self.conn.recv()
             return result
         self.close()
@@ -305,28 +340,35 @@ class Result:
     searches: list[Measured]  # highest ratio first
     rules: list[tuple[float, list[str]]]  # slowest first
 
-    def problems(self, slowness: float = 1.0) -> list[str]:
-        """``slowness`` is the time of this machine relative to the reference one."""
+    def problems(self) -> list[str]:
         out = [
             f"search above its estimate: {m.pattern!a} {m.measured:.4f} s > {m.estimated:.4f} s"
             for m in self.searches
-            if m.measured > max(m.estimated, NOISE_S) * slowness
+            if m.measured > max(m.estimated, NOISE_S)
         ]
         limit = safety.MAX_REGEX_SECONDS
         for took, patterns in self.rules:
-            if took > limit * slowness:
+            if took > limit:
                 out.append(f"rule above {limit:g} s: {took:.2f} s {patterns!a}")
         return out
 
 
-def search(seconds: float, seed: int, rules: int = 10, only_random: int | None = None) -> Result:
+def search(
+    seconds: float,
+    seed: int,
+    rules: int = 10,
+    only_random: int | None = None,
+    in_pace: bool = False,
+) -> Result:
     """Look for slow accepted patterns during about ``seconds``, then time ``rules`` full rules.
 
     ``only_random``: time ``KNOWN`` and this number of random patterns instead, without mutating
     the slow ones; then the patterns depend on the seed alone.
+    ``in_pace``: what takes too long is timed again relative to the speed of this machine
+    (``paced``). Without it the seconds are those of the clock, as on the reference machine.
     """
     rng = random.Random(seed)
-    timer = Timer()
+    timer = Timer(PACED_TIMEOUT_S if in_pace else HARD_TIMEOUT_S)
     found: list[Measured] = []
     pool: list[tuple[float, list[str]]] = []  # (ratio, parts) to mutate
     seen: set[str] = set()
@@ -356,7 +398,10 @@ def search(seconds: float, seed: int, rules: int = 10, only_random: int | None =
                 continue
             took, text = timer.run("search", pattern)
             if took > estimated and took > NOISE_S:  # a pause of the machine, or a real finding?
-                took, text = min(timer.run("search", pattern) for _ in range(3))
+                if not in_pace:
+                    took, text = min(timer.run("search", pattern) for _ in range(3))
+                elif text:  # without one it timed out, which no change of speed explains
+                    took, text = timer.run("search", (pattern, text), in_pace=True)
             m = Measured(pattern, estimated, took, text)
             found.append(m)
             this_round = len(found) // ROUND
@@ -375,7 +420,10 @@ def search(seconds: float, seed: int, rules: int = 10, only_random: int | None =
             patterns = [m.pattern] * copies
             if safety.check_regex_safety(rule_of(patterns)):
                 raise AssertionError(f"the guard refuses {copies} x {m.pattern!a}")
-            timed.append((timer.run("rule", (patterns, m.text))[0], patterns))
+            took = timer.run("rule", (patterns, m.text))[0]
+            if in_pace and took > safety.MAX_REGEX_SECONDS:
+                took = timer.run("rule", (patterns, m.text), in_pace=True)[0]
+            timed.append((took, patterns))
     finally:
         timer.close()
     timed.sort(key=lambda x: -x[0])
