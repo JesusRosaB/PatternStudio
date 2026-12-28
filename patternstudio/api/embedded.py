@@ -27,11 +27,13 @@ engine lock; ``info`` counters are updated after each chunk.
 **Event ids** are ``api:<boot>:<seq>``: ``boot`` is random per backend instance and ``seq``
 counts from 1, so a ``match_id`` is not repeated after a restart.
 
-**Memory.** Without ``state_ttl_ms`` (the default) a stateful rule keeps one state per partition
-key until it matches, expires or is replaced, so high-cardinality ``partition_by`` fields grow
-memory. With it, a tick drops partitions whose last event is older than the clock minus the TTL.
-Idleness of event-time rules is measured on event timestamps: a backfill of events older than the
-TTL loses its state at the next tick, so leave it unset for backfills.
+**Memory.** A stateful rule keeps one state per partition key until it matches, or its window,
+``within_ms`` or cooldown is over. What has no such end (a sequence or ``all_of`` without
+``within_ms``) stays for ever without ``state_ttl_ms`` (the default), so high-cardinality
+``partition_by`` fields grow memory. With it, a tick drops partitions whose last event is older
+than the clock minus the TTL. Idleness of event-time rules is measured on event timestamps: a
+backfill of events older than the TTL loses its state at the next tick, so leave it unset for
+backfills.
 
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length

@@ -509,6 +509,9 @@ class SequenceMatcher:
     def is_empty(self, state: dict[str, Any]) -> bool:
         return not state["runs"]
 
+    def expires_at(self, state: dict[str, Any]) -> int | None:
+        return None  # an open run has a deadline, or no limit at all
+
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {"seq": state["seq"], "runs": copy.deepcopy(state["runs"])}
 
