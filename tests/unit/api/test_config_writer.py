@@ -736,6 +736,22 @@ def test_the_last_failure_decides(
     assert ("other writers" in str(told.value)) == (error is RulesBusy)
 
 
+def test_a_fence_during_init_is_not_a_slow_change(s: _Setup) -> None:
+    now = [0.0]
+    s.writer = s.new_writer(monotonic=lambda: time.monotonic() + now[0])
+    s.run("a")
+    now[0] = 100  # idle since the last transaction
+    s.writer._drop()
+
+    def fail() -> None:
+        s.log.fail_at("init", kafka_error(90, "PRODUCER_FENCED", fatal=True))
+        s.before("init", fail)
+
+    s.before("init", fail)
+    with pytest.raises(RulesBusy, match="PRODUCER_FENCED"):
+        s.run(timeout_s=0.8)
+
+
 @pytest.mark.parametrize("step", ["rule", "work"])
 def test_a_transaction_that_took_too_long(s: _Setup, step: str) -> None:
     now = [0.0]
@@ -783,7 +799,9 @@ def test_a_rules_topic_that_was_created_again_is_refused(s: _Setup, document: by
     s.log.append(R, b"x", RULE)  # the next offset is 2, which rule b has
     assert s.state.newest_rules_offset() == 2
     before = s.log.committed(T)
-    with pytest.raises(WriterUnavailable, match="'rules' was deleted and created again"):
+    with pytest.raises(
+        WriterUnavailable, match="'rules' was deleted and created again, or got more partitions"
+    ):
         s.writer.run(lambda _, op: (None, Draft([("c", document)], lambda _: [stream("c")])), 5)
     assert s.log.committed(T) == before and len(s.log.committed(R)) == 2
     # the refused record took an offset too, so the next ones would pass
@@ -792,6 +810,31 @@ def test_a_rules_topic_that_was_created_again_is_refused(s: _Setup, document: by
         with pytest.raises(WriterUnavailable, match="created again"):
             s.run()
     assert s.log.committed(T) == before and s.log.end_of(R) <= end + 1  # the marker of the abort
+
+
+def test_a_takeover_after_the_rules_were_stored_is_no_new_topic(
+    s: _Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The state names a rule of the other writer then, and its offset is the higher one."""
+    s.writer.run(deploy("a"), 5)
+    other = s.new_writer()
+    real = s.writer._store
+    taken: list[int] = []
+
+    def store(change: Any, topic: str, records: Any, **kw: Any) -> list[int]:
+        offsets = real(change, topic, records, **kw)
+        if topic == R and not taken:
+            other.run(deploy("theirs"), 5)
+            taken.extend(offsets)
+            assert s.state.newest_rules_offset() > max(offsets)
+        return offsets
+
+    monkeypatch.setattr(s.writer, "_store", store)
+    s.writer.run(deploy("b"), 5)
+    s.writer.run(deploy("c"), 5)
+    assert taken and [key for key, _ in s.log.committed(R)] == [b"a", b"theirs", b"b", b"c"]
+    assert [head.rule_id for head in s.state.rules()] == ["a", "b", "c", "theirs"]
+    other.close()
 
 
 def test_a_missing_topic_is_named_and_never_created(s: _Setup) -> None:

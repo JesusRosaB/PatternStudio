@@ -307,6 +307,7 @@ class ConfigWriter:
             raise self._not_read()
         known = state.position
         if self._producer is None:
+            self._began = self._monotonic()  # a fence from here on is no slow transaction
             self._producer = self._call(self._connected, change.left())
 
         first = (_BARRIER, encode_value(Barrier(change.operation)))
@@ -326,6 +327,8 @@ class ConfigWriter:
                 return change.written
             change.unknown = False
 
+        # not later: if another writer takes over, the state soon names its rules, which are newer
+        newest = state.newest_rules_offset()
         value, draft = self._ask(change, barrier, lambda: change.work(state, change.operation))
         if draft is None:
             self._abort(change)
@@ -333,7 +336,6 @@ class ConfigWriter:
 
         rules = [(rule_id.encode(), document) for rule_id, document in draft.rules]
         offsets = self._store(change, self.rules_topic, rules)
-        newest = state.newest_rules_offset()
         if offsets and min(offsets) <= newest:
             raise self._created_again(
                 *(f"rules topic {self.rules_topic!r}", min(offsets)),
@@ -360,8 +362,9 @@ class ConfigWriter:
         """No change is made any more by this process: the record that was refused took an offset
         too, so after some more of them the offsets would look right."""
         self._other_topic = (
-            f"{topic} was deleted and created again: a new record got the offset {offset}, but "
-            f"{known}. Stop every instance before you start one with the new topic"
+            f"{topic} was deleted and created again, or got more partitions: a new record got the "
+            f"offset {offset}, but {known}. Stop every instance before you start one with the new "
+            "topic"
         )
         return _Failed(self._other_topic, final=True)
 
