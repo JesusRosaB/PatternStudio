@@ -51,9 +51,9 @@ partition (an idle partition is not re-saved every tick; see Downtime for the ex
 **Broker time.** The first record that carries the time at which the broker appended it
 (``Record.append_time``, topic setting ``message.timestamp.type=LogAppendTime``) switches its
 partition, for good: from then on the log says what time it is, and the same log gives the same
-matches however it is read. Only if the partition has open state at the switch, where that time
-starts still depends on the clock of the worker (:meth:`PartitionRuntime.enter_broker_time`):
-records that were waiting count then. After a crash the clock would say something else, so a
+matches however it is read. Only the sequences that were open when the partition fell asleep still
+depend on the clock of the worker once (:meth:`PartitionRuntime.enter_broker_time`): the downtime is
+left out of their limits. After a crash the clock would say something else, so a
 partition with open state, or with unsaved records from before, is saved right after the record that
 switched it. If that save fails, the next one is made as usual, and a crash before it repeats the
 switch. If already the flush of the sink before it fails, the partition is reset, as after any
@@ -825,7 +825,7 @@ class Worker:
             self._wm_policies[tp] = policy
         if self._event_time:
             rt.stopped_ms = None  # event timestamps know no downtime
-            rt.clock = None  # nor append times
+            rt.leave_broker_time()  # nor append times
         elif rt.stopped_ms is not None:
             offset, since = self._stopped.get(tp, (None, 0))
             if offset == rt.next_offset:
@@ -1742,7 +1742,7 @@ class Worker:
         if clock is None:
             self._asleep.pop(tp, None)
             self._waiting.discard(tp)
-            rt.enter_broker_time(arrival, rec.ts_ms, release=tp in self._wm_policies)
+            rt.enter_broker_time(arrival, rec.ts_ms)
             clock = rt.clock
             assert clock is not None
             if tp in self._dirty or rt.engine.state_size():
@@ -1771,11 +1771,12 @@ class Worker:
         if self._failures:
             self._progress(tp, "watermark")  # one from before the switch
         if switched:
-            ahead = clock.ahead_ms
+            ahead = max(0, (rt.engine.newest_state_ms() or rec.ts_ms) - rec.ts_ms)
             logger.log(
                 logging.WARNING if ahead > STEP_BACK_MS else logging.INFO,
-                "partition %s takes the time from the log from offset %d on; it starts %.0f s "
-                "after the append time of that record, and stands still until the log gets there",
+                "partition %s takes the time from the log from offset %d on; its open windows and "
+                "sequences are up to %.0f s ahead of that record, and time stands still for them "
+                "until the log gets there",
                 tp,
                 rec.offset,
                 ahead / 1000,
