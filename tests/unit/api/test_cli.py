@@ -285,10 +285,11 @@ def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     argv = ["serve", "--bootstrap", "k:9092", "--events-topic", "ev=alarms"]
     argv += ["--rules-topic", "ru", "--alerts-topic", "al"]
     args = build_parser().parse_args(argv)
-    build_backend(args, Settings(event_key_fields=("k",), alert_buffer=7))
+    build_backend(args, Settings(event_key_fields=("k",), alert_buffer=7, ingest_timeout_s=30))
     assert (seen["bootstrap"], seen["events_topic"], seen["stream"]) == ("k:9092", "ev", "alarms")
     assert (seen["rules_topic"], seen["alerts_topic"]) == ("ru", "al")
     assert (seen["event_key_fields"], seen["alert_buffer"]) == (("k",), 7)
+    assert seen["ingest_timeout_s"] == 30
     args = build_parser().parse_args(["serve", "--bootstrap", "k:9092"])
     build_backend(args, Settings())
     assert (seen["events_topic"], seen["stream"]) == ("patternstudio.events", "default")
@@ -322,9 +323,10 @@ def test_weak_authentication_is_logged(
         assert len(messages) == 1 and warning in messages[0]
 
 
-def test_graceful_timeout_outlasts_a_dry_run() -> None:
+def test_graceful_timeout_outlasts_a_dry_run_and_an_ingestion() -> None:
     assert graceful_timeout_s(Settings()) == 15
     assert graceful_timeout_s(Settings(dryrun_timeout_s=30.5)) == 36
+    assert graceful_timeout_s(Settings(ingest_timeout_s=30)) == 35
 
 
 @pytest.mark.parametrize("step", ["start", "stop"])

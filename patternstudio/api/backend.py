@@ -19,6 +19,9 @@ from patternstudio.ir.models import Rule
 class BackendError(Exception):
     """The backend could not do what was asked. Messages must hold no paths or secrets."""
 
+    failed: tuple[int, ...] | None = None
+    """Raised by ``ingest``: the events whose storage failed or is unknown. ``None``: all."""
+
 
 class PartitionKeyMismatch(BackendError):
     """The events are not keyed in a way that keeps each partition of the rule together."""
@@ -46,6 +49,8 @@ class Rejection(TypedDict):
 class IngestResult:
     accepted: int
     rejected: list[Rejection] = field(default_factory=list)
+    failed: list[int] = field(default_factory=list)
+    """Those of ``rejected`` whose storage failed or is unknown; the others are invalid."""
 
 
 class AlertFeed(Protocol):
@@ -102,7 +107,8 @@ class Backend(Protocol):
     def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
         """Offer events already validated by :mod:`patternstudio.api.ingest`.
 
-        ``rejected`` indexes refer to ``events``."""
+        The indexes of ``rejected`` and ``failed`` refer to ``events``. Raises
+        :class:`BackendError` when no event was confirmed."""
         ...
 
     def note_rejected(self, count: int) -> None:

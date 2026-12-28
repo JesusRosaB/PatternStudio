@@ -72,7 +72,7 @@ def _api(topics: dict[str, str], db: Path) -> TestClient:
 def _ingest(c: TestClient, t: str, n: int = 60) -> None:
     events = [{"t": t, "k": f"k{i % 12}", "n": i} for i in range(n)]
     r = c.post("/v2/events", json={"events": events})
-    assert r.status_code == 202 and r.json() == {"accepted": n, "rejected": []}, r.text
+    assert r.status_code == 202 and r.json() == {"accepted": n, "rejected": [], "failed": []}, r.text
 
 
 def _alerts(c: TestClient, rule_id: str) -> dict[str, int]:

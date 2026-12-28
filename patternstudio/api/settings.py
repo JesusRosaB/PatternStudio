@@ -54,6 +54,8 @@ class Settings:
     alert_buffer: int = 10_000
     alert_buffer_bytes: int = 64 * 1024 * 1024
     ingest_batch_budget_s: float = 5.0
+    # Kafka backend: how long the events of a request may wait for the broker
+    ingest_timeout_s: float = 10.0
     state_ttl_ms: int | None = None  # embedded engine: drop partitions idle for this long
     # embedded engine: reject events whose time is further ahead of the clock than this
     max_future_skew_ms: int = DEFAULT_MAX_FUTURE_SKEW_MS
@@ -107,6 +109,8 @@ class Settings:
             raise ValueError("dryrun_max_concurrent must be >= 1")
         if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:
             raise ValueError("ingest_batch_budget_s must be a finite number > 0")
+        if not 0 < self.ingest_timeout_s <= 120:
+            raise ValueError("ingest_timeout_s must be > 0 and at most 120")
         if not math.isfinite(self.sse_heartbeat_s) or self.sse_heartbeat_s <= 0:
             raise ValueError("sse_heartbeat_s must be a finite number > 0")
         if not math.isfinite(self.sse_send_timeout_s) or self.sse_send_timeout_s <= 0:
@@ -197,6 +201,7 @@ class Settings:
             alert_buffer=num("ALERT_BUFFER", d.alert_buffer),
             alert_buffer_bytes=buffer_bytes,
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
+            ingest_timeout_s=seconds("INGEST_TIMEOUT_S", d.ingest_timeout_s),
             state_ttl_ms=ttl,
             max_future_skew_ms=skew,
             max_run_events=num("MAX_RUN_EVENTS", d.max_run_events),

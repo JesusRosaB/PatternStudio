@@ -157,8 +157,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def graceful_timeout_s(settings: Settings) -> int:
-    """How long a stopping server waits for open requests: longer than a dry-run may take."""
-    return math.ceil(settings.dryrun_timeout_s) + 5
+    """How long a stopping server waits for open requests: longer than a dry-run or
+    an ingestion may take."""
+    return math.ceil(max(settings.dryrun_timeout_s, settings.ingest_timeout_s)) + 5
 
 
 def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | None:
@@ -179,6 +180,7 @@ def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | Non
         alert_buffer=settings.alert_buffer,
         alert_buffer_bytes=settings.alert_buffer_bytes,
         max_regex_field_len=settings.max_event_string_len,
+        ingest_timeout_s=settings.ingest_timeout_s,
         client_config=connection_config(args.kafka_config_file),
     )
 

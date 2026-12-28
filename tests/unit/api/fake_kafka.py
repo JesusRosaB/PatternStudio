@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import threading
 import time
+import zlib
 from collections import deque
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 MSG_TIMED_OUT = -192
@@ -64,6 +66,14 @@ class Producer:
             else:
                 report(Err(code, code == FATAL), None)
         return len(batch)
+
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        self.cluster.looks += 1
+        count = self.cluster.partitions
+        if count is None:
+            raise RuntimeError("broker-7 hunter2")
+        meta = SimpleNamespace(error=None, partitions=dict.fromkeys(range(count)))
+        return SimpleNamespace(topics={topic: meta})
 
     def flush(self, timeout: float = -1) -> int:
         self.poll(0)
@@ -159,8 +169,13 @@ class Cluster:
         self.assignable = True
         self.capacity = 1000
         self.rules_end: int | None = 0  # None: the topic does not exist
+        self.partitions: int | None = 1  # of every topic; None: the broker does not say
+        self.dead: set[int] = set()  # partitions of the events topic without a leader
+        self.looks = 0  # how often the partitions were asked for
 
     def fail(self, topic: str, key: bytes, value: bytes | None) -> int | None:
+        if topic == "ev" and self.partitions and zlib.crc32(key) % self.partitions in self.dead:
+            return MSG_TIMED_OUT
         return self.fail_all if self.fail_all is not None else self.codes.get(key)
 
     def producer(self, conf: dict[str, Any]) -> Producer:

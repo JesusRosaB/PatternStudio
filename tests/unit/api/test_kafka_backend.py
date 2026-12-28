@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -353,6 +354,164 @@ def test_events_that_are_not_delivered_are_rejected_by_index(cluster: Cluster) -
     assert (info["accepted"], info["rejected"], info["mode"]) == (2, 5, "kafka")
 
 
+PART = {zlib.crc32(k.encode()) % 2: k for k in "abcdefgh"}  # a key of each of two partitions
+RESTING = "not sent: its partition did not answer a moment ago"
+
+
+def two_partitions(cluster: Cluster, **kw: Any) -> KafkaBackend:
+    """A backend that knows that the events topic has two partitions."""
+    cluster.partitions = 2
+    b = mk(cluster, event_key_fields=("k",), cooldown_s=5.0, **kw)
+    b._events.serve()
+    wait_until(lambda: b._events.partitions == 2)
+    return b
+
+
+def reason(b: KafkaBackend, *events: dict[str, Any]) -> str:
+    with pytest.raises(BackendError) as info:
+        b.ingest("default", events)
+    assert info.value.failed == tuple(range(len(events)))
+    return str(info.value)
+
+
+def test_a_dead_partition_does_not_stop_the_others(cluster: Cluster) -> None:
+    now = [0.0]
+    b = two_partitions(cluster, monotonic=lambda: now[0])
+    good, bad = {"k": PART[0]}, {"k": PART[1]}
+    cluster.dead = {1}
+    assert "not delivered" in reason(b, bad)
+    cluster.dead = set()  # so that whatever is sent arrives
+    assert b.ingest("default", [good]).accepted == 1
+    assert reason(b, bad) == RESTING
+    res = b.ingest("default", [bad, good, bad])
+    assert (res.accepted, res.failed) == (1, [0, 2])
+    assert res.rejected == [{"index": i, "reason": f"event {RESTING}"} for i in (0, 2)]
+    assert cluster.topic("ev") == [(PART[0].encode(), good)] * 2
+    now[0] = 5.1
+    assert b.ingest("default", [bad]).accepted == 1
+
+
+def test_a_partly_confirmed_batch_rests_only_the_partition_that_failed(cluster: Cluster) -> None:
+    b = two_partitions(cluster, monotonic=lambda: 0.0)
+    cluster.dead = {1}
+    assert b.ingest("default", [{"k": PART[0]}, {"k": PART[1]}]).failed == [1]
+    cluster.dead = set()
+    assert reason(b, {"k": PART[1]}) == RESTING
+    assert b.ingest("default", [{"k": PART[0]}]).accepted == 1
+
+
+def test_an_answer_of_the_broker_does_not_rest_the_partition(cluster: Cluster) -> None:
+    b = two_partitions(cluster, monotonic=lambda: 0.0)
+    cluster.codes = {PART[1].encode(): TOO_LARGE}
+    assert "too large" in reason(b, {"k": PART[1]})
+    cluster.codes = {}
+    assert b.ingest("default", [{"k": PART[1]}]).accepted == 1
+
+
+def test_all_partitions_dead_stops_the_topic(cluster: Cluster) -> None:
+    b = two_partitions(cluster, delivery_timeout_s=30.0, monotonic=lambda: 0.0)
+    cluster.dead = {0, 1}
+    both = [{"k": PART[0]}, {"k": PART[1]}]
+    assert "not delivered" in reason(b, *both)
+    cluster.stuck = True  # what is sent now gets no answer for 30 s
+    started = time.monotonic()
+    assert reason(b, *both) == RESTING
+    assert within(time.monotonic() - started, 2)
+
+
+def test_events_without_any_answer_rest_their_partition(cluster: Cluster) -> None:
+    b = two_partitions(cluster, monotonic=lambda: 0.0)
+    cluster.stuck = True
+    assert "not confirmed" in reason(b, {"k": PART[1]})
+    cluster.stuck = False
+    assert reason(b, {"k": PART[1]}) == RESTING
+    assert b.ingest("default", [{"k": PART[0]}]).accepted == 1
+
+
+def test_events_that_never_left_a_full_queue_say_nothing_of_their_partition(
+    cluster: Cluster,
+) -> None:
+    b = two_partitions(cluster, monotonic=lambda: 0.0)
+    cluster.capacity = 0
+    assert "not confirmed" in reason(b, {"k": PART[1]})
+    cluster.capacity = 10
+    assert b.ingest("default", [{"k": PART[1]}]).accepted == 1
+
+
+def test_while_the_partitions_are_unknown_the_cooldown_covers_the_topic(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = [0.0]
+    cluster.partitions = None
+    b = mk(cluster, event_key_fields=("k",), cooldown_s=5.0, monotonic=lambda: now[0])
+    cluster.fail_all = MSG_TIMED_OUT
+    assert "not delivered" in reason(b, {"k": PART[1]})
+    cluster.fail_all = None
+    assert reason(b, {"k": PART[0]}) == "the broker did not answer a moment ago"
+    assert not any(s in caplog.text for s in SECRETS)
+    now[0], cluster.partitions = 5.1, 2  # asked again soon, not after a minute
+    assert b.ingest("default", [{"k": PART[0]}]).accepted == 1
+    wait_until(lambda: b._events.partitions == 2)
+
+
+def test_the_partitions_are_asked_for_once_a_minute_and_never_waited_for(
+    cluster: Cluster,
+) -> None:
+    now = [0.0]
+    b = two_partitions(cluster, monotonic=lambda: now[0])
+    for _ in range(3):
+        b.ingest("default", [{"k": "a"}])
+    assert cluster.looks == 1
+    cluster.partitions, now[0] = 3, 60.1
+    b.ingest("default", [{"k": "a"}])
+    wait_until(lambda: b._events.partitions == 3)
+    release = threading.Event()
+    looks: list[float] = []
+
+    def hangs(topic: str, timeout: float) -> Any:
+        looks.append(timeout)
+        release.wait(30)
+        raise RuntimeError
+
+    cluster.producers[1].list_topics = hangs  # type: ignore[method-assign]
+    try:
+        for now[0] in (200.0, 300.0, 400.0):
+            assert b.ingest("default", [{"k": "a"}]).accepted == 1
+        assert len(looks) == 1 and looks[0] <= 10  # one thread, however long it hangs
+        assert b._events.partitions == 3
+    finally:
+        release.set()
+
+
+def test_events_have_a_timeout_of_their_own(cluster: Cluster) -> None:
+    mk(cluster, delivery_timeout_s=10.0, ingest_timeout_s=30.0)
+    rules, events = (p.conf["message.timeout.ms"] for p in cluster.producers)
+    assert (rules, events) == (8_000, 24_000)
+    with pytest.raises(ValueError, match="ingest_timeout_s"):
+        mk(cluster, ingest_timeout_s=0.0)
+
+
+def test_failed_lists_only_what_the_broker_did_not_confirm(cluster: Cluster) -> None:
+    cluster.codes = {b"lost": MSG_TIMED_OUT}
+    app = create_app(Settings(tokens=(TOKEN,)), backend=mk(cluster, event_key_fields=("k",)))
+    good, lost = {"k": "a"}, {"k": "lost"}
+    with TestClient(app, headers=H) as c:
+        r = c.post("/v2/events", json={"events": [good, 5, lost]})
+        assert r.status_code == 202
+        assert r.json() == {
+            "accepted": 1,
+            "rejected": [
+                {"index": 1, "reason": "event must be a JSON object"},
+                {"index": 2, "reason": "event not delivered to the broker"},
+            ],
+            "failed": [2],
+        }
+        r = c.post("/v2/events", json={"events": [lost, 5, lost]})
+        error = r.json()["error"]
+        assert (r.status_code, error["code"]) == (503, "backend_unavailable")
+        assert error["details"] == {"failed": [0, 2]}
+
+
 def test_ingest_rechecks_regex_fields_and_refuses_other_streams(cluster: Cluster) -> None:
     b = mk(cluster, max_regex_field_len=5)
     b.apply_rule(rule(threshold("rx", "a+", "regex")))
@@ -360,6 +519,7 @@ def test_ingest_rechecks_regex_fields_and_refuses_other_streams(cluster: Cluster
     res = b.ingest("default", [{"t": "aaaaaa"}, {"t": "aa"}])
     assert res.accepted == 1
     assert res.rejected == [{"index": 0, "reason": "regex field value too long"}]
+    assert res.failed == []  # never offered to the broker
     res = b.ingest("alarms", [{"t": 1}])
     assert res.accepted == 0 and "stream" in res.rejected[0]["reason"]
     assert len(cluster.topic("ev")) == 1

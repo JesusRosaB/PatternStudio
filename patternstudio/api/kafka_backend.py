@@ -31,10 +31,13 @@ keeps running, on wrongly split events, until they are fixed, disabled or delete
 **Streams.** A worker matches each topic separately and a topic holds one stream, so a rule whose
 sequence, window or ``all_of`` names several streams is refused too.
 
-**Events** are accepted once the broker confirms them; the others are rejected by index, and if
-none was confirmed ``ingest`` raises. An unconfirmed event may still have been stored, so sending
-it again can duplicate it. An events topic holds one stream, the one the workers were given for
-it (``--events TOPIC=STREAM``): events for another stream are rejected.
+**Events** are accepted once the broker confirms them, for which they have ``ingest_timeout_s``; the
+others are rejected by index and listed in ``failed``, and if none was confirmed ``ingest`` raises.
+An unconfirmed event may still have been stored, so sending it again can duplicate it. The cooldown
+of events is one per partition: only events for a partition that did not answer are refused at once.
+Until the number of partitions is known it covers the whole topic. An events topic holds one stream,
+the one the workers were given for it (``--events TOPIC=STREAM``): events for another stream are
+rejected.
 
 **Alerts** published after :meth:`KafkaBackend.start` are read into an in-memory
 :class:`AlertBuffer`; older ones stay in the topic only. ``start`` waits for the consumer to have
@@ -58,6 +61,7 @@ import math
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any
@@ -114,6 +118,10 @@ until the permission counts as granted. The client reports a refusal only once p
 _NO_ANSWER = "not confirmed by the broker in time"
 _TOO_LARGE = "too large for the broker"
 _NOT_DELIVERED = "not delivered to the broker"
+_RESTING = "not sent: its partition did not answer a moment ago"
+_COUNT_AGE_S = 60.0  # how long the number of partitions is used before it is asked for again
+_COUNT_RETRY_S = 5.0  # the same after no answer
+_COUNT_TIMEOUT_S = 5.0
 _TIMEOUT_CODES = frozenset(
     KAFKA_ERROR_CODES[n]
     for n in ("_MSG_TIMED_OUT", "_TIMED_OUT", "_TRANSPORT", "_ALL_BROKERS_DOWN", "_RESOLVE")
@@ -161,6 +169,11 @@ def _key_part(value: Any) -> Any:
     return value
 
 
+def _partition(key: bytes, count: int) -> int:
+    """Where the partitioner ``consistent`` of librdkafka puts a message."""
+    return zlib.crc32(key) % count
+
+
 class _Batch:
     """Outcome of the messages of one ``send``: ``None`` delivered, else why not."""
 
@@ -169,9 +182,15 @@ class _Batch:
         self._outcome: list[str | None] = [_NO_ANSWER] * size
         self._waiting: set[int] = set()
         self._errors: set[str] = set()  # names, for the log
+        self._timeouts: set[int] = set()
         self.timed_out = False
         self.fatal = False
         self.end = 0  # offset after the last message delivered
+
+    def leave_out(self, index: int) -> None:
+        """This message is not sent, as its partition rests."""
+        with self._lock:
+            self._outcome[index] = _RESTING
 
     def expect(self, index: int) -> None:
         with self._lock:
@@ -185,7 +204,9 @@ class _Batch:
         with self._lock:
             self._waiting.discard(index)
             self._errors.add(name)
-            self.timed_out = self.timed_out or code in _TIMEOUT_CODES
+            if code in _TIMEOUT_CODES:
+                self.timed_out = True
+                self._timeouts.add(index)
             self._outcome[index] = _TOO_LARGE if code == ERR_MSG_SIZE_TOO_LARGE else _NOT_DELIVERED
 
     def report(self, index: int, err: Any, msg: Any) -> None:
@@ -213,9 +234,18 @@ class _Batch:
                 names.add("no answer")
             return list(self._outcome), sorted(names)
 
+    def unanswered(self) -> set[int]:
+        """The messages that were queued and to which no leader answered."""
+        with self._lock:
+            return self._timeouts | self._waiting
+
 
 class _Publisher:
-    """Sends messages to one topic and waits, for a bounded time, for their delivery reports."""
+    """Sends messages to one topic and waits, for a bounded time, for their delivery reports.
+
+    After a timeout nothing is sent for ``cooldown_s``: to the topic, or with ``by_partition`` to
+    the partitions that did not answer, as soon as their number is known.
+    """
 
     def __init__(
         self,
@@ -225,6 +255,7 @@ class _Publisher:
         *,
         timeout_s: float,
         cooldown_s: float,
+        by_partition: bool,
         monotonic: Callable[[], float],
         client_config: Mapping[str, Any],
     ) -> None:
@@ -247,6 +278,11 @@ class _Publisher:
         }
         self._lock = threading.Lock()
         self._down_until = -math.inf
+        self._by_partition = by_partition
+        self.partitions: int | None = None  # of the topic; None: not known
+        self._resting: dict[int, float] = {}  # until when, by partition
+        self._next_count = -math.inf  # when to ask for the number of partitions again
+        self._counting: Any = None  # the producer that is being asked
         self.end: int | None = None  # offset after the last message known to be delivered
         self._producer = self._connect()
 
@@ -282,10 +318,14 @@ class _Publisher:
         """Why each message was not delivered (``None``: it was). Raises when none was."""
         self._current().poll(0)  # reports a fatal error that happened since the last call...
         producer = self._current()  # ...which replaced the producer
+        self._count_partitions(producer)
         deadline = time.monotonic() + self._timeout_s
         batch = _Batch(len(messages))
+        resting = self._at_rest([key for key, _ in messages])
         for index, (key, value) in enumerate(messages):
-            if not self._produce(producer, batch, index, key, value, deadline):
+            if index in resting:
+                batch.leave_out(index)
+            elif not self._produce(producer, batch, index, key, value, deadline):
                 break
         while batch.waiting and time.monotonic() < deadline:
             producer.poll(_POLL_S)
@@ -298,12 +338,76 @@ class _Publisher:
         if errors:
             failed = sum(reason is not None for reason in outcome)
             log.error("%d of %d Kafka messages failed: %s", failed, len(outcome), ", ".join(errors))
-        if outcome and None not in outcome:
-            if batch.timed_out:
-                with self._lock:
-                    self._down_until = self._monotonic() + self._cooldown_s
+        nothing = bool(outcome) and None not in outcome
+        if batch.timed_out:
+            self._rest(
+                {messages[i][0] for i in batch.unanswered()},
+                {messages[i][0] for i, reason in enumerate(outcome) if reason is None},
+                nothing,
+            )
+        if nothing:
             raise BackendError(str(outcome[0]))
         return outcome
+
+    def _at_rest(self, keys: Sequence[bytes]) -> set[int]:
+        """Which messages, by the index of their key, go to a partition that rests."""
+        with self._lock:
+            now, count = self._monotonic(), self.partitions
+            self._resting = {p: end for p, end in self._resting.items() if now < end}
+            if not count or not self._resting:
+                return set()
+            return {i for i, key in enumerate(keys) if _partition(key, count) in self._resting}
+
+    def _rest(self, unanswered: set[bytes], delivered: set[bytes], nothing: bool) -> None:
+        """Start the cooldown after a timeout; ``nothing``: no message was delivered."""
+        with self._lock:
+            until, count = self._monotonic() + self._cooldown_s, self.partitions
+            if count:
+                alive = {_partition(key, count) for key in delivered}
+                dead = {_partition(key, count) for key in unanswered} - alive
+                self._resting.update(dict.fromkeys(dead, until))
+            elif nothing:
+                self._down_until = until
+
+    def _count_partitions(self, producer: Any) -> None:
+        """Ask for the number of partitions when it is time to. Nobody waits for the answer: the
+        thread is the only one, even if the client never returns."""
+        with self._lock:
+            now = self._monotonic()
+            if (
+                not self._by_partition
+                or self._counting is producer
+                or (now < self._next_count and self._counting is None)
+            ):
+                return
+            self._counting = producer
+        threading.Thread(
+            target=self._ask_count, args=(producer,), name="patternstudio-partitions", daemon=True
+        ).start()
+
+    def _ask_count(self, producer: Any) -> None:
+        count, why = 0, "no answer about the topic"
+        try:
+            meta = producer.list_topics(self.topic, timeout=_COUNT_TIMEOUT_S)
+            topic = meta.topics.get(self.topic)
+            if topic is not None and topic.error is None:
+                count = len(topic.partitions)
+            elif topic is not None:
+                why = _error_name(topic.error)
+        except Exception as exc:  # noqa: BLE001 - what was known before is kept
+            why = type(exc).__name__
+        with self._lock:
+            if self._counting is not producer:
+                return  # replaced meanwhile, and the new one was asked
+            self._counting = None
+            if count != self.partitions and count:
+                self.partitions = count
+                self._resting.clear()  # they were counted in another way
+            self._next_count = self._monotonic() + (_COUNT_AGE_S if count else _COUNT_RETRY_S)
+        if not count:
+            more = self._error_logs.check("partitions")
+            if more is not None:
+                log.warning("the partitions of the events topic: %s%s", why, left_out(more))
 
     def _produce(
         self,
@@ -343,6 +447,7 @@ class _Publisher:
         with self._lock:
             producer = self._producer
         if producer is not None:
+            self._count_partitions(producer)
             producer.poll(0)
 
     def drain(self) -> None:
@@ -374,6 +479,7 @@ class KafkaBackend:
         alert_buffer_bytes: int = MAX_BYTES,
         max_regex_field_len: int = MAX_STRING_LEN,
         delivery_timeout_s: float = 10.0,
+        ingest_timeout_s: float | None = None,  # of events; None: delivery_timeout_s
         cooldown_s: float = 5.0,
         start_timeout_s: float = 10.0,
         retry_s: float = 1.0,
@@ -385,6 +491,10 @@ class KafkaBackend:
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
+        if ingest_timeout_s is None:
+            ingest_timeout_s = delivery_timeout_s
+        if not math.isfinite(ingest_timeout_s) or ingest_timeout_s <= 0:
+            raise ValueError("ingest_timeout_s must be a finite number > 0")
         new_producer, _ = _clients(producer_factory, None, "Producer")
         self._new_consumer, self._tp = _clients(consumer_factory, None, "Consumer")
         self._stream = stream
@@ -403,12 +513,16 @@ class KafkaBackend:
                 topic,
                 bootstrap,
                 new_producer,
-                timeout_s=delivery_timeout_s,
+                timeout_s=timeout_s,
                 cooldown_s=cooldown_s,
+                by_partition=topic_of_events,
                 monotonic=monotonic,
                 client_config=self._client_config,
             )
-            for topic in (rules_topic, events_topic)
+            for topic, timeout_s, topic_of_events in (
+                (rules_topic, delivery_timeout_s, False),
+                (events_topic, ingest_timeout_s, True),
+            )
         )
         self._lock = threading.Lock()  # guards the four below; held for a few operations only
         self._loaded: set[str] = set()  # rules the broker confirmed
@@ -532,6 +646,7 @@ class KafkaBackend:
         if self._stopped:
             raise BackendStopped("the backend is stopped")
         rejected: list[Rejection] = []
+        failed: list[int] = []
         messages: list[tuple[bytes, bytes | None]] = []
         positions: list[int] = []  # index in ``events`` of each message
         regex_fields = self._regex_fields
@@ -553,19 +668,19 @@ class KafkaBackend:
         if messages:
             try:
                 outcome = self._events.send(messages)
-            except BackendError:
+            except BackendError as exc:
                 self._count("ingest_errors")
                 self._count("rejected", len(events))
+                exc.failed = tuple(positions)
                 raise
-            rejected += [
-                {"index": index, "reason": f"event {reason}"}
-                for index, reason in zip(positions, outcome, strict=True)
-                if reason is not None
-            ]
+            for index, why in zip(positions, outcome, strict=True):
+                if why is not None:
+                    failed.append(index)
+                    rejected.append({"index": index, "reason": f"event {why}"})
             rejected.sort(key=lambda r: r["index"])
         self._count("accepted", len(events) - len(rejected))
         self._count("rejected", len(rejected))
-        return IngestResult(len(events) - len(rejected), rejected)
+        return IngestResult(len(events) - len(rejected), rejected, failed)
 
     def note_rejected(self, count: int) -> None:
         self._count("rejected", count)
