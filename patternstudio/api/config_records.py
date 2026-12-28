@@ -12,12 +12,13 @@ Error messages and log lines never show a value: webhooks hold secrets.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import logging
 import threading
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.api.store import (
@@ -33,6 +34,8 @@ from patternstudio.api.streams import StreamSchema
 
 log = logging.getLogger(__name__)
 
+# An older release skips the kinds and ignores the fields that it does not know. So a new kind or
+# field that must survive a change made by an older release, or that it must obey, raises this.
 FORMAT = 1
 MAX_OPERATIONS = 1000
 
@@ -68,7 +71,7 @@ class Meta:  # ["meta"]
 
 @dataclass(frozen=True)
 class RuleHead:  # ["rule", id]
-    """The current rule. ``document`` is shared with the state: do not change it."""
+    """The current rule."""
 
     rule_id: str
     name: str
@@ -95,8 +98,8 @@ class VersionRecord:  # ["version", id, n]
 @dataclass(frozen=True)
 class WebhookDefinition:  # ["webhook", id]
     id: str
-    url: str
-    headers: dict[str, str]
+    url: str = field(repr=False)  # often the secret, like the headers
+    headers: dict[str, str] = field(repr=False)
     rule_ids: tuple[str, ...]
     description: str
     created_at_ms: int
@@ -150,7 +153,14 @@ def _decode_key(data: bytes) -> Key:
     expected = _KEY_PARTS.get(parts[0])
     if expected is not None and tuple(type(p) for p in parts[1:]) != expected:
         raise ConfigRecordError(f"wrong key of kind {parts[0]!r}")
-    return tuple(parts)
+    key = tuple(parts)
+    try:
+        canonical = encode_key(key) == data
+    except UnicodeError:
+        canonical = False
+    if not canonical:  # another key for the topic, so compaction keeps both
+        raise ConfigRecordError("the key is not written as this release writes it")
+    return key
 
 
 class _Fields:
@@ -202,6 +212,8 @@ def _decode_value(key: Key, value: bytes) -> Any:
             data.get("imported", str, none),
         )
     if kind == "rule":
+        if data.get("document", dict).get("id") != key[1]:
+            raise ConfigRecordError("the document of a rule record is that of another rule")
         return RuleHead(
             str(key[1]),
             data.get("name", str),
@@ -292,7 +304,8 @@ class ConfigState:
     :meth:`apply` raises for a newer format and for an unreadable ``["meta"]`` record, which must
     not pass for an empty topic; nothing changes then. Every other unreadable record is logged and
     counted, and its key holds nothing, as for a reader that finds only that record after
-    compaction.
+    compaction. The keys of unreadable rules, versions, webhooks and streams are in
+    :attr:`broken`.
     """
 
     def __init__(self) -> None:
@@ -303,6 +316,7 @@ class ConfigState:
         self._versions: dict[str, dict[int, int]] = {}
         self._webhooks: dict[str, WebhookDefinition] = {}
         self._streams: dict[str, StreamSchema] = {}
+        self._broken: set[Key] = set()
         self._operations: dict[str, None] = {}  # an ordered set, oldest first
         self._unknown = 0
         self._bad = 0
@@ -320,6 +334,15 @@ class ConfigState:
     def operations(self) -> Collection[str]:
         with self._lock:
             return frozenset(self._operations)
+
+    @property
+    def broken(self) -> frozenset[Key]:
+        """Objects that exist but cannot be read: do not touch them. A rule, version, webhook or
+        stream with such a key is missing from the other answers, but it is not free: do not
+        create over it, delete it or take it away from the workers. The next good record or
+        tombstone of the key clears it."""
+        with self._lock:
+            return frozenset(self._broken)
 
     @property
     def unknown_records(self) -> int:
@@ -358,6 +381,10 @@ class ConfigState:
                 self._unknown += 1
                 log.warning("config record of an unknown kind at offset %d skipped", offset)
                 return
+            if error is not None and found[0] != "barrier":
+                self._broken.add(found)
+            else:
+                self._broken.discard(found)
             self._put(offset, found, decoded)
 
     def _put(self, offset: int, key: Key, value: Any) -> None:
@@ -385,8 +412,10 @@ class ConfigState:
             _set(self._streams, name, value)
 
     def rule(self, rule_id: str) -> RuleHead | None:
+        """A copy; ``None`` also for a rule in :attr:`broken`."""
         with self._lock:
-            return self._rules.get(rule_id)
+            head = self._rules.get(rule_id)
+        return None if head is None else _copy_head(head)
 
     def version_offsets(self, rule_id: str) -> dict[int, int]:
         """Version number to the offset of its record."""
@@ -394,9 +423,10 @@ class ConfigState:
             return dict(self._versions.get(rule_id, {}))
 
     def rules(self) -> list[RuleHead]:
-        """By id."""
+        """Copies, by id."""
         with self._lock:
-            return [self._rules[rule_id] for rule_id in sorted(self._rules)]
+            heads = [self._rules[rule_id] for rule_id in sorted(self._rules)]
+        return [_copy_head(head) for head in heads]  # the state never changes a document
 
     def webhooks(self) -> list[WebhookDefinition]:
         """Oldest first."""
@@ -413,6 +443,10 @@ class ConfigState:
                 name: StreamSchema(dict(s.fields), s.description)
                 for name, s in sorted(self._streams.items())
             }
+
+
+def _copy_head(head: RuleHead) -> RuleHead:
+    return dataclasses.replace(head, document=copy.deepcopy(head.document))
 
 
 def _set(items: dict[str, Any], name: str, value: Any) -> None:

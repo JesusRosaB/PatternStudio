@@ -214,11 +214,73 @@ def test_tombstones() -> None:
     assert state.position == 2 * len(records)
 
 
+def test_an_unreadable_object_is_broken_until_a_good_record_or_a_tombstone() -> None:
+    keys: list[tuple[str | int, ...]] = [
+        ("rule", "a"),
+        ("version", "a", 1),
+        ("webhook", "wh_1"),
+        ("stream", "s"),
+    ]
+    state = ConfigState()
+    assert state.broken == frozenset()
+    for offset, key in enumerate(keys):
+        state.apply(offset, encode_key(key), b"{}")
+    assert state.broken == frozenset(keys)
+    put(state, 4, ("rule", "a"), head("a"))
+    put(state, 5, ("webhook", "wh_1"), HOOK)
+    assert state.broken == {("version", "a", 1), ("stream", "s")}
+    put(state, 6, ("version", "a", 1), None)
+    put(state, 7, ("stream", "s"), None)
+    assert state.broken == frozenset()
+
+
+def test_only_objects_can_be_broken() -> None:
+    state = ConfigState()
+    state.apply(0, b'["barrier"]', b"not json")
+    state.apply(1, b'["later"]', b"x")
+    state.apply(2, b"not json", b"{}")
+    assert state.broken == frozenset()
+
+
+def test_head_of_another_rule_is_a_bad_record() -> None:
+    other = encode_value(head("a", document=document("b")))
+    assert other is not None
+    with pytest.raises(ConfigRecordError):
+        decode(b'["rule","a"]', other)
+    state = ConfigState()
+    state.apply(0, b'["rule","a"]', other)
+    assert state.rules() == [] and state.broken == {("rule", "a")}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [b'["rule", "a"]', b' ["rule","a"]', b'["rule","\\u0061"]', b'["rule","\\ud800"]'],
+)
+def test_a_key_written_in_another_way_is_a_bad_record(key: bytes) -> None:
+    with pytest.raises(ConfigRecordError):
+        decode(key, None)
+    state = ConfigState()
+    put(state, 0, ("rule", "a"), head("a"))
+    state.apply(1, key, None)  # another key for the topic: the rule stays
+    assert state.rule("a") is not None and state.broken == frozenset()
+    assert state.bad_records == 1
+
+
+def test_secrets_of_a_webhook_are_not_in_its_repr() -> None:
+    assert "s3cret" not in repr(HOOK) and "example.com" not in repr(HOOK)
+
+
 def test_what_is_returned_cannot_change_the_state() -> None:
     state = ConfigState()
     put(state, 0, ("version", "a", 1), version("a"))
     put(state, 1, ("webhook", "wh_1"), HOOK)
     put(state, 2, ("stream", "s"), SCHEMA)
+    put(state, 3, ("rule", "a"), head("a"))
+    one = state.rule("a")
+    assert one is not None
+    one.document["pattern"]["window"].clear()
+    state.rules()[0].document.clear()
+    assert state.rule("a") == head("a")
     state.version_offsets("a").clear()
     state.webhooks()[0].headers.clear()
     state.streams()["s"].fields.clear()
@@ -417,6 +479,7 @@ def visible(state: ConfigState) -> tuple[Any, ...]:
         state.version_offsets("a"),
         state.webhooks(),
         state.streams(),
+        state.broken,
     )
 
 
