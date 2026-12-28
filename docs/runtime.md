@@ -801,9 +801,9 @@ active until the worker restarts. Rejected are rules in which a sequence, a wind
 - covers a stream that this worker is fed and another one that it is not.
 
 Branches of an `any_of` are independent, so each may use its own topic. A rule none of whose streams is
-fed is accepted and does nothing here, since other workers may share the rules topic. The API is
+fed is accepted and does nothing here, since other workers may share the rules topic. The API with `--events-topic` is
 stricter: it answers 409 `streams_not_joinable` for any sequence, window or `all_of` over several
-streams, because no worker can run it.
+streams. With `--shared-events-topic` it accepts them, for workers with `--shared-events` ([CLI](#cli)).
 
 To correlate two kinds of events, publish both to **one topic**, mapped to one stream, with the same
 message key, and tell them apart by a field (`type == "order"`, `type == "payment"`). A topic has
@@ -824,7 +824,8 @@ different topics), and `--state-topic` or `--state-dir`
 `--events` adds an independent topic, not a join (see
 [Rules over several topics](#rules-over-several-topics)). A topic of `--shared-events` holds several streams, which one
 rule can join: each record names its stream in the header `patternstudio-stream`, or else in the top-level field that
-`--stream-field NAME` gives; one that names none is of the default stream (`default`). A record that names no valid
+`--stream-field NAME` gives (add that option only
+[when every API writes the header](api.md#from-one-stream-to-a-shared-topic)); one that names none is of the default stream (`default`). A record that names no valid
 stream, or one that `--events` takes from another topic, goes to the dead letter. Only the default stream may come from
 an `--events` topic too; rules that keep state on it are then rejected. So is a rule on
 a stream whose name no record can carry (letters, digits, `_`, `.` and `-`, at most 64), unless `--events` feeds it. All workers of a group need the
@@ -1041,7 +1042,8 @@ security fixes of the base images. The workers forget what has no end of its own
 ```
 docker compose -f docker-compose.runtime.yml up -d --build
 # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
-# events: topic patternstudio.events, stream "default"; key events by the rules' partition_by
+# events: topic patternstudio.events, shared by all streams: the header patternstudio-stream names the stream of an
+#         event, "default" without it; key events by the rules' partition_by
 # alerts: topic patternstudio.alerts, key = match_id
 # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
 ```

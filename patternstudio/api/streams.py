@@ -35,6 +35,10 @@ class StreamRegistry(Protocol):
 
     def get(self, name: str) -> StreamSchema | None: ...
     def list(self) -> builtins.list[tuple[str, StreamSchema]]: ...
+    def names(self) -> frozenset[str]:
+        """Of all streams, without reading their fields: for every ingestion request."""
+        ...
+
     def delete(self, name: str) -> bool: ...
 
 
@@ -62,6 +66,10 @@ class MemoryStreamRegistry:
                 (n, StreamSchema(dict(s.fields), s.description))
                 for n, s in sorted(self._items.items())
             ]
+
+    def names(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._items)
 
     def delete(self, name: str) -> bool:
         with self._lock:
@@ -121,6 +129,10 @@ class SqliteStreamRegistry:
                 "SELECT name, fields_json, description FROM streams ORDER BY name"
             ).fetchall()
         return [(r[0], self._schema(r[1], r[2])) for r in rows]
+
+    def names(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(r[0] for r in self._conn.execute("SELECT name FROM streams"))
 
     def delete(self, name: str) -> bool:
         with self._lock, self._conn:

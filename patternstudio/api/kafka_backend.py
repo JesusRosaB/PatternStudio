@@ -33,14 +33,22 @@ use the same keys and the CRC32 partitioner of librdkafka. After changing ``even
 stored rules that no longer fit are marked failed at startup, and their last published version
 keeps running, on wrongly split events, until they are fixed, disabled or deleted.
 
-**Streams.** A worker matches each topic separately and a topic holds one stream, so a rule whose
-sequence, window or ``all_of`` names several streams is refused too.
+**Streams.** A worker matches each topic separately, and without ``shared`` a topic holds one
+stream, the one the workers were given for it (``--events TOPIC=STREAM``). So a rule whose sequence,
+window or ``all_of`` names several streams is refused too, and events for another stream are
+rejected.
+
+With ``shared`` the events topic holds many streams, and the workers read it with
+``--shared-events``. Events of every stream are taken, each record names its stream in the header
+:data:`~patternstudio.runtime.streams.STREAM_HEADER`, also for the default stream, and a rule may
+join streams if its ``partition_by`` fits the key. A rule with a stream that no record can name is
+refused, as by the workers. A worker without that option, or one of 2.0, takes every event for one
+stream.
 
 **Events** are accepted once the broker confirms them, for which they have ``ingest_timeout_s``; the
 others are rejected by index, and if none was confirmed ``ingest`` raises. ``failed`` lists those to
 send again: all but the ones too large for the broker. An unconfirmed event may still have been
-stored, so sending it again can duplicate it. An events topic holds one stream, the one the workers
-were given for it (``--events TOPIC=STREAM``): events for another stream are rejected.
+stored, so sending it again can duplicate it.
 
 **A partition without a leader** must not stop the others. The cooldown of events is one per
 partition: only events for a partition that did not answer are refused at once. After it one request
@@ -83,6 +91,7 @@ from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import (
     BackendError,
     IngestResult,
+    InvalidStreamName,
     PartitionKeyMismatch,
     Rejection,
     SplitStreams,
@@ -98,6 +107,7 @@ from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams, shortest_withi
 from patternstudio.api.store import UnreadableRule
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.contracts import Headers
 from patternstudio.runtime.decode import MAX_DEPTH
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
@@ -112,7 +122,8 @@ from patternstudio.runtime.kafka import (
     _is_fatal,
 )
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
-from patternstudio.runtime.topics import split_streams
+from patternstudio.runtime.streams import STREAM_HEADER
+from patternstudio.runtime.topics import split_streams, unnamable_streams
 
 log = logging.getLogger("patternstudio.api")
 
@@ -201,6 +212,9 @@ def _partition(key: bytes, count: int) -> int:
     """Where the partitioner ``consistent`` of librdkafka puts a message."""
     return zlib.crc32(key) % count
 
+
+Message = tuple[bytes, bytes | None, Headers]
+"""Key, value (``None``: a tombstone) and headers."""
 
 Part = tuple[int, int]
 """The number of partitions of the topic (0: not known) and the partition of a message."""
@@ -414,12 +428,12 @@ class _Publisher:
                 self._producer = self._connect()
             return self._producer
 
-    def send(self, messages: Sequence[tuple[bytes, bytes | None]]) -> list[str | None]:
+    def send(self, messages: Sequence[Message]) -> list[str | None]:
         """Why each message was not delivered (``None``: it was). Raises when none was."""
         self._current().poll(0)  # reports a fatal error that happened since the last call...
         producer = self._current()  # ...which replaced the producer
         self._count_partitions(producer)
-        batch, left_out = self._admit([key for key, _ in messages], producer)
+        batch, left_out = self._admit([key for key, _, _ in messages], producer)
         try:
             return self._send(producer, batch, left_out, messages)
         finally:
@@ -430,12 +444,12 @@ class _Publisher:
         producer: Any,
         batch: _Batch,
         left_out: set[Part],
-        messages: Sequence[tuple[bytes, bytes | None]],
+        messages: Sequence[Message],
     ) -> list[str | None]:
-        for index, (key, value) in enumerate(messages):
+        for index, message in enumerate(messages):
             if batch.parts[index] in left_out:
                 batch.leave_out(index)
-            elif not self._produce(producer, batch, index, key, value):
+            elif not self._produce(producer, batch, index, message):
                 break
         while (
             batch.waiting
@@ -611,15 +625,9 @@ class _Publisher:
             if more is not None:
                 log.warning("the partitions of the events topic: %s%s", why, left_out(more))
 
-    def _produce(
-        self,
-        producer: Any,
-        batch: _Batch,
-        index: int,
-        key: bytes,
-        value: bytes | None,
-    ) -> bool:
+    def _produce(self, producer: Any, batch: _Batch, index: int, message: Message) -> bool:
         """Queue one message; false when the local queue stayed full for too long."""
+        key, value, headers = message
         while True:
             batch.expect(index)
             try:
@@ -628,6 +636,7 @@ class _Publisher:
                     key=key,
                     value=value,
                     on_delivery=partial(self._report, batch, index),
+                    headers=list(headers),
                 )
                 batch.queued(index)
                 return True
@@ -705,9 +714,10 @@ class _RulesOfState:
 class KafkaBackend:
     """Implements ``Backend``; see the module doc.
 
-    ``stream`` is the engine stream the workers assign to ``events_topic``. ``rules_from``: see
-    "Several instances"; :meth:`apply_rule` and :meth:`remove_rule` do not work then. The factories
-    (``conf -> client``) replace ``confluent_kafka.Producer`` and ``Consumer`` in tests. Raises
+    ``stream`` is the engine stream the workers assign to ``events_topic``, or with ``shared`` to
+    those of its records that name none. ``rules_from``: see "Several instances"; :meth:`apply_rule`
+    and :meth:`remove_rule` do not work then. The factories (``conf -> client``) replace
+    ``confluent_kafka.Producer`` and ``Consumer`` in tests. Raises
     :class:`patternstudio.runtime.kafka.KafkaUnavailableError` without ``confluent_kafka``.
     """
 
@@ -719,6 +729,7 @@ class KafkaBackend:
         rules_topic: str,
         alerts_topic: str,
         stream: str = "default",
+        shared: bool = False,
         event_key_fields: tuple[str, ...] = (),
         alert_buffer: int = 10_000,
         alert_buffer_bytes: int = MAX_BYTES,
@@ -747,6 +758,7 @@ class KafkaBackend:
         new_producer, _ = _clients(producer_factory, None, "Producer")
         self._new_consumer, self._tp = _clients(consumer_factory, None, "Consumer")
         self._stream = stream
+        self._shared = shared
         self._key_fields = tuple(event_key_fields)
         self._max_regex_field_len = max_regex_field_len
         self._start_timeout_s = start_timeout_s
@@ -841,10 +853,17 @@ class KafkaBackend:
 
     # ------------------------------------------------------------------ rules
     def check_rule(self, rule: Rule) -> None:
-        streams = split_streams(rule)
+        streams = split_streams(rule, shared=self._shared)
         if streams:
             raise SplitStreams(streams)
+        unnamable = self._unnamable(rule)
+        if unnamable:
+            raise InvalidStreamName(unnamable)
         self._check_key(rule)
+
+    def _unnamable(self, rule: Rule) -> list[str]:
+        """On a topic of one stream the names in a rule are free, as no record holds them."""
+        return unnamable_streams(rule) if self._shared else []
 
     def _check_key(self, rule: Rule) -> None:
         fields, partition_by = self._key_fields, tuple(rule.partition_by)
@@ -857,17 +876,20 @@ class KafkaBackend:
             out.append(EVENT_TIME_WARNING)
         elif (shortest_within_ms(rule) or MIN_WITHIN_MS) < MIN_WITHIN_MS:
             out.append(SHORT_WITHIN_WARNING)
-        if split_streams(rule):
+        if split_streams(rule, shared=self._shared):
             out.append("the workers cannot join streams: a rule may use only one per pattern part")
         try:
             self._check_key(rule)
         except PartitionKeyMismatch:
             keys = ", ".join(self._key_fields) or "none, so partition_by must be empty"
             out.append(f"partition_by does not contain the event key fields ({keys})")
-        out += [
-            f"stream {name!r} is not fed by this deployment, only {self._stream!r} is"
-            for name in sorted(rule_streams(rule) - {self._stream})
-        ]
+        for name in self._unnamable(rule):
+            out.append(f"no event can name stream {name!r}, so the rule never sees one of it")
+        if not self._shared:
+            out += [
+                f"stream {name!r} is not fed by this deployment, only {self._stream!r} is"
+                for name in sorted(rule_streams(rule) - {self._stream})
+            ]
         return [w if len(w) <= MAX_WARNING_LEN else w[: MAX_WARNING_LEN - 3] + "..." for w in out]
 
     def apply_rule(self, rule: Rule) -> None:
@@ -879,13 +901,13 @@ class KafkaBackend:
         fields = regex_fields_of(rule)
         # until the broker confirms the change either version may be running
         self._set_regex_fields(rule.id, fields | self._rule_regex_fields.get(rule.id, frozenset()))
-        publisher.send([(rule.id.encode(), rule.model_dump_json().encode())])
+        publisher.send([(rule.id.encode(), rule.model_dump_json().encode(), ())])
         self._set_regex_fields(rule.id, fields)
         with self._lock:
             self._loaded.add(rule.id)
 
     def remove_rule(self, rule_id: str) -> None:
-        self._rules_publisher().send([(rule_id.encode(), None)])
+        self._rules_publisher().send([(rule_id.encode(), None, ())])
         self._set_regex_fields(rule_id, None)
         with self._lock:
             self._loaded.discard(rule_id)
@@ -916,11 +938,12 @@ class KafkaBackend:
             raise BackendStopped("the backend is stopped")
         rejected: list[Rejection] = []
         failed: list[int] = []
-        messages: list[tuple[bytes, bytes | None]] = []
+        messages: list[Message] = []
         positions: list[int] = []  # index in ``events`` of each message
         _, regex_fields = self._rules_now()
+        headers: Headers = ((STREAM_HEADER, stream.encode()),) if self._shared else ()
         for index, event in enumerate(events):
-            if stream != self._stream:
+            if stream != self._stream and not self._shared:
                 reason = f"only stream {self._stream!r} is ingested by this deployment"
             elif regex_field_too_long(event, regex_fields, self._max_regex_field_len):
                 reason = "regex field value too long"
@@ -930,6 +953,7 @@ class KafkaBackend:
                     (
                         event_key(event, self._key_fields),
                         json.dumps(event, allow_nan=False).encode(),
+                        headers,
                     )
                 )
                 continue
@@ -1119,6 +1143,7 @@ class KafkaBackend:
             "rules_position": None if self._rules is None else self._rules.end,
             "regex_fields": sorted(regex_fields),
             "event_key_fields": list(self._key_fields),
+            "shared_events": self._shared,
             "alert_consumer_ready": self._ready.is_set(),
             "alerts_refused": self._refused,
             **counters,

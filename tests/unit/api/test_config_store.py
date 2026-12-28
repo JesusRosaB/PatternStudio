@@ -278,6 +278,7 @@ def test_another_instance_sees_everything(cluster: Cluster, one: Instance) -> No
     assert other.rules.get("a") == one.rules.get("a")
     assert other.rules.versions("a") == one.rules.versions("a")
     assert other.streams.list() == [("s", StreamSchema({"t": "number"}, "d"))]
+    assert other.streams.names() == {"s"}
     assert other.webhooks.get("wh_1") == hook(Token="secret")
 
 

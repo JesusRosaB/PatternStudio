@@ -424,6 +424,7 @@ export const en = {
   "error.busy": "The assistant is busy with other requests. Try again in a moment.",
   "error.deploy_failed": "The rule is saved, but it could not be activated. Save again to retry.",
   "error.partition_key_mismatch": "This server splits the events by a key, and the rule has to do the same.",
+  "error.stream_name_invalid": "No event can have the stream name that the rule uses. Use letters without accents, digits, _ . and -",
   "error.streams_not_joinable": "This server cannot combine events of several streams in one rule.",
 
   "error.version_not_found": "The server no longer has this version.",

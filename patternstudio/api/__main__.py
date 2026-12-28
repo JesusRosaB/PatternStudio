@@ -10,7 +10,9 @@ Examples::
 ``--embedded`` matches events inside the API process. Without it ``--bootstrap`` is required:
 rules and events go to Kafka and workers (``python -m patternstudio.runtime worker``) match them;
 see :mod:`patternstudio.api.kafka_backend`. ``--events-topic TOPIC=STREAM`` names the stream the
-workers give to the events topic (``default`` when omitted). Everything else is configured by the
+workers give to the events topic (``default`` when omitted). ``--shared-events-topic
+TOPIC[=DEFAULT_STREAM]`` takes its place if the topic holds many streams, for workers with
+``--shared-events``. Everything else is configured by the
 ``PATTERNSTUDIO_API_*`` variables (:meth:`patternstudio.api.settings.Settings.from_env`), the
 tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. The options
 to connect to Kafka (TLS, SASL) come from ``PATTERNSTUDIO_KAFKA_*`` variables or
@@ -145,11 +147,20 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument(
         "--bootstrap", type=_bootstrap, help="Kafka bootstrap servers HOST:PORT[,...]"
     )
-    s.add_argument(
+    events = s.add_mutually_exclusive_group()
+    events.add_argument(
         "--events-topic",
         type=_topic_and_stream,
         default=("patternstudio.events", DEFAULT_STREAM),
         metavar="TOPIC[=STREAM]",
+        help="the topic holds the events of one stream (default: patternstudio.events=default)",
+    )
+    events.add_argument(
+        "--shared-events-topic",
+        type=_topic_and_stream,
+        metavar="TOPIC[=DEFAULT_STREAM]",
+        help="the topic holds the events of many streams, which one rule can join. Every worker "
+        "must already run with --shared-events for it",
     )
     s.add_argument("--rules-topic", type=_topic, default="patternstudio.rules")
     s.add_argument("--alerts-topic", type=_topic, default="patternstudio.alerts")
@@ -183,6 +194,12 @@ def graceful_timeout_s(settings: Settings) -> int:
     return math.ceil(max(settings.dryrun_timeout_s, settings.ingest_timeout_s)) + 5
 
 
+def events_source(args: argparse.Namespace) -> tuple[str, str, bool]:
+    """The events topic, its (default) stream, and whether it holds others too."""
+    topic, stream = args.shared_events_topic or args.events_topic
+    return topic, stream, args.shared_events_topic is not None
+
+
 def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
     """Why ``--config-topic`` does not fit the other arguments."""
     if args.config_topic is None:
@@ -195,8 +212,10 @@ def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
         return (
             "--config-topic and PATTERNSTUDIO_API_DB exclude each other: the state is in one place"
         )
+    events_topic, _, shared = events_source(args)
+    events_option = "--shared-events-topic" if shared else "--events-topic"
     others = {
-        "--events-topic": args.events_topic[0],
+        events_option: events_topic,
         "--rules-topic": args.rules_topic,
         "--alerts-topic": args.alerts_topic,
         "--webhooks-topic": args.webhooks_topic,
@@ -212,13 +231,14 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
     from patternstudio.api.replica import connect
     from patternstudio.runtime.kafka_config import connection_config
 
-    topic, stream = args.events_topic
+    topic, stream, shared = events_source(args)
     return connect(
         args.bootstrap,
         config_topic=args.config_topic,
         rules_topic=args.rules_topic,
         events_topic=topic,
         default_stream=stream,
+        shared=shared,
         event_key_fields=settings.event_key_fields,
         max_versions=settings.max_rule_versions,
         timeout_s=settings.rule_lock_timeout_s,
@@ -235,13 +255,14 @@ def build_backend(
     from patternstudio.api.kafka_backend import KafkaBackend
     from patternstudio.runtime.kafka_config import connection_config
 
-    topic, stream = args.events_topic
+    topic, stream, shared = events_source(args)
     return KafkaBackend(
         args.bootstrap,
         events_topic=topic,
         rules_topic=args.rules_topic,
         alerts_topic=args.alerts_topic,
         stream=stream,
+        shared=shared,
         event_key_fields=settings.event_key_fields,
         alert_buffer=settings.alert_buffer,
         alert_buffer_bytes=settings.alert_buffer_bytes,

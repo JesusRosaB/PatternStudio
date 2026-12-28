@@ -116,6 +116,7 @@ ES = {
     "partition_by does not contain the event key fields ({fields})": "En partition_by faltan los campos con los que este servidor reparte los eventos ({fields}).",
     "none, so partition_by must be empty": "no hay ninguno, así que partition_by debe estar vacío",
     "stream {name} is not fed by this deployment, only {fed} is": "A este servidor no le llega el stream {name}, solo {fed}.",
+    "no event can name stream {name}, so the rule never sees one of it": "Ningún evento puede nombrar el stream {name}, así que la regla no verá ninguno.",
     "field {field} is not declared in registered stream {stream}": "El campo {field} no está en la descripción del stream {stream}.",
     # --- events that are refused
     "event must be a JSON object": "El evento debe ser un objeto JSON.",
@@ -139,6 +140,7 @@ ES = {
     "ingest time budget exceeded": "El servidor no tuvo tiempo de leerlo. Envíalo otra vez.",
     "event could not be processed": "El servidor no pudo procesar el evento.",
     "only stream {name} is ingested by this deployment": "Este servidor solo recibe eventos del stream {name}.",
+    "stream {name} is not registered: if its name is misspelled, no rule sees the events": "El stream {name} no está registrado: si el nombre está mal escrito, ninguna regla verá los eventos.",
     "event not confirmed by the broker in time": "El broker no confirmó el evento a tiempo.",
     "event too large for the broker": "El evento es demasiado grande para el broker.",
     "event not delivered to the broker": "El evento no llegó al broker.",
@@ -192,6 +194,7 @@ ES = {
     "the stored record cannot be read": "El registro guardado no se puede leer.",
     "partition_by must include every event key field of this deployment (and be empty when it has none)": "partition_by debe tener todos los campos con los que este servidor reparte los eventos (y estar vacío si no hay ninguno).",
     "the workers match each topic, which is one stream, separately: publish these events to one stream and tell them apart by a field": "Los workers miran cada stream por separado: envía estos eventos a un solo stream y distínguelos por un campo.",
+    "the rule reads a stream that no event can name: a stream name has 1 to 64 letters without accents, digits, '_', '.' or '-'": "La regla lee un stream que ningún evento puede nombrar: el nombre de un stream tiene de 1 a 64 letras sin tilde, números, '_', '.' o '-'.",
     "the rule was saved but deploying it to the runtime failed": "La regla está guardada, pero no se pudo activar.",
     "the rule was deleted but removing it from the runtime failed": "La regla está eliminada, pero el servidor puede seguir usándola.",
     "the runtime may still hold the rule; repeat the DELETE to retry (the next startup retries too)": "El servidor puede seguir usando la regla: repite el DELETE (también lo intenta al arrancar).",

@@ -210,3 +210,37 @@ def test_a_config_topic_that_is_deleted_is_never_filled_again(three_apis: ThreeA
     assert "holds no rule, but rules topic" in one.logged()
     committed = sw.committed_values(BOOTSTRAP, topics["config"])
     assert committed == []
+
+
+def test_the_events_topic_becomes_shared_one_instance_after_the_other(
+    three_apis: ThreeApis,
+) -> None:
+    old, *others = three_apis
+    for api in others:
+        assert api.stop() == 0
+        api.events_option = "--shared-events-topic"
+    for api in others:  # both at the same time
+        api.start()
+    for api in others:
+        api.wait_started()
+    new = others[0]
+    steps = [{"event": {"kind": "event", "stream": s}} for s in ("a", "b")]
+    join = rule("j", "x", pattern={"kind": "sequence", "within_ms": 60_000, "steps": steps})
+    assert old.http.post("/v2/rules", json=join).status_code == 409
+    assert new.http.post("/v2/rules", json=join).status_code == 201
+    wait(lambda: old.http.get("/v2/rules/j").status_code == 200, "the first one has the rule")
+    assert old.http.post("/v2/rules", json=rule("r", "x")).status_code == 201
+    for api, stream, accepted in ((old, "default", 1), (old, "a", 0), (new, "a", 1)):
+        answer = api.http.post(f"/v2/events/{stream}", json={"k": 1}).json()
+        assert answer["accepted"] == accepted, answer
+    wait(lambda: "Restart it with --shared-events-topic" in old.logged(), "it says what to do")
+
+    assert old.stop() == 0
+    old.start()
+    assert old.process is not None and old.process.wait(90) == 1, old.logged()
+    assert "is True there and False here" in old.logged()
+    old.events_option = "--shared-events-topic"
+    old.start()
+    old.wait_started()
+    assert old.http.get("/v2/rules/j").status_code == 200
+    assert sum("is now a shared one" in api.logged() for api in three_apis) >= 1

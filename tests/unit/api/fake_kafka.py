@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+from patternstudio.runtime.contracts import Headers
+
 MSG_TIMED_OUT = -192
 TOO_LARGE = 10
 FATAL = -150
@@ -41,16 +43,23 @@ class Producer:
     def __init__(self, conf: dict[str, Any], cluster: Cluster) -> None:
         self.conf = conf
         self.cluster = cluster
-        self.queue: deque[tuple[str, bytes, bytes | None, Any]] = deque()
+        self.queue: deque[tuple[str, bytes, bytes | None, Any, Headers]] = deque()
         self.lock = threading.Lock()
 
-    def produce(self, topic: str, key: bytes, value: bytes | None, on_delivery: Any) -> None:
+    def produce(
+        self,
+        topic: str,
+        key: bytes,
+        value: bytes | None,
+        on_delivery: Any,
+        headers: list[tuple[str, bytes | None]],
+    ) -> None:
         if self.cluster.produce_error is not None:
             raise self.cluster.produce_error
         with self.lock:
             if len(self.queue) >= self.cluster.capacity:
                 raise BufferError("Local: Queue full")
-            self.queue.append((topic, key, value, on_delivery))
+            self.queue.append((topic, key, value, on_delivery, tuple(headers)))
 
     def poll(self, timeout: float = 0) -> int:
         if self.cluster.stuck:
@@ -61,10 +70,11 @@ class Producer:
             self.queue = deque(m for m in self.queue if self.cluster.silent_for(m[0], m[1]))
         if not batch and self.queue:
             time.sleep(min(timeout, 0.01))
-        for topic, key, value, report in batch:
+        for topic, key, value, report, headers in batch:
             code = self.cluster.fail(topic, key, value)
             if code is None:
                 self.cluster.sent.append((topic, key, value))
+                self.cluster.headers.append(headers)
                 report(None, Msg(value, len(self.cluster.topic(topic)) - 1))
             else:
                 report(Err(code, code == FATAL), None)
@@ -164,6 +174,7 @@ class Cluster:
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, bytes, bytes | None]] = []
+        self.headers: list[Headers] = []  # of each message of ``sent``
         self.alerts: list[bytes] = []
         self.producers: list[Producer] = []
         self.consumers: list[Consumer] = []

@@ -8,7 +8,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from patternstudio.api.backend import Backend, PartitionKeyMismatch, SplitStreams
+from patternstudio.api.backend import (
+    Backend,
+    InvalidStreamName,
+    PartitionKeyMismatch,
+    SplitStreams,
+)
 from patternstudio.api.errors import ApiError
 from patternstudio.api.metrics import Metrics
 from patternstudio.api.safety import check_regex_safety
@@ -105,6 +110,14 @@ def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
             "streams_not_joinable",
             "the workers match each topic, which is one stream, separately: publish these events "
             "to one stream and tell them apart by a field",
+            {"streams": list(exc.streams)},
+        ) from None
+    except InvalidStreamName as exc:
+        raise ApiError(
+            409,
+            "stream_name_invalid",
+            "the rule reads a stream that no event can name: a stream name has 1 to 64 letters "
+            "without accents, digits, '_', '.' or '-'",
             {"streams": list(exc.streams)},
         ) from None
 

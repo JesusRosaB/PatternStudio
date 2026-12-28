@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,10 +14,12 @@ from fastapi.testclient import TestClient
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import Backend, BackendError, IngestResult
 from patternstudio.api.embedded import EmbeddedBackend
+from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.clock import ManualClock
 
 from .conftest import TOKEN
+from .fake_kafka import MSG_TIMED_OUT, Cluster
 from .live_rules import cmp, threshold
 
 H = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
@@ -56,9 +60,19 @@ def code(r: Any) -> str:
 
 def test_ingest_event_matches_rule_and_alert_queryable(c: TestClient) -> None:
     put(c, threshold())
-    assert send(c, {"t": 10}, {"t": 31}) == {"accepted": 2, "rejected": [], "failed": []}
+    assert send(c, {"t": 10}, {"t": 31}) == {
+        "accepted": 2,
+        "rejected": [],
+        "failed": [],
+        "warnings": [],
+    }
     r = c.post("/v2/events/default", json={"t": 32})
-    assert r.status_code == 202 and r.json() == {"accepted": 1, "rejected": [], "failed": []}
+    assert r.status_code == 202 and r.json() == {
+        "accepted": 1,
+        "rejected": [],
+        "failed": [],
+        "warnings": [],
+    }
     got = alerts(c)
     assert [(a["rule_id"], a["seq"]) for a in got] == [("hot", 1), ("hot", 2)]
     assert next(iter(got[0]["events"].values())) == [{"t": 31}]
@@ -157,6 +171,7 @@ def test_oversize_event_and_surrogate_rejected_by_index(c: TestClient) -> None:
             {"index": 7, "reason": "value is nested too deeply"},
         ],
         "failed": [],
+        "warnings": [],
     }
 
 
@@ -241,6 +256,79 @@ def test_api_rejections_are_counted_by_the_backend() -> None:
 
 def test_note_rejected_is_part_of_the_backend_protocol() -> None:
     assert callable(Backend.note_rejected)
+
+
+UNREGISTERED = (
+    "stream 'sesnors' is not registered: if its name is misspelled, no rule sees the events"
+)
+
+
+def on_kafka(cluster: Cluster, *, shared: bool = True) -> KafkaBackend:
+    return KafkaBackend(
+        "k:9092",
+        events_topic="ev",
+        rules_topic="ru",
+        alerts_topic="al",
+        shared=shared,
+        delivery_timeout_s=0.1,
+        cooldown_s=0.0,
+        producer_factory=cluster.producer,
+        consumer_factory=cluster.consumer,
+    )
+
+
+def register(c: TestClient, *names: str) -> None:
+    for name in names:
+        assert c.put(f"/v2/streams/{name}", json={"fields": {}}).status_code == 201
+
+
+@pytest.mark.parametrize("db", [":memory:", "rules.db"])
+def test_a_stream_that_is_not_registered_gives_one_warning_per_request(
+    tmp_path: Path, db: str
+) -> None:
+    path = db if db == ":memory:" else str(tmp_path / db)
+    with mk(on_kafka(Cluster()), db_path=path) as c:
+        assert send(c, {}, stream="sesnors")["warnings"] == []  # none is registered: nobody cares
+        register(c, "sensors", "default")
+        out = send(c, {"t": 1}, {"t": 2}, 5, stream="sesnors")
+        assert (out["accepted"], out["warnings"]) == (2, [UNREGISTERED])  # accepted all the same
+        assert c.post("/v2/events/sesnors", json={}).json()["warnings"] == [UNREGISTERED]
+        spanish = c.post("/v2/events/sesnors", json={}, headers={"Accept-Language": "es"}).json()
+        assert "no está registrado" in spanish["warnings"][0]
+        for known in ("sensors", "default"):
+            assert send(c, {}, stream=known)["warnings"] == []
+
+
+@pytest.mark.parametrize("shared", [None, False])
+def test_without_a_shared_topic_there_is_no_warning(shared: bool | None) -> None:
+    with mk(None if shared is None else on_kafka(Cluster(), shared=shared)) as c:
+        register(c, "sensors")
+        out = send(c, {}, stream="default")
+    assert out == {"accepted": 1, "rejected": [], "failed": [], "warnings": []}
+
+
+def test_events_are_stored_even_if_the_streams_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An error after they were stored would make the client send them again."""
+
+    def fail(self: Any) -> Any:
+        raise sqlite3.OperationalError("disk I/O error at C:/secret")
+
+    monkeypatch.setattr("patternstudio.api.streams.MemoryStreamRegistry.names", fail)
+    cluster = Cluster()
+    with mk(on_kafka(cluster)) as c:
+        assert send(c, {"t": 1})["accepted"] == 1
+    assert len(cluster.topic("ev")) == 1
+    assert "OperationalError" in caplog.text and "secret" not in caplog.text
+
+
+def test_a_failure_on_a_shared_topic_lists_the_events_to_send_again() -> None:
+    cluster = Cluster()
+    cluster.fail_all = MSG_TIMED_OUT
+    with mk(on_kafka(cluster)) as c:
+        r = c.post("/v2/events", json={"stream": "orders", "events": [{}, 1, {}]})
+    assert r.status_code == 503 and r.json()["error"]["details"] == {"failed": [0, 2]}
 
 
 def test_concurrent_requests_no_exception_no_deadlock(c: TestClient) -> None:

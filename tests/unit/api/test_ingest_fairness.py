@@ -185,7 +185,12 @@ def test_api_stays_responsive_while_a_batch_runs() -> None:
         deleted.join(10)
         batch.join(10)
     assert responses["delete"].status_code == 204
-    assert responses["batch"].json() == {"accepted": 200, "rejected": [], "failed": []}
+    assert responses["batch"].json() == {
+        "accepted": 200,
+        "rejected": [],
+        "failed": [],
+        "warnings": [],
+    }
     assert backend.info()["alerts"] == INGEST_CHUNK
 
 
