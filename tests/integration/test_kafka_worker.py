@@ -77,7 +77,7 @@ def _create_topics(names: dict[str, tuple[int, dict[str, str]]]) -> None:
     )  # fmt: skip
     for future in futures.values():
         future.result(timeout=30)
-    wait_known()
+    wait_known({name: count for name, (count, _) in names.items()})
 
 
 def _delete_topics(names: list[str]) -> None:

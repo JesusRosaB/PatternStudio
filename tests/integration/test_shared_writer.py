@@ -125,7 +125,7 @@ class _Topics:
         for future in self.admin.create_topics(new).values():
             future.result(timeout=30)
         if replicas > 1:
-            wait_known()
+            wait_known({self.config: 1, self.rules: 1})
 
     def delete(self) -> None:
         for future in self.admin.delete_topics([self.config, self.rules]).values():

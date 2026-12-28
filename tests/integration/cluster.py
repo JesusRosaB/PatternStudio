@@ -18,7 +18,7 @@ import socket
 import struct
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -130,11 +130,11 @@ class Cluster:
         answer.at += 8  # the timestamp
         return answer.number("q")
 
-    def wait_in_sync(self, timeout_s: float = 60) -> None:
+    def wait_in_sync(self, timeout_s: float = 60, topics: Mapping[str, int] | None = None) -> None:
         """Until all three say that all are there, and that each partition has a leader and all
-        its replicas in sync."""
+        its replicas in sync. ``topics`` with their numbers of partitions must be known as well."""
         deadline = time.monotonic() + timeout_s
-        while problem := self._problem():
+        while problem := self._problem(topics or {}):
             assert time.monotonic() < deadline, f"not in sync after {timeout_s} s: {problem}"
             time.sleep(0.5)
 
@@ -285,7 +285,7 @@ class Cluster:
         answer.number("i")  # the number of the request
         return answer
 
-    def _problem(self) -> str:
+    def _problem(self, topics: Mapping[str, int]) -> str:
         """Why the cluster is not in sync, or an empty string."""
         leaders = []
         for broker in BROKERS:
@@ -298,6 +298,9 @@ class Cluster:
                 return f"broker {broker} does not answer: {exc}"
             if away := set(BROKERS) - view.brokers:
                 return f"broker {broker} does not see {sorted(away)}"
+            for topic, count in topics.items():
+                if (topic, count - 1) not in view.partitions:
+                    return f"broker {broker} does not know {count} partitions of {topic}"
             for (topic, index), p in view.partitions.items():
                 if p.leader < 0 or p.in_sync != set(p.replicas):
                     return f"broker {broker} says of {topic}[{index}]: {p}"
@@ -314,12 +317,13 @@ class Cluster:
             time.sleep(0.2)
 
 
-def wait_known() -> None:
-    """Call it after making topics. The brokers hear of them one after the other, and a consumer
-    that joins a group in between can get no partition, for more than a minute (librdkafka 2.15.1).
-    One broker alone knows them at once."""
+def wait_known(topics: Mapping[str, int]) -> None:
+    """Call it after making topics or adding partitions, with the number of partitions of each.
+
+    The brokers hear of them one after the other, and a consumer that joins a group in between can
+    get no partition, for more than a minute (librdkafka 2.15.1)."""
     if CLUSTER:
-        Cluster().wait_in_sync()
+        Cluster().wait_in_sync(topics=topics)
 
 
 if __name__ == "__main__":

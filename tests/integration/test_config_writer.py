@@ -65,7 +65,7 @@ class _Topics:
         new = [admin_mod.NewTopic(name, 1, REPLICAS, config=settings) for name in names]
         for future in self.admin.create_topics(new).values():
             future.result(timeout=30)
-        wait_known()
+        wait_known(dict.fromkeys(names, 1))
 
     def exist(self) -> bool:
         """Whether both do. Asked without a name, which never creates one."""

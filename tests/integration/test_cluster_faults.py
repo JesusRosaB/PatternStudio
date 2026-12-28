@@ -69,7 +69,7 @@ def topic(cluster: Cluster) -> Iterator[str]:
     name = f"ps-cf-{uuid.uuid4().hex[:8]}"
     admin = admin_mod.AdminClient({"bootstrap.servers": cluster.bootstrap, "log_level": 0})
     admin.create_topics([admin_mod.NewTopic(name, 1, 3)])[name].result(timeout=30)
-    cluster.wait_in_sync()
+    cluster.wait_in_sync(topics={name: 1})
     _write(cluster, name, "before")
     yield name
     cluster.heal_all()  # a broker that is cut off cannot delete it
