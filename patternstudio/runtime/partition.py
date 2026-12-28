@@ -18,7 +18,8 @@ later cannot bring the rule back. Versions are ints ``>= 0``.
 
 **Watermark.** :meth:`PartitionRuntime.advance_watermark` is the only way the worker moves
 time: it calls ``engine.on_watermark`` only with a value strictly greater than the last one
-(:attr:`PartitionRuntime.watermark`, ``None`` before the first), so it never moves backwards.
+(:attr:`PartitionRuntime.watermark`, ``None`` before the first), so it never moves backwards. Only a
+partition that enters broker time starts again without one.
 
 **Timers.** The time a partition had no worker does not count against ``within_ms``. A snapshot
 holds the wall time it stands for (``saved_at_ms``); :attr:`stopped_ms` of the restored runtime is
@@ -222,10 +223,10 @@ class PartitionRuntime:
         if self.stopped_ms is not None:
             self._end_pause(now_ms - self.stopped_ms)
 
-    def _end_pause(self, pause: int) -> None:
+    def _end_pause(self, pause: int, *, runs_only: bool = False) -> None:
         self.shift_ms += pause
         self.stopped_ms = None
-        self.engine.shift_time(pause)
+        self.engine.shift_time(pause, runs_only=runs_only)
 
     def stop_timers(self, since_ms: int) -> None:
         """Fall asleep again, as of ``since_ms`` (wall time). No-op when already asleep, and in
@@ -233,30 +234,33 @@ class PartitionRuntime:
         if self.stopped_ms is None and self.clock is None:
             self.stopped_ms = since_ms
 
-    def enter_broker_time(self, now_ms: int) -> None:
-        """Take the time from the log from now on (module doc); ``now_ms`` is the wall time. No-op
-        when it already does.
+    def enter_broker_time(self, now_ms: int, append_ms: int) -> None:
+        """Take the time from the log from now on (module doc); ``now_ms`` is the wall time and
+        ``append_ms`` the append time of the record that is read. No-op when it already does.
 
         A runtime that is asleep wakes up first, for the last time: as in :meth:`start_timers`,
-        except that a clock that is behind moves nothing back. Partition time does not go back
-        with it, so the open runs would only lose time.
+        except that a clock that is behind moves nothing back: the open runs would only lose time.
 
-        Partition time starts where no open run or window is ahead of it: records that were still
-        unread count at that time, as in 2.0, and not before the events they follow. The watermark
-        alone does not say it, since it is older than the last events, and neither does the clock,
-        which may have been set back. What is due by then fires with the next :meth:`advance_to`."""
+        Partition time starts at ``append_ms``, whatever the watermark was, so a backlog gives the
+        same alerts as if it had been read at once. The open state may be ahead of it: the runs that
+        were just moved, or events that were read late. An event must not be older than the state it
+        meets, or it would be ignored: a false absence, or a lost sequence. So each state (one rule,
+        one key) takes its events at the time of its last one until the log gets there
+        (:meth:`Engine.change_clock`). For a window, a cooldown or a run that was not moved, that is
+        when its last event was read. Only for a run that was moved does it depend on ``now_ms``."""
         if self.clock is not None:
             return
-        start = [now_ms]
         if self.stopped_ms is not None:
-            start.append(self.stopped_ms)
-            self._end_pause(max(0, now_ms - self.stopped_ms))
-        if self.watermark is not None:
-            start.append(self.watermark + 1)
-        if self.engine.newest_ms is not None:  # after the shift
-            start.append(self.engine.newest_ms)
-        self.clock = BrokerClock(max(start))
+            self._end_pause(max(0, now_ms - self.stopped_ms), runs_only=True)
+        self.engine.change_clock()
+        self.watermark = None
+        self.clock = BrokerClock(append_ms)
         self._first_advance = True
+
+    def leave_broker_time(self) -> None:
+        """For a worker in event-time mode, which does not look at append times."""
+        self.clock = None
+        self.engine.steady_clock = False
 
     def advance_to(self, append_ms: int) -> tuple[int, list[Match]]:
         """Partition time at a record appended at ``append_ms``, and the matches that were due
@@ -492,6 +496,7 @@ class PartitionRuntime:
             if watermark is not None:
                 start = max(start, watermark + 1)
             rt.clock = BrokerClock(start if newest is None else max(start, newest), newest)
+            rt.engine.steady_clock = True
             rt._first_advance = True
         rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)

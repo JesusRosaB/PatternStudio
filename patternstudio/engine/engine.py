@@ -11,8 +11,10 @@ Time model (Task 8):
   with ``time_semantics="event"`` use ``ts_ms``. Processing-time rules that keep state (sequences,
   windows, composites, a cooldown) use ``now_ms``, the caller's clock, so an event with a wrong
   timestamp cannot disturb them; their matches and ``event_ts`` carry that time. After a pause in
-  which nobody could offer events, ``shift_time`` leaves the pause out of their limits. Without
-  ``now_ms`` they use ``ts_ms`` too: the caller states that events happen when they arrive.
+  which nobody could offer events, ``shift_time`` leaves the pause out of their limits. A caller
+  that goes on with another clock calls ``change_clock``: a state then gets no event at a time
+  before its last one. Without ``now_ms`` they use ``ts_ms`` too: the caller states that events
+  happen when they arrive.
   Single-event rules without a cooldown keep no state and report ``ts_ms``.
 * **Lateness.** For ``time_semantics="event"`` rules an event with ``ts < W -
   allowed_lateness_ms`` is dropped for that rule (not offered to its matcher) and counted in
@@ -432,9 +434,9 @@ class Engine:
         self._table: tuple[Dispatch, tuple[RuleEntry, ...]] | None = ({}, ())
         self._tick = itertools.count()
         self._watermark: int | None = None
-        # No state of a processing-time rule is later than this (``None``: there was none). Not
-        # snapshotted: ``restore`` takes it from the slots.
-        self.newest_ms: int | None = None
+        # The time of the caller never steps back, except where a state is ahead of it since before
+        # ``change_clock``: that state then gets its own last time. Not snapshotted.
+        self.steady_clock = False
         self.stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
         self._ctx = MatchContext(self.stats, max_run_events=max_run_events)
@@ -610,13 +612,13 @@ class Engine:
                 ts_ms = event_ts
             else:
                 ts_ms = event_ts if now_ms is None else now_ms
-                if self.newest_ms is None or ts_ms > self.newest_ms:
-                    self.newest_ms = ts_ms
             key = partition_key(event, entry.partition_by)
             parts = self._partitions.setdefault(rule_id, {})
             slot = parts.get(key)
             if slot is None:
                 slot = parts[key] = PartitionSlot(matcher.new_state(), ts_ms)
+            elif self.steady_clock and entry.time_semantics != "event":
+                ts_ms = slot.last_seen_ts = max(slot.last_seen_ts, ts_ms)
             else:
                 slot.last_seen_ts = max(slot.last_seen_ts, ts_ms)
                 last = slot.last_match_ts
@@ -728,32 +730,70 @@ class Engine:
             for entry in enabled:
                 if not entry.stateless:  # stateless rules never hold deadlines
                     out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
+            self._earliest(self._alerts, alerts=True)  # drops the entries that are over now
         if self._idle_next is not None and self._idle_next <= ts_ms:
             self._drop_idle(ts_ms)
         if evict and self._overdue:
             self._evict_overdue(ts_ms)
         return out
 
-    def shift_time(self, ms: int) -> None:
+    def change_clock(self) -> None:
+        """The caller goes on with another clock, which does not step back (:attr:`steady_clock`)
+        but may be behind the old one.
+
+        The watermark of the old clock is forgotten: it would make events late and hold back
+        deadlines and the release of states. States stay. One whose last event is ahead of the new
+        clock takes each event at the time of that last one until the clock gets there, so nothing
+        is offered to it out of order. The other states are not held back."""
+        self._watermark = self._ctx.watermark = None
+        self.steady_clock = True
+
+    def newest_state_ms(self) -> int | None:
+        """The latest time of an event that a state of a processing-time rule has seen."""
+        return max(
+            (
+                slot.last_seen_ts
+                for rule_id, parts in self._partitions.items()
+                if self._rules[rule_id].time_semantics != "event"
+                for slot in parts.values()
+            ),
+            default=None,
+        )
+
+    def _holds_runs(self, rule_id: str, slot: PartitionSlot) -> bool:
+        """Whether ``shift_time`` moves something in it: it is over at a limit, or never, and not
+        some time after its last event as windows and cooldowns are."""
+        matcher = self._matchers[rule_id]
+        if matcher.is_empty(slot.state):
+            return False
+        expires_at = getattr(matcher, "expires_at", None)  # optional
+        return expires_at is None or expires_at(slot.state) is None
+
+    def shift_time(self, ms: int, *, runs_only: bool = False) -> None:
         """Leave a pause of ``ms`` out of the time limits of processing-time rules.
 
         Open sequence runs and the remembered parts of an ``all_of`` move ``ms`` later, and so do
         their deadlines (absence, ``within_ms``) and the idle time of every state (TTL). Windows
         and cooldowns do not: they are about the clock. Event-time rules are not touched.
-        A negative ``ms`` moves them back: the state continues on a clock that is behind."""
+        A negative ``ms`` moves runs and parts back: they continue on a clock that is behind.
+
+        ``runs_only``: a state without runs or parts keeps its idle time too."""
         if type(ms) is not int:
             raise ValueError(f"shift_time needs an int, got {ms!r}")
         if ms == 0:
             return
-        if self.newest_ms is not None:
-            self.newest_ms += max(0, ms)  # windows do not move back
         for rule_id, parts in list(self._partitions.items()):
             if self._rules[rule_id].time_semantics == "event":
                 continue
             matcher = self._matchers[rule_id]
             for key, slot in list(parts.items()):
-                slot.last_seen_ts += ms
                 try:
+                    if self._holds_runs(rule_id, slot):
+                        slot.last_seen_ts += ms
+                    elif runs_only:
+                        continue
+                    else:
+                        slot.last_seen_ts += max(0, ms)  # windows do not move back
                     matcher.shift_state(slot.state, ms)
                     slot.armed = matcher.next_deadline(slot.state)
                     if slot.alert_armed is not None:
@@ -1081,15 +1121,6 @@ class Engine:
         self._overdue = {}
         self._tick = tick
         self._watermark = self._ctx.watermark = watermark
-        self.newest_ms = max(
-            (
-                slot.last_seen_ts
-                for rule_id, parts in partitions.items()
-                if rules[rule_id].time_semantics != "event"
-                for slot in parts.values()
-            ),
-            default=None,
-        )
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update(stats)
 

@@ -63,16 +63,6 @@ def test_a_step_back_goes_on_after_a_restart() -> None:
     assert (clock.steps_back, clock.behind_ms) == (1, 30_000)
 
 
-def test_how_far_time_is_ahead_of_the_records() -> None:
-    """After a switch: the worker was behind, or its clock was ahead."""
-    clock = BrokerClock(100_000)
-    assert clock.ahead_ms == 0  # not known yet
-    _read(clock, 40_000)
-    assert clock.ahead_ms == 60_000
-    _read(clock, 100_000, 50_000)
-    assert clock.ahead_ms == 0  # a step back is ``behind_ms``
-
-
 def test_stuck_while_records_come_from_before_the_step() -> None:
     clock = BrokerClock()
     assert clock.stuck_for(5.0) == 0.0
@@ -107,3 +97,11 @@ def test_stuck_ends_when_the_clock_must_have_caught_up() -> None:
     assert clock.stuck_for(86_400.0) == 0.0
     _read(clock, 84_000)
     assert clock.stuck_for(86_410.0) == 10.0
+
+
+def test_last_append_time() -> None:
+    clock = BrokerClock(1000, 900)
+    assert clock.last_ms == 900
+    clock.read(2000)
+    clock.read(1500)
+    assert (clock.last_ms, clock.newest_ms) == (1500, 2000)

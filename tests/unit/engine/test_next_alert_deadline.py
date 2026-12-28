@@ -342,3 +342,17 @@ def test_never_late(events: list[Any], names: set[str], skip: str) -> None:
         assert e.next_alert_deadline() is None or e.next_alert_deadline() > alert
     assert e.next_alert_deadline() is None
     assert e.on_watermark(now + 10_000) == []
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_time_that_passes_a_deadline_drops_its_entry(paid: bool) -> None:
+    """Also if nobody asks for the next one: many keys at once must not cost memory for good."""
+    e = _engine(_not_b(cooldown_ms=10**6))  # which keeps the state of the keys that alerted
+    for i in range(1000):
+        e.on_event(_event("a", f"k{i}"), 1000)
+        if paid and i % 2:
+            e.on_event(_event("b", f"k{i}"), 1001)
+    e.on_event(_event("a", "late"), 1500)
+    assert len(e.on_watermark(1600)) == (500 if paid else 1000)
+    assert [entry[0] for entry in e._alerts["r"]] == [2100]
+    assert e.next_alert_deadline() == 2100

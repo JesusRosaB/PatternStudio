@@ -671,7 +671,7 @@ def _absence(within_ms: int = 600) -> dict[str, Rule]:
 
 def _brokered(rules: dict[str, Rule], ttl: int | None = None) -> PartitionRuntime:
     rt = PartitionRuntime(TOPIC, PART, rules, ttl)
-    rt.enter_broker_time(0)
+    rt.enter_broker_time(0, 0)
     return rt
 
 
@@ -684,13 +684,17 @@ def _feed(rt: PartitionRuntime, append_ms: int, t: str = "-", k: str = "x") -> l
     return out
 
 
+def _ev(t: str) -> dict[str, Any]:
+    return {"t": t, "k": "x", "v": 1}
+
+
 def _shifts(rt: PartitionRuntime, monkeypatch: pytest.MonkeyPatch) -> list[int]:
     shifts: list[int] = []
     real = rt.engine.shift_time
 
-    def shift_time(ms: int) -> None:
+    def shift_time(ms: int, **options: bool) -> None:
         shifts.append(ms)
-        real(ms)
+        real(ms, **options)
 
     monkeypatch.setattr(rt.engine, "shift_time", shift_time)
     return shifts
@@ -748,23 +752,64 @@ def test_round_trip_in_broker_time() -> None:
     assert back.snapshot(9000) == snap
 
 
-def test_broker_time_starts_after_the_watermark() -> None:
-    rt = PartitionRuntime(TOPIC, PART, _absence(), None)
-    rt.advance_watermark(10_000)
-    rt.enter_broker_time(9000)
+def test_broker_time_starts_at_the_first_record_with_an_open_order() -> None:
+    """The order is ahead of it, so its payment counts at the time of the order."""
+    rt = PartitionRuntime(TOPIC, PART, _absence(6000), None)
+    _drive(rt, [("event", 9000, {"t": "A", "k": "x"}), ("wm", 10_000, {})])
+    rt.enter_broker_time(9000, 4000)
     clock = rt.clock
     assert clock is not None
-    assert clock.time_ms == 10_001
-    rt.enter_broker_time(20_000)
+    assert (clock.time_ms, rt.watermark) == (4000, None)
+    rt.enter_broker_time(20_000, 20_000)
     assert rt.clock is clock
-    assert rt.advance_to(4000) == (10_001, [])  # the worker was behind
+    assert rt.advance_to(4000) == (4000, [])  # the worker was behind
     assert clock.steps_back == 0
+    late = _restore(rt, 9000)
+    for one in (rt, late):
+        assert one.advance_to(15_000) == (15_000, [])
+        assert [m.ts_ms for m in one.advance_to(15_001)[1]] == [15_000]
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_a_payment_read_before_the_log_reaches_the_order(restored: bool) -> None:
+    rt = PartitionRuntime(TOPIC, PART, _absence(6000), None)
+    _drive(rt, [("event", 9000, {"t": "A", "k": "x"}), ("wm", 10_000, {})])
+    rt.enter_broker_time(9000, 4000)
+    rt.advance_to(4000)
+    if restored:  # the snapshot holds what the order needs
+        rt = _restore(rt, 9000)
+    assert _feed(rt, 4100, "B") == []
+    assert _feed(rt, 50_000) == []
+    assert rt.engine.state_size() == 0
+
+
+@pytest.mark.parametrize("asleep", [False, True])
+@pytest.mark.parametrize("semantics", ["processing", "event"])
+def test_without_open_state_time_starts_at_the_first_record(semantics: str, asleep: bool) -> None:
+    """What the clock of the worker said before makes no record late and holds no state."""
+    rule = _count_rule()["win"].model_dump(mode="json")
+    rules = {"win": Rule.model_validate(rule | {"time_semantics": semantics})}
+    event = {"t": "A", "k": "x", "v": 1}
+    rt = PartitionRuntime(TOPIC, PART, rules, None)
+    _drive(rt, [("event", 100_000, event), ("wm", 5_000_000, {})])
+    assert rt.engine.state_size() == 0
+    if asleep:
+        rt = _restore(rt, 5_000_000)
+    rt.enter_broker_time(9_000_000, 200_000)
+    assert rt.clock is not None
+    assert rt.clock.time_ms == 200_000
+    assert [len(_feed(rt, ms)) for ms in (200_000, 210_000, 220_000)] == [0, 0, 1]
+    assert (rt.watermark, rt.engine.stats["late_dropped"]) == (219_999, 0)
+    rt.advance_to(400_000)
+    assert rt.engine.state_size() == 0
+    back = _restore(rt, 0)
+    assert (back.clock.time_ms if back.clock else None, back.watermark) == (400_000, 399_999)
 
 
 def test_snapshot_right_after_the_switch() -> None:
     rt = PartitionRuntime(TOPIC, PART, {}, None)
-    rt.enter_broker_time(7)
-    assert rt.snapshot(8)["broker_time"] == {"t": 7, "newest": None}
+    rt.enter_broker_time(7, 5)
+    assert rt.snapshot(8)["broker_time"] == {"t": 5, "newest": None}
     assert _restore(rt, 8).snapshot(8) == rt.snapshot(8)
 
 
@@ -773,7 +818,7 @@ def _asleep(rules: dict[str, Rule]) -> PartitionRuntime:
     old = PartitionRuntime(TOPIC, PART, rules, None)
     _drive(old, [("event", 1000, {"t": "A", "k": "x"}), ("wm", 2000, {})])
     rt = _restore(old, 2000)
-    rt.enter_broker_time(302_000)
+    rt.enter_broker_time(302_000, 10_000)
     return rt
 
 
@@ -792,32 +837,64 @@ def test_a_payment_in_the_same_poll_as_the_switch_cancels_the_absence() -> None:
     """The watermark is the clock before the poll, so it is behind the events of that poll."""
     rt = PartitionRuntime(TOPIC, PART, _absence(600), None)
     _drive(rt, [("wm", 100_000, {}), ("event", 100_050, {"t": "A", "k": "x"})])
-    rt.enter_broker_time(100_051)
+    rt.enter_broker_time(100_051, 100_020)
     assert _feed(rt, 100_020, "B") == []
     assert _feed(rt, 200_000) == []
 
 
-def test_what_was_due_by_the_clock_at_the_switch_fires_with_the_first_record() -> None:
-    """As in 2.0: a payment that was read after the limit does not cancel the absence."""
-    payment = {"t": "B", "k": "x"}
+@pytest.mark.parametrize(("paid", "alerts"), [(1590, []), (1600, []), (1601, [1600])])
+def test_the_clock_of_the_worker_at_the_switch_makes_nothing_due(
+    paid: int, alerts: list[int]
+) -> None:
+    """The log says whether a payment was in time, not when it is read (as it was in 2.0)."""
     old = PartitionRuntime(TOPIC, PART, _absence(600), None)
     _drive(old, [("event", 1000, {"t": "A", "k": "x"}), ("wm", 1500, {})])
     rt = _restore(old, 1500)
     rt.start_timers(1500)
-    rt.enter_broker_time(1700)
-    assert rt.watermark == 1500
-    now, (match,) = rt.advance_to(1590)
-    assert (now, match.ts_ms, rt.watermark) == (1700, 1600, 1699)
-    assert [m.ts_ms for m in _drive(old, [("event", 1700, payment), ("wm", 1700, {})])] == [1600]
+    rt.enter_broker_time(1700, paid)
+    assert [m.ts_ms for m in _feed(rt, paid, "B") + _feed(rt, 9000)] == alerts
 
 
 def test_the_clock_of_the_new_host_is_behind_the_last_poll_of_the_old_one() -> None:
     old = PartitionRuntime(TOPIC, PART, _absence(6000), None)
     _drive(old, [("wm", 10_000, {}), ("event", 10_050, {"t": "A", "k": "x"})])
     rt = _restore(old, 10_100)
-    rt.enter_broker_time(9100)
+    rt.enter_broker_time(9100, 9500)
     assert _feed(rt, 9500, "B") == []
     assert _feed(rt, 50_000) == []
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    steps=st.lists(
+        st.tuples(st.sampled_from(["A", "-", "wm", "sleep", "restore"]), st.integers(-3000, 3000)),
+        max_size=8,
+    ),
+    ahead=st.integers(-5000, 5000),
+    restored=st.booleans(),
+)
+def test_no_open_order_misses_its_payment(
+    steps: list[tuple[str, int]], ahead: int, restored: bool
+) -> None:
+    """Whatever the clock did before the switch, and whether time was left out or not."""
+    pair = _seq_rule(within=600_000).model_dump(mode="json") | {"id": "pair"}
+    rules = {**_absence(600_000), "pair": Rule.model_validate(pair)}
+    rt = PartitionRuntime(TOPIC, PART, rules, None)
+    clock = 100_000
+    for what, ms in [("A", 0), *steps]:
+        clock += ms
+        if what == "sleep":
+            rt.stop_timers(clock)
+        elif what == "restore":
+            rt = _restore(rt, clock)
+        else:
+            rt.start_timers(clock)
+            _drive(rt, [("wm", clock, {}) if what == "wm" else ("event", clock, _ev(what))])
+    rt.enter_broker_time(clock, clock - ahead)
+    if restored:
+        rt = _restore(rt, clock)
+    assert "pair" in {m.rule_id for m in _feed(rt, clock - ahead, "B")}
+    assert _feed(rt, 10_000_000) == []
 
 
 def _count_rule() -> dict[str, Rule]:
@@ -831,23 +908,23 @@ def test_a_window_goes_on_over_the_switch() -> None:
     rt = PartitionRuntime(TOPIC, PART, _count_rule(), None)
     event = {"t": "A", "k": "x", "v": 1}
     assert _drive(rt, [("wm", 100_000, {}), *[("event", 100_050, event)] * 2]) == []
-    rt.enter_broker_time(100_060)
+    rt.enter_broker_time(100_060, 100_020)
     assert len(_feed(rt, 100_020)) == 1
 
 
 @pytest.mark.parametrize("restored", [False, True])
 def test_the_clock_of_the_worker_was_set_back_before_the_switch(restored: bool) -> None:
-    """Neither the watermark nor the clock covers the last events then."""
+    """Neither the watermark nor the clock covers the last events then, but each state does."""
     rt = PartitionRuntime(TOPIC, PART, _absence(600) | _count_rule(), None)
     event = {"t": "A", "k": "x", "v": 1}
     _drive(rt, [("wm", 100_000, {}), *[("event", 100_050, event)] * 2])
     if restored:
         rt = _restore(rt, 90_000)
         assert rt.stopped_ms == 90_000
-    rt.enter_broker_time(90_000)
+    rt.enter_broker_time(90_000, 90_010)
     assert [m.rule_id for m in _feed(rt, 90_010, "B")] == ["win"]
     assert rt.clock is not None
-    assert rt.clock.time_ms == 100_050
+    assert rt.clock.time_ms == 90_010
     assert _feed(rt, 200_000) == []
 
 
@@ -856,7 +933,7 @@ def test_runs_moved_by_an_earlier_pause_are_not_after_the_switch() -> None:
     _drive(old, [("wm", 10_000, {}), ("event", 10_050, {"t": "A", "k": "x"})])
     rt = _restore(old, 9000)  # its clock had been set back
     rt.start_timers(12_000)  # the order now stands at 13 050
-    rt.enter_broker_time(12_000)
+    rt.enter_broker_time(12_000, 11_000)
     assert _feed(rt, 11_000, "B") == []
     assert _feed(rt, 50_000) == []
 
@@ -878,7 +955,7 @@ def test_switch_after_a_2_0_snapshot_shifts_once_more(monkeypatch: pytest.Monkey
     rt = _restore(old, 2000)
     shifts = _shifts(rt, monkeypatch)
     awake = 2000 + FIVE_MIN
-    rt.enter_broker_time(awake)
+    rt.enter_broker_time(awake, awake)
     assert _feed(rt, awake) == []
     assert shifts == [FIVE_MIN]
     assert rt.stopped_since(awake) == awake - FIVE_MIN  # if it is restored from the old snapshot
@@ -886,7 +963,7 @@ def test_switch_after_a_2_0_snapshot_shifts_once_more(monkeypatch: pytest.Monkey
     again = _restore(rt, awake)
     shifts = _shifts(again, monkeypatch)
     assert again.stopped_ms is None
-    again.enter_broker_time(awake + FIVE_MIN)
+    again.enter_broker_time(awake + FIVE_MIN, awake)
     again.stop_timers(awake)
     again.start_timers(awake + FIVE_MIN)
     assert again.stopped_ms is None
@@ -901,7 +978,7 @@ def test_a_clock_that_is_behind_the_snapshot_takes_no_time_from_open_runs() -> N
     old = PartitionRuntime(TOPIC, PART, _absence(6000), None)
     _drive(old, [("event", 10_000, {"t": "A", "k": "x"}), ("wm", 14_000, {})])
     rt = _restore(old, 14_000)
-    rt.enter_broker_time(11_000)
+    rt.enter_broker_time(11_000, 11_000)
     assert rt.shift_ms == 0
     assert _feed(rt, 11_000) == []
     assert _feed(rt, 16_000, "B") == []
@@ -915,12 +992,12 @@ def test_a_deadline_before_the_saved_time_fires_with_the_first_record() -> None:
     for restored in (False, True):
         rt = _restore(old, 14_000)
         rt.start_timers(11_000)  # the deadline is now 13_000
-        rt.enter_broker_time(11_000)
+        rt.enter_broker_time(11_000, 13_500)
         if restored:
             rt = _restore(rt, 11_000)
         now, matches = rt.advance_to(13_500)
-        assert (now, [m.ts_ms for m in matches]) == (14_001, [13_000])
-        assert rt.advance_to(13_600) == (14_001, [])
+        assert (now, [m.ts_ms for m in matches]) == (13_500, [13_000])
+        assert rt.advance_to(13_600) == (13_600, [])
 
 
 def test_finished_windows_are_released_in_broker_time() -> None:

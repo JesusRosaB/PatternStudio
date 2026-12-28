@@ -301,12 +301,14 @@ rejections**; always check them.
 
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
-  ignore it and use the clock when the event is processed (in Kafka mode, the worker's). So old
+  ignore it and use the clock when the event is processed (in Kafka mode, the time at which Kafka stored the
+  event, or the worker's clock if [the topic](runtime.md#the-time-setting-of-the-events-topic) does not have it). So old
   events sent now count as happening now, and the events of one batch as a burst: the `rate` of a
   client that sends its readings in batches is far too high.
   Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
-  worker decides (`--max-future-skew-ms`), after the API has answered 202.
+  worker decides (`--max-future-skew-ms`), after the API has answered 202, and compares with
+  [the time at which Kafka stored the event](runtime.md#the-time-setting-of-the-events-topic).
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not
   processed. It is safe to send those events again, in the same order; `failed` lists them.
 - In Kafka mode `not confirmed by the broker in time`, `not delivered to the broker` and a 503
@@ -417,6 +419,10 @@ miss alerts or webhooks when its requests reach another instance. In Kafka mode 
 the alerts topic; in embedded mode there is none.
 
 Alerts can repeat, for example after a worker restart. Deduplicate by `match_id`.
+
+An alert has two times, in epoch milliseconds. `ts_ms` is when the match happened, or when an absence was due. `emitted_at_ms` is when the alert
+was sent, by the clock of the worker (embedded mode: of the server). After an outage it can be much later, and it differs when an
+alert repeats. Alerts sent by a worker of 2.0 and the matches of a dry-run do not have it.
 
 Webhook delivery is best effort: 3 retries for 5xx, 408, 429 and connection errors, redirects are not
 followed, and a full queue drops the oldest alerts. URLs that resolve to private, loopback or other

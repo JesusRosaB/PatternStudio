@@ -42,6 +42,7 @@ from patternstudio.runtime.kafka import (
     _TopicPartition,
     parse_rule_document,
 )
+from patternstudio.runtime.serialize import match_to_truncated_json
 from tests.unit.api.fake_log import BOOTSTRAP, FakeLog
 
 from .fakes import (
@@ -82,6 +83,9 @@ def _feed(cluster: FakeCluster, **kw: Any) -> tuple[KafkaRuleFeed, FakeConsumer]
     return feed, consumers[0]
 
 
+NOW = 1_700_000_000_000
+
+
 def _sink(**kw: Any) -> tuple[KafkaSink, FakeProducer]:
     producers: list[FakeProducer] = []
 
@@ -89,6 +93,7 @@ def _sink(**kw: Any) -> tuple[KafkaSink, FakeProducer]:
         producers.append(FakeProducer(conf))
         return producers[-1]
 
+    kw.setdefault("now_ms", lambda: NOW)
     return KafkaSink("broker:9092", "alerts", producer_factory=factory, **kw), producers[0]
 
 
@@ -1159,7 +1164,32 @@ def test_sink_produces_json_keyed_by_match_id() -> None:
     assert key == m.match_id.encode()
     assert value.isascii()  # ensure_ascii
     assert b"\\u00e9" in value
-    assert json.loads(value) == match_to_dict(m)
+    assert json.loads(value) == match_to_dict(m, NOW)
+
+
+def test_emitted_at() -> None:
+    """When the alert was sent, by the clock of the worker, next to the time of the match."""
+    m = _match(n=1)
+    assert "emitted_at_ms" not in match_to_dict(m)
+    now = NOW
+    sink, producer = _sink(now_ms=lambda: now)
+    sink.emit(m)
+    now += 5
+    sink.emit(m)  # a replay
+    sink.flush()
+    producer.max_bytes = len(match_to_truncated_json(m, now))
+    sink.emit(m)
+    sink.flush()
+    docs = [json.loads(value) for _, _, value in producer.delivered]
+    assert [doc["emitted_at_ms"] for doc in docs] == [NOW, NOW + 5, NOW + 5]
+    assert {doc["ts_ms"] for doc in docs} == {1234}
+    assert docs[2]["truncated"] is True
+
+
+def test_match_id_does_not_depend_on_it() -> None:
+    m = _match(n=1)
+    ids = {match_to_dict(m, at)["match_id"] for at in (None, 1, 2)}
+    assert ids == {m.match_id}
 
 
 def test_sink_buffer_error_retries_then_raises_transient() -> None:

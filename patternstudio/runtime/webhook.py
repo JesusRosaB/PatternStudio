@@ -30,6 +30,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 
 from patternstudio.engine.match import Match
+from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.serialize import match_to_json
 from patternstudio.runtime.webhook_http import check_headers, parse_target, post_json
 
@@ -232,7 +233,7 @@ class WebhookSender:
 
 
 class WebhookSink(WebhookSender):
-    """Posts each match as ``match_to_json(match)`` (implements the runtime ``Sink``)."""
+    """Posts each match as ``match_to_json(match, now)`` (implements the runtime ``Sink``)."""
 
     def emit(self, match: Match) -> None:
-        self.submit_bytes(match_to_json(match))
+        self.submit_bytes(match_to_json(match, SystemClock().now_ms()))

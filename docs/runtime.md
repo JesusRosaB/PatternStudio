@@ -174,14 +174,14 @@ Kafka topic (`kafka_state.py`), in files and in memory (`snapshot.py`).
   and checkpoints partitions that are due. `Worker.run(stop)` loops `step` and checkpoints on stop.
 - Events are UTF-8 strict-JSON objects (no `NaN`/`Infinity`, nesting at most 64 levels). The event
   timestamp is the `timestamp` field (int or float, **epoch milliseconds**) or, if absent, the
-  record timestamp. An event more than `--max-future-skew-ms` (default one hour) ahead of the worker's
-  clock is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
+  record timestamp. An event whose `timestamp` is more than `--max-future-skew-ms` (default one hour) ahead of the
+  time at which the broker stored it (of the largest such time read so far in the partition) is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
   a device with a wrong clock or a producer that sends microseconds, would otherwise move the
   event-time watermark ahead of everybody else, and every later event would be dropped as late, also
   after a restart. An event under the limit still moves the watermark ahead by up to that much, so
   lower the limit if your producers' clocks are reliable. The first refusal of each partition is logged.
-  The worker's own clock matters too: if it is more than the limit behind, every current event is
-  refused and its offset committed, so keep it synchronised.
+  If the topic has no append times ([below](#the-time-setting-of-the-events-topic)), the worker compares with its own clock. If that is
+  more than the limit behind, every current event is refused and its offset committed, so keep it synchronised.
 - The worker is single threaded. The metrics endpoint runs in a separate daemon thread but only
   serves a string the worker thread published.
 
@@ -413,8 +413,9 @@ old rules do more harm than a missing worker; its partitions go to the others.
 step (event time: after each record) a result greater than the partition's last watermark goes to `engine.on_watermark`, where
 deadlines (absence, `within`) fire and state TTL eviction runs. It never moves backwards.
 
-- **Processing time** (`ProcessingTimeWatermark`, the **default**): the watermark is the worker
-  clock, at most once per `tick_ms` (1000). In detail:
+- **Processing time** (`ProcessingTimeWatermark`, the **default**). If the events topic has append times, they are the time of
+  everything, and [the next section](#the-time-setting-of-the-events-topic) replaces the points below. Without them (`CreateTime`, the default of Kafka)
+  a worker does what 2.0 did: the watermark is the worker clock, at most once per `tick_ms` (1000). In detail:
   - *One clock.* Processing-time rules that keep state (sequences, windows, composites, cooldowns) take
     the time of an event from the worker's clock, read for each event when it is processed. Their
     deadlines use the same clock. The event's `timestamp` and the Kafka record timestamp do not matter, so
@@ -497,6 +498,64 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   - *`all_of`* remembers the latest match of each branch, so a late event may find that its partner was
     replaced.
 
+### The time setting of the events topic
+
+Kafka stores one time with each record. With `message.timestamp.type=LogAppendTime` it is the time at which the broker
+stored the event, and a worker without `--event-time` uses it for all rules that keep state. The clock of the worker then changes no
+result: the same log gives the same alerts after a pause, a restart, or a move to another worker. With
+`CreateTime`, the default of Kafka, the time is that of the producer, whose clock may be wrong, so the worker uses its own clock
+as described above.
+
+`docker-compose.runtime.yml` creates `patternstudio.events` with `LogAppendTime`, and does not change a topic that exists. A
+worker reads the setting when it starts and warns if it is `CreateTime`. To change it, **after every worker is 2.1**:
+
+```
+kafka-configs.sh --bootstrap-server HOST:PORT --alter --entity-type topics --entity-name patternstudio.events --add-config message.timestamp.type=LogAppendTime
+```
+
+Each partition changes over with its first new record, and stays so. There is no way back to 2.0 after that without losing the open
+sequences and windows, because 2.0 does not read the state that is saved from then on.
+
+| Construct | With append times | Difference from the clock of the worker |
+|---|---|---|
+| Windows (tumbling, sliding, session) | Limits and contents by append time | After a pause, events count in the windows in which they were stored, not all in the current one |
+| `rate` | Count divided by the time between the first and the last event | Right after a pause or a move, too. See the first limit below |
+| Sequences, `within_ms`, `all_of` | Append times only | The time without a worker counts. With a limit of 10 minutes, a payment stored 20 minutes after its order no longer cancels the absence, also if the worker was down for 15 of them |
+| Absences | Alert when the time of the partition passes the limit | Not postponed by downtime. After an outage, all that are due alert at once, with the time at which they were due |
+| Cooldowns | Counted in append time | More alerts after a pause: a backlog of an hour is no longer read within one cooldown |
+| State TTL | Counted in the time of the partition | A partition without events keeps its keys until its next record. Its state cannot grow meanwhile |
+| A rule without state (one event, no cooldown) | The alert has the event's own `timestamp`, if there is one | None. The field says when the thing happened, and nothing else depends on it |
+| Other alerts: `ts_ms` | Append time of the last event, or the time at which the absence was due | Can be long before the alert is sent, which is in `emitted_at_ms` (clock of the worker) |
+| `--max-future-skew-ms` | The event's own `timestamp` is compared with the largest append time read so far in the partition | Does not depend on when the event is read. With `--event-time` that time is not saved: a worker that takes the partition over starts with the next record |
+
+With `--event-time` only the last row applies, and an event without a `timestamp` gets the append time.
+
+**Limits**
+
+- **One append time per batch.** Events that a producer sends together get the same time. A window with a single batch has a length of 0, and its
+  `rate` is 0.0. For bursts, use `count`.
+- **An outage of Kafka delays the events.** If a payment is sent again for 40 s, and its order was stored before the outage, their append times are
+  40 s further apart. Use a `within_ms` of at least 60 s. `POST /v2/rules/validate` warns below that in Kafka mode.
+- **The clocks of the brokers count, so synchronise them (NTP).** The time of a partition never goes back. If a broker takes over whose clock
+  is behind, time stands still until it has caught up: more than 10 s are logged and counted (`append_time_steps_back`), and after a minute
+  `/healthz` answers 503. A broker whose clock is ahead makes absences alert early. `broker_clock_difference_ms` shows the difference to the
+  worker, and more than 5 s are logged. **A broker whose clock is behind by more than `--max-future-skew-ms` from the first record on makes the
+  workers refuse all good events that have a `timestamp`**, because they seem to come from the future: `future_timestamps` grows, and they are lost
+  unless there is a `--dead-letter-topic`. If the clock goes back later, the largest append time protects them; with `--event-time` only until the worker restarts
+  or the partition moves. The worker does not ask its own clock instead: read late, an event from the future would look good to it. The clock of a worker should be right as well: it dates `emitted_at_ms`, and tells roughly when an absence is due.
+
+**Time markers.** In a partition without new events nothing tells what time it is. So when an absence is due there, the worker writes a
+*time marker* to the events topic and reads it back: a record without a value, with the header `patternstudio-time`. Everything
+stored before it was then read, so a payment that waits in the log still cancels. A worker also writes one per topic when it starts, and one when
+the first absence of a partition is pending, to compare the clocks. There is at most one per second and partition, and none with
+`--event-time` or `CreateTime`.
+
+- **Workers need the permission `Write` on the events topic.** If the marker at the start is refused, the worker ends with code 1 and names
+  the permission. If it gets no answer, that is only a warning. If markers fail later for a minute while an absence is pending, `/healthz` answers 503: the
+  absences then come late, not wrong.
+- **The events topic must not be compacted.** A compacted topic refuses records without a key, and the worker ends with code 1 and says so.
+- **Other programs that read the events topic must ignore records without a value.** A worker of 2.0 takes them for bad events.
+
 ### A worker that stood still
 
 A container can be paused, a host can sleep and a flush can block. The broker may give the partitions to
@@ -513,7 +572,7 @@ absences that the other worker has already seen cancelled. So when any single op
   pause and up to those 10 s.
 
 Windows, `rate` and cooldowns are not moved: they are about the clock. If the broker does not answer, the partitions wait.
-This applies to processing time; in event time there are no timers to stop, but the check of the ownership is the same.
+This applies to processing time by the clock of the worker; with event time or [append times](#the-time-setting-of-the-events-topic) there are no timers to stop, but the check of the ownership is the same.
 
 Tested on the three brokers with `within_ms` 40 s: one worker blocked for 60 s, then the other paused for 60 s. Before
 this check, 65 of 3 606 paid orders got an absence alert. With it, in two runs, none of 3 605 did, and all
@@ -821,7 +880,7 @@ offsets of the group before its first start, with
 | Exit code | Meaning |
 |---:|---|
 | 0 | clean stop (signal) |
-| 1 | runtime failure: fatal or unknown consumer error; rules topic or state topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`; a topic with settings that lose rules or state; a rules topic that was created again or has several partitions; transactions that do not work; a missing permission |
+| 1 | runtime failure: fatal or unknown consumer error; rules topic or state topic missing or unavailable for 60 s, e.g. a misspelt `--rules-topic`; a topic with settings that lose rules or state; a rules topic that was created again or has several partitions; a compacted events topic with append times; transactions that do not work; a missing permission |
 | 2 | invalid arguments |
 | 3 | the `kafka` extra is missing (`pip install patternstudio[kafka]`) |
 | 4 | fatal alerts producer error (`FatalSinkError`) |
@@ -875,11 +934,13 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | User of | Resource | Operation |
 |---|---|---|
 | Worker | events topics, rules topic | Read |
+| Worker, without `--event-time` | events topics with `LogAppendTime` | Write, for the [time markers](#the-time-setting-of-the-events-topic) |
 | Worker | alerts topic, and the dead-letter topic if there is one | Write |
 | Worker | state topic | Read, Write |
 | Worker | group `GROUP` (`--group`) | Read |
 | Worker | transactional ids with the prefix `GROUP-state-` | Write |
 | Worker, better with | rules topic, state topic | DescribeConfigs: without it nobody checks that the topics are compacted, and the log warns |
+| Worker, better with | events topics | DescribeConfigs: without it the worker checks neither the time setting nor its permission to write markers, and the log warns |
 | API | rules topic, events topics | Write |
 | API | alerts topic | Read |
 | API | groups with the prefix `patternstudio-api-` | Read |
@@ -895,6 +956,8 @@ What happens if one is missing, as tried:
 | Missing | What happens |
 |---|---|
 | Worker: events Read, group Read | exit code 1 within seconds, and the log says what was refused |
+| Worker: events Write, if the topic has append times | exit code 1 within seconds, and the log says what was refused |
+| Worker: events DescribeConfigs | warning in the log |
 | Worker: rules Read, state Read, state Write, transactional ids Write | exit code 1 after 60 s, and the log says what was refused |
 | Worker: alerts Write | runs without alerting and repeats; error in the log, `/healthz` 503 after a minute |
 | Worker: dead-letter Write | warning; a refused record is counted, but not kept |
@@ -925,8 +988,12 @@ most, and closes any further one.
   `records_discarded`, `checkpoints`, `checkpoint_ms` (processor time to make and write the snapshots), `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
-  `stalls`.
-- Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `checkpoint_pause_ms`, `process_memory_bytes`,
+  `stalls`, `append_time_steps_back` (the clock of a broker went back by more than 10 s),
+  `time_markers_written` and `time_marker_errors` (records without a value, with which a worker asks a quiet partition for the time
+  when an absence is due, [Time markers](#the-time-setting-of-the-events-topic)).
+- Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
+  the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
+  (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
   `process_memory_limit_bytes` (see [Capacity](#capacity)), `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
@@ -947,7 +1014,7 @@ most, and closes any further one.
 ## Docker compose
 
 `docker-compose.runtime.yml`: single-broker Kafka (KRaft), topic creation (`patternstudio.events`
-with 3 partitions or `PATTERNSTUDIO_EVENT_PARTITIONS`, `patternstudio.rules` compacted with 1,
+with [append times](#the-time-setting-of-the-events-topic) and 3 partitions or `PATTERNSTUDIO_EVENT_PARTITIONS`, `patternstudio.rules` compacted with 1,
 `patternstudio.alerts` with 3, `patternstudio.dead-letter` with 1, `patternstudio.state` compacted with 6), two
 workers, and the [`/v2` API](api.md) on port 8000. What Kafka holds, the state of the workers included, is in
 the volume `kafka-data`. All ports are published on
@@ -1141,7 +1208,8 @@ On a worker machine, `docker compose -f docker-compose.worker.yml ps` shows the 
 - **One broker.** If the first machine stops, everything waits until it is back; the workers go on by themselves. To survive that, use a Kafka cluster
   with three brokers, point `--bootstrap` of all workers and the API to it, and create the topics with
   replication 3. The compose files do not set that up.
-- **Clocks.** Synchronise them (NTP); see "Hosts whose clocks disagree" above.
+- **Clocks.** Synchronise them (NTP), those of the brokers above all; see [the time setting](#the-time-setting-of-the-events-topic), and "Hosts whose
+  clocks disagree" above for a topic without append times.
 - **Trust.** The password gives full access to Kafka: rules, events, alerts and state. Give it only to machines that
   you control, and add ACLs if they must not trust each other.
 - **The password is readable for whoever may use Docker** on these machines: it is in the environment of the containers (`docker inspect`)

@@ -94,7 +94,7 @@ from patternstudio.api.limits import (
     regex_field_too_long,
     regex_fields_of,
 )
-from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams
+from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams, shortest_within_ms
 from patternstudio.api.store import UnreadableRule
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
@@ -147,6 +147,12 @@ _COUNT_TIMEOUT_S = 5.0
 _TIMEOUT_CODES = frozenset(
     KAFKA_ERROR_CODES[n]
     for n in ("_MSG_TIMED_OUT", "_TIMED_OUT", "_TRANSPORT", "_ALL_BROKERS_DOWN", "_RESOLVE")
+)
+
+MIN_WITHIN_MS = 60_000
+SHORT_WITHIN_WARNING = (
+    "within_ms is short: while Kafka changes a leader, events are stored late, and a sequence or "
+    "an absence can then be wrong. Use at least 60 s (60000)"
 )
 
 EVENT_TIME_WARNING = (
@@ -846,7 +852,11 @@ class KafkaBackend:
             raise PartitionKeyMismatch(fields, partition_by)
 
     def rule_warnings(self, rule: Rule) -> list[str]:
-        out = [EVENT_TIME_WARNING] if rule.time_semantics == "event" else []
+        out = []
+        if rule.time_semantics == "event":
+            out.append(EVENT_TIME_WARNING)
+        elif (shortest_within_ms(rule) or MIN_WITHIN_MS) < MIN_WITHIN_MS:
+            out.append(SHORT_WITHIN_WARNING)
         if split_streams(rule):
             out.append("the workers cannot join streams: a rule may use only one per pattern part")
         try:

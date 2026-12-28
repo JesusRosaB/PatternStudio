@@ -26,7 +26,7 @@ MAX_QUERY_LIMIT = 1000
 MAX_BYTES = 64 * 1024 * 1024
 MAX_SUBSCRIBERS = 100
 SUBSCRIBER_QUEUE = 1000
-STUB_FIELDS = ("match_id", "rule_id", "rule_name", "severity", "ts_ms")
+STUB_FIELDS = ("match_id", "rule_id", "rule_name", "severity", "ts_ms", "emitted_at_ms")
 
 
 def _json_size(alert: dict[str, Any]) -> int:

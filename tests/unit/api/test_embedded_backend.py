@@ -37,6 +37,17 @@ def test_ingest_matches_and_publishes_alert_with_seq_and_event_id() -> None:
         (2, 7, ["api:b00t:3"]),
     ]
     assert alerts[0]["rule_id"] == "hot" and alerts[0]["match_id"]
+    assert [a["emitted_at_ms"] for a in alerts] == [1_000, 1_000]
+
+
+def test_emitted_at_is_the_clock_and_not_the_time_of_the_match() -> None:
+    b, clock = mk()
+    b.apply_rule(rule(absence()))
+    b.ingest("default", [{"t": "a", "k": 1}])
+    clock.advance(3_600_000)
+    b.tick()
+    (alert,) = b.alerts().query()
+    assert alert["ts_ms"] < alert["emitted_at_ms"] == 3_601_000
 
 
 def test_match_ids_differ_between_process_runs_and_are_deterministic_within_one() -> None:

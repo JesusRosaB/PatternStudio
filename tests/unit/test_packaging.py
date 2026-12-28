@@ -89,6 +89,13 @@ def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
     assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
 
 
+def test_the_events_topic_of_the_compose_file_has_append_times() -> None:
+    text = (ROOT / "docker-compose.runtime.yml").read_text(encoding="utf-8")
+    [create] = [ln for ln in text.splitlines() if "--topic patternstudio.events " in ln]
+    assert "--if-not-exists" in create  # which leaves an existing topic as it is
+    assert "--config message.timestamp.type=LogAppendTime" in create
+
+
 def test_the_memory_of_the_workers_can_be_set_without_editing_a_file() -> None:
     limit = "${PATTERNSTUDIO_WORKER_MEMORY:-512m}"
     for name in ("docker-compose.runtime.yml", "docker-compose.worker.yml"):

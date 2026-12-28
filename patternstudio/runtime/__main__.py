@@ -21,8 +21,16 @@ after which it checkpoints every owned partition (flush, save, commit) and leave
 librdkafka properties of one client go through ``--consumer-config`` (events), ``--rules-config``
 (rule feed) and ``--producer-config`` (alerts and dead letters), ``KEY=VALUE``, and win.
 
-**Refused events** (not JSON, a bad timestamp, too far ahead of the clock) are counted and skipped.
+**Refused events** (not JSON, a bad timestamp, one too far ahead) are counted and skipped.
 With ``--dead-letter-topic`` they are also kept in that topic, with the reason in a header.
+
+**Time markers.** Without ``--event-time``, and once the events topic has append times
+(``message.timestamp.type=LogAppendTime``), the worker writes a record without a value to a quiet
+partition when an absence is due there (:mod:`patternstudio.runtime.markers`). It needs the
+permission ``Write`` on the events topic for that, and connects as the other producers do. Before it
+joins its group it reads the setting of each events topic, warns if that is ``CreateTime``, and
+writes one marker otherwise: exit code 1 if it is refused
+(:mod:`patternstudio.runtime.topic_checks`).
 
 **Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
 that needs events of two topics together (a sequence, a window, ``all_of``, a cooldown) is rejected
@@ -68,7 +76,8 @@ Engine strict mode (``WorkerConfig.strict``) is a test aid and is not exposed he
 
 Exit codes: ``0`` clean stop (signal), ``1`` runtime failure (e.g. a fatal or unknown consumer
 error; the rules or the state topic missing, unreadable for 60 s, or with settings that lose what
-it holds; transactions that do not work; see the log), ``2`` invalid arguments, ``3`` the
+it holds; an events topic that refuses time markers; transactions that do not work; see the log),
+``2`` invalid arguments, ``3`` the
 ``kafka`` extra is missing (``pip install patternstudio[kafka]``), ``4`` fatal alerts
 producer error (:class:`~patternstudio.runtime.contracts.FatalSinkError`), ``5`` rule feed
 catch-up timeout, ``6`` ended by the watchdog. All but ``2`` and ``3`` can go away by themselves:
@@ -92,7 +101,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
@@ -238,8 +247,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-future-skew-ms",
         type=_non_negative,
         default=DEFAULT_MAX_FUTURE_SKEW_MS,
-        help="skip events whose time is further ahead of the clock than this (metric "
-        "future_timestamps; default %(default)s)",
+        help="skip events whose time is further ahead than this of the time at which the broker "
+        "stored them, or of the clock if the topic has no append times (metric future_timestamps; "
+        "default %(default)s)",
     )
     w.add_argument("--state-ttl-ms", type=_positive, default=None)
     w.add_argument(
@@ -264,7 +274,10 @@ def build_parser() -> argparse.ArgumentParser:
     for flag, what in (
         ("--consumer-config", "the event consumer"),
         ("--rules-config", "the rule feed consumer (e.g. security/SASL)"),
-        ("--producer-config", "the producers of alerts and dead letters"),
+        (
+            "--producer-config",
+            "the producers of alerts and dead letters, and its connection for time markers",
+        ),
     ):
         w.add_argument(
             flag,
@@ -395,6 +408,7 @@ def _check_state_topic(args: argparse.Namespace, config: WorkerConfig) -> None:
 
 
 PROBE_TIMEOUT_S = 3.0
+CONFIG_TIMEOUT_S = 5.0
 
 
 class _PrefetchedFeed:
@@ -436,10 +450,12 @@ def run(
     idle_sleep: Callable[[float], None] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     end_process: Callable[[int], object] = os._exit,
+    read_config: Callable[[str], Mapping[str, str]] | None = None,
 ) -> int:
     """Run the ``worker`` command until ``stop()``; returns the exit code (see module doc).
     The factories replace the confluent-kafka clients (tests), ``end_process`` what the watchdog
-    calls."""
+    calls, ``read_config`` what asks for the settings of the events topics (with a
+    ``consumer_factory`` and without it they are not checked)."""
     try:
         config = build_config(args)
         dead_letter_topic = _dead_letter_topic(args, config)
@@ -463,9 +479,13 @@ def run(
         KafkaSink,
         KafkaSource,
         KafkaUnavailableError,
+        _config_reader,
     )
+    from patternstudio.runtime.kafka_markers import KafkaMarkerWriter
     from patternstudio.runtime.kafka_state import KafkaSnapshotStore
+    from patternstudio.runtime.topic_checks import check_events_topic
 
+    clock = SystemClock() if clock is None else clock
     sleep = time.sleep if idle_sleep is None else idle_sleep
     watchdog = Watchdog(limit_s, end=end_process, tick_s=min(1.0, (limit_s or 1.0) / 10))
     stuck_limit_s = (limit_s or DEFAULT_LIMIT_S) / 2
@@ -486,6 +506,7 @@ def run(
             args.alerts_topic,
             config=producer_config,
             producer_factory=producer_factory,
+            now_ms=clock.now_ms,
         )
         dead_letter = (
             None
@@ -513,6 +534,13 @@ def run(
                 beat=watchdog.beat,
                 consumer_factory=consumer_factory,
                 producer_factory=producer_factory,
+            )
+        )
+        marker_writer = (
+            None
+            if args.event_time
+            else KafkaMarkerWriter(
+                args.bootstrap, producer_config, producer_factory=producer_factory
             )
         )
     except KafkaUnavailableError as exc:
@@ -582,6 +610,21 @@ def run(
         logger.info(
             "rule feed caught up (%d updates); joining group %r", len(prefetched), args.group
         )
+        if read_config is None and consumer_factory is None:
+            read_config = _config_reader(args.bootstrap, consumer_config, CONFIG_TIMEOUT_S)
+        if marker_writer is not None and read_config is not None:
+            for topic in config.topics:
+                check_events_topic(
+                    topic,
+                    read_config,
+                    marker_writer,
+                    producer_config.get("sasl.username", ""),
+                    stop=stop,
+                    beat=watchdog.beat,
+                    sleep=sleep,
+                )
+                if stop():
+                    return EXIT_OK
         try:
             source = KafkaSource(
                 args.bootstrap,
@@ -604,10 +647,11 @@ def run(
             _PrefetchedFeed(feed, prefetched),
             DedupSink(kafka_sink),
             store,
-            SystemClock() if clock is None else clock,
+            clock,
             config,
             dead_letter,
             beat=watchdog.beat,
+            marker_writer=marker_writer,
         )
         monitor.worker = worker
         if server is not None:
@@ -636,6 +680,7 @@ def run(
             getattr(source, "close", None),
             kafka_sink.close,
             getattr(dead_letter, "close", None),
+            getattr(marker_writer, "close", None),
             feed.close,
             getattr(state, "close", None),
         ):

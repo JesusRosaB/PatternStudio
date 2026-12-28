@@ -272,3 +272,72 @@ def test_the_alerts_are_the_same_as_without_the_release(
     old, old_size = _play(seed, ttl)
     assert new == old
     assert size <= old_size
+
+
+@pytest.mark.parametrize("kind", ["any_of", "all_of"])
+def test_a_child_that_does_not_say_when_it_is_over_keeps_the_state(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``expires_at`` is optional for a matcher of a plugin, also inside a composite."""
+
+    class _Silent:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "expires_at":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    engine = Engine(strict=True)
+    engine.add_rule(_rule("r", {"kind": kind, "items": [_window(1000), _window(2000)]}))
+    composite: Any = engine._matchers["r"]
+    children = (_Silent(composite.children[0]), composite.children[1])
+    object.__setattr__(composite, "children", children)  # it is frozen
+    engine.on_event({"t": "C", "v": 1, "o": 1}, 1000)
+    engine.on_watermark(10**9)
+    assert engine.state_size() == 1
+
+
+def _mixed_engine() -> Engine:
+    engine = _engine(
+        _rule("window", _window(1000)),
+        _rule("cooldown", _ev("C"), cooldown_ms=1000),
+        _rule("open", _sequence("C", absent="B", within_ms=1000)),
+        _rule("endless", _sequence("C", "B")),
+        ttl=10_000,
+    )
+    engine.on_event({"t": "C", "v": 1, "o": 1}, START)
+    return engine
+
+
+def _last_seen(engine: Engine) -> dict[str, int]:
+    parts = engine.snapshot()["partitions"]
+    return {rule_id: slots[0]["last_seen_ts"] - START for rule_id, slots in parts.items() if slots}
+
+
+def test_a_shift_of_the_runs_only() -> None:
+    engine = _mixed_engine()
+    engine.shift_time(500, runs_only=True)
+    assert _last_seen(engine) == {"window": 0, "cooldown": 0, "open": 500, "endless": 500}
+    engine.shift_time(100)
+    assert _last_seen(engine) == {"window": 100, "cooldown": 100, "open": 600, "endless": 600}
+    engine.shift_time(-300)  # windows do not move back
+    assert _last_seen(engine) == {"window": 100, "cooldown": 100, "open": 300, "endless": 300}
+    assert engine.next_deadline() == START + 1300
+
+
+def test_another_clock_holds_back_only_the_states_that_are_ahead_of_it() -> None:
+    engine = _mixed_engine()
+    engine.on_watermark(START + 100)
+    engine.change_clock()
+    assert engine.newest_state_ms() == START
+    assert engine.on_watermark(START - 60_001) == []  # the old watermark is forgotten
+    assert engine.state_size() == 4
+    found = engine.on_event({"t": "B", "v": 1, "o": 1}, START - 60_000)
+    assert ("endless", START) in {(m.rule_id, m.ts_ms) for m in found}
+    found = engine.on_event({"t": "C", "v": 1, "o": 2}, START - 50_000)
+    assert ("cooldown", START - 50_000) in {(m.rule_id, m.ts_ms) for m in found}
+    # the first order was paid, the second one not
+    due = engine.on_watermark(START + 5000)
+    assert [(m.rule_id, m.partition_key, m.ts_ms - START) for m in due] == [("open", (2,), -49_000)]

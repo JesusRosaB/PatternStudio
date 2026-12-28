@@ -12,7 +12,7 @@ interpreter's recursion limit.
 
 A JSON object with a duplicated key keeps the **last** value (``json`` default; no error).
 
-A timestamp far ahead of the clock (a device with a wrong clock, microseconds sent as
+A timestamp far in the future (a device with a wrong clock, microseconds sent as
 milliseconds) decodes, but the worker and the embedded API refuse the event with
 :func:`check_future_skew`: it would push an event-time watermark ahead and make every later event
 late, for good.
@@ -35,7 +35,7 @@ MAX_DEPTH = 64
 """Deepest accepted dict/list nesting; the top-level object is depth 1."""
 
 DEFAULT_MAX_FUTURE_SKEW_MS = 3_600_000
-"""How far ahead of the clock an event timestamp may be: one hour."""
+"""How far ahead of the clock, or of its append time, an event timestamp may be: one hour."""
 
 _MIN_TS = -(2**63)
 _MAX_TS = 2**63 - 1
@@ -83,12 +83,14 @@ def event_timestamp(event: dict[str, Any], default_ms: int) -> int:
     return default_ms
 
 
-def check_future_skew(ts_ms: int, now_ms: int, max_skew_ms: int | None) -> None:
+def check_future_skew(
+    ts_ms: int, now_ms: int, max_skew_ms: int | None, what: str = "the clock"
+) -> None:
     """Raise :class:`DecodeError` if ``ts_ms`` is more than ``max_skew_ms`` ahead of ``now_ms``
-    (``None``: no limit)."""
+    (``None``: no limit). ``what`` is the name of ``now_ms`` in the reason."""
     if max_skew_ms is not None and ts_ms > now_ms + max_skew_ms:
         raise DecodeError(
-            f"event time {ts_ms} is {ts_ms - now_ms} ms ahead of the clock (limit {max_skew_ms})"
+            f"event time {ts_ms} is {ts_ms - now_ms} ms ahead of {what} (limit {max_skew_ms})"
         )
 
 

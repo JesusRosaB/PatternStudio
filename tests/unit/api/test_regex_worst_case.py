@@ -13,9 +13,8 @@ from scripts import regex_worst_case as adversary
 
 
 def test_no_accepted_rule_exceeds_the_limit() -> None:
-    before = adversary.slowness()  # the estimates are for the reference machine
-    result = adversary.search(seconds=0, seed=20261224, rules=2, only_random=150)
-    assert result.problems(max(before, adversary.slowness())) == []
+    result = adversary.search(seconds=0, seed=20261224, rules=2, only_random=150, in_pace=True)
+    assert result.problems() == []
     assert result.accepted > len(adversary.KNOWN) / 2
     assert result.rules
 
