@@ -1,6 +1,6 @@
 # PatternStudio
 
-Español | [English](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/README.md)
+Español | [English](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/README.md)
 
 PatternStudio vigila flujos de eventos y avisa cuando aparece un patrón: un valor demasiado alto, una media
 de cinco minutos, «tres inicios de sesión fallidos y después uno correcto», «un pedido que nadie ha pagado».
@@ -17,8 +17,8 @@ Se puede usar de tres formas, con las mismas reglas y el mismo motor:
 | [**Un servidor**](#2-un-servidor) | la consola web, la API HTTP y el motor en un solo proceso | probarlo, una sola máquina |
 | [**Kafka**](#3-kafka) | la consola y la API por delante de Kafka, y varios workers, en una o más máquinas | más carga, eventos que ya están en Kafka |
 
-> **Estado: 2.0.0, la primera versión 2 publicada.** Solo se ha ejecutado en un ordenador cada vez, con un broker de
-> Kafka y con tres; los workers en varias máquinas se probaron como contenedores separados. Lee [lo que no está verificado](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/api.md#what-is-not-verified) (en inglés) antes de usarlo en
+> **Estado: 2.0.1.** Una prueba de 24 horas de la 2.0.0 en tres máquinas acumuló horas de retraso; la 2.0.1 corrige la causa,
+> y esa prueba aún no se ha repetido. Lee [lo que no está verificado](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/api.md#what-is-not-verified) (en inglés) antes de usarlo en
 > producción.
 
 **Contenido:** [Primeros pasos](#primeros-pasos) · [La consola web](#la-consola-web) ·
@@ -33,7 +33,7 @@ Necesitas Python 3.12 o posterior y Git. El paquete todavía no está en PyPI, a
 **1. Instala.** En Linux o macOS:
 
 ```bash
-git clone --branch v2.0.0 https://github.com/JesusRosaB/PatternStudio.git
+git clone --branch v2.0.1 https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python3 -m venv .venv
 source .venv/bin/activate
@@ -43,7 +43,7 @@ pip install -e ".[api,sdk]"
 En Windows, con PowerShell:
 
 ```powershell
-git clone --branch v2.0.0 https://github.com/JesusRosaB/PatternStudio.git
+git clone --branch v2.0.1 https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python -m venv .venv
 .venv\Scripts\Activate.ps1
@@ -210,7 +210,7 @@ for n, (ts_ms, event) in enumerate(events):
 
 Escribe `Two hot readings within a minute ('s1',)`. Las reglas que esperan algo que no ocurre necesitan además
 `engine.on_watermark(ts_ms)`, que indica hasta dónde ha avanzado el tiempo. Lo muestra
-[examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/examples/embedded_library.py):
+[examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/examples/embedded_library.py):
 
 ```
 python examples/embedded_library.py
@@ -296,7 +296,7 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
         print(alert["rule_name"], alert["partition_key"], alert["details"])
 ```
 
-[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/examples/api_quickstart.py) es un recorrido más largo.
+[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/examples/api_quickstart.py) es un recorrido más largo.
 
 **Para recibir alertas** en tus programas, pídelas (`GET /v2/alerts`), registra un webhook (en **Ajustes** o con
 `POST /v2/webhooks`) o deja abierta la conexión en directo:
@@ -383,7 +383,7 @@ python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.d
 ```
 
 Tus productores pueden escribir directamente en el topic de eventos: un objeto JSON por mensaje, con la misma clave
-para todos los eventos que una regla agrupa. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/runtime.md) (en inglés) explica las
+para todos los eventos que una regla agrupa. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/runtime.md) (en inglés) explica las
 claves, el tiempo de evento, TLS y SASL, las métricas y qué pasa cuando algo falla.
 
 #### Varias máquinas, paso a paso
@@ -421,7 +421,8 @@ $env:PATTERNSTUDIO_CLUSTER_PASSWORD                            # la necesitan la
 ```
 
 Las órdenes posteriores de `docker compose` necesitan los dos ficheros y las mismas variables. Para conservarlas, escríbelas
-en un fichero `.env` junto a los ficheros de Compose, una línea `NOMBRE=valor` por variable. Git lo ignora.
+en un fichero `.env` junto a los ficheros de Compose, una línea `NOMBRE=valor` por variable. Git lo ignora. Ese fichero
+solo lo lee `docker compose`: para usar las variables con `curl` en un terminal nuevo, cárgalas con `set -a; . ./.env; set +a` (bash).
 
 **2. Deja que solo las demás máquinas lleguen al puerto 9094.** En Linux, los puertos que publica Docker no pasan por las
 reglas de `ufw`: usa la cadena `DOCKER-USER`, con tu tarjeta de red y tu red. La regla se pierde al reiniciar la máquina si no la
@@ -495,7 +496,7 @@ docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start
 
 Para añadir o quitar una máquina, arranca o detén sus workers. Si se detiene la primera, todo espera hasta que vuelva. La
 contraseña da acceso completo a Kafka, y quien pueda usar Docker en esas máquinas puede leerla. La
-[guía en inglés](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/runtime.md#workers-on-several-machines) da más detalles.
+[guía en inglés](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/runtime.md#workers-on-several-machines) da más detalles.
 
 ## Reglas a partir de lenguaje natural
 
@@ -538,7 +539,7 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
 
 El modelo por defecto, `gemini-3.5-flash-lite`, se ha probado a mano con unas pocas frases en inglés y español. No se ha
 medido cuántas veces acierta. Se pueden añadir otros proveedores con código; consulta
-[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/api.md#ai-generation).
+[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/api.md#ai-generation).
 
 ## Configuración
 
@@ -552,7 +553,7 @@ El servidor se configura con variables de entorno. Las más usadas:
 | `PATTERNSTUDIO_API_AI_PROVIDER`, `GEMINI_API_KEY` | ninguno | `gemini` y tu clave, para las reglas a partir de lenguaje natural |
 | `PATTERNSTUDIO_API_AI_MODEL` | `gemini-3.5-flash-lite` | el modelo de Gemini |
 | `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` | ninguno | con Kafka: los campos que forman la clave del mensaje. El fichero de compose usa `sensor_id` |
-| `PATTERNSTUDIO_API_STATE_TTL_MS` | nunca | con un servidor: olvida las claves sin eventos durante este tiempo. Defínelo si no dejan de llegar claves nuevas |
+| `PATTERNSTUDIO_API_STATE_TTL_MS` | nunca | con un servidor: olvida las claves sin eventos durante este tiempo. Defínelo si no dejan de llegar claves nuevas y alguna secuencia no tiene `within_ms` |
 | `PATTERNSTUDIO_API_CORS` | ninguno | orígenes web que pueden llamar a la API |
 | `PATTERNSTUDIO_KAFKA_*` | ninguno | cómo conectar con Kafka: TLS, usuario, contraseña |
 
@@ -563,7 +564,7 @@ python -m patternstudio.api serve --help
 python -m patternstudio.runtime worker --help
 ```
 
-Todas las variables y los límites están en [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/api.md#limits). Para un uso real, usa un token largo y
+Todas las variables y los límites están en [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/api.md#limits). Para un uso real, usa un token largo y
 aleatorio:
 
 ```
@@ -585,34 +586,36 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 - **Secuencias.** Una secuencia con un paso que se repite sin máximo guarda hasta 200 eventos (es configurable). Si es más
   larga se pierde, y queda anotado en el registro (log).
 - **Las expresiones regulares** que podrían tardar demasiado se rechazan y, a veces, también alguna inofensiva.
+- **Estado.** Un worker guarda en memoria lo que está abierto a la vez: cerca de 1 KB por clave en una ventana pequeña y 2,5 KB por
+  secuencia abierta. En [Capacity](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/runtime.md#capacity) (en inglés) se explica cuánto cabe.
 - **Velocidad.** En una máquina con Windows, que además generaba la carga, cada modo de servidor aceptó unos 20 000
-  eventos por segundo con cinco reglas sencillas. En [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/load-test.md) están el método y lo
+  eventos por segundo con cinco reglas sencillas. En [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/load-test.md) están el método y lo
   que esa prueba no demuestra.
 
 ## Documentación
 
 En inglés:
 
-- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/api.md): la API, sus límites, la seguridad y el cliente de Python
-- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/api/openapi.json): todas las rutas y sus datos
-- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/runtime.md): los workers de Kafka
-- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/CHANGELOG.md): los cambios desde la v1
-- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/CONTRIBUTING.md): instalación para desarrollar, pruebas y el código de la consola
-- [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/SECURITY.md): cómo avisar de un problema y qué no está protegido
+- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/api.md): la API, sus límites, la seguridad y el cliente de Python
+- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/api/openapi.json): todas las rutas y sus datos
+- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/runtime.md): los workers de Kafka
+- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/CHANGELOG.md): los cambios desde la v1
+- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/CONTRIBUTING.md): instalación para desarrollar, pruebas y el código de la consola
+- [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/SECURITY.md): cómo avisar de un problema y qué no está protegido
 
 ## Versión 1 (Flink)
 
 La versión 1 funcionaba sobre Apache Flink y ya no se desarrolla. Usa la etiqueta
 [`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0). Su código sigue aquí (`api/`, `flink_job/`, `frontend/` y los
 demás ficheros de compose) y no funciona con el servidor v2. La API v2 acepta la mayoría de las reglas de la v1 y las
-convierte: [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/docs/v1-compat-notes.md).
+convierte: [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/docs/v1-compat-notes.md).
 
 ## Contacto
 
 Preguntas e ideas: [Discussions](https://github.com/JesusRosaB/PatternStudio/discussions). Errores:
 [Issues](https://github.com/JesusRosaB/PatternStudio/issues). Problemas de seguridad:
-[SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/SECURITY.md).
+[SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/SECURITY.md).
 
 ## Licencia
 
-MIT. Consulta [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.0/LICENSE).
+MIT. Consulta [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/v2.0.1/LICENSE).

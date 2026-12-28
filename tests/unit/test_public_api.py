@@ -5,7 +5,7 @@ from patternstudio.ir import Cmp, EventNode
 
 
 def test_top_level_exports() -> None:
-    assert patternstudio.__version__ == "2.0.0"
+    assert patternstudio.__version__ == "2.0.1"
     for name in patternstudio.__all__:
         assert hasattr(patternstudio, name), name
     for name in patternstudio.ir.__all__:

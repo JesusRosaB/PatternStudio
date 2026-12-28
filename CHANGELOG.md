@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.1 (2026-12-28)
+
+Update from 2.0.0 if you run the Kafka workers with rules partitioned by values that keep coming, such as order numbers:
+2.0.0 gets slower for hours, until its alerts come late and its memory is full. In our run of 24 h no alert was false or repeated, but a fifth
+of them had not come yet at the end. When events wait longer than the `within_ms` of an absence, there can also be false ones.
+
+Saved state of 2.0.0 is read. Update every worker of a group at the same time. If the workers have fallen
+behind, raise their `mem_limit` until they have caught up ([Capacity](docs/runtime.md#capacity) says why).
+
+### Fixed
+
+- **State that no longer matters is dropped.** A window or a cooldown of a key that did not come back stayed until the state TTL
+  (a day in the Compose files). It now goes when it is over, a minute later at most in processing time. The alerts are the same. With
+  `--event-time`, there is one exception for rules in processing time: an event that comes later than the
+  watermark allows no longer finds a window that had already ended.
+- **Saving state no longer takes all the time of a worker.** With much state a partition is saved less often, so that saving takes about a tenth of the time.
+  After a crash more events may be replayed.
+- **The health check of Kafka in the Compose file** started a Java machine every 5 s: a third of a core on a fast computer, all the time, and
+  more on a small one. It now sends the same question without Java.
+- The guide for several machines says how to load `.env` for `curl`: step 6 answered 401 in a new terminal.
+
+### Added
+
+- `/healthz` of a worker answers 503, and the log says it, when the worker uses 90 percent of the memory of its container for a minute, or
+  does not keep up with its events for ten minutes.
+- Metrics of the workers: `checkpoint_ms`, `checkpoint_pause_ms`, `process_memory_bytes`, `process_memory_limit_bytes`.
+- [Capacity](docs/runtime.md#capacity): what a worker can hold, with measured figures.
+
 ## 2.0.0 (2026-12-26)
 
 A rewrite. The engine no longer needs Apache Flink: it is a Python package, `patternstudio`, that runs
