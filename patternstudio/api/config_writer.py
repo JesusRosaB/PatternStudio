@@ -28,9 +28,12 @@ With every other exception nothing was written.
 first call of a new producer get half of the time that is left, so that a call that never returns,
 or a commit without an answer, leaves time to try again.
 
-**A topic that was created again** is noticed here if the barrier gets an offset below what was read
-before. If the new topic has already grown past that position, only the reader notices, when it asks
-the brokers the next time: a change made in the seconds before is decided against the old state.
+**A topic that was created again** is noticed here by its offsets: a barrier below what was read
+before, or a rule that is not behind every rule that the state knows. The change is refused then. If
+the new topic has already grown past that offset, the writer cannot tell. For the config topic the
+reader notices when it asks the brokers the next time, and a change made in the seconds before is
+decided against the old state; for the rules topic nobody notices here. A missing topic is never
+created by this client, whatever the brokers allow: it would get their default settings.
 """
 
 from __future__ import annotations
@@ -56,6 +59,8 @@ from patternstudio.runtime.kafka import (
     _clients,
     _code,
     _error_text,
+    _flag,
+    _is_fatal,
 )
 from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_logs import LogLimit, left_out, shared_writer_logger
@@ -88,7 +93,7 @@ FENCED: frozenset[int] = frozenset(
 )
 """Codes that say: this producer is not the newest writer."""
 CONCURRENT_TRANSACTIONS = 51
-"""What ``init_transactions`` may answer while another writer does the same."""
+"""The last transaction of the id is still being ended. It may be one of this instance."""
 
 _BARRIER = encode_key(("barrier",))
 _Record = tuple[bytes, bytes | None]
@@ -131,9 +136,10 @@ class Written[T]:
 
 
 class _Failed(Exception):
-    """An attempt that did not succeed. ``final``: another one will not either."""
+    """An attempt that did not succeed. ``fenced``: another writer was the reason; ``None``: this
+    failure does not tell. ``final``: another attempt will not succeed either."""
 
-    def __init__(self, why: str, *, fenced: bool = False, final: bool = False) -> None:
+    def __init__(self, why: str, *, fenced: bool | None = False, final: bool = False) -> None:
         super().__init__(why)
         self.fenced = fenced
         self.final = final
@@ -148,7 +154,8 @@ class _Change[T]:
     ) -> None:
         self.work = work
         self.operation = uuid.uuid4().hex
-        self.unknown: Written[T] | None = None  # of a commit without a good answer
+        self.unknown = False  # whether a commit had no good answer
+        self.written: Written[T] | None = None  # by that commit; None: perhaps only a part
         self._deadline = deadline
         self._monotonic = monotonic
 
@@ -199,6 +206,7 @@ class ConfigWriter:
             "transaction.timeout.ms": TRANSACTION_TIMEOUT_MS,
             "message.timeout.ms": TRANSACTION_TIMEOUT_MS,
             "enable.idempotence": True,
+            "allow.auto.create.topics": False,  # for a producer the default is true
             "acks": "all",
             "partitioner": "consistent",  # as the other writer of the rules topic (kafka_backend)
             "error_cb": self._on_error,
@@ -211,6 +219,7 @@ class ConfigWriter:
         self._lock = threading.Lock()  # guards what follows
         self._producer: Any = None
         self._open = False  # a transaction that nobody has tried to commit
+        self._began = 0.0  # when the newest one began
 
     @property
     def hung(self) -> int:
@@ -273,17 +282,17 @@ class ConfigWriter:
                 except _Failed as exc:
                     failure = exc
             self._drop()
-            fenced = fenced or failure.fenced
+            fenced = fenced if failure.fenced is None else failure.fenced
             wait = random.uniform(*RETRY_WAIT_S)
             if failure.final or change.left() <= wait:
-                if change.unknown is not None:
+                if change.unknown:
                     raise OutcomeUnknown(f"the commit was not confirmed: {failure}") from failure
                 if fenced and not failure.final:
                     raise RulesBusy(f"other writers were faster: {failure}") from failure
                 raise WriterUnavailable(str(failure)) from failure
-            more = self._logs.check(("again", failure.fenced))
+            more = self._logs.check(("again", fenced))
             if more is not None:
-                level = logging.INFO if failure.fenced else logging.WARNING
+                level = logging.INFO if fenced else logging.WARNING
                 logger.log(level, "a change starts again: %s%s", failure, left_out(more))
             self._closed.wait(wait)
 
@@ -307,11 +316,13 @@ class ConfigWriter:
         if not reader.wait_for(barrier, change.left()):
             raise self._not_read()
 
-        if change.unknown is not None:
+        if change.unknown:
             if change.operation in state.operations:
+                if change.written is None:
+                    raise _Failed("a commit succeeded without all of its records", final=True)
                 self._abort(change)
-                return change.unknown
-            change.unknown = None
+                return change.written
+            change.unknown = False
 
         value, draft = self._ask(change, barrier, lambda: change.work(state, change.operation))
         if draft is None:
@@ -320,6 +331,13 @@ class ConfigWriter:
 
         rules = [(rule_id.encode(), document) for rule_id, document in draft.rules]
         offsets = self._store(change, self.rules_topic, rules)
+        newest = state.newest_rules_offset()
+        if offsets and min(offsets) <= newest:
+            raise _Failed(
+                f"rules topic {self.rules_topic!r} was deleted and created again: a new record got "
+                f"the offset {min(offsets)}, but the config topic names {newest}",
+                final=True,
+            )
         by_id = {rule_id: offset for (rule_id, _), offset in zip(draft.rules, offsets, strict=True)}
         records = self._ask(
             change,
@@ -331,9 +349,9 @@ class ConfigWriter:
 
         if not change.left():
             raise _Failed("the time was up before the commit")
-        change.unknown, self._open = written, False
+        change.unknown, change.written, self._open = True, written, False
         self._call(self._producer.commit_transaction, change.share())
-        change.unknown = None
+        change.unknown = False
         reader.wait_for(written.config_position, change.left())  # late or not, it is written
         return written
 
@@ -351,7 +369,14 @@ class ConfigWriter:
     def _check_not_mixed(self, barrier: int) -> None:
         # the reader stops at an open transaction, so this one was ended by somebody else
         if self._reader.state.position > barrier:
-            raise _Failed("another writer took over", fenced=True)
+            raise self._ended("another writer took over")
+
+    def _ended(self, why: str) -> _Failed:
+        """The broker or another writer ended the transaction."""
+        limit = TRANSACTION_TIMEOUT_MS / 1000
+        if self._monotonic() - self._began >= limit:
+            return _Failed(f"the change took longer than the {limit:.0f} s of a transaction: {why}")
+        return _Failed(why, fenced=True)
 
     def _not_read(self) -> _Failed:
         why = self._reader.problem() or (
@@ -368,7 +393,16 @@ class ConfigWriter:
         # confluent-kafka 2.4.0, now and then with 2.15.1. So it learns them before it fences
         # anybody. The metadata of all topics at once does not help.
         for topic in (self.config_topic, self.rules_topic):
-            producer.list_topics(topic, timeout=max(0.0, until - time.monotonic()))
+            left = max(0.0, until - time.monotonic())
+            try:
+                found = producer.list_topics(topic, timeout=left).topics.get(topic)
+                error = None if found is None else found.error
+            except Exception as exc:
+                error = _kafka_error(exc)
+                if error is None:
+                    raise
+            if error is not None:
+                raise self._failure(error, f"topic {topic!r}")
         # ends what another writer left open, and fences it
         producer.init_transactions(max(0.0, until - time.monotonic()))
         return producer
@@ -379,6 +413,8 @@ class ConfigWriter:
         except ClientHungError as exc:  # it must not be called again
             self._producer, self._open = None, False
             raise _Failed(str(exc)) from exc
+        except _Failed:
+            raise
         except Exception as exc:
             error = _kafka_error(exc)
             if error is None:
@@ -391,7 +427,11 @@ class ConfigWriter:
             what = f"transactional id {self.transactional_id!r}"
         if code in AUTHORIZATION_CODES:
             return _Failed(f"no permission: the user needs Write on {what} ({text})", final=True)
-        return _Failed(text, fenced=code in FENCED or code == CONCURRENT_TRANSACTIONS)
+        if code in FENCED:
+            return self._ended(text)
+        if code == CONCURRENT_TRANSACTIONS:
+            return _Failed(text, fenced=None)
+        return _Failed(f"{what}: {text}")
 
     def _store(
         self, change: _Change[Any], topic: str, records: Sequence[_Record], *, begin: bool = False
@@ -399,6 +439,8 @@ class ConfigWriter:
         """Write the records and wait until they are stored; their offsets."""
         if not records:
             return []
+        if begin:
+            self._began = self._monotonic()
         self._open = True
         producer = self._producer
         reports: dict[int, _Report] = self._call(
@@ -419,13 +461,21 @@ class ConfigWriter:
 
     def _reason(self, change: _Change[Any], topic: str, error: Any) -> _Failed:
         """Why a record was not stored. If the transaction failed as a whole, the report says only
-        that the record was thrown away. The commit, which cannot succeed any more, says why."""
+        that the record was thrown away. The commit, which cannot succeed any more, says why.
+        Unless it says so clearly, that is not taken for granted: a part of the change may be there
+        then, and it must neither be made again nor be called a success."""
+        before = change.unknown, change.written
+        change.unknown, change.written = True, None
         try:
             self._calls.run(self._producer.commit_transaction, min(change.left(), MIN_CALL_S))
         except ClientHungError:
             self._producer, self._open = None, False
         except Exception as exc:  # noqa: BLE001 - its text is the answer
-            error = _kafka_error(exc) or error
+            why = _kafka_error(exc)
+            if why is not None:
+                error = why
+                if _is_fatal(why) or _flag(why, "txn_requires_abort"):
+                    change.unknown, change.written = before
         return self._failure(error, f"topic {topic!r}")
 
     def _abort(self, change: _Change[Any]) -> None:
@@ -442,8 +492,10 @@ class ConfigWriter:
             self._drop()
 
     def _drop(self) -> None:
-        """Leave the producer to a thread that ends it. An open transaction would hide the changes
-        of others from every reader until the broker ends it, 10 to 20 s later."""
+        """Leave the producer to a thread that ends it, and its transaction if the broker answers.
+        An open transaction does not hide changes of other instances: they end it before they make
+        one. But without another change every reader stops in front of it, until the broker ends
+        it 10 to 20 s later."""
         producer, was_open = self._producer, self._open
         self._producer, self._open = None, False
         if producer is not None:

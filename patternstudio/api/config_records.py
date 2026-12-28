@@ -417,6 +417,12 @@ class ConfigState:
             head = self._rules.get(rule_id)
         return None if head is None else _copy_head(head)
 
+    def newest_rules_offset(self) -> int:
+        """The highest offset in the rules topic that a current rule names; -1 without one."""
+        with self._lock:
+            offsets = [h.rules_offset for h in self._rules.values() if h.rules_offset is not None]
+        return max(offsets, default=-1)
+
     def version_offsets(self, rule_id: str) -> dict[int, int]:
         """Version number to the offset of its record."""
         with self._lock:

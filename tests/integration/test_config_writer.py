@@ -36,7 +36,14 @@ import shared_writer as sw
 
 from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import ConfigState, RuleHead, VersionRecord, decode
-from patternstudio.api.config_writer import ConfigWriter, Draft, RecordTooLarge, RulesBusy
+from patternstudio.api.config_writer import (
+    ConfigWriter,
+    Draft,
+    OutcomeUnknown,
+    RecordTooLarge,
+    RulesBusy,
+    WriterUnavailable,
+)
 from patternstudio.api.streams import StreamSchema
 
 CHANGES = 200
@@ -49,15 +56,19 @@ class _Topics:
         run = uuid.uuid4().hex[:8]
         self.config, self.rules = f"ps-cw-config-{run}", f"ps-cw-rules-{run}"
         self.admin = admin_mod.AdminClient({"bootstrap.servers": BOOTSTRAP})
+        self.create(self.config, self.rules)
+
+    def create(self, *names: str) -> None:
         settings = {"cleanup.policy": "compact", "max.message.bytes": "400000"}
         if CLUSTER:
             settings["min.insync.replicas"] = "2"
-        new = [
-            admin_mod.NewTopic(name, 1, 3 if CLUSTER else 1, config=settings)
-            for name in (self.config, self.rules)
-        ]
+        new = [admin_mod.NewTopic(name, 1, 3 if CLUSTER else 1, config=settings) for name in names]
         for future in self.admin.create_topics(new).values():
             future.result(timeout=30)
+
+    def exist(self) -> bool:
+        """Whether both do. Asked without a name, which never creates one."""
+        return {self.config, self.rules} <= set(self.admin.list_topics(timeout=30).topics)
 
     def delete(self) -> None:
         for future in self.admin.delete_topics([self.config, self.rules]).values():
@@ -179,10 +190,11 @@ def test_two_processes(topics: _Topics) -> None:
 
 @pytest.mark.parametrize("instances", [2, 3])
 def test_the_limit_of_the_api(topics: _Topics, instances: int) -> None:
-    """Instances that change without a pause, with the default limit. A change that was refused
-    with ``RulesBusy`` was not made."""
+    """Instances that change without a pause, with the default limit. If the time is up, a change
+    was not made, or after ``OutcomeUnknown`` perhaps."""
     done: list[tuple[int, float]] = []
     refused: list[float] = []
+    unknown: list[float] = []
     failed: list[BaseException] = []
 
     def change(writer: ConfigWriter) -> None:
@@ -190,8 +202,10 @@ def test_the_limit_of_the_api(topics: _Topics, instances: int) -> None:
             began = time.monotonic()
             try:
                 n = writer.run(_increment, LIMIT_S).value
-            except RulesBusy:
+            except (RulesBusy, WriterUnavailable):
                 refused.append(time.monotonic() - began)
+            except OutcomeUnknown:
+                unknown.append(time.monotonic() - began)
             except BaseException as exc:  # noqa: BLE001
                 failed.append(exc)
                 return
@@ -210,11 +224,18 @@ def test_the_limit_of_the_api(topics: _Topics, instances: int) -> None:
     assert not failed
     took = sorted(seconds for _, seconds in done)
     print(
-        f"{instances} instances: {len(done)} changes, {len(refused)} refused; "
+        f"{instances} instances: {len(done)} changes, {len(refused)} refused, "
+        f"{len(unknown)} unknown; "
         f"median {statistics.median(took):.3f} s, longest {took[-1]:.1f} s"
     )
-    assert _numbers(topics) == sorted(n for n, _ in done) == list(range(1, len(done) + 1))
-    assert all(seconds <= LIMIT_S + 1 for seconds in took + refused)
+    numbers = _numbers(topics)
+    assert numbers == list(range(1, len(numbers) + 1))
+    told = [n for n, _ in done]
+    assert len(set(told)) == len(told) and set(told) <= set(numbers)
+    assert len(numbers) - len(told) <= len(unknown)
+    # a broken writer would refuse everything
+    assert len(done) >= 10 * instances
+    assert all(seconds <= LIMIT_S + 1 for seconds in took + refused + unknown)
 
 
 def test_taking_over(topics: _Topics) -> None:
@@ -236,6 +257,29 @@ def test_taking_over(topics: _Topics) -> None:
         f"{max(other):.2f} s; after itself: median {statistics.median(same):.3f} s"
     )
     assert _numbers(topics) == list(range(1, 42))
+
+
+def test_a_rules_topic_that_is_deleted(topics: _Topics) -> None:
+    """Also with brokers that create topics by themselves, which is their default."""
+    with _instance(topics.config, topics.rules) as writer:
+        for _ in range(3):
+            writer.run(_increment, 30)
+        topics.admin.delete_topics([topics.rules])[topics.rules].result(timeout=30)
+        deadline = time.monotonic() + sw.WAIT_S
+        while topics.exist():
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        for _ in range(2):  # with the old producer, and with a new one
+            with pytest.raises(WriterUnavailable, match=topics.rules):
+                writer.run(_increment, LIMIT_S)
+        assert not topics.exist()
+        topics.create(topics.rules)
+        with pytest.raises(WriterUnavailable, match="created again"):
+            writer.run(_increment, 30)
+        head = writer._reader.state.rule(RULE)
+        assert head is not None and head.version == 3
+    sw.wait_until_settled(BOOTSTRAP, topics.rules)
+    assert _records(topics.rules) == []
 
 
 def test_the_size_limit_of_the_topic(topics: _Topics) -> None:

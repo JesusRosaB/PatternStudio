@@ -10,7 +10,14 @@ from typing import Any
 import pytest
 
 from patternstudio.api.config_reader import ConfigFollower
-from patternstudio.api.config_records import FORMAT, ConfigState, Key, Meta, encode_key
+from patternstudio.api.config_records import (
+    FORMAT,
+    ConfigState,
+    Key,
+    Meta,
+    RuleHead,
+    encode_key,
+)
 from patternstudio.api.config_writer import (
     TRANSACTION_TIMEOUT_MS,
     ConfigWriter,
@@ -569,6 +576,16 @@ def test_a_broker_that_does_not_answer(s: _Setup) -> None:
         s.run(timeout_s=0.7)
 
 
+def test_metadata_that_does_not_come_names_the_topic(s: _Setup) -> None:
+    def fail() -> None:
+        s.before("metadata", fail)
+        raise TIMED_OUT
+
+    s.before("metadata", fail)
+    with pytest.raises(WriterUnavailable, match="topic 'cfg': _TIMED_OUT"):
+        s.run(timeout_s=0.5)
+
+
 def test_a_missing_permission_is_told_at_once(s: _Setup) -> None:
     code = KAFKA_ERROR_CODES["TOPIC_AUTHORIZATION_FAILED"]
     s.before("rule", lambda: s.log.refuse(kafka_error(code, "TOPIC_AUTHORIZATION", abort=True)))
@@ -691,11 +708,126 @@ def test_a_takeover_is_no_error_in_the_log(s: _Setup, caplog: pytest.LogCaptureF
     ]
 
 
-def test_an_init_that_meets_another_writer_is_busy(s: _Setup) -> None:
-    def meet() -> None:
-        s.log.fail_at("init", kafka_error(51, "CONCURRENT_TRANSACTIONS", retriable=True))
-        s.before("init", meet)
+CONCURRENT = kafka_error(51, "CONCURRENT_TRANSACTIONS", retriable=True)
+TRANSPORT = kafka_error(KAFKA_ERROR_CODES["_TRANSPORT"], "_TRANSPORT")
 
-    s.before("init", meet)
-    with pytest.raises(RulesBusy):
+
+@pytest.mark.parametrize(
+    ("fenced", "then", "error"),
+    [
+        (True, CONCURRENT, RulesBusy),  # the transaction of the other writer is being ended
+        (False, CONCURRENT, WriterUnavailable),  # it may be one of this instance
+        (True, TRANSPORT, WriterUnavailable),
+    ],
+)
+def test_the_last_failure_decides(
+    s: _Setup, fenced: bool, then: Exception, error: type[Exception]
+) -> None:
+    def fail() -> None:
+        s.log.fail_at("init", then)
+        s.before("init", fail)
+
+    if fenced:
+        s.run("a")
+        s.before("barrier", s.other_writer)
+    s.before("init", fail)
+    with pytest.raises(error) as told:
+        s.run(timeout_s=0.8)
+    assert ("other writers" in str(told.value)) == (error is RulesBusy)
+
+
+@pytest.mark.parametrize("step", ["rule", "work"])
+def test_a_transaction_that_took_too_long(s: _Setup, step: str) -> None:
+    now = [0.0]
+    s.writer = s.new_writer(monotonic=lambda: time.monotonic() + now[0])
+
+    def expire() -> None:
+        now[0] += 10.5
+        s.log.expire(TXN_ID)
+        if step == "work":
+            until(lambda: s.state.position > 0)
+
+    def work(state: ConfigState, operation: str) -> tuple[None, Draft]:
+        if step == "work":
+            expire()
+        return None, Draft([("r", RULE)], lambda _: [stream("a")])
+
+    if step == "rule":
+        s.before("rule", expire)
+    with pytest.raises(WriterUnavailable, match="longer than the 10 s"):
+        s.writer.run(work, 10.5)  # the time is up as well
+    assert s.log.committed(T) == [] == s.log.committed(R)
+
+
+# --------------------------------------------------------------------------- the rules topic
+def deploy(rule_id: str) -> Callable[[ConfigState, str], tuple[int, Draft]]:
+    def work(state: ConfigState, operation: str) -> tuple[int, Draft]:
+        def config(offsets: Mapping[str, int]) -> list[tuple[Key, Any]]:
+            head = RuleHead(
+                rule_id, "", True, 1, 1, 1, 1, offsets[rule_id], {"id": rule_id}, operation
+            )
+            return [(("rule", rule_id), head)]
+
+        return 1, Draft([(rule_id, RULE)], config)
+
+    return work
+
+
+@pytest.mark.parametrize("document", [RULE, None])
+def test_a_rules_topic_that_was_created_again_is_refused(s: _Setup, document: bytes | None) -> None:
+    for name in ("a", "b"):
+        s.writer.run(deploy(name), 5)
+    s.log.delete(R)
+    s.log.create(R)
+    s.log.append(R, b"x", RULE)
+    s.log.append(R, b"x", RULE)  # the next offset is 2, which rule b has
+    assert s.state.newest_rules_offset() == 2
+    before = s.log.committed(T)
+    with pytest.raises(WriterUnavailable, match="'rules' was deleted and created again"):
+        s.writer.run(lambda _, op: (None, Draft([("c", document)], lambda _: [stream("c")])), 5)
+    assert s.log.committed(T) == before and len(s.log.committed(R)) == 2
+
+
+def test_a_missing_topic_is_named_and_never_created(s: _Setup) -> None:
+    s.log.delete(R)
+    with pytest.raises(WriterUnavailable, match="topic 'rules'.*UNKNOWN_TOPIC"):
         s.run(timeout_s=0.6)
+    assert s.log.producers[-1].conf["allow.auto.create.topics"] is False
+    assert "init" not in s.calls  # nobody was disturbed
+    s.log.create(R)
+    s.run()
+    assert s.visible() == ["ours"]
+
+
+# --------------------------------------------------------------------------- commits for a reason
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("answer", ["ok", "hangs", "timeout"])
+def test_a_commit_after_a_lost_record_that_succeeds(s: _Setup, answer: str, earlier: bool) -> None:
+    """The client promises that it cannot. If it did, the change is there in part: it must not be
+    made a second time, nor be called a success, not even if a commit before it was unknown."""
+
+    def succeed() -> None:
+        real = s.log.producers[-1]
+        real._failed = None
+        if answer == "timeout":
+            s.log.fail_at("commit", TIMED_OUT, done=True)
+        elif answer == "hangs":
+            real.commit_transaction(1)
+            s.hang()
+
+    lost = kafka_error(KAFKA_ERROR_CODES["_MSG_TIMED_OUT"], "_MSG_TIMED_OUT", abort=True)
+    if earlier:
+        s.log.fail_at("commit", TIMED_OUT)
+    nth = 2 if earlier else 1
+    s.before("config", lambda: s.log.refuse(lost), nth=nth)
+    s.before("commit", succeed, nth=nth)
+    with pytest.raises(OutcomeUnknown):
+        s.run()
+    assert s.runs == nth and len(s.log.committed(R)) == 1
+
+
+def test_a_lost_record_is_written_again(s: _Setup) -> None:
+    lost = kafka_error(KAFKA_ERROR_CODES["_MSG_TIMED_OUT"], "_MSG_TIMED_OUT", abort=True)
+    s.before("config", lambda: s.log.refuse(lost))
+    s.run()
+    assert s.runs == 2 and s.visible() == ["ours"] and len(s.log.committed(R)) == 1

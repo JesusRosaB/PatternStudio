@@ -68,7 +68,8 @@ class _LimitFilter(logging.Filter):
 
 class _TakeoverFilter(logging.Filter):
     """For producers that share a ``transactional.id``. That another one takes over is normal, but
-    the client logs it as a fatal error; and each new producer has another name."""
+    the client logs it as a fatal error. Each new producer has another name, so the limit goes by
+    the kind of line alone; another fatal error is always let through."""
 
     _ROUTINE = ("fenced by a newer instance", "with an old epoch", "another concurrent operation")
 
@@ -81,7 +82,13 @@ class _TakeoverFilter(logging.Filter):
         if any(part in text for part in self._ROUTINE):
             return False
         args = record.args if isinstance(record.args, tuple) else ()
-        return self._limit.check(args[0] if len(args) == 3 else str(record.msg)) is not None
+        kind = args[0] if len(args) == 3 else str(record.msg)
+        if kind == "FATAL":
+            return True
+        count = self._limit.check(kind)
+        if count:
+            record.msg, record.args = text + left_out(count), None
+        return count is not None
 
 
 _lock = threading.Lock()

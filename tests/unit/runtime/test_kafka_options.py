@@ -12,7 +12,7 @@ from patternstudio.runtime import ManualClock, Record
 from patternstudio.runtime.__main__ import EXIT_USAGE, build_parser, run
 from patternstudio.runtime.kafka import KafkaDeadLetter, KafkaSink
 from patternstudio.runtime.kafka_config import connection_config, refused_config
-from patternstudio.runtime.kafka_logs import LogLimit, _LimitFilter, client_logger
+from patternstudio.runtime.kafka_logs import LogLimit, _LimitFilter, _TakeoverFilter, client_logger
 from tests.unit.runtime.fakes import FakeError
 
 SECRET = "hunter2-Secret"
@@ -172,6 +172,31 @@ def test_client_log_lines_are_limited_by_kind(caplog: pytest.LogCaptureFixture) 
         "FAIL [producer-1] connect failed 0",
         "FAIL [producer-2] connect failed 0",
         "FAIL [producer-1] still down (99 more like this were not logged)",
+    ]
+
+
+def test_takeovers_are_left_out_and_other_fatal_errors_never(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = [0.0]
+    logger = logging.Logger("test")  # noqa: LOG001 - of this test only
+    logger.addFilter(_TakeoverFilter(LogLimit(60, lambda: now[0])))
+    logger.addHandler(caplog.handler)
+    for i in range(3):
+        name = f"rdkafka#producer-{i}"  # each takeover makes a new client
+        logger.critical(
+            "%s [%s] %s", "FATAL", name, "This instance has been fenced by a newer instance"
+        )
+        logger.critical("%s [%s] %s", "FATAL", name, f"out of order {i}")
+        logger.error("%s [%s] %s", "FAIL", name, f"refused {i}")
+    now[0] = 61
+    logger.error("%s [%s] %s", "FAIL", "rdkafka#producer-9", "refused")
+    assert [r.getMessage() for r in caplog.records] == [
+        "FATAL [rdkafka#producer-0] out of order 0",
+        "FAIL [rdkafka#producer-0] refused 0",
+        "FATAL [rdkafka#producer-1] out of order 1",
+        "FATAL [rdkafka#producer-2] out of order 2",
+        "FAIL [rdkafka#producer-9] refused (2 more like this were not logged)",
     ]
 
 
