@@ -434,6 +434,9 @@ class KafkaStreamRegistry:
     def list(self) -> builtins.list[tuple[str, StreamSchema]]:
         return list(self._view.all_streams().items())
 
+    def names(self) -> frozenset[str]:
+        return frozenset(self._view.all_streams())
+
 
 class KafkaWebhookStore:
     """A :class:`~patternstudio.api.changes.WebhookStore` that can also be read. It delivers

@@ -32,7 +32,8 @@ For the compose stack `HOST:PORT` is `127.0.0.1:29092` from the host. Do not use
 resolve to `::1` first, where the broker does not listen.
 
 `serve` options: `--host` (127.0.0.1), `--port` (8000), `--db`, and for Kafka `--events-topic
-TOPIC[=STREAM]` (`patternstudio.events=default`), `--rules-topic` (`patternstudio.rules`),
+TOPIC[=STREAM]` (`patternstudio.events=default`) or, in its place, `--shared-events-topic TOPIC[=DEFAULT_STREAM]`
+([several streams in one topic](#kafka-mode-which-rules-can-run)), `--rules-topic` (`patternstudio.rules`),
 `--alerts-topic` (`patternstudio.alerts`). Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
 memory and lost on exit. `--config-topic` takes the place of the database: see
 [Several instances](#several-instances).
@@ -78,7 +79,7 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
 
 - The topic must have **one partition** and be compacted. The rules topic must have one partition too.
   `--config-topic` needs `--bootstrap`, and excludes `--db` and `PATTERNSTUDIO_API_DB` (exit code 2).
-- **All instances need the same settings**: event key fields, events topic, rules topic and default stream. The first one
+- **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
   writes them into the topic, and they cannot be changed afterwards. One with other settings ends with code 1, and
   its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.
 - **At the start** an instance reads both topics and does not publish every rule again. It writes only those
@@ -209,7 +210,7 @@ itself.
 | 401 | `unauthorized` |
 | 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
 | 405 | `method_not_allowed` |
-| 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_limit`, `webhook_limit` |
+| 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
 | 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
@@ -254,7 +255,8 @@ a version brings back its body but keeps the current enabled or disabled state.
 
 `POST /v2/rules/validate` answers 200 also for an invalid rule: look at `valid` and `errors`. Its
 `warnings` cover fields that a registered stream does not declare and problems of this deployment.
-Registered streams (`/v2/streams`) only produce these warnings: events are not checked against them.
+Registered streams (`/v2/streams`) only produce these warnings, and one for events of
+[a stream that is not registered](#events): the fields of events are not checked against them.
 
 **After an upgrade** a stored rule may break a check that is new. Such a rule does not run: startup logs
 the reason and marks it `failed`. The lists of rules and of versions still show it, with the reason in `invalid`
@@ -296,7 +298,7 @@ written again or the API restarts.
 
 `POST /v2/events` takes `{"stream": "default", "events": [...]}`, and `POST /v2/events/{stream}` one
 event as the body. Both answer 202 with
-`{"accepted": n, "rejected": [{"index", "reason"}], "failed": [index]}`. **A 202 can contain
+`{"accepted": n, "rejected": [{"index", "reason"}], "failed": [index], "warnings": [text]}`. **A 202 can contain
 rejections**; always check them.
 
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
@@ -318,6 +320,8 @@ rejections**; always check them.
   large for the broker: do not send it again, it would be rejected again. If no event was confirmed the
   answer is 503 `backend_unavailable` with the list in `error.details.failed`; there too, an event of the
   request that is not in the list must not be sent again. The 503 gives no reasons for these.
+- `warnings` is empty, except with `--shared-events-topic`: if any stream is registered and that of the request is
+  not, it has one text that says so, as the name may be misspelled. The events are stored all the same.
 - **While a partition has no leader** the events of the other partitions are still stored. A request
   with events for that partition waits up to `INGEST_TIMEOUT_S`. After that, events for it are refused at
   once for 5 s (`its partition did not answer a moment ago`; these were not sent). Then one request tries
@@ -372,17 +376,24 @@ Enabling, creating, replacing or restoring an enabled rule that does not fit ans
 `partition_key_mismatch`. A disabled rule can be stored. The default is no key fields; the compose
 file sets `sensor_id`, which v1 rules and the templates need.
 
-A topic is one stream and the workers match each topic separately, so a sequence, window or `all_of`
+With `--events-topic` the topic is one stream and the workers match each topic separately, so a sequence, window or `all_of`
 that names several streams never matches there. The same requests answer 409 `streams_not_joinable`
 for such a rule (branches of an `any_of` are independent and may differ). Publish the events to one
 stream and tell them apart by a field instead. The template `order_payment_join`, tagged
-`embedded-only`, is such a rule: it works in the embedded backend only.
+`embedded-only`, is such a rule.
+
+With `--shared-events-topic TOPIC[=DEFAULT_STREAM]` the topic holds many streams. Events of any stream are taken, and
+the API names the stream of each one, also of the default one, in the Kafka header `patternstudio-stream`. A rule may
+then join streams if its `partition_by` has every event key field, so all these streams need the same key fields. A
+rule with a stream name that no event can have (other than 1 to 64 letters without accents, digits, `_`, `.` and `-`)
+answers 409 `stream_name_invalid`. **Every worker must already run 2.1 with `--shared-events` for that topic**: others take
+all its events for one stream and give wrong alerts, and nothing detects it. The compose file starts both this way.
 
 - **Changing the key fields later is not safe by itself.** At the next start the stored rules that no
   longer fit are marked `failed`, but their last published version keeps running in the workers, on
   wrongly split events, until each is fixed, disabled or deleted.
 - Other producers of the events topic must use the same keys and librdkafka's CRC32 partitioner.
-- The events topic carries one stream; events for another one are rejected by index.
+- With `--events-topic` the topic carries one stream; events for another one are rejected by index.
 - With a database, one API instance should own the rules topic (for more, see
   [Several instances](#several-instances)). If the rule database is lost, rules left in the topic
   keep running and the API cannot list or delete them.

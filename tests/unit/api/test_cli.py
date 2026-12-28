@@ -115,6 +115,7 @@ def test_cli_embedded_starts_and_serves_health(tmp_path: Path) -> None:
         ["serve", "--embedded", "--bootstrap", "k:9092"],
         ["serve", "--embedded", "--port", "70000"],
         ["serve", "--bootstrap", "k:9092", "--events-topic", "=x"],
+        ["serve", "--bootstrap", "k:9092", "--events-topic", "a", "--shared-events-topic", "b"],
     ],
 )
 def test_usage_errors_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -195,6 +196,8 @@ def test_bad_configuration_exits_2_without_a_traceback(
         ["--bootstrap", "k:9092", "--events-topic", "ev=bad stream"],
         ["--bootstrap", "k:9092", "--events-topic", "ev=" + "s" * 65],
         ["--bootstrap", "k:9092", "--events-topic", "a/b"],
+        ["--bootstrap", "k:9092", "--shared-events-topic", "ev=bad stream"],
+        ["--bootstrap", "k:9092", "--shared-events-topic", "a/b"],
         ["--bootstrap", "k:9092", "--events-topic", "t" * 250],
         ["--bootstrap", "k:9092", "--rules-topic", ""],
         ["--bootstrap", "k:9092", "--alerts-topic", "a b"],
@@ -346,7 +349,27 @@ def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     args = build_parser().parse_args(["serve", "--bootstrap", "k:9092"])
     build_backend(args, Settings())
     assert (seen["events_topic"], seen["stream"]) == ("patternstudio.events", "default")
+    assert seen["shared"] is False
     assert build_backend(build_parser().parse_args(["serve", "--embedded"]), Settings()) is None
+
+
+@pytest.mark.parametrize(("given", "stream"), [("all", "default"), ("all=alarms", "alarms")])
+def test_a_shared_events_topic_reaches_the_backend_and_the_replica(
+    given: str, stream: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, dict[str, Any]] = {}
+    for name, where in (
+        ("backend", "patternstudio.api.kafka_backend.KafkaBackend"),
+        ("replica", "patternstudio.api.replica.connect"),
+    ):
+        monkeypatch.setattr(where, lambda _, name=name, **kw: seen.update({name: kw}))
+    args = build_parser().parse_args(["serve", *REPLICATED, "--shared-events-topic", given])
+    build_backend(args, Settings())
+    build_replica(args, Settings())
+    backend, replicated = seen["backend"], seen["replica"]
+    assert (backend["events_topic"], backend["stream"], backend["shared"]) == ("all", stream, True)
+    assert (replicated["events_topic"], replicated["default_stream"]) == ("all", stream)
+    assert replicated["shared"] is True
 
 
 REPLICATED = ["--bootstrap", "k:9092", "--config-topic", "cfg"]
@@ -363,6 +386,7 @@ REPLICATED = ["--bootstrap", "k:9092", "--config-topic", "cfg"]
         ([*REPLICATED, "--webhooks-topic", "a b"], {}, "a topic must match"),
         ([*REPLICATED, "--rules-topic", "cfg"], {}, "--rules-topic name the same topic"),
         ([*REPLICATED, "--events-topic", "cfg=s"], {}, "--events-topic name the same topic"),
+        ([*REPLICATED, "--shared-events-topic", "cfg"], {}, "--shared-events-topic name the same"),
         ([*REPLICATED, "--webhooks-topic", "cfg"], {}, "--webhooks-topic name the same topic"),
     ],
 )
@@ -408,6 +432,7 @@ def test_config_flags_reach_the_replica(monkeypatch: pytest.MonkeyPatch) -> None
     assert build_replica(build_parser().parse_args(argv), settings) == "made"
     names = ("bootstrap", "config_topic", "rules_topic", "events_topic", "default_stream")
     assert [seen[n] for n in names] == ["k:9092", "cfg", "ru", "ev", "alarms"]
+    assert seen["shared"] is False
     assert (seen["event_key_fields"], seen["max_versions"], seen["timeout_s"]) == (("k",), 7, 3)
     assert build_replica(build_parser().parse_args(["serve", "--embedded"]), settings) is None
 

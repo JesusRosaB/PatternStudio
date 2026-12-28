@@ -370,7 +370,7 @@ def test_one_of_three_instances_writes_the_settings(cluster: Cluster) -> None:
         ({"events_topic": "old"}, "--events-topic", "'old'", "'ev'"),
         ({"rules_topic": "old"}, "--rules-topic", "'old'", "'rules'"),
         ({"default_stream": "main"}, "default stream", "'main'", "'default'"),
-        ({"shared": True}, "shared events topic", "True", "False"),
+        ({"shared": True}, "--shared-events-topic", "True", "False"),
     ],
 )
 def test_other_settings_are_refused(

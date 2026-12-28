@@ -425,6 +425,7 @@ export const es: Messages = {
   "error.busy": "El asistente está ocupado con otras peticiones. Vuelve a intentarlo en un momento.",
   "error.deploy_failed": "La regla está guardada, pero no se ha podido activar. Guarda otra vez para reintentarlo.",
   "error.partition_key_mismatch": "Este servidor reparte los eventos por una clave, y la regla tiene que hacer lo mismo.",
+  "error.stream_name_invalid": "Ningún evento puede llevar el nombre de stream que usa la regla. Usa letras sin tilde, números, _ . y -",
   "error.streams_not_joinable": "Este servidor no puede combinar eventos de varios streams en una regla.",
 
   "error.version_not_found": "El servidor ya no tiene esta versión.",

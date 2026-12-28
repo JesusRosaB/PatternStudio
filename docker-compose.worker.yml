@@ -54,7 +54,7 @@ services:
     command:
       - worker
       - --bootstrap=${PATTERNSTUDIO_BOOTSTRAP:?set it to HOST:9094 of the first machine}
-      - --events=patternstudio.events=default
+      - --shared-events=patternstudio.events=default
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter

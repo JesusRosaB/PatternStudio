@@ -6,7 +6,8 @@
 #
 #   docker compose -f docker-compose.runtime.yml up -d --build
 #   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
-#   # events: topic patternstudio.events (3 partitions, or PATTERNSTUDIO_EVENT_PARTITIONS), stream "default"
+#   # events: topic patternstudio.events (3 partitions, or PATTERNSTUDIO_EVENT_PARTITIONS); the header
+#   #         patternstudio-stream names the stream of an event, "default" without it
 #   # alerts: topic patternstudio.alerts, key = match_id, value = alert JSON
 #   # events that could not be processed: topic patternstudio.dead-letter, reason in a header
 #   # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
@@ -143,7 +144,7 @@ services:
     command:
       - worker
       - --bootstrap=kafka:9092
-      - --events=patternstudio.events=default
+      - --shared-events=patternstudio.events=default
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
@@ -159,7 +160,7 @@ services:
     command:
       - worker
       - --bootstrap=kafka:9092
-      - --events=patternstudio.events=default
+      - --shared-events=patternstudio.events=default
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
@@ -200,7 +201,10 @@ services:
       - --port=8000
       - --db=/data/rules.db
       - --bootstrap=kafka:9092
-      - --events-topic=patternstudio.events=default
+      # the API names the stream of every event, and only workers that run with --shared-events read
+      # that name: a worker of 2.0 takes every event for one stream and gives wrong alerts. When you
+      # upgrade, replace all workers first (those of other machines too), and then the API
+      - --shared-events-topic=patternstudio.events=default
       - --rules-topic=patternstudio.rules
       - --alerts-topic=patternstudio.alerts
     volumes:

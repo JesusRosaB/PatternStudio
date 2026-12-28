@@ -184,10 +184,10 @@ def check_meta(topic: str, found: Meta, expected: Meta) -> None:
     would send the events of one key to different partitions, or the rules to different workers."""
     names = {
         "event_key_fields": "event key fields (PATTERNSTUDIO_API_EVENT_KEY_FIELDS)",
-        "events_topic": "events topic (--events-topic)",
+        "events_topic": "events topic (--events-topic or --shared-events-topic)",
         "rules_topic": "rules topic (--rules-topic)",
-        "default_stream": "default stream (--events-topic TOPIC=STREAM)",
-        "shared": "shared events topic",
+        "default_stream": "default stream (TOPIC=STREAM of the events topic)",
+        "shared": "several streams in the events topic (--shared-events-topic)",
     }
     wrong = [
         f"{what} is {_shown(getattr(found, name))} there and {_shown(getattr(expected, name))} here"

@@ -40,6 +40,14 @@ class SplitStreams(BackendError):
         self.streams = tuple(streams)
 
 
+class InvalidStreamName(BackendError):
+    """No event can name these streams of the rule, so their events never come."""
+
+    def __init__(self, streams: Sequence[str]) -> None:
+        super().__init__("the rule reads a stream that no event can name")
+        self.streams = tuple(streams)
+
+
 class Rejection(TypedDict):
     index: int
     reason: str
@@ -88,8 +96,9 @@ class Backend(Protocol):
     def stop(self) -> None: ...
 
     def check_rule(self, rule: Rule) -> None:
-        """Raise :class:`PartitionKeyMismatch` or :class:`SplitStreams` when this backend can
-        never run ``rule`` correctly. No I/O: called before the rule is stored."""
+        """Raise :class:`PartitionKeyMismatch`, :class:`SplitStreams` or :class:`InvalidStreamName`
+        when this backend can never run ``rule`` correctly. No I/O: called before the rule is
+        stored."""
         ...
 
     def rule_warnings(self, rule: Rule) -> list[str]:
@@ -121,7 +130,8 @@ class Backend(Protocol):
     def info(self) -> dict[str, Any]:
         """JSON-ready state: ``mode``, ``rules_loaded``, ``regex_fields`` (sorted union over
         the applied rules) and the counters ``accepted``, ``rejected``, ``alerts`` and
-        ``ingest_errors``. A backend that drops late events also reports ``late_dropped``."""
+        ``ingest_errors``. A backend that drops late events also reports ``late_dropped``, and one
+        whose events of all streams go to one topic ``shared_events``."""
         ...
 
 

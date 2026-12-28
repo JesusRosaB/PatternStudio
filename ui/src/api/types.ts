@@ -97,7 +97,8 @@ export interface paths {
          * @description Ingest a batch; the events that were not accepted are reported by index.
          *
          *     ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
-         *     storage failed or is unknown. The others would be rejected again.
+         *     storage failed or is unknown. The others would be rejected again. ``warnings`` is empty
+         *     unless the server takes several streams and this one is not among the registered ones.
          */
         post: operations["ingest_batch_v2_events_post"];
         delete?: never;
@@ -588,6 +589,8 @@ export interface components {
             failed: number[];
             /** Rejected */
             rejected: components["schemas"]["Rejection"][];
+            /** Warnings */
+            warnings: string[];
         };
         /** LimitsOut */
         LimitsOut: {

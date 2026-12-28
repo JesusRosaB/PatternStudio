@@ -269,6 +269,7 @@ def connect(
     rules_topic: str,
     events_topic: str,
     default_stream: str,
+    shared: bool,
     event_key_fields: tuple[str, ...],
     max_versions: int,
     timeout_s: float,
@@ -282,7 +283,7 @@ def connect(
         RulesFollower(bootstrap, rules_topic, RulesTopic(), config=config),
         ConfigWriter(bootstrap, config_topic, rules_topic, reader, client_config=config),
         Meta(
-            FORMAT, tuple(event_key_fields), events_topic, rules_topic, default_stream, False, None
+            FORMAT, tuple(event_key_fields), events_topic, rules_topic, default_stream, shared, None
         ),
         max_versions=max_versions,
         timeout_s=timeout_s,

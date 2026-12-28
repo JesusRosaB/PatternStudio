@@ -28,6 +28,7 @@ from patternstudio.api.metrics import Metrics
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.runtime.decode import MAX_DEPTH
+from patternstudio.runtime.streams import STREAM_HEADER
 
 from ..timing import within
 from .conftest import TOKEN
@@ -315,6 +316,51 @@ def test_the_join_template_is_refused_with_its_reason(cluster: Cluster) -> None:
         template = c.get("/v2/templates").json()["order_payment_join"]
         r = c.post("/v2/rules", json=template)
     assert r.json()["error"]["code"] == "streams_not_joinable"  # rather than the key mismatch
+
+
+def test_the_join_template_fits_a_shared_topic_that_is_keyed_by_the_order(cluster: Cluster) -> None:
+    backend = mk(cluster, event_key_fields=("order_id",), shared=True)
+    app = create_app(Settings(tokens=(TOKEN,)), backend=backend)
+    with TestClient(app, headers=H) as c:
+        template = c.get("/v2/templates").json()["order_payment_join"]
+        r = c.post("/v2/rules", json=template)
+        assert r.json()["error"]["code"] == "partition_key_mismatch"
+        r = c.post("/v2/rules", json=template | {"partition_by": ["order_id"]})
+        assert r.status_code == 201, r.text
+
+
+@pytest.mark.parametrize("stream", ["default", "orders", "A.b_c-9"])
+def test_every_event_of_a_shared_topic_names_its_stream(cluster: Cluster, stream: str) -> None:
+    b = mk(cluster, shared=True)
+    res = b.ingest(stream, [{"t": 1}, {"t": 2}])
+    assert (res.accepted, res.rejected, res.failed) == (2, [], [])
+    assert cluster.headers == [((STREAM_HEADER, stream.encode()),)] * 2
+    assert [doc for _, doc in cluster.topic("ev")] == [{"t": 1}, {"t": 2}]  # as it was sent
+    assert b.info()["shared_events"] is True
+
+
+def test_only_the_header_tells_a_record_of_a_shared_topic_from_one_of_its_own() -> None:
+    plain, shared = Cluster(), Cluster()
+    events: list[dict[str, Any]] = [
+        {"plant": plant, "line": line, "t": 1}
+        for plant in ("ñ", "", None, 7)
+        for line in (1, 1.0, "x", {"a": [1]})
+    ]
+    fields = ("plant", "line")
+    for cluster, kw in ((plain, {}), (shared, {"shared": True})):
+        b = mk(cluster, event_key_fields=fields, **kw)
+        assert b.ingest("default", events).accepted == len(events)
+        b.apply_rule(rule(threshold(partition_by=list(fields))))
+    assert plain.sent == shared.sent
+    assert plain.headers == [()] * len(plain.sent)
+    assert shared.headers == [((STREAM_HEADER, b"default"),)] * len(events) + [()]  # not the rule
+
+
+def test_a_topic_of_one_stream_still_refuses_the_others(cluster: Cluster) -> None:
+    b = mk(cluster)
+    res = b.ingest("orders", [{"t": 1}])
+    assert res.accepted == 0 and "only stream 'default'" in res.rejected[0]["reason"]
+    assert cluster.sent == [] and b.info()["shared_events"] is False
 
 
 def test_ingest_keys_events_by_configured_fields(cluster: Cluster) -> None:
@@ -761,6 +807,7 @@ def test_failed_lists_only_what_the_broker_did_not_confirm(cluster: Cluster) -> 
                 {"index": 2, "reason": "event not delivered to the broker"},
             ],
             "failed": [2],
+            "warnings": [],
         }
         r = c.post("/v2/events", json={"events": [lost, 5, lost]})
         error = r.json()["error"]
