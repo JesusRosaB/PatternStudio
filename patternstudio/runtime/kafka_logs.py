@@ -66,7 +66,41 @@ class _LimitFilter(logging.Filter):
         return True
 
 
+class _TakeoverFilter(logging.Filter):
+    """For producers that share a ``transactional.id``. That another one takes over is normal, but
+    the client logs it as a fatal error. Each new producer has another name, so the limit goes by
+    the kind of line alone; another fatal error is always let through."""
+
+    _ROUTINE = ("fenced by a newer instance", "with an old epoch", "another concurrent operation")
+
+    def __init__(self, limit: LogLimit) -> None:
+        super().__init__()
+        self._limit = limit
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = record.getMessage()
+        if any(part in text for part in self._ROUTINE):
+            return False
+        args = record.args if isinstance(record.args, tuple) else ()
+        kind = args[0] if len(args) == 3 else str(record.msg)
+        if kind == "FATAL":
+            return True
+        count = self._limit.check(kind)
+        if count:
+            record.msg, record.args = text + left_out(count), None
+        return count is not None
+
+
 _lock = threading.Lock()
+
+
+def shared_writer_logger() -> logging.Logger:
+    """Like :func:`client_logger`, for producers that share a ``transactional.id``."""
+    logger = logging.getLogger("patternstudio.kafka.client.writer")
+    with _lock:
+        if not any(isinstance(f, _TakeoverFilter) for f in logger.filters):
+            logger.addFilter(_TakeoverFilter(LogLimit()))
+    return logger
 
 
 def client_logger() -> logging.Logger:

@@ -372,7 +372,7 @@ def _clients(
         client = _forgiving(getattr(ck, kind), None if kind == "Consumer" else 0)
 
         def build(conf: dict[str, Any]) -> Any:
-            return client({**conf, "logger": client_logger()})
+            return client({"logger": client_logger(), **conf})
 
         return build, ck.TopicPartition
     return factory, _TopicPartition if tp_factory is None else tp_factory
