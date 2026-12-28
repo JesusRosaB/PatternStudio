@@ -398,9 +398,138 @@ def test_an_open_order_keeps_its_time_next_to_a_window_that_ended(how: str) -> N
     assert world.alerts == []
 
 
+@pytest.mark.parametrize("how", ["stopped", "killed", "stalled"])
+@pytest.mark.parametrize("wait", [1, 30, 59, 61])
+@pytest.mark.parametrize(
+    ("rule", "alerts"),
+    [
+        (_rule("r", _window("count", ">=", 3, "tumbling")), 0),
+        (_rule("r", _window("count", ">=", 3)), 0),
+        (_rule("r", _window("count", ">=", 25, "session")), 0),
+        (_rule("r", {"kind": "event"}, cooldown_ms=50_000), 20),
+        (_rule("r", {"kind": "event"}, cooldown_ms=110_000), 10),
+    ],
+    ids=["tumbling", "sliding", "session", "short cooldown", "long cooldown"],
+)
+def test_a_backlog_after_an_open_window_or_cooldown(
+    rule: Rule, alerts: int, wait: int, how: str
+) -> None:
+    """One event a minute, the first one ``wait`` s after the end of the minute before."""
+    world = _World(rule)
+    start = -T0 % MINUTE
+    world.at(start)
+    world.start(snapshot_every_ms=1000)
+    world.create(v=1)
+    for i in range(4):
+        world.at(start + i * 1000)
+        world.worker.step()
+    assert world.runtime.engine.state_size() == 1
+    before = len(world.sink.matches)
+    for minute in range(1, 21):
+        world.append(start + minute * MINUTE + wait * 1000, {"v": 1})
+    _pause(world, how, start + 60 * MINUTE)
+    world.run()
+    if rule.cooldown_ms == 110_000 and wait >= 50:
+        assert world.alerts[1] == start + MINUTE + wait * 1000  # the old cooldown is over
+    assert len(world.sink.matches) - before == alerts
+
+
+@pytest.mark.parametrize("how", ["stopped", "killed", "stalled"])
+def test_an_open_order_holds_back_only_its_own_key(how: str) -> None:
+    """It keeps its time, and its payment is not before it; all else is as if read at once."""
+    world = _World(
+        _rule("orders", ABSENCE, partition_by=["o"]),
+        _rule("window", _window("count", ">=", 3, "tumbling")),
+    )
+    start = -T0 % MINUTE
+    world.at(start)
+    world.start(snapshot_every_ms=1000)
+    world.create(t="A", o=1, v=1)
+    for i in range(4):
+        world.at(start + i * 1000)
+        world.worker.step()
+    for minute in range(1, 21):
+        world.append(start + minute * MINUTE, {"t": "x", "o": 0, "v": 1})
+    at = start + 21 * MINUTE
+    world.append(at, {"t": "A", "o": 2, "v": 1})
+    world.append(at + 9000, {"t": "B", "o": 2, "v": 1})
+    world.append(at + 30_000, {"t": "A", "o": 3, "v": 1})
+    world.append(at + 50_000, {"t": "B", "o": 3})  # too late
+    world.append(at + 55_000, {"t": "B", "o": 1})
+    _pause(world, how, start + 60 * MINUTE)
+    world.run()
+    world.live(70 * MINUTE)
+    assert [(m.rule_id, m.ts_ms - T0) for m in world.sink.matches] == [
+        ("window", at + 30_000),
+        ("orders", at + 40_000),
+        ("window", at + 50_000),
+        ("window", at + 55_000),
+    ]
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced", "added"])
+def test_a_rule_that_changed_at_the_switch_holds_nothing_back(change: str) -> None:
+    order = _rule("order", ABSENCE)
+    window = _rule("window", _window("count", ">=", 3, "tumbling"))
+    world = _World(*([order] if change == "added" else [order, window]))
+    start = -T0 % MINUTE
+    world.at(start)
+    world.start()
+    world.create(t="A", v=1)
+    world.run()
+    world.stop()
+    at = [start + w * MINUTE + i * 1000 for w in range(1, 4) for i in range(3)]
+    for ms in at:
+        world.append(ms, {"t": "x", "v": 1})
+    world.at(60 * MINUTE)
+    update = {
+        "removed": RuleUpdate("order", None, 9),
+        "replaced": RuleUpdate("order", _rule("order", ABSENCE, severity="critical"), 9),
+        "added": RuleUpdate("window", window, 9),
+    }[change]
+    world.broker.publish_rule(update)
+    world.start()
+    world.run()
+    assert [m.ts_ms - T0 for m in world.sink.matches if m.rule_id == "window"] == at[2::3]
+
+
+def test_a_worker_that_waited_awake_reads_the_backlog_as_if_at_once() -> None:
+    """It got no records for a while, so its watermark is after their append times."""
+    world = _World(_rule("r", ABSENCE), _rule("w", _window("count", ">=", 3, "tumbling")))
+    world.start()
+    world.create(t="A", v=1)
+    for ms in range(0, 9000, 1000):
+        world.at(ms)
+        world.worker.step()
+    world.append(1000, {"t": "B"})
+    world.append(2000, {"t": "A"})  # due at 12 s
+    world.append(11_000, {"t": "x"})
+    world.append(12_500, {"t": "B"})
+    world.at(13_000)
+    world.run()
+    assert world.alerts == [12_000]
+
+
+def test_an_alert_by_time_keeps_its_cooldown_over_the_switch() -> None:
+    """Its time is that of the limit, which can be after the next append time."""
+    world = _World(_rule("r", ABSENCE, cooldown_ms=20_000))
+    world.start()
+    world.create(t="A")
+    for ms in range(0, 12_000, 1000):
+        world.at(ms)
+        world.worker.step()
+    assert world.alerts == [10_000]
+    world.append(3000, {"t": "A"})  # due at 13 s
+    world.append(18_000, {"t": "A"})  # due at 28 s: 25 s after 3 s, but 18 s after 10 s
+    world.append(29_000)
+    world.at(30_000)
+    world.run()
+    assert world.alerts == [10_000]
+
+
 @pytest.mark.parametrize("killed", [False, True])
 def test_a_crash_after_the_switch_does_not_repeat_it(killed: bool) -> None:
-    """With an open order time starts at the clock of the worker, which is later the next time."""
+    """An open order would be moved by the downtime, which is longer the next time."""
     world = _World(_rule("r", ABSENCE))
     world.start()
     world.create(t="A")
@@ -493,8 +622,8 @@ def test_the_switch_says_from_when_time_goes_on(
 
 @pytest.mark.parametrize("restarted", [False, True])
 def test_the_clock_was_set_back_before_the_switch(restarted: bool) -> None:
-    """Partition time starts at the newest event, which is neither the last one nor covered by the
-    watermark, by the clock or by the time of the snapshot."""
+    """The payment counts at the time of the newest event, which is neither the last one nor covered
+    by the watermark, by the clock or by the time of the snapshot."""
     world = _World(_rule("r", ABSENCE))
     world.start()
     for at, kind in ((50_000, "x"), (50_500, "A"), (1000, "x")):
@@ -507,7 +636,7 @@ def test_the_clock_was_set_back_before_the_switch(restarted: bool) -> None:
         world.start()
     world.append(900, {"t": "B"})
     world.run()
-    assert world.runtime.clock.time_ms == T0 + 50_500
+    assert world.runtime.clock.time_ms == T0 + 900
     world.live(200_000)
     assert world.alerts == []
 
@@ -718,14 +847,14 @@ def test_a_partition_that_moved_away_has_no_trouble_here() -> None:
 
 
 # ------------------------------------------------------------ replay
-def _event() -> st.SearchStrategy[dict[str, Any]]:
+def _event(orders: int = 1) -> st.SearchStrategy[dict[str, Any]]:
     return st.fixed_dictionaries(
-        {"t": st.sampled_from("ABx"), "o": st.integers(0, 1), "v": st.just(1)}
+        {"t": st.sampled_from("ABx"), "o": st.integers(0, orders), "v": st.just(1)}
     )
 
 
-def _logs() -> st.SearchStrategy[list[Entry]]:
-    event = st.none() | _event()
+def _logs(orders: int = 1) -> st.SearchStrategy[list[Entry]]:
+    event = st.none() | _event(orders)
     gap = st.integers(-12_000, 12_000) | st.integers(0, 90_000)
 
     def add(entries: list[Entry]) -> list[Entry]:
@@ -814,3 +943,63 @@ def test_replay_does_not_depend_on_poll_sizes(
     assert _ids(one.sink.matches) == _ids(other.sink.matches)
     assert one.runtime.next_offset == other.runtime.next_offset == len(before) + len(log)
     assert one.runtime.watermark == other.runtime.watermark
+
+
+SAME_KEYS = {"tumbling", "sliding", "session", "cooldown", "late-absence", "late-window"}
+
+
+def _read(
+    before: Sequence[tuple[int, dict[str, Any]]], pause: str, log: Sequence[Entry]
+) -> list[tuple[str, int]]:
+    """The alerts of ``log`` after ``before``, read at once or after a ``pause``. Those of the
+    sequences only for keys that had no open run at the switch."""
+    session = _window("count", ">=", 3, "session")
+    world = _World(
+        *_mixed(),
+        *_event_time_rules(),
+        _rule("sliding", _window("count", ">=", 3), partition_by=["o"]),
+        _rule("session", session | {"window": {"type": "session", "gap_ms": 20_000}}),
+        _rule("cooldown", {"kind": "event"}, partition_by=["t"], cooldown_ms=20_000),
+    )
+    config = {"snapshot_every_events": 4, "state_ttl_ms": 200_000}
+    world.start(**config)
+    for wait, event in before:
+        world.clock.advance(wait)
+        world.create(**event)
+        world.worker.step()
+    began = world.clock.now_ms() - T0
+    if pause == "stopped":
+        world.stop()
+    if pause == "awake":  # and no record arrives, for less than any window
+        for ms in range(began, began + 9000, 500):
+            world.at(ms)
+            world.worker.step()
+    for at, entry in log:
+        if not pause:
+            world.at(began + max(at, world.clock.now_ms() - T0 - began))
+        world.append(began + at, entry)
+        if not pause:
+            world.run()
+    if pause == "awake":
+        world.clock.advance(1000)
+    elif pause:
+        world.at(60 * MINUTE)
+    if pause == "stopped":
+        world.start(**config)
+    world.run()
+    found = _ids(
+        m
+        for m in world.sink.matches
+        if m.rule_id in SAME_KEYS or m.partition_key[0:1] in ((2,), (3,))
+    )
+    return sorted(found)
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    before=_before(), log=_logs(orders=3), pause=st.sampled_from(["stopped", "stalled", "awake"])
+)
+def test_a_backlog_at_the_switch_gives_the_alerts_of_a_live_read(
+    before: list[tuple[int, dict[str, Any]]], log: list[Entry], pause: str
+) -> None:
+    assert _read(before, pause, log) == _read(before, "", log)

@@ -299,7 +299,7 @@ def test_a_child_that_does_not_say_when_it_is_over_keeps_the_state(
     assert engine.state_size() == 1
 
 
-def test_release_drops_what_is_over_and_nothing_else() -> None:
+def _mixed_engine() -> Engine:
     engine = _engine(
         _rule("window", _window(1000)),
         _rule("cooldown", _ev("C"), cooldown_ms=1000),
@@ -308,13 +308,36 @@ def test_release_drops_what_is_over_and_nothing_else() -> None:
         ttl=10_000,
     )
     engine.on_event({"t": "C", "v": 1, "o": 1}, START)
-    before = engine.snapshot()
-    engine.release(START + 1999)  # a window stays for its length more
-    assert engine.snapshot() == before
-    engine.release(START + 2001)
-    after = engine.snapshot()
-    assert {k for k, parts in after["partitions"].items() if parts} == {"open", "endless"}
-    engine.release(START + 10**6)  # past the TTL, which is not its business
-    assert engine.snapshot() == after
-    assert (after["watermark"], after["stats"]) == (before["watermark"], before["stats"])
-    assert len(engine.on_watermark(START + 2001)) == 1  # its deadline had not fired
+    return engine
+
+
+def _last_seen(engine: Engine) -> dict[str, int]:
+    parts = engine.snapshot()["partitions"]
+    return {rule_id: slots[0]["last_seen_ts"] - START for rule_id, slots in parts.items() if slots}
+
+
+def test_a_shift_of_the_runs_only() -> None:
+    engine = _mixed_engine()
+    engine.shift_time(500, runs_only=True)
+    assert _last_seen(engine) == {"window": 0, "cooldown": 0, "open": 500, "endless": 500}
+    engine.shift_time(100)
+    assert _last_seen(engine) == {"window": 100, "cooldown": 100, "open": 600, "endless": 600}
+    engine.shift_time(-300)  # windows do not move back
+    assert _last_seen(engine) == {"window": 100, "cooldown": 100, "open": 300, "endless": 300}
+    assert engine.next_deadline() == START + 1300
+
+
+def test_another_clock_holds_back_only_the_states_that_are_ahead_of_it() -> None:
+    engine = _mixed_engine()
+    engine.on_watermark(START + 100)
+    engine.change_clock()
+    assert engine.newest_state_ms() == START
+    assert engine.on_watermark(START - 60_001) == []  # the old watermark is forgotten
+    assert engine.state_size() == 4
+    found = engine.on_event({"t": "B", "v": 1, "o": 1}, START - 60_000)
+    assert ("endless", START) in {(m.rule_id, m.ts_ms) for m in found}
+    found = engine.on_event({"t": "C", "v": 1, "o": 2}, START - 50_000)
+    assert ("cooldown", START - 50_000) in {(m.rule_id, m.ts_ms) for m in found}
+    # the first order was paid, the second one not
+    due = engine.on_watermark(START + 5000)
+    assert [(m.rule_id, m.partition_key, m.ts_ms - START) for m in due] == [("open", (2,), -49_000)]
