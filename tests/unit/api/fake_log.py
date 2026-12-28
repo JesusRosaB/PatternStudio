@@ -223,6 +223,14 @@ class FakeLog:
             entries = self.committed_entries(self.topics[topic].logs[partition])
             return [(e.key, e.value) for _, e in entries]
 
+    def metadata(self, topic: str) -> Any:
+        found = self.topics.get(topic)
+        if found is None:
+            error = LogError(KAFKA_ERROR_CODES["UNKNOWN_TOPIC_OR_PART"], "UNKNOWN_TOPIC")
+            return SimpleNamespace(topics={topic: SimpleNamespace(error=error, partitions={})})
+        parts = dict.fromkeys(range(len(found.logs)))
+        return SimpleNamespace(topics={topic: SimpleNamespace(error=None, partitions=parts)})
+
     def end_of(self, topic: str, partition: int = 0) -> int:
         with self.changed:
             return len(self.topics[topic].logs[partition])
@@ -359,6 +367,9 @@ class Producer:
 
         self._log.calls.append("init")
         self._log._step("init", work)
+
+    def list_topics(self, topic: str, timeout: float = -1) -> Any:
+        return self._log.metadata(topic)
 
     def begin_transaction(self) -> None:
         def work() -> None:
@@ -535,15 +546,7 @@ class Consumer:
             return 0, _stable_end(log) if self._committed else len(log)
 
     def list_topics(self, topic: str, timeout: float = -1) -> Any:
-        def work() -> Any:
-            found = self._log.topics.get(topic)
-            if found is None:
-                error = LogError(KAFKA_ERROR_CODES["UNKNOWN_TOPIC_OR_PART"], "UNKNOWN_TOPIC")
-                return SimpleNamespace(topics={topic: SimpleNamespace(error=error, partitions={})})
-            parts = dict.fromkeys(range(len(found.logs)))
-            return SimpleNamespace(topics={topic: SimpleNamespace(error=None, partitions=parts)})
-
-        return self._log._step("list_topics", work)
+        return self._log._step("list_topics", lambda: self._log.metadata(topic))
 
     def close(self) -> None:
         self.closed = True

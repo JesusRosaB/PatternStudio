@@ -51,6 +51,11 @@ class _Producer:
         self._setup.called("init")
         self._real.init_transactions(timeout)
 
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        self._setup.asked.append((topic, "init" in self._setup.calls))
+        self._setup.called("metadata", note=False)
+        return self._real.list_topics(topic, timeout)
+
     def begin_transaction(self) -> None:
         self._setup.called("begin")
         self._real.begin_transaction()
@@ -94,6 +99,7 @@ class _Setup:
         self.log.create(T)
         self.log.create(R)
         self.calls: list[str] = []
+        self.asked: list[tuple[str, bool]] = []  # metadata of a topic, and whether after an init
         self.runs = 0
         self._first: dict[str, list[tuple[int, Callable[[], None]]]] = {}
         self._blocked = threading.Event()
@@ -200,6 +206,13 @@ def test_second_change_makes_no_new_producer(s: _Setup) -> None:
     s.run("b")
     assert s.inits() == 1 and s.visible() == ["a", "b"]
     assert set(s.state.streams()) == {"a", "b"}
+
+
+def test_the_topics_are_known_before_others_are_fenced(s: _Setup) -> None:
+    """Else the first record of each topic waits for a second in the client, in a transaction."""
+    s.run("a")
+    s.run("b")
+    assert s.asked == [(T, False), (R, False)]
 
 
 def test_config_position(s: _Setup) -> None:
@@ -516,7 +529,7 @@ def test_an_unknown_result_that_was_settled_is_not_unknown(s: _Setup) -> None:
 CALLS = {"begin": 1, "barrier": 1, "flush": 1, "rule": 1, "config": 1, "commit": 1}
 
 
-@pytest.mark.parametrize("call", ["init", *CALLS, "second flush", "third flush"])
+@pytest.mark.parametrize("call", ["metadata", "init", *CALLS, "second flush", "third flush"])
 def test_every_call_that_hangs(s: _Setup, call: str) -> None:
     timeout_s = 0.6
     step = call.split()[-1]
@@ -527,7 +540,7 @@ def test_every_call_that_hangs(s: _Setup, call: str) -> None:
     assert time.monotonic() - began <= timeout_s + 1
     assert s.writer.hung == 1
     s.run()
-    assert s.inits() == 2 and s.visible() == ["ours"]
+    assert s.inits() == (1 if call == "metadata" else 2) and s.visible() == ["ours"]
 
 
 def test_an_abort_that_hangs(s: _Setup) -> None:

@@ -362,8 +362,15 @@ class ConfigWriter:
     # -- the producer -------------------------------------------------------------------------
 
     def _connected(self, timeout_s: float) -> Any:
+        until = time.monotonic() + timeout_s
         producer = self._new_producer(dict(self._conf))
-        producer.init_transactions(timeout_s)  # ends what another writer left open, and fences it
+        # A client that does not know a topic keeps its first record for a second: always with
+        # confluent-kafka 2.4.0, now and then with 2.15.1. So it learns them before it fences
+        # anybody. The metadata of all topics at once does not help.
+        for topic in (self.config_topic, self.rules_topic):
+            producer.list_topics(topic, timeout=max(0.0, until - time.monotonic()))
+        # ends what another writer left open, and fences it
+        producer.init_transactions(max(0.0, until - time.monotonic()))
         return producer
 
     def _call(self, call: Callable[[float], Any], timeout_s: float) -> Any:
