@@ -728,6 +728,7 @@ class Engine:
             for entry in enabled:
                 if not entry.stateless:  # stateless rules never hold deadlines
                     out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
+            self._earliest(self._alerts, alerts=True)  # drops the entries that are over now
         if self._idle_next is not None and self._idle_next <= ts_ms:
             self._drop_idle(ts_ms)
         if evict and self._overdue:
