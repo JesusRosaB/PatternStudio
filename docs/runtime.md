@@ -1,6 +1,6 @@
 # PatternStudio v2 runtime guide
 
-Status: 2.0.0.
+Status: 2.0.1.
 
 The runtime (`patternstudio/runtime/`) runs the v2 engine over a partitioned event log: a
 `worker` consumes events, applies rules deployed through a compacted topic, snapshots its state,
@@ -113,8 +113,12 @@ A worker that could not reach one broker for 4 minutes answered 503 on `/healthz
 
 [Permissions](#permissions) were tried with this build, on one broker.
 
-Not covered: a full disk, a run of hours, ACLs on Kafka 4, OAuth, client certificates, and machines that are really separate, with
-a real network between them. Everything
+**On three separate machines** (2026-12-26, arm64, 2.0.0): the steps of the guide, runs of minutes with killed workers, a killed broker and a cut
+network, nothing lost or false. Then a run of 24 hours with 40 new orders a second, which **failed**: after some hours the workers did not keep up, and at the
+end 22 percent of the alerts were still to come (none false, none repeated). The cause is corrected in 2.0.1 and was reproduced and checked on one
+computer ([Capacity](#capacity)); **the run of 24 hours on the machines has not been repeated yet**.
+
+Not covered: a full disk, a run of a day that ends well, ACLs on Kafka 4, OAuth, and client certificates. Everything
 else described below is verified against the in-memory broker (`MemoryBroker`) and fake clients, which
 model the parts of Kafka the worker relies on, not Kafka itself.
 
@@ -210,7 +214,10 @@ For each partition: **flush the sink, then save the snapshot, then commit the of
 `sink.flush()` (if the sink has one), `store.save(snapshot)` (which holds `next_offset`), then
 `source.commit({tp: next_offset})` with the runtime's `next_offset`, never the source position.
 Triggers: `snapshot_every_events` records (default 1000), `snapshot_every_ms` of clock time (default
-5000) with unsaved work, revoke, `stop`. If the flush or the save fails the checkpoint is abandoned
+5000) with unsaved work, revoke, `stop`. A snapshot holds the whole state of the partition, so with much state a save takes long. The
+first two triggers then wait: from one save of a partition to the next pass at least 10 times what the last save of each partition of the worker
+took together, and at most 5 minutes (`checkpoint_pause_ms`). Saving thus takes about a tenth of the time, and after a crash more events are
+replayed. If the flush or the save fails the checkpoint is abandoned
 (`checkpoint_failures`), nothing is committed and it is retried at the next trigger; a failed flush
 also resets every partition processed since its last good checkpoint so their matches are replayed. A
 failed commit is counted (`commit_failures`); the saved snapshot remains the restore point. On
@@ -497,9 +504,18 @@ begins after the check and ends before the alert is sent is not noticed.
 
 ### State TTL
 
-Without `--state-ttl-ms` a partition remembers every key for which a rule still holds something, for ever: a counting window
-keeps the last events of a device that never comes back. In the 35 minute run above, a
-worker grew by about 2 MB a minute, and one with a TTL of two minutes by 0.3 MB.
+The state of a rule for a key goes away by itself when nothing in it can matter any more:
+
+- a sequence or absence, when it alerts, is cancelled or reaches its `within_ms`;
+- a window, when its last event has left it. In processing time it stays a little longer, as long as the window but at most a minute, in case the
+  clock is corrected backwards; in event time, for the allowed lateness;
+- a cooldown, when it is over (and as much longer as a window).
+
+So many keys that come once, such as order numbers, cost what is open now, not what ever came. (2.0.0 kept windows and cooldowns until the TTL.)
+One case differs from 2.0.0: with `--event-time`, a rule in *processing* time sees events that are later than the watermark allows, and
+such an event no longer finds a window that ended before the watermark.
+
+What has no end of its own stays until the TTL, and without `--state-ttl-ms` for ever: a sequence or `all_of` without `within_ms`.
 
 `--state-ttl-ms` removes the state of a rule for a key that had **no event for that long** (checked each second, by the
 clock; in event time by the watermark). What it does to a rule:
@@ -511,10 +527,52 @@ clock; in event time by the watermark). What it does to a rule:
 - **Sequences and `all_of` without `within_ms`** get the TTL as their limit: an `A` is forgotten when its key is quiet
   for that long, and a later `B` gives no alert. Give the rule a `within_ms` if it matters.
 
-The compose file sets **one day** (86 400 000), because it cannot know your rules. That bounds the memory
-only if a day of new keys fits: a small window took about 0.6 KB per key in Python objects, and a snapshot holds the same
-keys. With many new keys a minute, lower it to a little more than your longest window. If no rule has windows longer
-than an hour, or sequences without `within_ms`, an hour is right.
+The compose file sets **one day** (86 400 000), because it cannot know your rules. It matters for memory only if you have sequences or `all_of`
+without `within_ms`: then a day of their keys must fit.
+
+### Capacity
+
+What a worker can do depends on the **state that is open at the same time**, more than on the events per second. For each rule, count the keys
+that are open: new keys per second x how long each stays (the window plus up to a minute, or the `within_ms` of a sequence that nothing completes).
+Measured in the image of the workers (x86-64, Python 3.12, one rule, events with three fields):
+
+| One key of | Memory | Time in each save |
+|---|---:|---:|
+| a counting window with 3 events | 1.2 KB | 10 to 20 µs |
+| an open sequence with 1 event | 2.5 KB | 40 to 50 µs |
+
+Longer events, and more of them in each window or sequence, need more: a sequence keeps whole events, a window only the time and the number.
+
+- **Memory.** A worker without state takes about 60 MB. While it saves a partition it needs 1.3 times the state of that partition on top. So with
+  the limit of 512 MB of the compose files and two partitions of equal size, some 180 000 keys of such a window fit in one worker, or 90 000 open
+  sequences. For more, raise `mem_limit`, or start more workers and give the topic more partitions **before the first start**.
+  **Catching up after a stop needs much more.** Events that waited count as happening when the worker reads them, so in processing time the
+  windows of a longer time are open at once, up to those of all that waited. The events in the queue of the worker take some 60 MB as well.
+  In the run below, a worker that caught up at ten times the normal rate had up to 330 000 windows open instead of 36 500, and used
+  800 MB. With 512 MB it was stopped by the system (exit code 137) five times, went on from its last save each time, and
+  caught up; many alerts were sent again with the same `match_id`, none was missing for that reason. Memory can grow faster than `memory: ...` says so
+  (a minute). Raise `mem_limit` before a long backlog is read, for instance when you update a 2.0.0 that fell behind.
+- **Time.** Everything in a worker runs on one core. A save is all of a partition at once, and no event is processed meanwhile: 100 000 windows in
+  one partition stop it for 1.7 s here, and for longer on a small computer. Up to 5 s are no problem for the group; after that the worker checks that it
+  still owns its partitions (`stalls`). So prefer more partitions to larger ones. Saves together take about a tenth of the time, whatever the state.
+- **Events.** How many a second depends on the rules: [load-test.md](load-test.md) has figures for five simple ones, on a fast computer.
+
+A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
+`process_memory_bytes`, `engine_state_size` (open keys, over all rules), `checkpoint_ms` and `partition_lag` in the metrics.
+
+**2.0.0 and 2.0.1 with the same events** (one worker each with 512 MB, two partitions, 160 new orders a second, about 930 events a second for an hour; the
+window lasts 150 s and the TTL one hour, so an hour here is like a day with a window of one hour):
+
+| | 2.0.0 | 2.0.1 |
+|---|---:|---:|
+| Open keys after 6 min / 57 min | 68 900 / 220 700 | 36 500 / 36 600 |
+| Memory after 6 min / 57 min | 198 / 467 MiB (peak: the limit) | 149 / 154 MiB (peak 168) |
+| Processor | 95 to 100 % from minute 6 on | 28 to 38 % |
+| Events waiting at the end | 2.02 million of 3.3 million | 0 |
+| Alerts | late by the backlog; 27 000 absences false, and as many pairs missing | 2 304 000 expected; 0 missing, 0 false, 0 repeated |
+
+The false absences come from the backlog: the second event was read more than the 20 s of the rule after the first ("Backlog" above). The 24 h run of 2.0.0,
+with longer limits, had none. This was one fast computer. The run of 24 h on three small ones has not been repeated with 2.0.1.
 
 ## Failure handling
 
@@ -770,12 +828,15 @@ do nothing. It answers 503
 
 - while it starts, and when the [watchdog](#the-watchdog) sees one call that takes too long;
 - when for 30 s it could not make sure that it has every rule change ([When a broker is cut off](#when-a-broker-is-cut-off));
+- when for a minute the worker has used 90 percent or more of the memory limit of its container (Linux);
+- when it does not keep up: for ten minutes a partition has been behind by more than it processes in a minute (and by 1000 events or more), and
+  never got closer. One that is catching up is healthy;
 - when a partition makes no progress for a minute: it cannot be taken over, its alerts cannot be written, its state or its offset
   cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get. A failed save
   is repeated after `--snapshot-every-ms`: if that is longer than a minute, the worker is unhealthy from the second failure on.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
-(`not healthy: ...`), the way back a `WARNING`. A partition that is only behind is healthy: watch `partition_lag` for that.
+(`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
 
 **An outage of Kafka makes every worker unhealthy** after 30 s to a minute. So use `/healthz` for alarms and as a readiness check, not
 to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker that has to be restarted. The compose files use it as health check:
@@ -830,11 +891,12 @@ most, and closes any further one.
   `rules_reconciled`, `dead_lettered`, `future_timestamps`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
   `partitions_assigned`, `partitions_revoked`, `assign_failures`, `assign_existing`,
   `snapshots_restored`, `snapshot_corrupt`, `snapshot_rules_skipped`, `partition_resets`, `partition_backoffs`,
-  `records_discarded`, `checkpoints`, `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
+  `records_discarded`, `checkpoints`, `checkpoint_ms` (time they took), `checkpoint_failures`, `checkpoint_skipped`, `commit_failures`,
   `watermarks`, `watermark_errors`, `semantics_mismatch`, `seek_gaps`, `seek_gaps_accepted`,
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
   `stalls`.
-- Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `rules`,
+- Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `checkpoint_pause_ms`, `process_memory_bytes`,
+  `process_memory_limit_bytes` (see [Capacity](#capacity)), `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,
@@ -848,7 +910,7 @@ most, and closes any further one.
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
-  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, and a growing `partition_lag` (the worker falls behind). Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
+  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, and a growing `partition_lag` (the worker falls behind). On `process_memory_bytes` near `process_memory_limit_bytes`. Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
   a minute, and on `patternstudio_rules_position` of the API above `patternstudio_rule_feed_position` of a worker for more than a minute.
 
 ## Docker compose
@@ -864,8 +926,8 @@ network segment can reach ports that are published on `127.0.0.1`, [as Docker sa
 refuses everything but its health check and the files of the [web console](api.md#authentication), which is at
 <http://127.0.0.1:8000/ui/>. Each service has a memory limit (`mem_limit`), the workers
 can write only to `/tmp`, and the API to its volume and `/tmp`. Docker keeps up to 30 MB of log for each service. The workers have a
-[health check](#the-watchdog). The images are pinned by digest: update the digests to get
-security fixes of the base images. The workers forget keys without events for a day ([State TTL](#state-ttl)).
+[health check](#is-a-worker-healthy). The images are pinned by digest: update the digests to get
+security fixes of the base images. The workers forget what has no end of its own after a day without events ([State TTL](#state-ttl)).
 
 ```
 docker compose -f docker-compose.runtime.yml up -d --build
@@ -892,7 +954,7 @@ Without these steps no port is open to other machines. With them, one is: 9094, 
 without authentication (29092, the API, the metrics) stay on `127.0.0.1`.
 
 Each machine needs Docker (28 or newer) and a copy of this repository, of the same version
-(`git clone --branch v2.0.0 https://github.com/JesusRosaB/PatternStudio.git`). In the examples the first machine
+(`git clone --branch v2.0.1 https://github.com/JesusRosaB/PatternStudio.git`). In the examples the first machine
 has the address 192.168.1.10. The variables last until you close the terminal.
 
 **1. On the first machine**, start the stack. Use its address as the others see it (IPv4, or a name that they can resolve).
@@ -927,7 +989,16 @@ $env:PATTERNSTUDIO_CLUSTER_PASSWORD                            # the other machi
 
 The first start makes a certificate for that address. Without a password or an address the command stops.
 Every later `docker compose` command for this stack needs both files and the same variables. To keep them, write them to a
-file called `.env` next to the compose files, one `NAME=value` per line, saved as UTF-8. Git ignores it.
+file called `.env` next to the compose files, one `NAME=value` per line, saved as UTF-8. Git ignores it. Only `docker compose` reads that
+file. For other commands that use the variables, such as `curl` in step 6, load it in each new terminal:
+
+```bash
+set -a; . ./.env; set +a
+```
+
+```powershell
+Get-Content .env | ForEach-Object { if ($_ -match '^([^#=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
+```
 
 **2. Let only the other machines reach port 9094.** The password protects the port, but whoever reaches it can try.
 
@@ -995,7 +1066,8 @@ docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec 
 ```
 
 **6. See an alert from another machine.** Stop the workers of the first one, so that only the others can answer. Do this before
-you use the stack for real, still on the first machine and with the token of step 1.
+you use the stack for real, still on the first machine and with the token of step 1. In a new terminal, load `.env` first (step 1), or
+the answer is 401.
 
 ```bash
 api=http://127.0.0.1:8000/v2

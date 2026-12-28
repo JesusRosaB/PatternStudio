@@ -1,7 +1,7 @@
 # PatternStudio v2 API guide
 
 The `/v2` API manages rules, takes events and serves alerts over HTTP. Status:
-2.0.0. This guide covers what the contract cannot say; the contract itself (every
+2.0.1. This guide covers what the contract cannot say; the contract itself (every
 route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish it at a
 URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
 
@@ -265,8 +265,8 @@ can contain rejections**; always check them.
 - The engine's time follows the clock. Event-time rules drop events that lag behind it by more than
   `allowed_lateness_ms`, although they are reported as accepted, and a dry-run does not show this.
   Validation warns about it. Use a worker with `--event-time` for such rules.
-- State has no expiry unless `STATE_TTL_MS` is set. A rule partitioned by a field with many distinct
-  values grows memory. For event-time rules the TTL compares event timestamps with the clock, so
+- A sequence or `all_of` without `within_ms` waits for ever unless `STATE_TTL_MS` is set. With one partitioned by a field
+  with many distinct values, memory grows. Windows, cooldowns and sequences with `within_ms` end by themselves. For event-time rules the TTL compares event timestamps with the clock, so
   leave it unset for backfills.
 - A batch is not atomic: rule changes and other batches can run in between.
 - Rules run in the API process, so slow rules slow the whole API. The time budget is checked between
