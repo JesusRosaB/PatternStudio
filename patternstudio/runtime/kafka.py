@@ -114,7 +114,9 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     of newer changes (:mod:`patternstudio.runtime.kafka_probe`). With ``check_with`` somebody else
     asks all brokers every few seconds (:mod:`patternstudio.runtime.health`). If one of them has
     more, and the feed does not get it within ``REPLACE_AFTER_S``, the consumer is replaced by one
-    that starts at that broker. :meth:`KafkaRuleFeed.trouble` says so when this does not
+    that starts at that broker, unless the broker of the feed has the change as well: then it is
+    in a transaction that is still open, which another broker does not show either, and the feed
+    waits up to ``OPEN_TRANSACTION_S``. :meth:`KafkaRuleFeed.trouble` says so when this does not
     help. The same check finds a topic that was deleted and created again: :class:`SourceError`.
 
     ``caught_up()`` becomes true once the position reached the high watermark
@@ -898,10 +900,26 @@ def parse_rule_document(doc: Mapping[str, Any], v1_key_field: str = "sensor_id")
 COUNT_CHECK_S = 60.0
 REPLACE_AFTER_S = 2.0
 REPLACE_EVERY_S = 10.0
+OPEN_TRANSACTION_S = 22.0
+"""The brokers end a transaction of the replicated API after ``transaction.timeout.ms`` (10 s), and
+look for such ones every 10 s."""
 UNCONFIRMED_S = 30.0
 """So long nobody may confirm that there is no newer rule change (:meth:`KafkaRuleFeed.trouble`)."""
 START_UNCONFIRMED_S = 30.0
 REWOUND_TWICE = 2
+
+
+def _knows_end(consumer: Any, part: Any, end: int) -> bool:
+    """Whether the leader that ``consumer`` reads from has the records before ``end`` too. Then an
+    open transaction hides them, and another broker would not give them either. The *cached* end is
+    the high watermark of the last fetch; asked for, a ``read_committed`` consumer gets the last
+    stable offset (seen with Kafka 3.8 and confluent-kafka 2.15.1)."""
+    try:
+        _, high = consumer.get_watermark_offsets(part, cached=True)
+    except Exception:
+        logger.debug("cached end unknown", exc_info=True)
+        return False
+    return bool(high >= end)
 
 
 class KafkaRuleFeed:
@@ -936,7 +954,7 @@ class KafkaRuleFeed:
                 "reconnect.backoff.max.ms": 2_000,
             },
             config,
-        )
+        ) | {"isolation.level": "read_committed"}  # a rule whose change was aborted is no rule
         factory, self._tp_factory = _clients(consumer_factory, topic_partition, "Consumer")
         self.topic = topic
         self.config = conf
@@ -1119,13 +1137,14 @@ class KafkaRuleFeed:
         end = view.ends.get((self.topic, 0))
         if end is None:
             return
+        proven = (self.topic, 0) in view.proven
         if end > self._pos:
             _, _, pos, since, _ = self._behind or (0, "", self._pos, self._monotonic(), None)
-            started = view.started if view.conclusive else None
+            started = view.started if proven else None
             self._behind = (end, view.where[self.topic, 0], pos, since, started)
-        elif view.conclusive:
+        elif proven:
             self._confirmed_at = max(self._confirmed_at, view.started)
-        if not view.conclusive:
+        if not proven:
             return
         # The id says it better than the end, which may come from a broker that is cut off
         needed = asked_at if view.topic_id is None else 0
@@ -1165,6 +1184,10 @@ class KafkaRuleFeed:
             self._behind = (end, address, self._pos, now, confirms)
             return
         if now - since < REPLACE_AFTER_S or now < self._next_replace:
+            return
+        if now - since < OPEN_TRANSACTION_S and _knows_end(
+            self._consumer, self._tp_factory(self.topic, 0), end
+        ):
             return
         self._next_replace = now + REPLACE_EVERY_S
         self.replaced += 1

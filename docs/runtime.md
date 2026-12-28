@@ -368,8 +368,14 @@ used the old rules all the time, without any error.
 
 So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches. If any of them has
 more than the worker has read for 2 s, the worker reads on from that broker. The log says
-`rule changes are late`, and `rule_feed_reconnects` grows. If no majority of these brokers answers, the worker cannot know
-whether it has every change: after 30 s it is [not healthy](#is-a-worker-healthy). It goes on with the rules
+`rule changes are late`, and `rule_feed_reconnects` grows. There is one exception: the broker that the worker reads from
+knows the rest too, but does not give it out, because the transaction that writes it has not ended. No other broker would give
+it out either, so the worker waits up to 22 s before it connects again. A transaction whose writer died ends sooner:
+the broker aborts it after its timeout (10 s), and looks for such transactions every 10 s.
+
+If no majority of these brokers can say how far the topic reaches, the worker cannot know whether it has every change. After
+30 s without a confirmation that it has them all, for this reason or because changes are missing (behind an open transaction
+too), it is [not healthy](#is-a-worker-healthy). It goes on with the rules
 that it has. It never starts with old rules in silence: at the start it waits up to 30 s for the answer of the majority, then it logs an error.
 
 Tried with three brokers and three workers. The columns say for how long after the API confirmed a change a worker still used

@@ -63,6 +63,19 @@ def test_a_minority_of_the_brokers_proves_nothing() -> None:
         assert set(view.problems) == {"k1:9092", "k3:9092"}
 
 
+def test_an_end_is_proven_only_by_a_majority_that_names_it() -> None:
+    other = ("other", 0)
+    answers: dict[str, Answer | None] = {
+        "k1:9092": Answer(ALL, {RULES: 2, other: 5}, "id"),  # cut off
+        "k2:9092": None,  # the new leader of the rules
+        "k3:9092": Answer(ALL, {other: 5}, "id"),
+    }
+    view = _probe(answers).look([RULES, other])
+    assert view.conclusive and view.ends == {RULES: 2, other: 5} and view.proven == {other}
+    answers["k3:9092"] = Answer(ALL, {RULES: 4, other: 5}, "id")
+    assert _probe(answers).look([RULES, other]).proven == {RULES, other}
+
+
 def test_a_broker_that_is_gone_for_good_is_forgotten() -> None:
     left = frozenset({"k1:9092"})
     probe = _probe({"k1:9092": Answer(left, {RULES: 2})}, "k1:9092,k2:9092")
@@ -111,7 +124,9 @@ class _Feed:
         [tp] = self.feed.wanted()
         self.time.now += 0.1
         end = len(self.new.logs[tp]) if end is None else end
-        self.feed.offer(View(self.time.now, conclusive, {tp: end}, {tp: "k1:9092"}, topic_id))
+        proven = frozenset([tp] if conclusive else [])
+        where = {tp: "k1:9092"}
+        self.feed.offer(View(self.time.now, conclusive, {tp: end}, where, topic_id, proven=proven))
 
     def start(self) -> None:
         assert [u.rule_id for u in self.feed.poll()] == ["a"]

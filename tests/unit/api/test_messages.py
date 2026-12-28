@@ -29,8 +29,11 @@ SOURCES = [
     ROOT / "runtime/decode.py",
     ROOT / "runtime/webhook_http.py",
 ]
-# commands, settings and the server itself: nobody reads these through the API
-NOT_API = {"__main__.py", "settings.py", "server.py", "openapi.py", "metrics.py", "store.py"}
+# commands, settings, the server itself and its log: nobody reads these through the API
+NOT_API = {
+    "__main__.py", "settings.py", "server.py", "openapi.py", "metrics.py", "store.py",
+    "config_reader.py",
+}  # fmt: skip
 RAISED = {
     "ApiError", "RuleValidationError", "DecodeError", "UnsupportedV1Rule", "RuleRejected",
     "_reject", "reject", "_NonFinite",
