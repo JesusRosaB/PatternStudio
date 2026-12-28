@@ -12,24 +12,23 @@ and no record of it is ever visible, in either topic. What A's calls answer:
 ==========================================  ==================================================
 Call of A after B's ``init_transactions``   Error (flags)
 ==========================================  ==================================================
-flush, for a record                         ``_FENCED`` (fatal), raised; the report is lost
+flush, for the first record                 ``_FENCED`` (fatal), raised; the report is lost
 produce, after that                         ``_FATAL`` (no flag, ``fatal()`` is false as well)
 commit, abort, begin, init                  ``_FENCED`` (fatal), every time
-commit at the same moment as B's init       ``_FENCED`` (fatal); now and then ``UNKNOWN``
-                                            (``txn_requires_abort``), see below
 ==========================================  ==================================================
 
 * A fatal error stays: a fenced producer never works again. It has to be replaced.
 * The same happens to a writer that needed more than ``transaction.timeout.ms``, also when no other
-  writer came: ``_FENCED``. The broker looks for such transactions every 10 s, so the end can come
-  up to 10 s after the timeout.
-* ``UNKNOWN`` is an IllegalStateException in the broker ("pending state PrepareEpochFence") when the
-  commit arrives while B's init is ending the transaction: 0 to 2 of 200 races. The change was never
-  visible and A was fenced from then on. The code says nothing about this, so a writer must treat
-  every failed commit that is not ``FENCED`` as one with an unknown result.
-* A commit that answered "ok" was always visible, and one that answered another error than a timeout
-  never. After a timeout, or when A was killed, both happen; ``init_transactions`` of the next writer
-  settles it, and a read up to its barrier gives the final answer.
+  writer came: ``_FENCED``.
+* **A failed commit does not say "not applied", not even with ``FENCED``.** In these tests every commit
+  that answered ``FENCED`` was absent, but no response was lost here. If the broker commits, the
+  response is lost, and another writer comes before the client asks again, the client hears that it is
+  fenced although its change is there (by the protocol; not measured). So after ANY failed commit,
+  ``FENCED`` included, the writer must make a new producer, read up to a new barrier and look for its
+  operation id (Task 26).
+* A commit that answered "ok" was always visible. After a timeout, or when A was killed inside the
+  commit, the change may be there or not; ``init_transactions`` of the next writer settles it, and a
+  read up to its barrier gives the final answer.
 * ``_STATE`` from a second ``commit_transaction`` is no answer about the first.
 
 **V8, forgotten id: holds with one more code.** The client does not notice until A writes. Then the
@@ -38,21 +37,33 @@ record fails with ``_PURGE_QUEUE``, the next ones with ``_STATE``, and only the 
 new producer id. If B has come in the meantime, it answers ``_FENCED``. If nobody has, A is the newest
 writer, as a new producer would be, and can write again.
 
-``INVALID_PRODUCER_EPOCH`` was seen only in a delivery report of a fenced writer. ``UNKNOWN_PRODUCER_ID``
-and ``PRODUCER_FENCED`` were never seen; they are in ``FENCED`` because brokers have them for the same
-things.
-
 **V3, end behind transaction markers: holds.** The end-of-partition event reports the position behind
 the last marker, after commits and aborts. This is the end that ``KafkaProbe`` gets. With an open
 transaction whose first record is the barrier, it reports the offset of the barrier.
 
 **V2, default isolation: holds.** A consumer without ``isolation.level`` reads ``read_committed``.
 
-For the builder of the writer: the client raises a fatal error from inside ``flush()`` or ``poll()``,
-with or without ``error_cb``. A delivery callback that runs in the same call can fail with a
-``SystemError`` and lose its report (``shared_writer.write``).
+Seen by hand or now and then, and not asserted by a test:
 
-Not covered: brokers that fail, or answers lost in the network (Task 32), and more than one broker.
+* A commit that meets B's init answers ``UNKNOWN`` (``txn_requires_abort``, not fatal) in 0 to 2 of 200
+  races. The log of the broker had an IllegalStateException then ("pending state PrepareEpochFence").
+  The race test prints it, and fails if such a change is visible or if A can write afterwards.
+* The client raises a fatal error from inside ``flush()`` or ``poll()``, with or without ``error_cb``.
+  A delivery callback that runs in the same call can fail with a ``SystemError`` and lose its report
+  (``shared_writer.write``). Such a lost report had ``INVALID_PRODUCER_EPOCH``.
+* The broker ended the transaction of a slow writer 15 and 16 s after its begin, with a timeout of
+  10 s; ``test_a_writer_that_was_too_slow`` prints the time.
+
+``UNKNOWN_PRODUCER_ID`` and ``PRODUCER_FENCED`` were never seen. They are in ``FENCED`` as a precaution.
+
+Not covered:
+
+* more than one broker, brokers that fail, and answers lost in the network (Tasks 3 and 32);
+* compaction: the config topic is compacted by its setting, but no test waits until it has happened;
+* the real expiry times. A partition forgets a producer id after 1 day, the coordinator forgets a
+  transactional id after 7 (defaults of Kafka). ``test_forgotten_id`` gives both 10 s, so the days
+  between, when only the producer id is forgotten, are not tested;
+* arm64.
 """
 
 from __future__ import annotations
@@ -167,6 +178,16 @@ def _come_back(topics: _Topics, a: Any) -> list[Call]:
     ]
 
 
+ENDED = (E._FENCED, True, False)  # code, fatal(), txn_requires_abort()
+DEAD = (E._FATAL, False, False)
+UNKNOWN_ID = (E.INVALID_PRODUCER_ID_MAPPING, False, True)
+OK = (None, False, False)
+
+
+def _flags(calls: list[Call]) -> list[tuple[int | None, bool, bool]]:
+    return [(call.code, call.fatal, call.abortable) for call in calls]
+
+
 def _show(title: str, calls: list[Call]) -> None:
     for call in calls:
         print(title, *call)
@@ -191,8 +212,8 @@ def test_newer_writer_ends_the_older(topics: _Topics, stop_after: str, b_is: str
         b.commit_transaction(CALL_S)
 
     _show(f"{stop_after}/{b_is}", calls)
-    assert all(call.code in FENCED and call.fatal for call in calls[-1:])
-    assert calls[0].code in FENCED | {E._PURGE_QUEUE}
+    # the first call, a flush() or the commit, hears of B; produce() has an error of its own after that
+    assert _flags(calls) == [ENDED, *[DEAD] * (len(calls) - 2), ENDED][-len(calls) :]
     assert topics.committed() == (["b"], ["b"])
 
 
@@ -205,15 +226,16 @@ def test_a_fenced_writer_cannot_come_back_by_itself(topics: _Topics, ended_by: s
         # the broker aborts the transaction by itself, with an epoch of its own
         sw.wait_until_settled(BOOTSTRAP, topics.config)
     if "error" in ended_by:  # A hears of the timeout before there is a newer writer
-        _show(ended_by, [attempt("first commit", a.commit_transaction, CALL_S)])
+        assert _flags([attempt("first commit", a.commit_transaction, CALL_S)]) == [ENDED]
     b = topics.open_writer()
     topics.change(b, "b")
 
     attempts = [_come_back(topics, a) for _ in range(20)]
     for calls in attempts[:2]:
         _show(ended_by, calls)
-    _show(ended_by, [attempt("init", a.init_transactions, CALL_S)])
-    assert all(calls[-1].code is not None for calls in attempts)
+    for calls in attempts:
+        assert _flags(calls) == [ENDED, ENDED, DEAD, ENDED]
+    assert _flags([attempt("init", a.init_transactions, CALL_S)]) == [ENDED]
     assert topics.committed() == (["b"], ["b"])
     topics.change(b, "b2")  # and the newer writer never noticed
     assert topics.committed() == (["b", "b2"], ["b", "b2"])
@@ -223,11 +245,13 @@ def test_a_writer_that_was_too_slow(topics: _Topics) -> None:
     """The broker aborted A's transaction after ``transaction.timeout.ms``; nobody else came."""
     a = topics.open_writer()
     a.begin_transaction()
+    began = time.monotonic()
     topics.write_change(a, "a")
     sw.wait_until_settled(BOOTSTRAP, topics.config)
-    call = attempt("commit", a.commit_transaction, CALL_S)
-    _show("too slow", [call, *_come_back(topics, a)])
-    assert call.code is not None
+    print(f"aborted by the broker after {time.monotonic() - began:.1f} s")
+    calls = [attempt("commit", a.commit_transaction, CALL_S), *_come_back(topics, a)]
+    _show("too slow", calls)
+    assert _flags(calls) == [ENDED, ENDED, ENDED, DEAD, ENDED]
     topics.change(topics.open_writer(), "b")
     assert topics.values(topics.rules) == ["b"]
 
@@ -287,9 +311,10 @@ def _next_writer_looks(topics: _Topics) -> tuple[list[str], Any]:
 
 
 def test_unknown_commit_is_settled_by_the_next_writer(topics: _Topics) -> None:
-    """A is killed around its commit."""
-    delay, found = 0.0, []
-    for n in range(20):
+    """A is killed around its commit; what it printed says how far it had come."""
+    delay = 0.0
+    seen: list[tuple[str, bool]] = []
+    for n in range(40):
         value = f"a{n}"
         command = [sys.executable, str(Path(sw.__file__)), BOOTSTRAP, topics.txn_id]
         a = subprocess.Popen(
@@ -302,18 +327,24 @@ def test_unknown_commit_is_settled_by_the_next_writer(topics: _Topics) -> None:
         finally:
             a.kill()
             a.wait(CALL_S)
+            printed = a.stdout.read().split()
             a.stdout.close()
+        reached = printed[-1] if printed else "ready"
         first_read, b = _next_writer_looks(topics)
         must_write(b, topics.config, b"b", f"b{n}".encode())
         b.commit_transaction(CALL_S)
         second_read, rules = topics.committed()
         assert second_read == [*first_read, f"b{n}"]
         assert (value in first_read) == (value in rules)
-        found.append(value in first_read)
-        step = random.Random(n).uniform(0, 0.02)
-        delay += -step if found[-1] else step
-    print("found after the kill:", found.count(True), "of", len(found))
-    assert {True, False} <= set(found), "the kill never came before, or never after the commit"
+        visible = value in first_read
+        seen.append((reached, visible))
+        step = random.Random(n).uniform(0, 0.008)
+        too_late = reached == "returned" or (reached == "started" and visible)
+        delay += -step if too_late else step
+    print({outcome: seen.count(outcome) for outcome in sorted(set(seen))})
+    assert ("ready", True) not in seen and ("returned", False) not in seen
+    assert any(reached == "started" for reached, _ in seen), "no kill came inside the commit"
+    assert {True, False} == {visible for _, visible in seen}
 
 
 def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics) -> None:
@@ -325,8 +356,7 @@ def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics)
         a = topics.open_writer()
         a.begin_transaction()
         topics.write_change(a, value)
-        for _ in range(500):  # sent by the commit, which takes some milliseconds then
-            a.produce(topics.rules, b"", BARRIER)
+        sw.fill(a, topics.rules)
         first = attempt("commit", a.commit_transaction, timeout_ms / 1000)
         step = random.Random(n).randint(1, 3)
         timeout_ms = max(0, timeout_ms - step) if first.code is None else timeout_ms + step
@@ -342,7 +372,9 @@ def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics)
             assert value in first_read
         seen.append((first.error, again.error, value in first_read))
     print({outcome: seen.count(outcome) for outcome in sorted(set(seen))})
-    assert any(first != "ok" for first, _, _ in seen), "no commit was given up"
+    timed_out = {visible for first, _, visible in seen if first == "_TIMED_OUT"}
+    assert timed_out == {True, False}, "the commits given up all had the same result"
+    assert {again for first, again, _ in seen if first == "ok"} == {"_STATE"}
 
 
 @pytest.fixture(scope="module")
@@ -410,14 +442,14 @@ def test_forgotten_id(forgetful: str, next_writer: str) -> None:
             topics.change(topics.open_writer(), "b")
         back = _come_back(topics, a)
         _show(f"forgotten/{next_writer}", [*calls, *back])
-        assert calls[1].code in FENCED | {E._PURGE_QUEUE}
-        assert calls[-1].code in FENCED
+        purged, refused = (E._PURGE_QUEUE, False, False), (E._STATE, False, False)
+        assert _flags(calls) == [OK, purged, refused, refused, UNKNOWN_ID]
         if next_writer == "none":
             # the abort asked for a new producer id, so A is the newest writer, like a new producer
-            assert back[-1].code is None
+            assert _flags(back) == [OK] * 4
             assert topics.committed() == (["old", "a"], ["old"])
         else:
-            assert back[-1].code in FENCED
+            assert _flags(back) == [ENDED, ENDED, DEAD, ENDED]
             assert topics.committed() == (["old", "b"], ["old", "b"])
         topics.change(topics.open_writer(), "c")
         assert _come_back(topics, a)[-1].code in FENCED

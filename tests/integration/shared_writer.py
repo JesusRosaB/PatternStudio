@@ -100,6 +100,12 @@ def must_write(producer: Any, topic: str, key: bytes, value: bytes) -> int:
     return offset
 
 
+def fill(producer: Any, topic: str) -> None:
+    """Records that the commit has to send first, so that it takes some milliseconds."""
+    for _ in range(500):
+        producer.produce(topic, b"", BARRIER)
+
+
 def _reader(bootstrap: str, isolation: str | None) -> Any:
     conf = {
         "bootstrap.servers": bootstrap,
@@ -161,8 +167,8 @@ def high_watermark(bootstrap: str, topic: str) -> int:
 
 
 def wait_until_settled(bootstrap: str, topic: str) -> None:
-    """Wait until no transaction is open in the topic. A commit may answer before its marker is
-    in the partitions, so a reader may need a moment to see it."""
+    """Wait until no transaction is open in the topic. By the protocol a commit may
+    answer before its marker is in the partitions; no test here has measured such a delay."""
     deadline = time.monotonic() + WAIT_S
     while time.monotonic() < deadline:
         if watermark(bootstrap, topic, "read_committed") == high_watermark(bootstrap, topic):
@@ -209,8 +215,11 @@ def _commit_and_be_killed(bootstrap: str, txn_id: str, config: str, rules: str, 
     must_write(producer, rules, b"r", value.encode())
     must_write(producer, config, b"r", value.encode())
     print("ready", flush=True)
+    fill(producer, rules)
     time.sleep(HOLD_S)
+    print("started", flush=True)
     producer.commit_transaction(CALL_S)
+    print("returned", flush=True)
     time.sleep(WAIT_S)  # until it is killed
 
 
