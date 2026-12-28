@@ -2,7 +2,7 @@
 
 The registry lives in memory, per API process: webhooks must be registered again after a
 restart. Secrets (the URL path and query, header values) are kept for sending only;
-:meth:`Webhook.describe` is the one public view.
+:func:`describe` is the one public view.
 
 The dispatcher subscribes to the alert feed and only appends to the queue of each webhook, so a
 slow endpoint delays neither ingestion nor the other webhooks. If the dispatcher itself falls
@@ -25,6 +25,8 @@ from typing import Any, TypedDict
 
 from patternstudio.api.alerts import Subscription, TooManySubscribers
 from patternstudio.api.backend import AlertFeed
+from patternstudio.api.config_records import WebhookDefinition
+from patternstudio.api.metrics import WEBHOOK_OUTCOMES
 from patternstudio.api.ssrf import Resolver, resolve_webhook_url, validate_webhook_url
 from patternstudio.runtime.webhook import Sender, WebhookSender
 from patternstudio.runtime.webhook_http import parse_target
@@ -59,24 +61,29 @@ class WebhookOut(TypedDict):
 
 @dataclass(frozen=True)
 class Webhook:
-    id: str
-    redacted_url: str
-    header_names: tuple[str, ...]
-    rule_ids: frozenset[str]  # empty: every rule
-    description: str
-    created_at_ms: int
+    definition: WebhookDefinition
+    rule_ids: frozenset[str]  # of the definition; empty: every rule
     sender: WebhookSender
 
+    @property
+    def id(self) -> str:
+        return self.definition.id
+
     def describe(self) -> WebhookOut:
-        return {
-            "id": self.id,
-            "url": self.redacted_url,
-            "header_names": list(self.header_names),
-            "rule_ids": sorted(self.rule_ids),
-            "description": self.description,
-            "created_at_ms": self.created_at_ms,
-            "stats": self.sender.stats(),
-        }
+        return describe(self.definition, self.sender.stats())
+
+
+def describe(definition: WebhookDefinition, stats: dict[str, int] | None = None) -> WebhookOut:
+    """What the API shows, without secrets. No ``stats``: nothing was sent yet."""
+    return {
+        "id": definition.id,
+        "url": _redact(definition.url),
+        "header_names": list(definition.headers),
+        "rule_ids": sorted(set(definition.rule_ids)),
+        "description": definition.description,
+        "created_at_ms": definition.created_at_ms,
+        "stats": dict.fromkeys((*WEBHOOK_OUTCOMES, "queue_depth"), 0) if stats is None else stats,
+    }
 
 
 def _redact(url: str) -> str:
@@ -126,6 +133,19 @@ class WebhookRegistry:
         description: str = "",
     ) -> Webhook:
         """Register a webhook; ``ValueError`` (safe to show) for a bad URL or header."""
+        return self.register(
+            self.define(url, headers=headers, rule_ids=rule_ids, description=description)
+        )
+
+    def define(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        rule_ids: Sequence[str] = (),
+        description: str = "",
+    ) -> WebhookDefinition:
+        """The first, slow half of :meth:`add`: check the URL, choose the id, register nothing."""
         # may wait for DNS: not under the lock, and only a few at a time, because each one holds a
         # thread of the pool that all routes share
         if not self._registering.acquire(blocking=False):
@@ -134,13 +154,23 @@ class WebhookRegistry:
             validate_webhook_url(url, allow_private=self._allow_private, resolver=self._resolver)
         finally:
             self._registering.release()
-        webhook_id = f"wh_{secrets.token_hex(6)}"
+        return WebhookDefinition(
+            id=f"wh_{secrets.token_hex(6)}",
+            url=url,
+            headers=dict(headers or {}),
+            rule_ids=tuple(rule_ids),
+            description=description,
+            created_at_ms=time.time_ns() // 1_000_000,
+        )
+
+    def register(self, definition: WebhookDefinition) -> Webhook:
+        """The second half: ``WebhookLimit``, or ``ValueError`` for a bad header."""
         with self._lock:
             if len(self._webhooks) >= self._max_webhooks:
                 raise WebhookLimit
             sender = WebhookSender(
-                url,
-                headers=headers,
+                definition.url,
+                headers=definition.headers,
                 queue_size=self._queue_size,
                 sender=self._sender,
                 resolve=partial(
@@ -149,18 +179,10 @@ class WebhookRegistry:
                     resolver=self._resolver,
                 ),
                 use_env_proxy=self._use_env_proxy,
-                name=f"{webhook_id}@{parse_target(url).host}",
+                name=f"{definition.id}@{parse_target(definition.url).host}",
             )
-            webhook = Webhook(
-                id=webhook_id,
-                redacted_url=_redact(url),
-                header_names=tuple(headers or ()),
-                rule_ids=frozenset(rule_ids),
-                description=description,
-                created_at_ms=time.time_ns() // 1_000_000,
-                sender=sender,
-            )
-            self._webhooks[webhook_id] = webhook
+            webhook = Webhook(definition, frozenset(definition.rule_ids), sender)
+            self._webhooks[webhook.id] = webhook
         return webhook
 
     def get(self, webhook_id: str) -> Webhook:

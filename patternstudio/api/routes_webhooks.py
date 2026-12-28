@@ -16,6 +16,7 @@ from patternstudio.api.webhooks import (
     WebhookLimit,
     WebhookNotFound,
     WebhookOut,
+    describe,
 )
 
 HeaderName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,64}$")]
@@ -52,12 +53,13 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
         Best effort, in memory: registrations are lost when the server restarts. Header values
         and the URL path are never returned."""
         try:
-            webhook = ctx.webhooks.add(
+            definition = ctx.webhooks.define(
                 body.url,
                 headers=body.headers,
                 rule_ids=body.rule_ids,
                 description=body.description,
             )
+            ctx.changes.run(lambda change: change.webhooks.add(definition), rules=False)
         except ValueError as exc:  # messages are written for the client, without its values
             raise ApiError(422, "invalid_webhook", str(exc)) from None
         except WebhookLimit:
@@ -66,8 +68,8 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
             raise ApiError(
                 429, "busy", "too many registrations at once", headers={"Retry-After": "1"}
             ) from None
-        response.headers["Location"] = f"/v2/webhooks/{webhook.id}"
-        return webhook.describe()
+        response.headers["Location"] = f"/v2/webhooks/{definition.id}"
+        return describe(definition)
 
     @router.get("", response_model=WebhooksOut)
     def list_webhooks() -> WebhooksOut:
@@ -81,7 +83,7 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
     def delete_webhook(webhook_id: str) -> None:
         """Alerts still queued for the webhook are not sent."""
         try:
-            ctx.webhooks.remove(webhook_id)
+            ctx.changes.run(lambda change: change.webhooks.remove(webhook_id), rules=False)
         except WebhookNotFound:
             raise ApiError(404, "webhook_not_found", "webhook not found") from None
 

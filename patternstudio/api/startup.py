@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from patternstudio.api.context import MAX_DEPLOY_ERROR, ApiContext, deploy, log, remove_deleted
+from patternstudio.api.changes import MAX_DEPLOY_ERROR, Change
+from patternstudio.api.context import ApiContext, log
 from patternstudio.api.errors import ApiError
 from patternstudio.api.store import StoreError, UnreadableRule
 
@@ -18,47 +19,50 @@ def republish_rules(ctx: ApiContext) -> None:
     still hold it): it is removed again. Runs under the rule write lock. Rules are read one by
     one, so an unreadable row is marked failed without hiding the rows after it.
     """
-    with ctx.exclusive(wait_forever=True):
-        _retry_removals(ctx)
-        after: str | None = None
-        try:
-            while ids := ctx.store.ids(after=after, limit=PAGE):
-                for rule_id in ids:
-                    _republish(ctx, rule_id)
-                after = ids[-1]
-        except Exception as exc:  # noqa: BLE001 - e.g. sqlite errors: serve what was loaded
-            log.error("startup: reading the rule store failed: %s", type(exc).__name__)
+    ctx.changes.run(_republish_all, wait_forever=True)
 
 
-def _retry_removals(ctx: ApiContext) -> None:
+def _republish_all(change: Change) -> None:
+    _retry_removals(change)
+    after: str | None = None
     try:
-        pending = ctx.store.pending_removals()
+        while ids := change.rules.ids(after=after, limit=PAGE):
+            for rule_id in ids:
+                _republish(change, rule_id)
+            after = ids[-1]
+    except Exception as exc:  # noqa: BLE001 - e.g. sqlite errors: serve what was loaded
+        log.error("startup: reading the rule store failed: %s", type(exc).__name__)
+
+
+def _retry_removals(change: Change) -> None:
+    try:
+        pending = change.rules.pending_removals()
     except Exception as exc:  # noqa: BLE001
         log.error("startup: reading the pending removals failed: %s", type(exc).__name__)
         return
     for rule_id in pending:
         try:
-            remove_deleted(ctx, rule_id)
+            change.unpublish(rule_id)
         except Exception as exc:  # noqa: BLE001 - stays pending
             log.error("startup: deleted rule %s not removed: %s", rule_id, type(exc).__name__)
 
 
-def _republish(ctx: ApiContext, rule_id: str) -> None:
+def _republish(change: Change, rule_id: str) -> None:
     try:
-        _deploy_stored(ctx, rule_id)
+        _deploy_stored(change, rule_id)
     except Exception as exc:  # noqa: BLE001 - one rule must not keep the others from loading
         log.error("startup: rule %s failed: %s", rule_id, type(exc).__name__)
 
 
-def _deploy_stored(ctx: ApiContext, rule_id: str) -> None:
+def _deploy_stored(change: Change, rule_id: str) -> None:
     try:
-        stored = ctx.store.get(rule_id)
+        stored = change.rules.get(rule_id)
         if stored.rule.enabled or stored.deploy_status != "deployed":
-            deploy(ctx, stored)  # marks the outcome with expected_generation
+            change.publish(stored)  # marks the outcome with expected_generation
     except ApiError as exc:
         log.error("startup: rule %s was not deployed: %s", rule_id, exc.code)
     except StoreError as exc:
         why = exc.reason if isinstance(exc, UnreadableRule) else type(exc).__name__
         log.error("startup: rule %s could not be read: %s", rule_id, why)
         error = f"the stored rule could not be read: {why}"[:MAX_DEPLOY_ERROR]
-        ctx.store.mark_deploy(rule_id, "failed", error)
+        change.rules.mark_deploy(rule_id, "failed", error)

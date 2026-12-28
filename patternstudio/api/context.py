@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import logging
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from patternstudio.api.backend import Backend, PartitionKeyMismatch, SplitStreams
-from patternstudio.api.deploy import Deployer, DeployError
 from patternstudio.api.errors import ApiError
 from patternstudio.api.metrics import Metrics
 from patternstudio.api.safety import check_regex_safety
@@ -20,7 +19,6 @@ from patternstudio.api.store import (
     RuleExists,
     RuleNotFound,
     RuleStore,
-    StoredRule,
     StoreError,
     UnreadableRule,
     VersionNotFound,
@@ -30,42 +28,26 @@ from patternstudio.api.webhooks import WebhookRegistry
 from patternstudio.ir.models import Rule
 from patternstudio.nl.provider import NLProvider
 
+if TYPE_CHECKING:
+    from patternstudio.api.changes import Changes
+
 log = logging.getLogger("patternstudio.api")
-MAX_DEPLOY_ERROR = 500
 
 
 @dataclass
 class ApiContext:
+    """``store``, ``streams`` and ``webhooks`` are for reading. The state is changed only by a
+    function that is given to ``changes.run``."""
+
     settings: Settings
     store: RuleStore
-    deployer: Deployer
+    changes: Changes
     streams: StreamRegistry
     backend: Backend
     webhooks: WebhookRegistry
     alert_streams: AlertStreams
     nl: NLProvider | None = None
     metrics: Metrics = field(default_factory=Metrics)
-    # one lock across store write + deployer call + mark_deploy for every rule mutation, so the
-    # runtime always ends in the state of the last store write (and the rule limit holds).
-    write_lock: threading.RLock = field(default_factory=threading.RLock)
-
-    @contextmanager
-    def exclusive(self, *, wait_forever: bool = False) -> Iterator[None]:
-        """Hold the write lock. A change that waits for a broker that is down holds it for seconds:
-        others give up after ``rule_lock_timeout_s`` (503), so that they cannot use up the threads
-        that serve every other request."""
-        timeout = -1.0 if wait_forever else self.settings.rule_lock_timeout_s
-        if not self.write_lock.acquire(timeout=timeout):
-            raise ApiError(
-                503,
-                "rules_busy",
-                "another rule change is taking too long; nothing was changed",
-                headers={"Retry-After": "5"},
-            )
-        try:
-            yield
-        finally:
-            self.write_lock.release()
 
 
 @contextmanager
@@ -143,52 +125,3 @@ def problem_details(problems: list[str]) -> list[dict[str, str]]:
         path, _, message = p.partition(": ")
         out.append({"path": path, "message": message})
     return cap_details(out)
-
-
-def remove_deleted(ctx: ApiContext, rule_id: str) -> None:
-    """Remove a rule the store no longer has from the runtime; raises what the deployer raises,
-    and then the removal stays pending in the store."""
-    ctx.deployer.remove(rule_id)
-    try:
-        ctx.store.clear_removal(rule_id)
-    except Exception as exc:  # noqa: BLE001 - harmless: the removal is just repeated later
-        log.error("clear_removal failed: %s", type(exc).__name__)
-
-
-def deploy(ctx: ApiContext, stored: StoredRule) -> StoredRule:
-    """Push ``stored`` to the runtime and record the outcome; 502 when it fails.
-
-    ``deploy_status`` compares the runtime with the *stored* rule. ``failed`` means the runtime
-    did not confirm the stored version, not that nothing runs: after a failed create usually
-    nothing does, after a failed replace or restore the previous version keeps running, and after
-    a failed disable the rule keeps firing. When a networked backend timed out the change may
-    still have been taken. Repeating the write, or restarting the API, deploys it again.
-    """
-    rule_id = stored.rule.id
-    try:
-        if stored.rule.enabled:
-            ctx.deployer.apply(stored)
-        else:
-            ctx.deployer.remove(rule_id)
-    except DeployError as exc:
-        error = str(exc)[:MAX_DEPLOY_ERROR]
-    except Exception as exc:  # noqa: BLE001 - any deployer failure must not 500 a saved rule
-        log.error("deployer raised %s for rule %s", type(exc).__name__, rule_id)
-        error = "deployer raised an unexpected error"
-    else:
-        try:
-            ctx.store.mark_deploy(rule_id, "deployed", None, expected_generation=stored.generation)
-        except StoreError as exc:
-            log.error("mark_deploy failed: %s", type(exc).__name__)
-        with store_errors():
-            return ctx.store.get(rule_id)
-    try:
-        ctx.store.mark_deploy(rule_id, "failed", error, expected_generation=stored.generation)
-    except StoreError as exc:
-        log.error("mark_deploy failed: %s", type(exc).__name__)
-    raise ApiError(
-        502,
-        "deploy_failed",
-        "the rule was saved but deploying it to the runtime failed",
-        {"rule_id": rule_id, "saved": True, "version": stored.version},
-    )
