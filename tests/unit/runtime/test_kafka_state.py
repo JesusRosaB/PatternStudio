@@ -855,6 +855,8 @@ def test_the_offset_is_committed_once_and_a_stall_does_not_move_it_back(tmp_path
         ManualClock(),
         WorkerConfig(topics={"t": "default"}, snapshot_every_events=1),
     )
+    # processor time moves in steps of 16 ms on Windows; a paced save would wait for the manual clock
+    worker._cpu = lambda: 0.0
     consumer.rebalance("assign", [("t", 0)])
     for _ in range(4):
         worker.step()
