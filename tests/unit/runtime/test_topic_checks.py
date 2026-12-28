@@ -167,6 +167,21 @@ def test_a_stop_ends_the_wait() -> None:
     assert time.now < 1
 
 
+def test_the_watchdog_is_told_between_the_questions(caplog: pytest.LogCaptureFixture) -> None:
+    time, beats = _Time(), []
+    _check(RuntimeError("no broker"), _Writer(), time=time, beat=lambda: beats.append(time.now))
+    assert beats == [0, 1, 2]
+    assert len(caplog.records) == 1
+
+
+def test_a_stop_ends_the_questions(caplog: pytest.LogCaptureFixture) -> None:
+    time = _Time()
+    setting = _check(RuntimeError("no broker"), _Writer(), time=time, stop=lambda: time.now >= 1)
+    assert setting.kind == "unknown"
+    assert time.now == 1
+    assert not caplog.records
+
+
 @pytest.mark.parametrize("policy", ["compact", "compact,delete", "delete, compact"])
 def test_a_compacted_topic_refuses_markers(policy: str) -> None:
     writer = _Writer()
@@ -196,7 +211,9 @@ class _Refusing(FakeProducer):
         super()._deliver(msg, cb)
 
 
-def _run(tmp_path: Path, settings: dict[str, str], *extra: str) -> tuple[int, list[Any], list[str]]:
+def _run(
+    tmp_path: Path, settings: dict[str, str], *extra: str, stop_when_asked: bool = False
+) -> tuple[int, list[Any], list[str]]:
     cluster = FakeCluster()
     cluster.produce("rules", 0, b"a", _rule_json("a"))
     consumer_factory, _, consumers, _ = _factories(cluster)
@@ -212,7 +229,7 @@ def _run(tmp_path: Path, settings: dict[str, str], *extra: str) -> tuple[int, li
             *extra]  # fmt: skip
     code = run(
         build_parser().parse_args(argv),
-        lambda: next(steps) >= 20,
+        lambda: next(steps) >= 20 or (stop_when_asked and bool(asked)),
         consumer_factory=consumer_factory,
         producer_factory=_Refusing,
         read_config=read,
@@ -236,6 +253,12 @@ def test_create_time_does_not_end_the_command(
 ) -> None:
     assert _run(tmp_path, CREATE)[0] == EXIT_OK
     assert "message.timestamp.type=LogAppendTime" in caplog.text
+
+
+def test_a_stop_during_the_check_does_not_join_the_group(tmp_path: Path) -> None:
+    code, consumers, asked = _run(tmp_path, CREATE, stop_when_asked=True)
+    assert (code, asked) == (EXIT_OK, ["t"])
+    assert not any(c.conf["group.id"] == "g1" for c in consumers)
 
 
 def test_event_time_needs_no_check(tmp_path: Path) -> None:

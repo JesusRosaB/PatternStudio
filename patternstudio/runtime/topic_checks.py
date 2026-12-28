@@ -69,16 +69,17 @@ def check_events_topic(
     With append times, ``writer`` writes one marker to partition 0. :class:`TopicCheckError` if the
     broker refuses it to ``principal`` (the name that the worker logs in with, or ``""``), and
     :class:`SourceError` if the topic is compacted, because a compacted topic takes no marker. No
-    answer is only a warning: the cluster may be starting. ``writer=None``, for event-time mode:
-    nothing is written or logged, since neither the setting nor the permission matters there."""
-    config, failure = read_topic_config(topic, read_config, sleep)
+    answer is only a warning: the cluster may be starting. ``stop`` ends the check early.
+    ``writer=None``, for event-time mode: nothing is written or logged, since neither the setting
+    nor the permission matters there."""
+    config, failure = read_topic_config(topic, read_config, sleep, stop=stop, beat=beat)
     value = (config or {}).get(SETTING)
     kinds: dict[str | None, TimeSetting] = {
         APPEND_TIME: TimeSetting("append"),
         "CreateTime": TimeSetting("create"),
     }
     setting = kinds.get(value, TimeSetting("unknown"))
-    if writer is None:
+    if writer is None or stop():
         return setting
     compacted = "compact" in (config or {}).get("cleanup.policy", "")
     if setting.kind == "append":
@@ -88,7 +89,6 @@ def check_events_topic(
                 f"events topic {topic!r} is compacted, so it refuses the time markers that "
                 f"absences need. Set cleanup.policy=delete ({command})"
             )
-        beat()
         _check_marker(topic, writer, principal, stop, beat, sleep, monotonic)
     elif setting.kind == "create":
         logger.warning(

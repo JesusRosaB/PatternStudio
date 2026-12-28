@@ -614,7 +614,6 @@ def run(
             read_config = _config_reader(args.bootstrap, consumer_config, CONFIG_TIMEOUT_S)
         if marker_writer is not None and read_config is not None:
             for topic in config.topics:
-                watchdog.beat()
                 check_events_topic(
                     topic,
                     read_config,
@@ -624,6 +623,8 @@ def run(
                     beat=watchdog.beat,
                     sleep=sleep,
                 )
+                if stop():
+                    return EXIT_OK
         try:
             source = KafkaSource(
                 args.bootstrap,

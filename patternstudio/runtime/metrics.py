@@ -96,7 +96,7 @@ _HELP: dict[str, str] = {
     "matches": "Matches emitted to the sink.",
     "rule_errors": "Rule errors isolated by the engines.",
     "dead_lettered": "Records handed to the dead-letter path.",
-    "future_timestamps": "Records refused because their time is too far ahead of the clock.",
+    "future_timestamps": "Records refused because their time is too far in the future.",
     "dead_letter_failures": "Dead-letter puts that raised (record consumed anyway).",
     "records_quarantined": "Poison records skipped after repeated failures.",
     "partition_resets": "Partitions rebuilt from their last good snapshot.",

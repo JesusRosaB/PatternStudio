@@ -178,6 +178,13 @@ def test_time_never_steps_back_in_a_partition() -> None:
     assert len(cmp.replay(changes(absence()), log)) == 2
 
 
+def test_a_good_event_after_a_step_back_of_hours_is_not_left_out() -> None:
+    """As in the worker, an event is from the future if it is ahead of the largest append time."""
+    pay = PAY | {"timestamp": T0 + 5000}
+    log = [record(0, ORDER, T0), record(1, pay, T0 - 7_200_000, "b"), marker(2, T0 + 60_000)]
+    assert cmp.replay(changes(absence()), log) == {}
+
+
 def test_each_partition_has_its_own_time() -> None:
     log = [record(0, ORDER, T0), marker(0, T0 + 60_000, partition=1)]
     assert cmp.replay(changes(absence()), log) == {}

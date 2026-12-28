@@ -405,14 +405,22 @@ CONFIG_TRIES = 3
 
 
 def read_topic_config(
-    topic: str, read: ConfigReader, sleep: Callable[[float], None] = time.sleep
+    topic: str,
+    read: ConfigReader,
+    sleep: Callable[[float], None] = time.sleep,
+    *,
+    stop: Callable[[], bool] = lambda: False,
+    beat: Callable[[], None] = lambda: None,
 ) -> tuple[Mapping[str, str] | None, Exception | None]:
     """The settings of ``topic``, or ``None`` and why they could not be read: the ACL is missing, or
-    ``CONFIG_TRIES`` failures."""
+    ``CONFIG_TRIES`` failures. ``stop`` ends the tries; ``beat`` is called before each."""
     failure: Exception | None = None
     for attempt in range(CONFIG_TRIES):
         if attempt:
             sleep(1.0)
+            if stop():
+                break
+        beat()
         try:
             return read(topic), None
         except Exception as exc:  # noqa: BLE001 - any client error

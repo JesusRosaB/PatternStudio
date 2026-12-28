@@ -130,11 +130,16 @@ nothing about events that arrived in it.
 dead-letter path instead of the engine (``metrics["future_timestamps"]``, also in
 ``metrics["dead_lettered"]``). Accepting it would move an event-time watermark ahead of every other
 producer: all their events would be late, also after a restart, since the watermark is saved. Ahead
-of what: of the append time of its record, so the answer is the same whenever the record is read and
-an event without a ``timestamp`` is never refused. In broker time, of the largest append time read
-so far, or a broker whose clock went back would make good events disappear. A record without an
-append time is compared with the clock of the worker: a replay long after may accept what the first
-run refused, and a worker whose clock is behind by more than the limit refuses good events.
+of what: of the largest append time read so far, so the answer is the same whenever the record is
+read, an event without a ``timestamp`` is never refused, and a broker whose clock went back makes no
+good event disappear. In broker time the snapshot holds that time. With an event-time policy nothing
+saves it: after a restart or a move, a broker whose clock is behind by more than the limit makes
+good events disappear until a record with a right append time is read. The same happens if its clock
+is wrong from the first record on. The clock of the worker is no way out: an event from the future
+that is read late enough would look good to it, and move the watermark ahead of the events after it.
+A record without an append time is compared with the clock of the worker all the same: a replay long
+after may accept what the first run refused, and a worker whose clock is behind by more than the
+limit refuses good events.
 
 **Rule versions.** The worker mirrors :meth:`PartitionRuntime.apply_rule`: an update older
 than the remembered version of its ``rule_id`` is ignored, and so is a same-version tombstone
@@ -626,6 +631,9 @@ class Worker:
         self._stopped: dict[TopicPartition, tuple[int, int]] = {}
         # partitions whose last record had no append time (not with an event-time policy)
         self._create_time: set[TopicPartition] = set()
+        # the largest append time read, with an event-time policy (else the partition knows it).
+        # Not saved, but kept when a partition is reset
+        self._newest_append: dict[TopicPartition, int] = {}
         # partitions whose broker clock went back: for how many s that is known, and by how many ms
         self._clock_back: dict[TopicPartition, tuple[float, int]] = {}
         self._save_switch: set[TopicPartition] = set()  # to be saved after the current record
@@ -980,6 +988,7 @@ class Worker:
         self._poison.pop(tp, None)
         self._stopped.pop(tp, None)
         self._episodes.pop(tp, None)
+        self._newest_append.pop(tp, None)
         if self._markers is not None:
             self._markers.forget(tp)
         self._skips_logged = {s for s in self._skips_logged if s[0] != tp}
@@ -1846,6 +1855,7 @@ class Worker:
         asleep = self._asleep
         event_time = self._event_time
         create_time = self._create_time
+        newest_append = self._newest_append
         save_switch = self._save_switch
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
@@ -1907,6 +1917,8 @@ class Worker:
                             self._wake(tp, arrival)
                         create_time.add(tp)
                         rule_now = arrival
+                elif rec.append_time:
+                    newest_append[tp] = max(rec.ts_ms, newest_append.get(tp, rec.ts_ms))
                 event_ts: int | None = None  # of the event the engine processed
                 if poison and rec.offset in poison.get(tp, ()):
                     pass  # quarantined poison record: already dead-lettered, consumed
@@ -1918,11 +1930,13 @@ class Worker:
                     try:
                         event, ts_ms = decode_record(rec)
                         decoded = True
-                        reference = arrival
                         if rec.append_time:  # not ``arrival``: its clock may be wrong
-                            newest = None if rt.clock is None else rt.clock.newest_ms
-                            reference = rec.ts_ms if newest is None else newest
-                        check_future_skew(ts_ms, reference, max_skew)
+                            clock = rt.clock
+                            newest = newest_append[tp] if clock is None else clock.newest_ms
+                            assert newest is not None
+                            check_future_skew(ts_ms, newest, max_skew, "the append time")
+                        else:
+                            check_future_skew(ts_ms, arrival, max_skew)
                     except DecodeError as exc:
                         if decoded:
                             self.metrics["future_timestamps"] += 1

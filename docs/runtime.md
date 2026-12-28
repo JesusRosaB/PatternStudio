@@ -175,7 +175,7 @@ Kafka topic (`kafka_state.py`), in files and in memory (`snapshot.py`).
 - Events are UTF-8 strict-JSON objects (no `NaN`/`Infinity`, nesting at most 64 levels). The event
   timestamp is the `timestamp` field (int or float, **epoch milliseconds**) or, if absent, the
   record timestamp. An event whose `timestamp` is more than `--max-future-skew-ms` (default one hour) ahead of the
-  time at which the broker stored it is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
+  time at which the broker stored it (of the largest such time read so far in the partition) is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
   a device with a wrong clock or a producer that sends microseconds, would otherwise move the
   event-time watermark ahead of everybody else, and every later event would be dropped as late, also
   after a restart. An event under the limit still moves the watermark ahead by up to that much, so
@@ -526,7 +526,7 @@ sequences and windows, because 2.0 does not read the state that is saved from th
 | State TTL | Counted in the time of the partition | A partition without events keeps its keys until its next record. Its state cannot grow meanwhile |
 | A rule without state (one event, no cooldown) | The alert has the event's own `timestamp`, if there is one | None. The field says when the thing happened, and nothing else depends on it |
 | Other alerts: `ts_ms` | Append time of the last event, or the time at which the absence was due | Can be long before the alert is sent, which is in `emitted_at_ms` (clock of the worker) |
-| `--max-future-skew-ms` | The event's own `timestamp` is compared with the append time (the largest one read so far) | Does not depend on when the event is read |
+| `--max-future-skew-ms` | The event's own `timestamp` is compared with the largest append time read so far in the partition | Does not depend on when the event is read. With `--event-time` that time is not saved: a worker that takes the partition over starts with the next record |
 
 With `--event-time` only the last row applies, and an event without a `timestamp` gets the append time.
 
@@ -539,7 +539,10 @@ With `--event-time` only the last row applies, and an event without a `timestamp
 - **The clocks of the brokers count, so synchronise them (NTP).** The time of a partition never goes back. If a broker takes over whose clock
   is behind, time stands still until it has caught up: more than 10 s are logged and counted (`append_time_steps_back`), and after a minute
   `/healthz` answers 503. A broker whose clock is ahead makes absences alert early. `broker_clock_difference_ms` shows the difference to the
-  worker, and more than 5 s are logged. The clock of a worker should be right as well: it dates `emitted_at_ms`, and tells roughly when an absence is due.
+  worker, and more than 5 s are logged. **A broker whose clock is behind by more than `--max-future-skew-ms` from the first record on makes the
+  workers refuse all good events that have a `timestamp`**, because they seem to come from the future: `future_timestamps` grows, and they are lost
+  unless there is a `--dead-letter-topic`. If the clock goes back later, the largest append time protects them; with `--event-time` only until the worker restarts
+  or the partition moves. The worker does not ask its own clock instead: read late, an event from the future would look good to it. The clock of a worker should be right as well: it dates `emitted_at_ms`, and tells roughly when an absence is due.
 
 **Time markers.** In a partition without new events nothing tells what time it is. So when an absence is due there, the worker writes a
 *time marker* to the events topic and reads it back: a record without a value, with the header `patternstudio-time`. Everything
