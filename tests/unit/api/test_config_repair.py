@@ -383,6 +383,87 @@ def test_other_settings_are_refused(
     assert name in text and f"is {there} there and {here} here" in text
 
 
+SHARED = dataclasses.replace(META, shared=True)
+
+
+def metas(cluster: Cluster) -> list[Any]:
+    """Every ``["meta"]`` record that was written, oldest first."""
+    return [v for k, v in cluster.log.committed(CONFIG) if k == encode_key(("meta",))]
+
+
+@pytest.mark.parametrize("answer", ["", "lost, done", "lost, not done"])
+def test_the_events_topic_can_become_a_shared_one(
+    cluster: Cluster, one: Instance, caplog: pytest.LogCaptureFixture, answer: str
+) -> None:
+    before = dataclasses.replace(META, imported="2026-12-28")
+    settle_meta(one.writer, before, {})
+    create(one, "a")
+    if answer:
+        lost = kafka_error(KAFKA_ERROR_CODES["_TIMED_OUT"], "_TIMED_OUT")
+        cluster.log.fail_at("commit", lost, done=answer == "lost, done")
+    caplog.clear()
+    settle_meta(one.writer, SHARED, {})
+    after = dataclasses.replace(before, shared=True)  # the mark of the import stays
+    assert metas(cluster) == [encode_value(before), encode_value(after)]
+    [line] = [m for m in caplog.messages if "is now a shared one" in m]
+    assert "'ev'" in line and "'cfg'" in line
+    caplog.clear()
+    settle_meta(one.writer, SHARED, {})  # the next start has nothing to change
+    assert len(metas(cluster)) == 2 and "is now" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"event_key_fields": ("u",)},
+        {"events_topic": "all"},
+        {"rules_topic": "old"},
+        {"default_stream": "main"},
+    ],
+)
+def test_nothing_else_may_change_with_it(
+    cluster: Cluster, one: Instance, other: dict[str, Any]
+) -> None:
+    settle_meta(one.writer, META, {})
+    with pytest.raises(StartRefused, match="other settings"):
+        settle_meta(one.writer, dataclasses.replace(SHARED, **other), {})
+    assert metas(cluster) == [encode_value(META)]
+
+
+def test_a_start_that_is_refused_does_not_share_the_topic(cluster: Cluster, one: Instance) -> None:
+    settle_meta(one.writer, META, {})
+    with pytest.raises(StartRefused, match="holds no rule"):
+        settle_meta(one.writer, SHARED, {"a": (0, b"{}")})
+    assert metas(cluster) == [encode_value(META)]
+
+
+def test_instances_that_start_together_share_the_topic_once(cluster: Cluster) -> None:
+    """Whatever the order: those with the option go on, and one without it goes on only if it was
+    first. It has the same settings then as one that was running."""
+    settle_meta(cluster.instance().writer, META, {})
+    options = [SHARED, META, SHARED, SHARED]
+    instances = [cluster.instance() for _ in options]
+    failed: list[tuple[bool, Exception]] = []
+
+    def settle(instance: Instance, expected: Any) -> None:
+        try:
+            settle_meta(instance.writer, expected, {})
+        except Exception as exc:  # noqa: BLE001 - looked at below
+            failed.append((expected.shared, exc))
+
+    threads = [
+        threading.Thread(target=settle, args=pair) for pair in zip(instances, options, strict=True)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert all(not shared and isinstance(exc, StartRefused) for shared, exc in failed), failed
+    assert metas(cluster) == [encode_value(META), encode_value(SHARED)]
+    with pytest.raises(StartRefused, match="is True there and False here"):
+        settle_meta(instances[1].writer, META, {})  # its next start
+
+
 def test_the_import_mark_is_no_other_setting(one: Instance) -> None:
     settle_meta(one.writer, dataclasses.replace(META, imported="2026-12-28"), {})
     settle_meta(one.writer, META, {})

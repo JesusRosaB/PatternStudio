@@ -145,11 +145,17 @@ def settle_meta(
     is another one now, a live rule may be one that was made and deleted since, or not:
     :class:`LookAgain`, with newer records.
 
+    One setting can change, once and in one direction: the events topic becomes a shared one
+    (:func:`check_meta`). The rest of ``["meta"]`` stays as it is.
+
     If several instances start together, one writes it and the others compare. This is a transaction
     even if there is nothing to write, so it also shows whether this user may make changes. Raises
     :class:`StartRefused`."""
 
+    sharing = False  # kept if the answer to the commit is lost and ``work`` runs again
+
     def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
+        nonlocal sharing
         check_settings(writer.config_topic, state, expected)
         live = sorted(rule_id for rule_id, (_, value) in newest_rules.items() if value)
         if live and not state.holds_rules:
@@ -161,11 +167,21 @@ def settle_meta(
                 "belong to an API with a database? To start without them, use a new config topic "
                 "and a new rules topic, or write a tombstone for each of them into the rules topic"
             )
+        meta = expected
         if state.meta is not None:
-            return None, None
-        return None, Draft([], lambda _: [(("meta",), expected)])
+            if state.meta.shared == expected.shared:
+                return None, None
+            meta, sharing = dataclasses.replace(state.meta, shared=True), True
+        return None, Draft([], lambda _: [(("meta",), meta)])
 
     _persist(writer, work, time.monotonic() + timeout_s)
+    if sharing:
+        log.warning(
+            "events topic %r is now a shared one, and config topic %r says so. This cannot be "
+            "undone: an instance without --shared-events-topic does not start any more. Every "
+            "worker must run with --shared-events for the topic",
+            *(expected.events_topic, writer.config_topic),
+        )
 
 
 def check_settings(topic: str, state: ConfigState, expected: Meta) -> None:
@@ -181,7 +197,12 @@ def check_settings(topic: str, state: ConfigState, expected: Meta) -> None:
 
 def check_meta(topic: str, found: Meta, expected: Meta) -> None:
     """Raises :class:`StartRefused` if instances with these settings must not work together: they
-    would send the events of one key to different partitions, or the rules to different workers."""
+    would send the events of one key to different partitions, or the rules to different workers.
+
+    No reason to refuse: the topic had one stream and is a shared one for this instance, and nothing
+    else differs. Instances that still run without the option do no harm: they take events of the
+    default stream only, and write them without a name, which means the same stream, with the same
+    keys. The other way round is refused, as there may be rules that join streams by then."""
     names = {
         "event_key_fields": "event key fields (PATTERNSTUDIO_API_EVENT_KEY_FIELDS)",
         "events_topic": "events topic (--events-topic or --shared-events-topic)",
@@ -189,12 +210,13 @@ def check_meta(topic: str, found: Meta, expected: Meta) -> None:
         "default_stream": "default stream (TOPIC=STREAM of the events topic)",
         "shared": "several streams in the events topic (--shared-events-topic)",
     }
+    differ = [name for name in names if getattr(found, name) != getattr(expected, name)]
     wrong = [
-        f"{what} is {_shown(getattr(found, name))} there and {_shown(getattr(expected, name))} here"
-        for name, what in names.items()
-        if getattr(found, name) != getattr(expected, name)
+        f"{names[name]} is {_shown(getattr(found, name))} there and "
+        f"{_shown(getattr(expected, name))} here"
+        for name in differ
     ]
-    if wrong:
+    if differ and not (differ == ["shared"] and expected.shared):
         raise StartRefused(
             f"config topic {topic!r} belongs to instances with other settings: {'; '.join(wrong)}"
         )

@@ -80,7 +80,7 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
 - The topic must have **one partition** and be compacted. The rules topic must have one partition too.
   `--config-topic` needs `--bootstrap`, and excludes `--db` and `PATTERNSTUDIO_API_DB` (exit code 2).
 - **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
-  writes them into the topic, and they cannot be changed afterwards. One with other settings ends with code 1, and
+  writes them into the topic, and they cannot be changed afterwards, with [one exception](#from-one-stream-to-a-shared-topic). One with other settings ends with code 1, and
   its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.
 - **At the start** an instance reads both topics and does not publish every rule again. It writes only those
   whose record in the rules topic is missing or is not the one that the config topic names, and logs their ids.
@@ -106,6 +106,22 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
 - **Not shared yet:** the alerts in memory and their `seq` numbers, the limits of the assistant and of
   dry-runs, connections and metrics are those of one instance. **Webhooks are stored but not delivered** in
   this mode; the log says so at the start. `--webhooks-topic` is reserved for that.
+
+#### From one stream to a shared topic
+
+A deployment with a config topic can change from `--events-topic T=S` to `--shared-events-topic T=S`, with the same topic
+and default stream and nothing else different. This works in one direction only.
+
+1. Restart every worker with `--shared-events T=S`, one by one. The API does not check this.
+2. Restart the API instances with `--shared-events-topic T=S`, one by one. The first one writes the change into the
+   config topic and logs a warning. If several start at the same time, one writes it and the others find it done.
+3. Only when all instances have the option, send events of other streams and create rules that join streams.
+
+Between the first and the last restart, an instance without the option goes on. It takes events of stream `S`, which
+count for the same stream and the same keys, and rejects those of other streams: they are not in `failed`, so a client
+that sends them too early loses them. For a rule that joins streams it answers 409 `streams_not_joinable`, but
+it lists, disables and deletes those that others created. It logs once that it must be restarted with the option. Without it,
+**it does not start again** (exit code 1), also after a crash; nor does any other instance without it.
 
 ## Authentication
 

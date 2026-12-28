@@ -112,6 +112,7 @@ class Api:
         """``rules``: which of the topics is the rules topic."""
         self.name = name
         self.rules = rules
+        self.events_option = "--events-topic"
         self.topics = topics
         self.env = env
         self.log = logs / f"{name}.log"
@@ -128,7 +129,7 @@ class Api:
         command = [
             sys.executable, "-m", "patternstudio.api", "serve", "--port", str(self.port),
             "--bootstrap", BOOTSTRAP, "--config-topic", self.topics["config"],
-            "--rules-topic", self.topics[self.rules], "--events-topic", self.topics["events"],
+            "--rules-topic", self.topics[self.rules], self.events_option, self.topics["events"],
             "--alerts-topic", self.topics["alerts"],
         ]  # fmt: skip
         own = {

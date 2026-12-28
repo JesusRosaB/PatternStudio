@@ -10,7 +10,9 @@ are those of the others (``["meta"]``), and has repaired the rules topic
 at most a few minutes, and the log says why. :meth:`Replica.cancel` ends a start that waits.
 
 **While it runs** a thread looks for records in the rules topic that did not come through the config
-topic, and lets the idle producer report what it has to say. If the reader stops for good, because
+topic, and lets the idle producer report what it has to say. It also says once if another instance
+has made the events topic a shared one: this instance goes on, but cannot start again without that
+option. If the reader stops for good, because
 the topic was made again or holds a newer format, the instance goes on answering from what it knows
 and refuses every change.
 """
@@ -101,7 +103,7 @@ class Replica:
         self._reader = reader
         self._rules_reader = rules_reader
         self._writer = writer
-        self._expected = expected
+        self.expected = expected
         self._foreign = ForeignRules(reader, rules_reader)
         self._allowed = allowed
         self._principal = principal
@@ -149,7 +151,7 @@ class Replica:
         limit = self._load_timeout_s
         self._load(self._reader)
         # before others are disturbed by a transaction, or it writes into a topic of others
-        check_settings(self._reader.topic, self.state, self._expected)
+        check_settings(self._reader.topic, self.state, self.expected)
         self._load(self._rules_reader)
         for look in range(1, LOOKS + 1):
             # in this order: see "What is compared" in config_repair
@@ -159,7 +161,7 @@ class Replica:
             end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
             try:
                 settle_meta(
-                    self._writer, self._expected, newest, rules_changed=changed, timeout_s=limit
+                    self._writer, self.expected, newest, rules_changed=changed, timeout_s=limit
                 )
             except LookAgain:
                 if look == LOOKS:
@@ -198,12 +200,27 @@ class Replica:
                     f"no permission: {self._principal} needs {operation} on topic {topic!r}"
                 )
 
+    def _check_shared(self) -> bool:
+        """Whether it was said that this instance needs the option of the others."""
+        meta = self.state.meta
+        if meta is None or meta.shared == self.expected.shared:
+            return False
+        log.warning(
+            "another instance has made events topic %r a shared one. This instance goes on with "
+            "stream %r only. Restart it with --shared-events-topic: without it, it does not start "
+            "any more",
+            *(meta.events_topic, meta.default_stream),
+        )
+        return True
+
     def _tend(self) -> None:
         rounds = 0
+        said = False
         while not self._stopping.wait(self._tend_every_s):
             rounds += 1
             try:
                 self._writer.serve()
+                said = said or self._check_shared()
                 if rounds % CHECK_EVERY == 0:
                     self._foreign.check()
             except Exception as exc:  # noqa: BLE001 - the thread must outlive any client error

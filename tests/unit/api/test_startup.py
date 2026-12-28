@@ -26,6 +26,7 @@ from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.kafka import KAFKA_ERROR_CODES
+from patternstudio.runtime.streams import STREAM_HEADER
 
 from . import fake_kafka
 from .conftest import TOKEN
@@ -254,6 +255,7 @@ class Instances:
             producer_factory=self.events.producer,
             consumer_factory=self.events.consumer,
             rules_from=made.state,
+            shared=made.expected.shared,
         )
         settings = Settings(tokens=(TOKEN,), event_key_fields=("k",), allow_private_webhooks=True)
         app = create_app(settings, backend=backend, replica=made)
@@ -374,7 +376,6 @@ def test_the_backend_writes_no_rules(cluster: Instances) -> None:
         ({"events_topic": "other"}, ("events topic", "'ev'", "'other'")),
         ({"rules_topic": "other"}, ("rules topic", "'rules'", "'other'")),
         ({"default_stream": "main"}, ("default stream", "'default'", "'main'")),
-        ({"shared": True}, ("shared", "False", "True")),
     ],
 )
 def test_an_instance_with_other_settings_does_not_start(
@@ -388,6 +389,44 @@ def test_an_instance_with_other_settings_does_not_start(
     cluster.refused(expected=dataclasses.replace(META, **other))
     assert all(value in caplog.text for value in values), caplog.text
     assert len(cluster.log.producers) == producers  # it did not disturb the others
+
+
+def test_an_instance_that_runs_goes_on_when_another_one_shares_the_topic(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The instances get the option one by one."""
+    old = cluster.start()
+    shared = dataclasses.replace(META, shared=True)
+    new = cluster.start(expected=shared)
+    eventually(lambda: "--shared-events-topic" in caplog.text)  # the old one says what to do
+    steps = [{"event": {"kind": "event", "stream": s}} for s in ("a", "b")]
+    join = threshold("j", **KEYED) | {
+        "pattern": {"kind": "sequence", "within_ms": 60_000, "steps": steps}
+    }
+    assert old.post("/v2/rules", json=join).json()["error"]["code"] == "streams_not_joinable"
+    assert new.post("/v2/rules", json=join).status_code == 201
+    eventually(lambda: old.get("/v2/rules/j").status_code == 200)
+    assert old.post("/v2/rules", json=threshold("hot", **KEYED)).status_code == 201
+
+    assert old.post("/v2/rules/j/disable").status_code == 200  # but it can stop such a rule
+    assert old.post("/v2/rules/j/enable").json()["error"]["code"] == "streams_not_joinable"
+    assert old.delete("/v2/rules/j").status_code == 204
+
+    event = {"k": 1, "t": 1}
+    assert old.post("/v2/events/default", json=event).json()["accepted"] == 1
+    assert new.post("/v2/events/default", json=event).json()["accepted"] == 1
+    (plain, named), (first, second) = cluster.events.headers, cluster.events.sent
+    assert first == second  # so both are of the default stream, in the same partition
+    assert plain == () and named == ((STREAM_HEADER, b"default"),)
+    refused = old.post("/v2/events/a", json=event).json()
+    assert (refused["accepted"], refused["failed"]) == (0, [])
+    assert caplog.text.count("Restart it with --shared-events-topic") == 1
+
+    producers = len(cluster.log.producers)
+    cluster.refused()  # nobody starts without the option any more
+    assert "is True there and False here" in caplog.text
+    assert len(cluster.log.producers) == producers
+    cluster.start(expected=shared)
 
 
 def newer(cluster: Instances) -> None:
