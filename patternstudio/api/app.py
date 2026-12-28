@@ -24,6 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import patternstudio
 from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorized
 from patternstudio.api.backend import Backend, BackendDeployer
+from patternstudio.api.changes import LocalChanges
 from patternstudio.api.console import console_routes, is_console_request
 from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
@@ -231,22 +232,26 @@ def create_app(
     if streams is None:
         in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
         streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
+    if store is None:
+        store = SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions)
+    if webhooks is None:
+        webhooks = WebhookRegistry(
+            allow_private=settings.allow_private_webhooks,
+            use_env_proxy=settings.webhook_use_env_proxy,
+        )
     ctx = ApiContext(
         settings=settings,
-        store=store
-        if store is not None
-        else SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions),
-        deployer=deployer if deployer is not None else BackendDeployer(backend),
+        store=store,
+        changes=LocalChanges(
+            store,
+            deployer if deployer is not None else BackendDeployer(backend),
+            streams,
+            webhooks,
+            timeout_s=settings.rule_lock_timeout_s,
+        ),
         streams=streams,
         backend=backend,
-        webhooks=(
-            webhooks
-            if webhooks is not None
-            else WebhookRegistry(
-                allow_private=settings.allow_private_webhooks,
-                use_env_proxy=settings.webhook_use_env_proxy,
-            )
-        ),
+        webhooks=webhooks,
         alert_streams=AlertStreams(settings.sse_heartbeat_s, settings.sse_send_timeout_s),
         nl=nl,
     )

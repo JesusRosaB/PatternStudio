@@ -9,13 +9,12 @@ from fastapi import APIRouter, Body, Query, Request, Response
 from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict
 
+from patternstudio.api.changes import Change
 from patternstudio.api.context import (
     ApiContext,
-    deploy,
     ensure_runnable,
     ensure_safe_regex,
     log,
-    remove_deleted,
     store_errors,
 )
 from patternstudio.api.errors import ApiError
@@ -27,7 +26,14 @@ from patternstudio.api.schemas import (
     parse_rule_payload,
     stored_out,
 )
-from patternstudio.api.store import InvalidVersion, RuleNotFound, RuleVersion, UnreadableRule
+from patternstudio.api.store import (
+    InvalidVersion,
+    RuleNotFound,
+    RuleStore,
+    RuleVersion,
+    StoredRule,
+    UnreadableRule,
+)
 from patternstudio.explain import Explanation, Lang, explain
 from patternstudio.ir.models import Rule
 
@@ -84,14 +90,17 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
-        with ctx.exclusive():
+
+        def work(change: Change) -> StoredRule:
             with store_errors():
-                if ctx.store.count() >= ctx.settings.max_rules:
+                if change.rules.count() >= ctx.settings.max_rules:
                     raise ApiError(
                         409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
                     )
-                stored = ctx.store.create(rule)
-            stored = deploy(ctx, stored)
+                stored = change.rules.create(rule)
+            return change.publish(stored)
+
+        stored = ctx.changes.run(work).value
         response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
         return stored_out(stored)
 
@@ -133,14 +142,16 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         with store_errors():
             return stored_out(ctx.store.get(rule_id))
 
-    def _ensure_unchanged(rule: Rule, version: int | None, updated_at_ms: int | None) -> None:
+    def _ensure_unchanged(
+        rules: RuleStore, rule: Rule, version: int | None, updated_at_ms: int | None
+    ) -> None:
         """409 when the stored rule is not the one that the client started from."""
-        now = ctx.store.stamp(rule.id)
+        now = rules.stamp(rule.id)
         if version in (None, now[0]) and updated_at_ms in (None, now[1]):
             return
         try:
             # as text, like the store: for Python the values true, 1 and 1.0 are equal
-            if ctx.store.get(rule.id).rule.model_dump_json() == rule.model_dump_json():
+            if rules.get(rule.id).rule.model_dump_json() == rule.model_dump_json():
                 return  # the change is there already: the answer to an earlier try was lost
         except UnreadableRule:
             pass
@@ -166,27 +177,31 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
-        with ctx.exclusive():
+
+        def work(change: Change) -> StoredRule:
             with store_errors():
                 if expected_version is not None or expected_updated_at_ms is not None:
-                    _ensure_unchanged(rule, expected_version, expected_updated_at_ms)
-                stored = ctx.store.replace(rule)
-            return stored_out(deploy(ctx, stored))
+                    _ensure_unchanged(change.rules, rule, expected_version, expected_updated_at_ms)
+                stored = change.rules.replace(rule)
+            return change.publish(stored)
+
+        return stored_out(ctx.changes.run(work).value)
 
     @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
     def delete_rule(rule_id: RuleId) -> Response:
         """Delete the rule. After a 502 the rule is gone from the store but its removal from
         the runtime is still pending: the same DELETE tries again, and so does every startup."""
-        with ctx.exclusive():
+
+        def work(change: Change) -> None:
             with store_errors():
                 try:
-                    ctx.store.delete(rule_id)
+                    change.rules.delete(rule_id)
                 except RuleNotFound:
-                    if rule_id not in ctx.store.pending_removals():
+                    if rule_id not in change.rules.pending_removals():
                         raise
             try:
-                remove_deleted(ctx, rule_id)
-            except Exception as exc:  # noqa: BLE001 - see deploy(): rule is already deleted
+                change.unpublish(rule_id)
+            except Exception as exc:  # noqa: BLE001 - see publish(): rule is already deleted
                 log.error("deployer remove failed for deleted rule: %s", type(exc).__name__)
                 raise ApiError(
                     502,
@@ -199,18 +214,22 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                         "retry (the next startup retries too)",
                     },
                 ) from None
+
+        ctx.changes.run(work)
         return Response(status_code=204)
 
     def _set_enabled(rule_id: str, enabled: bool) -> StoredRuleOut:
-        with ctx.exclusive():
+        def work(change: Change) -> StoredRule:
             with store_errors():
-                rule = ctx.store.get(rule_id).rule  # an unreadable one: refused before the write
+                rule = change.rules.get(rule_id).rule  # an unreadable one: refused before the write
             if enabled:
                 ensure_safe_regex(rule, ctx.settings)  # it may have been stored under older limits
                 ensure_runnable(ctx, rule)
             with store_errors():
-                stored = ctx.store.set_enabled(rule_id, enabled)
-            return stored_out(deploy(ctx, stored))
+                stored = change.rules.set_enabled(rule_id, enabled)
+            return change.publish(stored)
+
+        return stored_out(ctx.changes.run(work).value)
 
     @router.post("/rules/{rule_id}/enable", response_model=StoredRuleOut)
     def enable_rule(rule_id: RuleId) -> StoredRuleOut:
@@ -245,17 +264,19 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=StoredRuleOut)
     def restore_version(rule_id: RuleId, version: VersionNo) -> StoredRuleOut:
-        with ctx.exclusive():
+        def work(change: Change) -> StoredRule:
             with store_errors():
-                old = ctx.store.get_version(rule_id, version)
-                enabled = ctx.store.is_enabled(rule_id)  # the current rule may be unreadable
+                old = change.rules.get_version(rule_id, version)
+                enabled = change.rules.is_enabled(rule_id)  # the current rule may be unreadable
             # restore the rule body only: the current enabled flag is kept
             rule = old.rule.model_copy(update={"enabled": enabled}, deep=True)
             ensure_safe_regex(rule, ctx.settings)
             if rule.enabled:
                 ensure_runnable(ctx, rule)
             with store_errors():
-                stored = ctx.store.replace(rule, note=f"restore of version {version}")
-            return stored_out(deploy(ctx, stored))
+                stored = change.rules.replace(rule, note=f"restore of version {version}")
+            return change.publish(stored)
+
+        return stored_out(ctx.changes.run(work).value)
 
     return router

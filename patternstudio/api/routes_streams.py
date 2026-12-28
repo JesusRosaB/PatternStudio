@@ -35,7 +35,9 @@ def build_streams_router(ctx: ApiContext) -> APIRouter:
     def put_stream(name: StreamName, body: StreamBody, response: Response) -> StreamOut:
         schema = StreamSchema(dict(body.fields), body.description)
         try:
-            created = ctx.streams.put(name, schema)
+            created = ctx.changes.run(
+                lambda change: change.streams.put(name, schema), rules=False
+            ).value
         except StreamLimitError:
             raise ApiError(
                 409, "stream_limit", f"at most {MAX_STREAMS} streams can be registered"
@@ -52,7 +54,8 @@ def build_streams_router(ctx: ApiContext) -> APIRouter:
 
     @router.delete("/streams/{name}", status_code=204, response_class=Response)
     def delete_stream(name: StreamName) -> Response:
-        if not ctx.streams.delete(name):
+        done = ctx.changes.run(lambda change: change.streams.delete(name), rules=False)
+        if not done.value:
             raise ApiError(404, "stream_not_found", "stream not found")
         return Response(status_code=204)
 
