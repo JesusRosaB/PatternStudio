@@ -18,6 +18,11 @@ calls fail at once, so that an unreachable broker does not cost one timeout per 
 startup or hold the rule write lock for long. One API instance should own the rules topic: rules
 that others write there are not known here (nor are their regex fields).
 
+**Several instances.** With ``rules_from`` the rules are in the config topic
+(:mod:`patternstudio.api.config_store`), which is written together with the rules topic. Then this
+module never writes a rule, and what it has to know of them comes from that state, so it is the same
+on every instance.
+
 **Partition keys.** The worker keeps separate state per Kafka partition, so all events of one
 partition of a rule must share a message key. The key is made of ``event_key_fields``, hence a
 rule is accepted only if its ``partition_by`` contains all of them, or if there are no key fields
@@ -82,6 +87,7 @@ from patternstudio.api.backend import (
     Rejection,
     SplitStreams,
 )
+from patternstudio.api.config_records import ConfigState, readable_rule
 from patternstudio.api.limits import (
     MAX_STRING_LEN,
     exceeds_depth,
@@ -89,6 +95,7 @@ from patternstudio.api.limits import (
     regex_fields_of,
 )
 from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams
+from patternstudio.api.store import UnreadableRule
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.decode import MAX_DEPTH
@@ -651,10 +658,49 @@ class _Publisher:
             producer.flush(self._timeout_s)
 
 
+class _RulesOfState:
+    """What the backend must know of the rules, taken from the config topic."""
+
+    def __init__(self, state: ConfigState) -> None:
+        self._state = state
+        self._lock = threading.Lock()
+        self._of_rule: dict[str, tuple[str, frozenset[str]]] = {}  # operation, regex fields
+        self._known: tuple[int, int, frozenset[str]] = (-1, 0, frozenset())
+
+    def now(self) -> tuple[int, frozenset[str]]:
+        """How many rules run, and the fields that their regular expressions read. Only rules that
+        have changed since the last call are looked at."""
+        version, loaded, fields = self._known
+        if version == self._state.rules_changed:
+            return loaded, fields
+        with self._lock:
+            version = self._state.rules_changed  # before the rules: a later change is seen again
+            of_rule: dict[str, tuple[str, frozenset[str]]] = {}
+            for rule_id, stamp in self._state.rule_stamps().items():
+                if not stamp.enabled:
+                    continue
+                before = self._of_rule.get(rule_id)
+                if before is not None and before[0] == stamp.operation:
+                    of_rule[rule_id] = before
+                    continue
+                head = self._state.rule(rule_id)
+                if head is None:
+                    continue
+                try:
+                    of_rule[rule_id] = head.operation, regex_fields_of(readable_rule(head).rule)
+                except UnreadableRule:  # the workers refuse it too
+                    of_rule[rule_id] = head.operation, frozenset()
+            self._of_rule = of_rule
+            fields = frozenset().union(*(found for _, found in of_rule.values()))
+            self._known = (version, len(of_rule), fields)
+            return len(of_rule), fields
+
+
 class KafkaBackend:
     """Implements ``Backend``; see the module doc.
 
-    ``stream`` is the engine stream the workers assign to ``events_topic``. The factories
+    ``stream`` is the engine stream the workers assign to ``events_topic``. ``rules_from``: see
+    "Several instances"; :meth:`apply_rule` and :meth:`remove_rule` do not work then. The factories
     (``conf -> client``) replace ``confluent_kafka.Producer`` and ``Consumer`` in tests. Raises
     :class:`patternstudio.runtime.kafka.KafkaUnavailableError` without ``confluent_kafka``.
     """
@@ -682,6 +728,7 @@ class KafkaBackend:
         producer_factory: ClientFactory | None = None,
         consumer_factory: ClientFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        rules_from: ConfigState | None = None,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -703,24 +750,26 @@ class KafkaBackend:
         self._client_config = dict(client_config or {})
         self._alerts_topic = alerts_topic
         self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
-        # two producers, so that a full queue of events cannot delay a rule change
-        self._rules, self._events = (
-            _Publisher(
+
+        def publisher(topic: str, timeout_s: float, of_events: bool) -> _Publisher:
+            return _Publisher(
                 topic,
                 bootstrap,
                 new_producer,
                 timeout_s=timeout_s,
                 cooldown_s=cooldown_s,
-                by_partition=topic_of_events,
-                max_late=max_late_requests if topic_of_events else None,
+                by_partition=of_events,
+                max_late=max_late_requests if of_events else None,
                 monotonic=monotonic,
                 client_config=self._client_config,
             )
-            for topic, timeout_s, topic_of_events in (
-                (rules_topic, delivery_timeout_s, False),
-                (events_topic, ingest_timeout_s, True),
-            )
+
+        self._of_state = None if rules_from is None else _RulesOfState(rules_from)
+        # two producers, so that a full queue of events cannot delay a rule change
+        self._rules = (
+            publisher(rules_topic, delivery_timeout_s, False) if rules_from is None else None
         )
+        self._events = publisher(events_topic, ingest_timeout_s, True)
         self._lock = threading.Lock()  # guards the four below; held for a few operations only
         self._loaded: set[str] = set()  # rules the broker confirmed
         self._rule_regex_fields: dict[str, frozenset[str]] = {}  # rules that may be running
@@ -815,20 +864,33 @@ class KafkaBackend:
         if not rule.enabled:
             self.remove_rule(rule.id)
             return
+        publisher = self._rules_publisher()
         self.check_rule(rule)
         fields = regex_fields_of(rule)
         # until the broker confirms the change either version may be running
         self._set_regex_fields(rule.id, fields | self._rule_regex_fields.get(rule.id, frozenset()))
-        self._rules.send([(rule.id.encode(), rule.model_dump_json().encode())])
+        publisher.send([(rule.id.encode(), rule.model_dump_json().encode())])
         self._set_regex_fields(rule.id, fields)
         with self._lock:
             self._loaded.add(rule.id)
 
     def remove_rule(self, rule_id: str) -> None:
-        self._rules.send([(rule_id.encode(), None)])
+        self._rules_publisher().send([(rule_id.encode(), None)])
         self._set_regex_fields(rule_id, None)
         with self._lock:
             self._loaded.discard(rule_id)
+
+    def _rules_publisher(self) -> _Publisher:
+        if self._rules is None:
+            raise RuntimeError("the rules are written through the config topic")
+        return self._rules
+
+    def _rules_now(self) -> tuple[int, frozenset[str]]:
+        """How many rules are loaded, and the fields that their regular expressions read."""
+        if self._of_state is not None:
+            return self._of_state.now()
+        with self._lock:
+            return len(self._loaded), self._regex_fields
 
     def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:
         with self._lock:
@@ -846,7 +908,7 @@ class KafkaBackend:
         failed: list[int] = []
         messages: list[tuple[bytes, bytes | None]] = []
         positions: list[int] = []  # index in ``events`` of each message
-        regex_fields = self._regex_fields
+        _, regex_fields = self._rules_now()
         for index, event in enumerate(events):
             if stream != self._stream:
                 reason = f"only stream {self._stream!r} is ingested by this deployment"
@@ -945,6 +1007,8 @@ class KafkaBackend:
 
     def _find_rules_end(self, consumer: Any) -> None:
         """After a restart, what the workers should have read although nothing changed since."""
+        if self._rules is None:
+            return
         try:
             _, end = consumer.get_watermark_offsets(
                 self._tp(self._rules.topic, 0), timeout=_WATERMARK_TIMEOUT_S, cached=False
@@ -997,7 +1061,7 @@ class KafkaBackend:
         self._refused = True
 
     def _serve_producers(self) -> None:
-        for publisher in (self._rules, self._events):
+        for publisher in filter(None, (self._rules, self._events)):
             try:
                 publisher.serve()
             except Exception as exc:  # noqa: BLE001 - this thread must outlive any client error
@@ -1037,12 +1101,12 @@ class KafkaBackend:
     # ------------------------------------------------------------------- info
     def info(self) -> dict[str, Any]:
         with self._lock:
-            counters, loaded = dict(self._counters), len(self._loaded)
-            regex_fields = self._regex_fields
+            counters = dict(self._counters)
+        loaded, regex_fields = self._rules_now()
         return {
             "mode": "kafka",
             "rules_loaded": loaded,
-            "rules_position": self._rules.end,
+            "rules_position": None if self._rules is None else self._rules.end,
             "regex_fields": sorted(regex_fields),
             "event_key_fields": list(self._key_fields),
             "alert_consumer_ready": self._ready.is_set(),

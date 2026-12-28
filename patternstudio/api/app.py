@@ -1,8 +1,9 @@
 """FastAPI app factory for the ``/v2`` API.
 
-Run **one** API worker process per rule database file: the rule write lock, the embedded engine
-and the alert buffer live in the process, so several workers over one file would each hold a
-different runtime state (``uvicorn --workers 1``, the default).
+With a :class:`~patternstudio.api.replica.Replica` the state is in Kafka, and any number of
+processes may serve it. Without one, run **one** API worker process per rule database file: the
+rule write lock, the embedded engine and the alert buffer live in the process, so several workers
+over one file would each hold a different runtime state (``uvicorn --workers 1``, the default).
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import patternstudio
 from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorized
 from patternstudio.api.backend import Backend, BackendDeployer
-from patternstudio.api.changes import LocalChanges
+from patternstudio.api.changes import Changes, LocalChanges
 from patternstudio.api.console import console_routes, is_console_request
 from patternstudio.api.context import ApiContext
 from patternstudio.api.deploy import Deployer
@@ -33,6 +34,7 @@ from patternstudio.api.errors import ApiError, error_body, error_response
 from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.metrics import ObservabilityMiddleware, RouteTemplates
 from patternstudio.api.openapi import build_openapi
+from patternstudio.api.replica import Replica, StoredWebhooks
 from patternstudio.api.routes_ai import build_ai_router
 from patternstudio.api.routes_alerts_stream import build_alerts_stream_router
 from patternstudio.api.routes_dryrun import build_dryrun_router
@@ -48,7 +50,7 @@ from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
 from patternstudio.api.store import RuleStore, SqliteRuleStore
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
-from patternstudio.api.webhooks import WebhookRegistry
+from patternstudio.api.webhooks import WebhookRegistry, Webhooks
 from patternstudio.nl.provider import NLProvider
 
 log = logging.getLogger("patternstudio.api")
@@ -206,6 +208,7 @@ def create_app(
     deployer: Deployer | None = None,
     streams: StreamRegistry | None = None,
     webhooks: WebhookRegistry | None = None,
+    replica: Replica | None = None,
 ) -> FastAPI:
     """Build the app.
 
@@ -218,6 +221,11 @@ def create_app(
     open alert streams, stops the backend and gives the webhooks a moment to send their queues.
     Serve the app with :class:`patternstudio.api.server.ApiServer`, which does not wait for
     stream clients to leave.
+
+    ``replica`` keeps rules, streams and webhooks in Kafka; then ``backend`` must be one that takes
+    the rules from there, and ``store``, ``streams`` and ``deployer`` are not used. The app starts
+    the replica in place of the publication of the stored rules, and stops it last. It can be
+    started once.
     """
     if backend is None:
         backend = EmbeddedBackend(
@@ -229,6 +237,8 @@ def create_app(
             max_future_skew_ms=settings.max_future_skew_ms,
             max_run_events=settings.max_run_events,
         )
+    if replica is not None:
+        store, streams = replica.rules, replica.streams
     if streams is None:
         in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
         streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
@@ -239,19 +249,28 @@ def create_app(
             allow_private=settings.allow_private_webhooks,
             use_env_proxy=settings.webhook_use_env_proxy,
         )
-    ctx = ApiContext(
-        settings=settings,
-        store=store,
-        changes=LocalChanges(
+    changes: Changes
+    shown_webhooks: Webhooks
+    if replica is not None:
+        changes = replica.changes
+        shown_webhooks = StoredWebhooks(replica.webhooks, webhooks)
+    else:
+        changes = LocalChanges(
             store,
             deployer if deployer is not None else BackendDeployer(backend),
             streams,
             webhooks,
             timeout_s=settings.rule_lock_timeout_s,
-        ),
+        )
+        shown_webhooks = webhooks
+    ctx = ApiContext(
+        settings=settings,
+        store=store,
+        changes=changes,
         streams=streams,
         backend=backend,
-        webhooks=webhooks,
+        webhooks=shown_webhooks,
+        replica=replica,
         alert_streams=AlertStreams(settings.sse_heartbeat_s, settings.sse_send_timeout_s),
         nl=nl,
     )
@@ -259,17 +278,24 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         ctx.alert_streams.reopen()
-        await run_in_threadpool(republish_rules, ctx)
         try:
-            await _lifespan_step("backend start", ctx.backend.start)
-            await _lifespan_step("webhooks start", ctx.webhooks.start, ctx.backend.alerts())
-            yield
-        finally:
-            ctx.alert_streams.close_all()
+            if replica is None:
+                await run_in_threadpool(republish_rules, ctx)
+            else:
+                await _lifespan_step("start of the replicated state", replica.start)
             try:
-                await _lifespan_step("backend stop", ctx.backend.stop)
+                await _lifespan_step("backend start", ctx.backend.start)
+                await _lifespan_step("webhooks start", ctx.webhooks.start, ctx.backend.alerts())
+                yield
             finally:
-                await _lifespan_step("webhooks stop", ctx.webhooks.stop)
+                ctx.alert_streams.close_all()
+                try:
+                    await _lifespan_step("backend stop", ctx.backend.stop)
+                finally:
+                    await _lifespan_step("webhooks stop", ctx.webhooks.stop)
+        finally:
+            if replica is not None:
+                await _lifespan_step("stop of the replicated state", replica.stop)
 
     app = FastAPI(
         lifespan=lifespan,
@@ -281,6 +307,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.backend = backend
+    app.state.replica = replica
     app.state.alert_streams = ctx.alert_streams
     app.state.token_digests = digests(settings.tokens)
 

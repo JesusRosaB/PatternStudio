@@ -51,6 +51,7 @@ from typing import Any
 
 from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import Barrier, ConfigState, Key, encode_key, encode_value
+from patternstudio.api.fairlock import FairLock
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
     ERR_FATAL,
@@ -64,6 +65,7 @@ from patternstudio.runtime.kafka import (
     _is_fatal,
 )
 from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
+from patternstudio.runtime.kafka_config import principal
 from patternstudio.runtime.kafka_logs import LogLimit, left_out, shared_writer_logger
 
 logger = logging.getLogger(__name__)
@@ -152,8 +154,10 @@ class _Change[T]:
         work: Callable[[ConfigState, str], tuple[T, Draft | None]],
         deadline: float,
         monotonic: Callable[[], float],
+        rules_topic_may_be_new: bool,
     ) -> None:
         self.work = work
+        self.rules_topic_may_be_new = rules_topic_may_be_new
         self.operation = uuid.uuid4().hex
         self.unknown = False  # whether a commit had no good answer
         self.written: Written[T] | None = None  # by that commit; None: perhaps only a part
@@ -216,9 +220,10 @@ class ConfigWriter:
         # the client refuses a request that may outlive the transaction
         socket_ms = min(int(self._conf["socket.timeout.ms"]), TRANSACTION_TIMEOUT_MS)
         self._conf["socket.timeout.ms"] = socket_ms
+        self._principal = principal(self._conf)
         self._closed = threading.Event()
         self._other_topic: str | None = None  # why no change is made any more
-        self._lock = threading.Lock()  # guards what follows
+        self._lock = FairLock()  # guards what follows; no request waits for all the later ones
         self._producer: Any = None
         self._open = False  # a transaction that nobody has tried to commit
         self._began = 0.0  # when the newest one began
@@ -229,15 +234,23 @@ class ConfigWriter:
         return self._calls.hung
 
     def run[T](
-        self, work: Callable[[ConfigState, str], tuple[T, Draft | None]], timeout_s: float
+        self,
+        work: Callable[[ConfigState, str], tuple[T, Draft | None]],
+        timeout_s: float,
+        *,
+        rules_topic_may_be_new: bool = False,
     ) -> Written[T]:
         """Make one change. ``work`` gets the state and the operation id that its records carry. It
         may run several times, so it must have no effect but its answer; its errors are raised
         here. Without a draft nothing is written.
 
+        ``rules_topic_may_be_new`` is for the repair at the start, which writes the rules that a
+        new topic does not have: their offsets may be below those that the state names.
+
         Raises :class:`RulesBusy`, :class:`OutcomeUnknown`, :class:`WriterUnavailable` or
         :class:`RecordTooLarge`."""
-        change = _Change(work, self._monotonic() + timeout_s, self._monotonic)
+        deadline = self._monotonic() + timeout_s
+        change = _Change(work, deadline, self._monotonic, rules_topic_may_be_new)
         if not self._lock.acquire(timeout=max(0.0, timeout_s)):
             raise RulesBusy("another change of this instance is not finished")
         try:
@@ -253,7 +266,7 @@ class ConfigWriter:
 
     def serve(self) -> None:
         """Handle what an idle client has to report; never waits for a change."""
-        if self._lock.acquire(blocking=False):
+        if self._lock.acquire(timeout=0):
             try:
                 if self._producer is not None:
                     self._call(self._producer.poll, 0)
@@ -336,7 +349,7 @@ class ConfigWriter:
 
         rules = [(rule_id.encode(), document) for rule_id, document in draft.rules]
         offsets = self._store(change, self.rules_topic, rules)
-        if offsets and min(offsets) <= newest:
+        if offsets and min(offsets) <= newest and not change.rules_topic_may_be_new:
             raise self._created_again(
                 *(f"rules topic {self.rules_topic!r}", min(offsets)),
                 f"the config topic names {newest}",
@@ -439,7 +452,9 @@ class ConfigWriter:
         if code == KAFKA_ERROR_CODES["TRANSACTIONAL_ID_AUTHORIZATION_FAILED"]:
             what = f"transactional id {self.transactional_id!r}"
         if code in AUTHORIZATION_CODES:
-            return _Failed(f"no permission: the user needs Write on {what} ({text})", final=True)
+            return _Failed(
+                f"no permission: {self._principal} needs Write on {what} ({text})", final=True
+            )
         if code in FENCED:
             return self._ended(text)
         if code == CONCURRENT_TRANSACTIONS:

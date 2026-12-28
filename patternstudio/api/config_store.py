@@ -10,8 +10,9 @@ that is switched off or deleted. So a stored rule is always deployed, no removal
 and :meth:`~patternstudio.api.changes.Change.publish` has nothing to do. Writing a rule again that
 is stored already writes nothing.
 
-**Records that cannot be read** belong to objects that exist. They count for the limits, their
-names are taken, and nothing here writes over them.
+**Records that cannot be read** belong to objects that exist. They count for the limits, their ids
+are taken (the name of such a rule is not known), and nothing here writes over them. An old version
+of a deleted rule that cannot be read keeps the id taken as well.
 """
 
 from __future__ import annotations
@@ -187,12 +188,20 @@ class KafkaRuleStore:
     def create(self, rule: Rule, note: str = "") -> StoredRule:
         operation = self._view.operation()
         names = self._view.rule_names()
-        if (
-            rule.id in names
-            or rule.name in names.values()
-            or rule.id in self._view.broken("version")
-        ):
+        if rule.id in names or rule.name in names.values():
             raise RuleExists("rule id or name already exists")
+        if rule.id in self._view.broken("version"):
+            log.warning(
+                "rule %s was not created: the config topic holds a version of an earlier rule "
+                "with this id that cannot be read, and that must not be written over",
+                rule.id,
+            )
+            raise ApiError(
+                409,
+                "rule_exists",
+                "a deleted rule had this id, and the server cannot read one of its old versions: "
+                "choose another id",
+            )
         now = self._clock()
         document = rule.model_dump(mode="json")
         head = RuleHead(

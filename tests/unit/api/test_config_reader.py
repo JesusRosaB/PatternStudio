@@ -27,8 +27,9 @@ from patternstudio.api.store import VersionNotFound
 from patternstudio.api.streams import StreamSchema
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka_probe import View
+from tests.unit.runtime.fakes import FakeMessage
 
-from .fake_log import BOOTSTRAP, FENCED, FakeLog, kafka_error
+from .fake_log import BOOTSTRAP, FENCED, FakeLog, LogError, kafka_error
 
 T = "cfg"
 BARRIER = (encode_key(("barrier",)), b"")
@@ -412,6 +413,41 @@ def test_an_error_is_named_when_it_lasts(s: _Setup) -> None:
     s.log.report(29, "TOPIC_AUTHORIZATION_FAILED")
     s.clock.now += 31
     until(lambda: "needs Read on topic 'cfg'" in (reader.problem() or ""))
+
+
+def test_no_right_on_the_group_does_no_harm(s: _Setup) -> None:
+    """The group is only a name that the client must have: nobody joins it, nor commits to it. With
+    the permissions of docs/runtime.md, each new client reports this error once, and reads on."""
+    s.log.transaction(T, stream("a"))
+    reader = s.start()
+    s.log.report(30, "GROUP_AUTHORIZATION_FAILED")
+    s.log.transaction(T, stream("b"))
+    assert reader.wait_for(4, 10) and set(s.state.streams()) == {"a", "b"}
+    until(lambda: not s.log._errors)
+    s.more_looks()
+    assert s.readers() == 1  # not connected again
+
+
+def test_a_version_is_read_without_a_right_on_the_group(s: _Setup) -> None:
+    s.log.transaction(T, version(1), version(2))
+    reader = s.start()
+    one = s.log.consumers[-1]
+    reader.read_version("r", 1)
+    versions = s.log.consumers[-1]
+    assert versions is not one
+    poll, told = versions.poll, []
+
+    def denied_once(timeout: float = -1) -> Any:
+        if not told:
+            told.append(True)
+            error = LogError(30, "GROUP_AUTHORIZATION_FAILED")
+            return FakeMessage(T, 0, 0, _error=error)
+        return poll(timeout)
+
+    versions.poll = denied_once  # type: ignore[method-assign]
+    made = len(s.log.consumers)
+    assert reader.read_version("r", 2)["version"] == 2 and told
+    assert len(s.log.consumers) == made  # the same client went on
 
 
 # --------------------------------------------------------------------------- the topic

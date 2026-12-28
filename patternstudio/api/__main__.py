@@ -4,6 +4,8 @@ Examples::
 
     python -m patternstudio.api serve --embedded --db rules.db
     python -m patternstudio.api serve --bootstrap kafka:9092 --db rules.db
+    python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 \\
+        --config-topic patternstudio.config
 
 ``--embedded`` matches events inside the API process. Without it ``--bootstrap`` is required:
 rules and events go to Kafka and workers (``python -m patternstudio.runtime worker``) match them;
@@ -15,7 +17,10 @@ to connect to Kafka (TLS, SASL) come from ``PATTERNSTUDIO_KAFKA_*`` variables or
 ``--kafka-config-file`` (:mod:`patternstudio.runtime.kafka_config`). ``--db``
 wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
 
-Run one process per database file. On SIGINT or SIGTERM the server ends the alert streams and
+Run one process per database file. With ``--config-topic`` instead of a database, rules, streams and
+webhooks are in that Kafka topic, and any number of processes with the same topics and
+``PATTERNSTUDIO_API_EVENT_KEY_FIELDS`` serve them (:mod:`patternstudio.api.replica`). A process with
+other settings ends with code 1. On SIGINT or SIGTERM the server ends the alert streams and
 waits for open requests for the dry-run timeout plus 5 s (15 s by default), then stops the backend
 and the webhooks: give a container a longer grace period (45 s). At most
 ``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
@@ -50,6 +55,7 @@ from patternstudio.api.streams import STREAM_NAME_RE
 
 if TYPE_CHECKING:
     from patternstudio.api.backend import Backend
+    from patternstudio.api.replica import Replica
 
 log = logging.getLogger("patternstudio.api")
 
@@ -148,6 +154,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rules-topic", type=_topic, default="patternstudio.rules")
     s.add_argument("--alerts-topic", type=_topic, default="patternstudio.alerts")
     s.add_argument(
+        "--config-topic",
+        type=_topic,
+        metavar="TOPIC",
+        help="compacted topic with one partition that holds rules, streams and webhooks, for "
+        "several instances; needs --bootstrap and takes the place of --db",
+    )
+    s.add_argument(
+        "--webhooks-topic",
+        type=_topic,
+        default="patternstudio.webhooks",
+        metavar="TOPIC",
+        help="with --config-topic: how far the webhooks were delivered (reserved: this build does "
+        "not deliver webhooks with a config topic)",
+    )
+    s.add_argument(
         "--kafka-config-file",
         metavar="FILE",
         help="key=value lines with the options to connect to Kafka (TLS, SASL); also from "
@@ -162,7 +183,52 @@ def graceful_timeout_s(settings: Settings) -> int:
     return math.ceil(max(settings.dryrun_timeout_s, settings.ingest_timeout_s)) + 5
 
 
-def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | None:
+def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
+    """Why ``--config-topic`` does not fit the other arguments."""
+    if args.config_topic is None:
+        return None
+    if args.embedded:
+        return "--config-topic needs --bootstrap"
+    if args.db is not None:
+        return "--config-topic and --db exclude each other: the state is in one place"
+    if settings.db_path not in ("", ":memory:"):
+        return (
+            "--config-topic and PATTERNSTUDIO_API_DB exclude each other: the state is in one place"
+        )
+    others = {
+        "--events-topic": args.events_topic[0],
+        "--rules-topic": args.rules_topic,
+        "--alerts-topic": args.alerts_topic,
+        "--webhooks-topic": args.webhooks_topic,
+    }
+    same = [option for option, topic in others.items() if topic == args.config_topic]
+    return f"--config-topic and {same[0]} name the same topic" if same else None
+
+
+def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | None:
+    """What keeps the state in Kafka, or ``None`` without ``--config-topic``."""
+    if args.config_topic is None:
+        return None
+    from patternstudio.api.replica import connect
+    from patternstudio.runtime.kafka_config import connection_config
+
+    topic, stream = args.events_topic
+    return connect(
+        args.bootstrap,
+        config_topic=args.config_topic,
+        rules_topic=args.rules_topic,
+        events_topic=topic,
+        default_stream=stream,
+        event_key_fields=settings.event_key_fields,
+        max_versions=settings.max_rule_versions,
+        timeout_s=settings.rule_lock_timeout_s,
+        client_config=connection_config(args.kafka_config_file),
+    )
+
+
+def build_backend(
+    args: argparse.Namespace, settings: Settings, replica: Replica | None = None
+) -> Backend | None:
     """The Kafka backend, or ``None`` for the embedded one that ``create_app`` makes."""
     if args.embedded:
         return None
@@ -183,6 +249,7 @@ def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | Non
         ingest_timeout_s=settings.ingest_timeout_s,
         max_late_requests=max(1, settings.ingest_places // 2),
         client_config=connection_config(args.kafka_config_file),
+        rules_from=None if replica is None else replica.state,
     )
 
 
@@ -210,10 +277,11 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         log.warning("PATTERNSTUDIO_API_AUTH_DISABLED is set: every route is open, without a token")
     elif any(len(token) < MIN_TOKEN_CHARS for token in settings.tokens):
         log.warning("a token has less than %d characters: use long random ones", MIN_TOKEN_CHARS)
-    if settings.db_path == ":memory:":
+    if settings.db_path == ":memory:" and args.config_topic is None:
         log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
     try:
-        backend = build_backend(args, settings)
+        replica = build_replica(args, settings)
+        backend = build_backend(args, settings, replica)
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_EXTRA
@@ -227,7 +295,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE
     try:
-        app = create_app(settings, backend=backend)
+        app = create_app(settings, backend=backend, replica=replica)
     except (sqlite3.Error, StoreError) as exc:
         log.error("the rule database could not be opened: %s", type(exc).__name__)
         return EXIT_FAILURE
@@ -273,6 +341,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(exc))
     if args.db is not None:
         settings = replace(settings, db_path=args.db)
+    problem = topic_problem(args, settings)
+    if problem is not None:
+        parser.error(problem)
     return serve(args, settings)
 
 

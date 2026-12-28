@@ -72,6 +72,41 @@ def test_fair_lock_hands_over_in_arrival_order() -> None:
     assert lock.waiting == 0
 
 
+def test_fair_lock_with_a_time_limit() -> None:
+    lock = FairLock()
+    assert lock.acquire(timeout=0) is True
+    assert lock.acquire(timeout=0) is False
+    assert lock.acquire(timeout=0.02) is False
+    assert lock.waiting == 0  # who gave up is not in the way of the next one
+    got: list[bool] = []
+    waiter = spawn(lambda: got.append(lock.acquire(timeout=30)))
+    until(lambda: lock.waiting == 1)
+    lock.release()
+    waiter.join(5)
+    assert got == [True] and lock.acquire(timeout=0) is False
+
+
+def test_fair_lock_is_never_lost_when_the_time_is_up() -> None:
+    """The lock can be handed to a thread at the moment in which it gives up."""
+    lock = FairLock()
+    inside = 0
+
+    def work() -> None:
+        nonlocal inside
+        for _ in range(300):
+            if lock.acquire(timeout=0.0005):
+                inside += 1
+                assert inside == 1
+                time.sleep(0.0005)
+                inside -= 1
+                lock.release()
+
+    threads = [spawn(work) for _ in range(6)]
+    for thread in threads:
+        thread.join(30)
+    assert lock.waiting == 0 and lock.acquire(timeout=0)
+
+
 def test_fair_lock_excludes_and_releases_on_error() -> None:
     lock = FairLock()
     with pytest.raises(RuntimeError), lock:

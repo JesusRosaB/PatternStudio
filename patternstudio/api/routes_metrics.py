@@ -25,9 +25,9 @@ def build_metrics_router(ctx: ApiContext) -> APIRouter:
             log.error("metrics: rule counts unavailable: %s", type(exc).__name__)
             rules = None
         text = ctx.metrics.render(
-            backend=ctx.backend.info(),
+            backend=ctx.backend.info() | (ctx.replica.info() if ctx.replica else {}),
             rules_by_status=rules,
-            webhooks=sum_webhook_stats(w.sender.stats() for w in ctx.webhooks.list()),
+            webhooks=sum_webhook_stats(w.describe()["stats"] for w in ctx.webhooks.list()),
             sse=ctx.alert_streams.stats(),
         )
         return PlainTextResponse(text, media_type=CONTENT_TYPE)

@@ -502,7 +502,9 @@ def test_a_broken_rule_is_shown_and_left_alone(cluster: Cluster, one: Instance) 
     assert (cluster.log.committed(CONFIG), cluster.log.committed(RULES)) == before
 
 
-def test_a_broken_version_is_never_written(cluster: Cluster, one: Instance) -> None:
+def test_a_broken_version_is_never_written(
+    cluster: Cluster, one: Instance, caplog: pytest.LogCaptureFixture
+) -> None:
     one.do(create(threshold("a")))
     for n in (1, 2):
         end = cluster.log.append(CONFIG, encode_key(("version", "a", n)), b"{broken")
@@ -514,8 +516,12 @@ def test_a_broken_version_is_never_written(cluster: Cluster, one: Instance) -> N
         one.do(replace(threshold("a", 31)))
     one.do(lambda c: c.rules.delete("a"))
     assert one.state.broken == {("version", "a", 1), ("version", "a", 2)}
-    with pytest.raises(RuleExists):
+    with pytest.raises(ApiError) as info:  # not "already exists": nobody could find that rule
         one.do(create(threshold("a")))
+    assert (info.value.status, info.value.code) == (409, "rule_exists")
+    assert "a deleted rule had this id" in info.value.message
+    assert translate(info.value.message, "es") != info.value.message
+    assert "rule a was not created" in caplog.text
 
 
 def test_broken_streams_and_webhooks_are_left_alone(cluster: Cluster, one: Instance) -> None:

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import logging
 import sqlite3
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -12,13 +16,21 @@ from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import BackendError
+from patternstudio.api.config_records import FORMAT, encode_key, encode_value
+from patternstudio.api.config_repair import StartRefused
 from patternstudio.api.embedded import EmbeddedBackend
+from patternstudio.api.kafka_backend import KafkaBackend
+from patternstudio.api.replica import Replica
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.kafka import KAFKA_ERROR_CODES
 
+from . import fake_kafka
 from .conftest import TOKEN
-from .live_rules import rule, threshold
+from .fake_log import FakeLog, kafka_error
+from .kafka_changes import CONFIG, META, RULES, replica
+from .live_rules import cmp, rule, threshold
 
 H = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -214,3 +226,343 @@ def test_default_backend_uses_settings_and_works_without_lifespan() -> None:
         fire(c)
     body = c.get("/v2/alerts").json()
     assert [a["seq"] for a in body["alerts"]] == [2, 3] and body["latest_seq"] == 3
+
+
+# --------------------------------------------------------------------------- the state in Kafka
+KEYED = {"partition_by": ["k"]}
+
+
+class Instances:
+    """Instances of the API on one fake log. They must be stopped with :meth:`close`."""
+
+    def __init__(self) -> None:
+        self.log = FakeLog()
+        self.log.create(CONFIG)
+        self.log.create(RULES)
+        self.events = fake_kafka.Cluster()
+        self.running: list[TestClient] = []
+
+    def app(self, made: Replica) -> TestClient:
+        backend = KafkaBackend(
+            "broker-7:9092",
+            events_topic="ev",
+            rules_topic=RULES,
+            alerts_topic="al",
+            event_key_fields=("k",),
+            start_timeout_s=2.0,
+            producer_factory=self.events.producer,
+            consumer_factory=self.events.consumer,
+            rules_from=made.state,
+        )
+        settings = Settings(tokens=(TOKEN,), event_key_fields=("k",), allow_private_webhooks=True)
+        app = create_app(settings, backend=backend, replica=made)
+        return TestClient(app, raise_server_exceptions=False, headers=H)
+
+    def start(self, **kw: Any) -> TestClient:
+        client = self.app(replica(self.log, **kw))
+        client.__enter__()
+        self.running.append(client)
+        return client
+
+    def refused(self, **kw: Any) -> None:
+        """An instance that does not start."""
+        with pytest.raises(Exception), self.app(replica(self.log, **kw)):  # noqa: B017
+            pass
+
+    def stop(self) -> None:
+        while self.running:
+            self.running.pop().__exit__(None, None, None)
+
+    def values(self, topic: str) -> dict[str, Any]:
+        found = {k.decode(): v for k, v in self.log.committed(topic) if k is not None}
+        return {key: None if v is None else json.loads(v) for key, v in found.items()}
+
+
+@pytest.fixture
+def cluster() -> Iterator[Instances]:
+    made = Instances()
+    yield made
+    made.log.release_all()
+    made.stop()
+
+
+def eventually(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def metric(client: TestClient, name: str) -> int:
+    lines = client.get("/v2/metrics").text.splitlines()
+    [value] = [line.split()[1] for line in lines if line.startswith(f"patternstudio_{name} ")]
+    return int(value)
+
+
+def test_instances_share_everything_and_keep_it(cluster: Instances) -> None:
+    one, two = cluster.start(), cluster.start()
+    assert one.post("/v2/rules", json=threshold("a", **KEYED)).status_code == 201
+    assert two.post("/v2/rules", json=threshold("b", **KEYED)).status_code == 201
+    assert two.put("/v2/rules/a", json=threshold("a", 31, **KEYED)).json()["version"] == 2
+    assert one.put("/v2/streams/s", json={"fields": {"t": "number"}}).status_code == 201
+    hook = one.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"})
+    assert hook.status_code == 201, hook.text
+
+    def seen(client: TestClient) -> Any:
+        paths = ("/v2/rules", "/v2/rules/a/versions", "/v2/streams", "/v2/webhooks")
+        return [client.get(path).json() for path in paths]
+
+    eventually(lambda: seen(one) == seen(two))
+    before = seen(one)
+    assert [r["rule"]["id"] for r in before[0]["rules"]] == ["a", "b"]
+    assert [v["version"] for v in before[1]["versions"]] == [2, 1]
+    [stored] = before[3]["webhooks"]
+    assert one.get(f"/v2/webhooks/{stored['id']}").json() == stored
+    ends = cluster.log.end_of(RULES)
+    cluster.stop()
+    again = cluster.start()
+    assert seen(again) == before
+    assert cluster.log.end_of(RULES) == ends  # nothing was published again
+    assert again.delete(f"/v2/webhooks/{stored['id']}").status_code == 204
+    assert again.get("/v2/webhooks").json() == {"webhooks": []}
+
+
+def test_the_first_instance_writes_the_settings(cluster: Instances) -> None:
+    cluster.start()
+    cluster.start()
+    metas = [v for k, v in cluster.log.committed(CONFIG) if k == encode_key(("meta",))]
+    assert metas == [encode_value(META)]
+
+
+def test_a_regex_limits_the_events_on_every_instance(cluster: Instances) -> None:
+    one, two = cluster.start(), cluster.start()
+    doc = threshold("rx", **KEYED) | {
+        "pattern": {"kind": "event", "where": cmp("s", "regex", "a+")}
+    }
+    too_long = {"k": 1, "s": "a" * 257, "t": 1}
+    assert one.post("/v2/rules", json=doc).status_code == 201
+
+    def fields(client: TestClient) -> list[str]:
+        found: list[str] = client.app.state.backend.info()["regex_fields"]  # type: ignore[attr-defined]
+        return found
+
+    eventually(lambda: fields(two) == ["s"])
+    assert two.app.state.backend.info()["rules_loaded"] == 1  # type: ignore[attr-defined]
+    result = two.app.state.backend.ingest("default", [too_long])  # type: ignore[attr-defined]
+    assert [r["reason"] for r in result.rejected] == ["regex field value too long"]
+    assert two.post("/v2/rules/rx/disable").status_code == 200
+    eventually(lambda: fields(one) == [])
+    assert two.app.state.backend.info()["rules_loaded"] == 0  # type: ignore[attr-defined]
+
+
+def test_the_backend_writes_no_rules(cluster: Instances) -> None:
+    client = cluster.start()
+    client.post("/v2/rules", json=threshold("a", **KEYED))
+    backend = client.app.state.backend  # type: ignore[attr-defined]
+    assert {topic for topic, _, _ in cluster.events.sent} <= {"ev"}
+    assert len(cluster.events.producers) == 1
+    for change in (lambda: backend.apply_rule(rule(threshold())), lambda: backend.remove_rule("a")):
+        with pytest.raises(RuntimeError, match="config topic"):
+            change()
+
+
+@pytest.mark.parametrize(
+    ("other", "values"),
+    [
+        ({"event_key_fields": ("u",)}, ("event key fields", "'k'", "'u'")),
+        ({"events_topic": "other"}, ("events topic", "'ev'", "'other'")),
+        ({"default_stream": "main"}, ("default stream", "'default'", "'main'")),
+        ({"shared": True}, ("shared", "False", "True")),
+    ],
+)
+def test_an_instance_with_other_settings_does_not_start(
+    cluster: Instances,
+    other: dict[str, Any],
+    values: tuple[str, ...],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cluster.start()
+    producers = len(cluster.log.producers)
+    cluster.refused(expected=dataclasses.replace(META, **other))
+    assert all(value in caplog.text for value in values), caplog.text
+    assert len(cluster.log.producers) == producers  # it did not disturb the others
+
+
+def newer(cluster: Instances) -> None:
+    meta = dataclasses.replace(META, format=FORMAT + 1)
+    cluster.log.append(CONFIG, encode_key(("meta",)), encode_value(meta))
+
+
+def test_a_newer_format_refuses_the_start(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    newer(cluster)
+    cluster.refused()
+    assert "cannot start" in caplog.text and f"format {FORMAT + 1}" in caplog.text
+
+
+@pytest.mark.parametrize("what", ["newer", "deleted", "created again"])
+def test_an_instance_that_runs_becomes_read_only(cluster: Instances, what: str) -> None:
+    client = cluster.start(timeout_s=1.0)
+    assert client.post("/v2/rules", json=threshold("a", **KEYED)).status_code == 201
+    if what == "newer":
+        newer(cluster)
+    else:
+        cluster.log.delete(CONFIG)
+        if what == "created again":
+            cluster.log.create(CONFIG)
+    problem = client.app.state.replica._reader.problem  # type: ignore[attr-defined]
+    if what != "deleted":
+        eventually(lambda: problem() is not None)
+    for _ in range(2):
+        answer = client.post("/v2/rules", json=threshold("b", **KEYED))
+        assert answer.status_code == 503, answer.text
+        assert answer.json()["error"]["code"] == "backend_unavailable"
+    assert client.get("/v2/rules/a").status_code == 200
+    if what == "deleted":
+        assert CONFIG not in cluster.log.topics
+    elif what == "created again":
+        assert cluster.log.committed(CONFIG) == []
+
+
+def test_a_config_topic_that_was_emptied_is_not_filled_by_a_restart(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = cluster.start()
+    client.post("/v2/rules", json=threshold("a", **KEYED))
+    cluster.stop()
+    cluster.log.create(CONFIG)
+    before = cluster.values(RULES)
+    cluster.refused()
+    assert "'cfg' is empty" in caplog.text
+    assert cluster.values(RULES) == before and cluster.log.committed(CONFIG) == []
+
+
+def test_foreign_records_at_the_start_and_later(cluster: Instances) -> None:
+    client = cluster.start()
+    client.post("/v2/rules", json=threshold("a", **KEYED))
+    good = cluster.values(RULES)
+    cluster.stop()
+    cluster.log.append(RULES, b"a", b"{}")
+    cluster.log.append(RULES, b"x", b"{}")
+    client = cluster.start()
+    assert cluster.values(RULES) == {**good, "x": None}
+    name = "config_foreign_rule_records_total"
+    assert metric(client, name) == 2
+    cluster.log.append(RULES, b"a", b"{}")
+    eventually(lambda: metric(client, name) == 3)
+    assert cluster.values(RULES)["a"] == {}
+    eventually(lambda: metric(client, "rules_position") == cluster.log.end_of(RULES))
+
+
+def test_the_start_compares_with_the_newest_records(
+    cluster: Instances, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What comes after the rules topic was loaded, and before it is compared, is repaired too."""
+    cluster.start().post("/v2/rules", json=threshold("a", **KEYED))
+    good = cluster.values(RULES)
+    cluster.stop()
+    made = replica(cluster.log)
+    loaded = made._rules_reader.wait_loaded
+
+    def then_a_foreign_record(timeout_s: float) -> bool:
+        done = loaded(timeout_s)
+        cluster.log.append(RULES, b"a", b"{}")
+        return done
+
+    monkeypatch.setattr(made._rules_reader, "wait_loaded", then_a_foreign_record)
+    with cluster.app(made):
+        assert cluster.values(RULES) == good
+
+
+def test_no_metric_for_foreign_records_with_a_database() -> None:
+    assert "foreign" not in mk().get("/v2/metrics").text
+
+
+def denied(code: str) -> Exception:
+    return kafka_error(KAFKA_ERROR_CODES[code], code)
+
+
+@pytest.mark.parametrize("what", ["config", "transactional id", "rules", "read"])
+def test_a_missing_permission_is_named(
+    cluster: Instances, what: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    who = "the user 'api'"
+    made = replica(cluster.log, principal=who, load_timeout_s=0.5)
+    made._writer._principal = made._reader._principal = who
+    if what == "config":
+        refuse = kafka_error(KAFKA_ERROR_CODES["TOPIC_AUTHORIZATION_FAILED"], "X", abort=True)
+        for _ in range(20):
+            cluster.log.refuse(refuse)
+        expected = f"{who} needs Write on topic 'cfg'"
+    elif what == "transactional id":
+        for _ in range(20):
+            cluster.log.fail_at("init", denied("TRANSACTIONAL_ID_AUTHORIZATION_FAILED"))
+        expected = f"{who} needs Write on transactional id 'cfg-writer'"
+    elif what == "rules":
+        made._allowed = lambda topic: {"READ", "DESCRIBE"} if topic == RULES else None
+        expected = f"{who} needs Write on topic 'rules'"
+    else:
+        made._load_timeout_s = 0.3
+        code = KAFKA_ERROR_CODES["TOPIC_AUTHORIZATION_FAILED"]
+        cluster.log.metadata = lambda topic: _refused_topic(topic, code)  # type: ignore[method-assign]
+        expected = f"{who} needs Describe on topic 'cfg'"
+    with pytest.raises(Exception), cluster.app(made):  # noqa: B017
+        pass
+    assert "this instance cannot start" in caplog.text and expected in caplog.text
+
+
+def _refused_topic(topic: str, code: int) -> Any:
+    from types import SimpleNamespace
+
+    from .fake_log import LogError
+
+    found = SimpleNamespace(error=LogError(code, "DENIED"), partitions={})
+    return SimpleNamespace(topics={topic: found})
+
+
+@pytest.mark.parametrize("topic", ["cfg", RULES])
+@pytest.mark.parametrize("missing", ["Read", "Write"])
+def test_what_this_user_may_not_do_with_a_topic_refuses_the_start_at_once(
+    cluster: Instances, caplog: pytest.LogCaptureFixture, topic: str, missing: str
+) -> None:
+    """An empty topic gives nothing to read, so without this check an instance that may not read it
+    started, and never saw a change. And a full one was refused only after a minute."""
+    rest = {"READ", "WRITE"} - {missing.upper()}
+    made = replica(cluster.log, principal="the user 'ana'")
+    made._allowed = lambda asked: rest if asked == topic else {"READ", "WRITE"}
+    with pytest.raises(Exception), cluster.app(made):  # noqa: B017
+        pass
+    assert f"cannot start: no permission: the user 'ana' needs {missing} on topic {topic!r}" in (
+        caplog.text
+    )
+    assert cluster.log.end_of("cfg") == 0  # nothing was written
+
+
+@pytest.mark.parametrize("allowed", [None, {"WRITE", "READ"}, {"ALL"}])
+def test_a_permission_that_is_there_or_not_known_is_no_problem(
+    cluster: Instances, allowed: set[str] | None
+) -> None:
+    cluster.start(allowed=lambda _: allowed)
+
+
+def test_brokers_that_do_not_answer_refuse_the_start(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    cluster.log.silent = True
+    made = replica(cluster.log, load_timeout_s=0.3)
+    with pytest.raises(StartRefused, match="more than half of the brokers"):
+        made.start()
+    made.stop()
+    assert "config topic 'cfg'" in caplog.text
+
+
+def test_stored_webhooks_are_said_not_to_be_delivered(
+    cluster: Instances, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = cluster.start()
+    client.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"})
+    cluster.stop()
+    assert "none is delivered" not in caplog.text
+    cluster.start()
+    assert "1 webhooks are stored" in caplog.text and "none is delivered" in caplog.text

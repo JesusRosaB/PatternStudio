@@ -102,6 +102,16 @@ def connection_config(
     return out
 
 
+def principal(config: Mapping[str, Any]) -> str:
+    """Whom the brokers see behind a client with these options, for messages about permissions."""
+    name = config.get("sasl.username") or config.get("sasl.kerberos.principal")
+    if name:
+        return f"the user {str(name)!r}"
+    if any(config.get(f"ssl.{what}") for what in ("certificate.location", "keystore.location")):
+        return "the user of the client certificate"
+    return "the user ANONYMOUS (no login is configured)"
+
+
 def refused_config(exc: BaseException, *configs: Mapping[str, Any]) -> str | None:
     """Which options the Kafka client library refused; ``None`` if ``exc`` is not such an error.
 

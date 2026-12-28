@@ -7,7 +7,8 @@ from typing import Any
 
 from patternstudio.api.changes import Change
 from patternstudio.api.config_reader import ConfigFollower
-from patternstudio.api.config_records import ConfigState
+from patternstudio.api.config_records import FORMAT, ConfigState, Meta
+from patternstudio.api.config_repair import RulesFollower, RulesTopic
 from patternstudio.api.config_store import (
     KafkaChanges,
     KafkaRuleStore,
@@ -15,10 +16,38 @@ from patternstudio.api.config_store import (
     KafkaWebhookStore,
 )
 from patternstudio.api.config_writer import ConfigWriter
+from patternstudio.api.replica import Replica
 
 from .fake_log import BOOTSTRAP, FakeLog
 
 CONFIG, RULES = "cfg", "rules"
+META = Meta(FORMAT, ("k",), "ev", "default", False, None)
+
+
+def follower_options(log: FakeLog) -> dict[str, Any]:
+    return {
+        "look": log.probe(),
+        "read_config": log.read_config,
+        "consumer_factory": log.consumer,
+        "timeout_s": 2.0,
+        "grace_s": 0.2,
+        "poll_s": 0.02,
+        "retry_s": 0.02,
+        "fail_after_s": 0.0,
+        "check_every_s": 0.02,
+    }
+
+
+def rules_follower(log: FakeLog, **kw: Any) -> RulesFollower:
+    return RulesFollower(BOOTSTRAP, RULES, RulesTopic(), **(follower_options(log) | kw))
+
+
+def replica(log: FakeLog, expected: Meta = META, **kw: Any) -> Replica:
+    """One instance, not started."""
+    options = {"max_versions": 100, "timeout_s": 5.0, "load_timeout_s": 3.0, "tend_every_s": 0.01}
+    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **follower_options(log))
+    writer = ConfigWriter(BOOTSTRAP, CONFIG, RULES, reader, producer_factory=log.producer)
+    return Replica(reader, rules_follower(log), writer, expected, **(options | kw))
 
 
 class Instance:
@@ -33,15 +62,7 @@ class Instance:
         self.state = ConfigState()
         self.reader = ConfigFollower(
             *(BOOTSTRAP, CONFIG, self.state),
-            look=log.probe(),
-            read_config=log.read_config,
-            consumer_factory=log.consumer,
-            timeout_s=2.0,
-            grace_s=0.2,
-            poll_s=0.02,
-            retry_s=0.02,
-            fail_after_s=0.0,
-            check_every_s=0.02,
+            **follower_options(log),
         )
         self.writer = ConfigWriter(
             BOOTSTRAP, CONFIG, RULES, self.reader, producer_factory=log.producer

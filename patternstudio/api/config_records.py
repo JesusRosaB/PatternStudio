@@ -86,6 +86,15 @@ class RuleHead:  # ["rule", id]
 
 
 @dataclass(frozen=True)
+class RuleStamp:
+    """What tells one state of a rule from another. Every change of a rule has its own operation."""
+
+    operation: str
+    enabled: bool
+    rules_offset: int | None
+
+
+@dataclass(frozen=True)
 class VersionRecord:  # ["version", id, n]
     rule_id: str
     version: int
@@ -329,6 +338,7 @@ class ConfigState:
         self._operations: dict[str, None] = {}  # an ordered set, oldest first
         self._unknown = 0
         self._bad = 0
+        self._rules_changed = 0
 
     @property
     def position(self) -> int:
@@ -338,6 +348,18 @@ class ConfigState:
     @property
     def meta(self) -> Meta | None:
         return self._meta
+
+    @property
+    def empty(self) -> bool:
+        """Whether there is nothing but perhaps ``["meta"]``: no object, readable or not."""
+        with self._lock:
+            held = (self._rules, self._versions, self._webhooks, self._streams, self._broken)
+            return not any(held) and not self._unknown
+
+    @property
+    def rules_changed(self) -> int:
+        """Another number after every change of a rule."""
+        return self._rules_changed
 
     @property
     def operations(self) -> Collection[str]:
@@ -415,6 +437,7 @@ class ConfigState:
                 self._versions.setdefault(name, {})[int(key[2])] = offset
         elif kind == "rule":
             _set(self._rules, name, value)
+            self._rules_changed += 1
         elif kind == "webhook":
             _set(self._webhooks, name, value)
         elif kind == "stream":
@@ -430,6 +453,14 @@ class ConfigState:
         """Id to name, without copies of the rules."""
         with self._lock:
             return {rule_id: head.name for rule_id, head in self._rules.items()}
+
+    def rule_stamps(self) -> dict[str, RuleStamp]:
+        """By id, without copies of the rules."""
+        with self._lock:
+            return {
+                rule_id: RuleStamp(head.operation, head.enabled, head.rules_offset)
+                for rule_id, head in self._rules.items()
+            }
 
     def newest_rules_offset(self) -> int:
         """The highest offset in the rules topic that a current rule names; -1 without one."""

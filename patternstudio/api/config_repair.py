@@ -1,0 +1,423 @@
+"""Compares the rules topic, which the workers read, with the config topic (design 6.3).
+
+Both are written in one transaction, so they differ only after a record that did not come through
+the config topic (an API of 2.0 that still runs, a write by hand), or if the rules topic was made
+again. A rule is right in the rules topic if its newest record there is the one that the config
+topic names. Such a foreign record is
+
+* **at the start** counted, logged and replaced (:func:`repair`), in the same way as a record that
+  is missing;
+* **later** counted and logged only (:class:`ForeignRules`). Two programs that both correct the
+  other one would never come to an end.
+
+A rule that is switched off and has no record is right too: Kafka removes old tombstones. Of a rule
+that this release refuses, the record holds the document as it is stored: each worker decides
+whether it can run it. A rule whose own record in the config topic cannot be read is left alone.
+
+**What is compared must be of the same time.** The rules topic is read after the state was noted
+(``known``); a rule that was changed since then is skipped, as that change wrote both topics.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from patternstudio.api.config_reader import ConfigFollower, TopicFollower
+from patternstudio.api.config_records import (
+    ConfigState,
+    Key,
+    Meta,
+    RuleHead,
+    RuleStamp,
+    readable_rule,
+)
+from patternstudio.api.config_writer import (
+    ConfigWriter,
+    Draft,
+    OutcomeUnknown,
+    RulesBusy,
+    WriterUnavailable,
+)
+from patternstudio.api.store import UnreadableRule
+from patternstudio.ir.models import Rule
+from patternstudio.runtime.kafka_logs import LogLimit, left_out
+
+log = logging.getLogger("patternstudio.api")
+
+__all__ = [
+    "ForeignRules",
+    "RepairReport",
+    "RulesFollower",
+    "RulesTopic",
+    "StartRefused",
+    "repair",
+    "settle_meta",
+]
+
+BATCH_RULES = 200
+BATCH_BYTES = 4_000_000
+"""Of one transaction, which has 10 s."""
+ATTEMPT_S = 10.0
+NAMED = 10  # ids in one line of the log
+
+NewestRules = Mapping[str, tuple[int, bytes | None]]
+"""Rule id to the offset and the value of its newest record; ``None`` is a tombstone."""
+
+
+class StartRefused(Exception):
+    """This instance must not run with this config topic. The text is for the log."""
+
+
+class RulesTopic:
+    """The newest record of each rule. Thread-safe. For a :class:`TopicFollower`."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._position = 0
+        self._newest: dict[str, tuple[int, bytes | None]] = {}
+
+    @property
+    def position(self) -> int:
+        return self._position
+
+    def advance(self, position: int) -> None:
+        with self._lock:
+            self._position = max(self._position, position)
+
+    def apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+        with self._lock:
+            self._position = max(self._position, offset + 1)
+            try:
+                rule_id = key.decode("utf-8")
+            except UnicodeDecodeError:
+                rule_id = ""
+            if rule_id:
+                self._newest[rule_id] = (offset, value or None)
+            else:  # the workers skip it as well
+                log.warning("record at offset %d of the rules topic names no rule", offset)
+
+    def newest(self) -> dict[str, tuple[int, bytes | None]]:
+        with self._lock:
+            return dict(self._newest)
+
+    def offsets(self) -> dict[str, int]:
+        """Of the newest records; those of tombstones negative, as ``-1 - offset``."""
+        with self._lock:
+            return {r: at if value else -1 - at for r, (at, value) in self._newest.items()}
+
+
+class RulesFollower(TopicFollower[RulesTopic]):
+    """Follows the rules topic."""
+
+    kind = "rules"
+
+
+# -- the settings of the deployment ---------------------------------------------------------------
+
+
+def settle_meta(
+    writer: ConfigWriter, expected: Meta, newest_rules: NewestRules, *, timeout_s: float = 60.0
+) -> None:
+    """Write ``["meta"]`` into an empty config topic, or check that it fits this instance.
+
+    If several instances start together, one writes it and the others compare. This is a transaction
+    even if there is nothing to write, so it also shows whether this user may make changes. Raises
+    :class:`StartRefused`."""
+
+    def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
+        if state.meta is not None:
+            check_meta(writer.config_topic, state.meta, expected)
+            return None, None
+        if not state.empty:
+            raise StartRefused(
+                f"config topic {writer.config_topic!r} holds records, but none with the key "
+                '["meta"], which names the settings of its instances'
+            )
+        live = sorted(rule_id for rule_id, (_, value) in newest_rules.items() if value)
+        if live:
+            raise StartRefused(
+                f"config topic {writer.config_topic!r} is empty, but rules topic "
+                f"{writer.rules_topic!r} holds {len(live)} rules ({_some(live)}). This instance "
+                "would take them away from the workers. Was the config topic deleted, or do the "
+                "rules belong to an API with a database? To start without them, use a new rules "
+                "topic"
+            )
+        return None, Draft([], lambda _: [(("meta",), expected)])
+
+    _persist(writer, work, time.monotonic() + timeout_s)
+
+
+def check_meta(topic: str, found: Meta, expected: Meta) -> None:
+    """Raises :class:`StartRefused` if instances with these settings must not work together: they
+    would send the events of one key to different partitions."""
+    names = {
+        "event_key_fields": "event key fields (PATTERNSTUDIO_API_EVENT_KEY_FIELDS)",
+        "events_topic": "events topic (--events-topic)",
+        "default_stream": "default stream (--events-topic TOPIC=STREAM)",
+        "shared": "shared events topic",
+    }
+    wrong = [
+        f"{what} is {_shown(getattr(found, name))} there and {_shown(getattr(expected, name))} here"
+        for name, what in names.items()
+        if getattr(found, name) != getattr(expected, name)
+    ]
+    if wrong:
+        raise StartRefused(
+            f"config topic {topic!r} belongs to instances with other settings: {'; '.join(wrong)}"
+        )
+
+
+def _shown(value: object) -> str:
+    return repr(",".join(value) if isinstance(value, tuple) else value)
+
+
+def _some(ids: Sequence[str]) -> str:
+    more = len(ids) - NAMED
+    return ", ".join(ids[:NAMED]) + (f" and {more} more" if more > 0 else "")
+
+
+# -- the repair -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RepairReport:
+    """Rule ids. ``published``: a record was written, for a rule that is off or gone a tombstone.
+    ``foreign``: the record that was there did not come through the config topic."""
+
+    published: list[str]
+    foreign: list[str]
+
+
+@dataclass(frozen=True)
+class _Fix:
+    rule_id: str
+    head: RuleHead | None  # None: there is no such rule
+    value: bytes | None  # for the rules topic
+
+
+def repair(
+    writer: ConfigWriter,
+    reader: ConfigFollower,
+    newest_rules: NewestRules,
+    *,
+    known: Mapping[str, RuleStamp] | None = None,
+    end: int | None = None,
+    timeout_s: float = 60.0,
+) -> RepairReport:
+    """Write every rule again whose newest record is wrong. ``newest_rules`` was read after
+    ``known`` was noted (by default: the state now); ``end`` is the end of the rules topic at that
+    time, which tells a topic that was made again. Nothing is written if nothing is wrong.
+
+    Raises what :meth:`ConfigWriter.run` raises if that does not work for ``timeout_s``."""
+    state = reader.state
+    known = state.rule_stamps() if known is None else known
+    fixes, foreign = _compare(state, newest_rules, known, end)
+    if foreign:
+        log.warning(
+            "rules topic %r holds records that did not come through the config topic; they are "
+            "replaced (%d): %s",
+            *(writer.rules_topic, len(foreign), _some(foreign)),
+        )
+    until = time.monotonic() + timeout_s
+    published: list[str] = []
+    for batch in _batches(fixes):
+        published += _persist(writer, _rewrite(batch), until, rules_topic_may_be_new=True)
+    if published:
+        log.warning(
+            "rules topic %r did not hold every rule as the config topic has it; written again "
+            "(%d): %s",
+            *(writer.rules_topic, len(published), _some(published)),
+        )
+    return RepairReport(published, foreign)
+
+
+def _compare(
+    state: ConfigState,
+    newest_rules: NewestRules,
+    known: Mapping[str, RuleStamp],
+    end: int | None,
+) -> tuple[list[_Fix], list[str]]:
+    now = state.rule_stamps()
+    broken = {str(key[1]) for key in state.broken if key[0] == "rule"}
+    fixes: list[_Fix] = []
+    foreign: list[str] = []
+    for rule_id in sorted((now.keys() | newest_rules.keys()) - broken):
+        stamp = now.get(rule_id)
+        if stamp != known.get(rule_id):
+            continue
+        at, found = newest_rules.get(rule_id, (None, None))
+        if stamp is None:
+            if found is not None:
+                fixes.append(_Fix(rule_id, None, None))
+                foreign.append(rule_id)
+            continue
+        head = state.rule(rule_id)
+        if head is None or head.operation != stamp.operation:
+            continue
+        value, refused = _record_of(head)
+        named = at == head.rules_offset
+        if at is None:
+            right = value is None or (refused and named)  # named: it was never published
+        else:
+            right = named and (refused or _equal(found, value))
+            if not right:
+                foreign.append(rule_id)
+        old_topic = end is not None and head.rules_offset is not None and head.rules_offset >= end
+        if not right or old_topic:
+            fixes.append(_Fix(rule_id, head, value))
+    return fixes, foreign
+
+
+def _record_of(head: RuleHead) -> tuple[bytes | None, bool]:
+    """What the rules topic should hold, and whether this release refuses the rule."""
+    if not head.enabled:
+        return None, False
+    try:
+        return readable_rule(head).rule.model_dump_json().encode(), False
+    except UnreadableRule:
+        return json.dumps(head.document, ensure_ascii=False).encode(), True
+
+
+def _equal(found: bytes | None, expected: bytes | None) -> bool:
+    if found is None or expected is None or found == expected:
+        return found == expected
+    try:  # another release may write fields that this one does not know, or leave some out
+        return Rule.model_validate(json.loads(found)).model_dump_json().encode() == expected
+    except (ValueError, RecursionError):
+        return False
+
+
+def _batches(fixes: Sequence[_Fix]) -> list[list[_Fix]]:
+    batches: list[list[_Fix]] = []
+    size = 0
+    for fix in fixes:
+        length = 2 * len(fix.value or b"")  # it is in both topics
+        if not batches or len(batches[-1]) >= BATCH_RULES or size + length > BATCH_BYTES:
+            batches.append([])
+            size = 0
+        batches[-1].append(fix)
+        size += length
+    return batches
+
+
+def _rewrite(batch: Sequence[_Fix]) -> Callable[[ConfigState, str], tuple[list[str], Draft | None]]:
+    def work(state: ConfigState, operation: str) -> tuple[list[str], Draft | None]:
+        now = state.rule_stamps()
+        left = {
+            fix.rule_id: fix
+            for fix in batch
+            if (None if fix.head is None else fix.head.operation)
+            == (now[fix.rule_id].operation if fix.rule_id in now else None)
+        }
+
+        def config(offsets: Mapping[str, int]) -> list[tuple[Key, Any]]:
+            return [
+                (
+                    ("rule", rule_id),
+                    dataclasses.replace(
+                        fix.head, rules_offset=offsets[rule_id], operation=operation
+                    ),
+                )
+                for rule_id, fix in left.items()
+                if fix.head is not None
+            ]
+
+        rules = [(rule_id, fix.value) for rule_id, fix in left.items()]
+        return list(left), Draft(rules, config) if left else None
+
+    return work
+
+
+def _persist[T](
+    writer: ConfigWriter,
+    work: Callable[[ConfigState, str], tuple[T, Draft | None]],
+    until: float,
+    *,
+    rules_topic_may_be_new: bool = False,
+) -> T:
+    """At the start nobody waits for an answer, so a change is tried for longer. ``work`` must be
+    one that does no harm if it is done twice."""
+    logs = LogLimit()
+    while True:
+        try:
+            limit = max(1.0, min(ATTEMPT_S, until - time.monotonic()))
+            return writer.run(work, limit, rules_topic_may_be_new=rules_topic_may_be_new).value
+        except (RulesBusy, OutcomeUnknown, WriterUnavailable) as exc:
+            if time.monotonic() >= until:
+                raise
+            more = logs.check(type(exc).__name__)
+            if more is not None:
+                log.warning("start: %s; trying again%s", exc, left_out(more))
+            time.sleep(0.5)
+
+
+# -- while the instance runs ----------------------------------------------------------------------
+
+
+class ForeignRules:
+    """Counts the records that did not come through the config topic.
+
+    The two topics are read by two clients, so one may be ahead of the other for a moment. A
+    difference counts only if it is still the same after both have confirmed that they had read
+    everything there was when it was first seen."""
+
+    def __init__(
+        self,
+        reader: ConfigFollower,
+        rules: RulesFollower,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.count = 0
+        self._reader = reader
+        self._rules = rules
+        self._monotonic = monotonic
+        self._seen: dict[str, tuple[int, RuleStamp | None, float]] = {}
+        self._counted: dict[str, int] = {}  # rule id to the record, until it is replaced
+
+    def add(self, count: int) -> None:
+        """Those that the repair found."""
+        self.count += count
+
+    def check(self) -> None:
+        """For one thread."""
+        stamps, offsets = self._reader.state.rule_stamps(), self._rules.state.offsets()
+        broken = {str(key[1]) for key in self._reader.state.broken if key[0] == "rule"}
+        now = self._monotonic()
+        seen: dict[str, tuple[int, RuleStamp | None, float]] = {}
+        foreign: list[str] = []
+        for rule_id, at in offsets.items():
+            stamp = stamps.get(rule_id)
+            offset = at if at >= 0 else -1 - at
+            if rule_id in broken or (at < 0 if stamp is None else offset == stamp.rules_offset):
+                continue
+            before = self._seen.get(rule_id)
+            if before is None or before[:2] != (offset, stamp):
+                seen[rule_id] = (offset, stamp, now)
+                continue
+            seen[rule_id] = before
+            age = now - before[2]
+            if (
+                self._counted.get(rule_id) != offset
+                and self._reader.confirmed_age_s() < age
+                and self._rules.confirmed_age_s() < age
+            ):
+                self._counted[rule_id] = offset
+                foreign.append(rule_id)
+        self._seen = seen
+        self._counted = {r: at for r, at in self._counted.items() if r in seen}
+        if foreign:
+            self.count += len(foreign)
+            log.error(
+                "rules topic %r got records that did not come through the config topic (%d): %s. "
+                "Is an older API still running? The workers use them. The next start of an "
+                "instance replaces them, and so does a change of the rule",
+                *(self._rules.topic, len(foreign), _some(foreign)),
+            )

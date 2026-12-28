@@ -1,0 +1,273 @@
+"""One instance of a replicated API: its place among the others, from start to stop.
+
+:class:`Replica` puts together what an instance needs to keep rules, streams and webhooks in the
+config topic: the readers of the config topic and of the rules topic, the writer, and the stores
+that the routes use.
+
+**Start.** An instance serves nothing before it has read all there is, has found that its settings
+are those of the others (``["meta"]``), and has repaired the rules topic
+(:mod:`patternstudio.api.config_repair`). If that does not work, :meth:`Replica.start` raises, after
+at most a few minutes, and the log says why.
+
+**While it runs** a thread looks for records in the rules topic that did not come through the config
+topic, and lets the idle producer report what it has to say. If the reader stops for good, because
+the topic was made again or holds a newer format, the instance goes on answering from what it knows
+and refuses every change.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Collection, Mapping
+from typing import Any
+
+from patternstudio.api.backend import AlertFeed
+from patternstudio.api.config_reader import ConfigFollower
+from patternstudio.api.config_records import FORMAT, ConfigState, Meta, WebhookDefinition
+from patternstudio.api.config_repair import (
+    ForeignRules,
+    RulesFollower,
+    RulesTopic,
+    StartRefused,
+    check_meta,
+    repair,
+    settle_meta,
+)
+from patternstudio.api.config_store import (
+    KafkaChanges,
+    KafkaRuleStore,
+    KafkaStreamRegistry,
+    KafkaWebhookStore,
+)
+from patternstudio.api.config_writer import (
+    ConfigWriter,
+    OutcomeUnknown,
+    RecordTooLarge,
+    RulesBusy,
+    WriterUnavailable,
+)
+from patternstudio.api.webhooks import WebhookOut, WebhookRegistry, describe
+from patternstudio.runtime.contracts import SourceError
+from patternstudio.runtime.kafka import _confluent
+from patternstudio.runtime.kafka_config import connection_options, principal
+from patternstudio.runtime.kafka_logs import client_logger
+
+log = logging.getLogger("patternstudio.api")
+
+__all__ = ["Replica", "StoredWebhooks", "connect"]
+
+LOAD_TIMEOUT_S = 60.0
+TEND_EVERY_S = 1.0
+CHECK_EVERY = 5  # rounds of the thread between two looks for foreign records
+STOP_TIMEOUT_S = 5.0
+
+Allowed = Callable[[str], Collection[str] | None]
+"""Topic to the operations that this user may do with it; ``None`` if that is not known."""
+
+_SAFE_TO_SHOW = (
+    StartRefused, SourceError, RulesBusy, OutcomeUnknown, WriterUnavailable, RecordTooLarge,
+)  # fmt: skip
+
+
+class Replica:
+    """See the module doc. ``expected`` are the settings of this instance. For one start."""
+
+    def __init__(
+        self,
+        reader: ConfigFollower,
+        rules_reader: RulesFollower,
+        writer: ConfigWriter,
+        expected: Meta,
+        *,
+        max_versions: int,
+        timeout_s: float,
+        allowed: Allowed | None = None,
+        principal: str = "the user of the API",
+        load_timeout_s: float = LOAD_TIMEOUT_S,
+        tend_every_s: float = TEND_EVERY_S,
+    ) -> None:
+        self.state: ConfigState = reader.state
+        self.changes = KafkaChanges(writer, reader, max_versions=max_versions, timeout_s=timeout_s)
+        self.rules = KafkaRuleStore(reader)
+        self.streams = KafkaStreamRegistry(reader)
+        self.webhooks = KafkaWebhookStore(reader)
+        self._reader = reader
+        self._rules_reader = rules_reader
+        self._writer = writer
+        self._expected = expected
+        self._foreign = ForeignRules(reader, rules_reader)
+        self._allowed = allowed
+        self._principal = principal
+        self._load_timeout_s = load_timeout_s
+        self._tend_every_s = tend_every_s
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        try:
+            self._start()
+        except _SAFE_TO_SHOW as exc:
+            log.error("this instance cannot start: %s", exc)
+            raise
+
+    def _start(self) -> None:
+        limit = self._load_timeout_s
+        self._load(self._reader)
+        if self.state.meta is not None:  # before others are disturbed by a transaction
+            check_meta(self._reader.topic, self.state.meta, self._expected)
+        self._load(self._rules_reader)
+        # in this order: see "What is compared" in config_repair
+        known = self.state.rule_stamps()
+        if not self._rules_reader.wait_confirmed(limit):
+            raise StartRefused(self._not_read(self._rules_reader))
+        end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
+        settle_meta(self._writer, self._expected, newest, timeout_s=limit)
+        report = repair(self._writer, self._reader, newest, known=known, end=end, timeout_s=limit)
+        self._foreign.add(len(report.foreign))
+        self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
+        self._thread.start()
+
+    def _load(self, follower: ConfigFollower | RulesFollower) -> None:
+        follower.start()
+        self._check_permission(follower.topic)
+        if not follower.wait_loaded(self._load_timeout_s):
+            raise StartRefused(self._not_read(follower))
+
+    def _not_read(self, follower: ConfigFollower | RulesFollower) -> str:
+        return follower.problem() or (
+            f"{follower.kind} topic {follower.topic!r}: more than half of the brokers must say how "
+            f"far it reaches, and it must be read up to there; not done in "
+            f"{self._load_timeout_s:.0f} s"
+        )
+
+    def _check_permission(self, topic: str) -> None:
+        """Without this, only the first change would find that this user may not write the rules
+        topic, or not read a topic that is still empty: there is nothing to refuse until then."""
+        found = None if self._allowed is None else self._allowed(topic)
+        if found is None or "ALL" in found:
+            return
+        for operation in ("Read", "Write"):
+            if operation.upper() not in found:
+                raise StartRefused(
+                    f"no permission: {self._principal} needs {operation} on topic {topic!r}"
+                )
+
+    def _tend(self) -> None:
+        rounds = 0
+        while not self._stopping.wait(self._tend_every_s):
+            rounds += 1
+            try:
+                self._writer.serve()
+                if rounds % CHECK_EVERY == 0:
+                    self._foreign.check()
+            except Exception as exc:  # noqa: BLE001 - the thread must outlive any client error
+                log.warning("looking after the config topic failed: %s", type(exc).__name__)
+
+    def stop(self) -> None:
+        self._stopping.set()
+        if self._thread is not None:
+            self._thread.join(STOP_TIMEOUT_S)
+        self._writer.close()
+        self._rules_reader.stop()
+        self._reader.stop()
+
+    def info(self) -> dict[str, Any]:
+        """For the metrics, in addition to those of the backend."""
+        return {
+            "rules_position": self._rules_reader.state.position,
+            "foreign_rule_records": self._foreign.count,
+        }
+
+
+class StoredWebhooks:
+    """The webhooks of the config topic, for the routes. They are kept, but **not delivered**: that
+    needs a way to divide them among the instances."""
+
+    def __init__(self, store: KafkaWebhookStore, registry: WebhookRegistry) -> None:
+        self._store = store
+        self._registry = registry  # only checks new ones
+
+    def define(self, *args: Any, **kwargs: Any) -> WebhookDefinition:
+        return self._registry.define(*args, **kwargs)
+
+    def get(self, webhook_id: str) -> StoredWebhook:
+        return StoredWebhook(self._store.get(webhook_id))
+
+    def list(self) -> list[StoredWebhook]:
+        return [StoredWebhook(found) for found in self._store.list()]
+
+    def start(self, feed: AlertFeed) -> None:
+        count = len(self._store.list())
+        if count:
+            log.warning("%d webhooks are stored, but with a config topic none is delivered", count)
+
+    def stop(self) -> None:
+        """Nothing was started."""
+
+
+class StoredWebhook:
+    def __init__(self, definition: WebhookDefinition) -> None:
+        self._definition = definition
+
+    def describe(self) -> WebhookOut:
+        return describe(self._definition)
+
+
+def connect(
+    bootstrap: str,
+    *,
+    config_topic: str,
+    rules_topic: str,
+    events_topic: str,
+    default_stream: str,
+    event_key_fields: tuple[str, ...],
+    max_versions: int,
+    timeout_s: float,
+    client_config: Mapping[str, Any] | None = None,
+) -> Replica:
+    """An instance that is ready to start. ``client_config`` holds connection options."""
+    config = dict(client_config or {})
+    reader = ConfigFollower(bootstrap, config_topic, ConfigState(), config=config)
+    return Replica(
+        reader,
+        RulesFollower(bootstrap, rules_topic, RulesTopic(), config=config),
+        ConfigWriter(bootstrap, config_topic, rules_topic, reader, client_config=config),
+        Meta(FORMAT, tuple(event_key_fields), events_topic, default_stream, False, None),
+        max_versions=max_versions,
+        timeout_s=timeout_s,
+        allowed=_ask_allowed(bootstrap, config),
+        principal=principal(config),
+    )
+
+
+def _ask_allowed(bootstrap: str, config: Mapping[str, Any], timeout_s: float = 10.0) -> Allowed:
+    def ask(topic: str) -> Collection[str] | None:
+        _confluent()
+        from confluent_kafka import TopicCollection
+        from confluent_kafka import admin as module
+
+        ck: Any = module
+        try:
+            admin = ck.AdminClient(
+                {
+                    **connection_options(config),
+                    "bootstrap.servers": bootstrap,
+                    "logger": client_logger(),
+                    "allow.auto.create.topics": False,
+                }
+            )
+            [answer] = admin.describe_topics(
+                TopicCollection([topic]),
+                include_authorized_operations=True,
+                request_timeout=timeout_s,
+            ).values()
+            found = answer.result(timeout_s + 1).authorized_operations
+        except Exception as exc:  # noqa: BLE001 - the first change will tell then
+            log.warning(
+                "it is not known whether the API may use topic %r: %s", topic, type(exc).__name__
+            )
+            return None
+        return None if not found else {operation.name for operation in found}
+
+    return ask
