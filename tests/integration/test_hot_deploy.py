@@ -309,7 +309,7 @@ def test_what_a_change_does_to_open_sequences(hot: _Hot) -> None:
     def send(t: str, orders: range) -> None:
         events = [{"t": t, "o": order} for order in orders]
         r = hot.api.post("/v2/events", json={"events": events})
-        assert r.json() == {"accepted": len(events), "rejected": []}
+        assert r.json() == {"accepted": len(events), "rejected": [], "failed": []}
         time.sleep(LAG_S)
 
     same, changed, after = range(20), range(20, 40), range(40, 60)

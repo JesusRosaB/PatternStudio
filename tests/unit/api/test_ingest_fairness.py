@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -13,10 +14,12 @@ from fastapi.testclient import TestClient
 from patternstudio.api.app import create_app
 from patternstudio.api.embedded import INGEST_CHUNK, EmbeddedBackend
 from patternstudio.api.fairlock import FairLock
+from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.settings import Settings
 
 from ..timing import within
 from .conftest import TOKEN
+from .fake_kafka import Cluster
 from .live_rules import rule, threshold
 
 H = {"Authorization": f"Bearer {TOKEN}"}
@@ -147,8 +150,125 @@ def test_api_stays_responsive_while_a_batch_runs() -> None:
         deleted.join(10)
         batch.join(10)
     assert responses["delete"].status_code == 204
-    assert responses["batch"].json() == {"accepted": 200, "rejected": []}
+    assert responses["batch"].json() == {"accepted": 200, "rejected": [], "failed": []}
     assert backend.info()["alerts"] == INGEST_CHUNK
+
+
+def test_requests_that_wait_for_a_dead_broker_leave_the_other_routes_alone() -> None:
+    cluster = Cluster()
+    backend = KafkaBackend(
+        "broker-7:9092",
+        events_topic="ev",
+        rules_topic="ru",
+        alerts_topic="al",
+        ingest_timeout_s=60.0,
+        max_late_requests=128,  # all of them wait: this test is about the places
+        producer_factory=cluster.producer,
+        consumer_factory=cluster.consumer,
+    )
+    app = create_app(Settings(tokens=(TOKEN,)), backend=backend)
+    answers: list[Any] = []
+    with TestClient(app, headers=H) as c:
+        cluster.stuck = True
+        try:
+            waiting = [
+                spawn(lambda: answers.append(c.post("/v2/events/default", json={"t": 1})))
+                for _ in range(128)
+            ]
+            until(lambda: len(cluster.producers[1].queue) == 128)
+            started = time.monotonic()
+            assert c.get("/v2/rules").status_code == 200
+            assert within(time.monotonic() - started, 1)
+            for url, body in (("/v2/events/default", {"t": 1}), ("/v2/events", {"events": [{}]})):
+                started = time.monotonic()
+                r = c.post(url, json=body, headers={"Accept-Language": "es"})
+                assert within(time.monotonic() - started, 1)
+                error = r.json()["error"]
+                assert (r.status_code, error["code"]) == (503, "ingest_busy")
+                assert r.headers["Retry-After"] == "1" and "espera" in error["message"]
+            assert answers == []
+        finally:
+            cluster.stuck = False
+        for t in waiting:
+            t.join(30)
+        assert [r.status_code for r in answers] == [202] * 128
+        assert c.post("/v2/events/default", json={"t": 1}).status_code == 202  # places are free
+
+
+def test_more_requests_than_places_for_a_dead_partition_leave_room_for_the_others() -> None:
+    cluster, now = Cluster(), [0.0]
+    cluster.partitions = 2
+    backend = KafkaBackend(
+        "broker-7:9092",
+        events_topic="ev",
+        rules_topic="ru",
+        alerts_topic="al",
+        event_key_fields=("k",),
+        ingest_timeout_s=60.0,
+        max_late_requests=4,
+        producer_factory=cluster.producer,
+        consumer_factory=cluster.consumer,
+        monotonic=lambda: now[0],
+    )
+    key = {zlib.crc32(k.encode()) % 2: k for k in "abcdefgh"}
+    app = create_app(Settings(tokens=(TOKEN,), max_connections=16), backend=backend)  # 8 places
+    with TestClient(app, headers=H) as c:
+
+        def post(partition: int) -> Any:
+            return c.post("/v2/events/default", json={"k": key[partition]})
+
+        def flood(answers: list[Any]) -> None:
+            for _ in range(20):
+                spawn(lambda: answers.append(post(1)))
+
+        until(lambda: backend._events.partitions == 2)
+        cluster.silent = {1}
+        try:
+            first: list[Any] = []
+            flood(first)
+            until(lambda: post(0).status_code == 202)  # long before the first timeout
+            until(lambda: len(first) == 16)
+            for _ in range(20):
+                assert post(0).status_code == 202
+                r = post(1)
+                assert r.json()["error"]["code"] == "backend_unavailable"
+                assert r.json()["error"]["details"] == {"failed": [0]}
+            assert len(first) == 16
+            cluster.silent, cluster.dead = set(), {1}  # the first timeout
+            until(lambda: len(first) == 20)
+            now[0], cluster.silent, cluster.dead = 5.1, {1}, set()  # after the rest
+            second: list[Any] = []
+            flood(second)
+            until(lambda: len(second) == 19)  # one of them tries
+            for _ in range(20):
+                assert post(0).status_code == 202
+            assert len(second) == 19
+            assert {r.status_code for r in first + second} == {503}
+        finally:
+            cluster.silent, cluster.dead = set(), set()
+        until(lambda: len(second) == 20)
+        assert second[-1].status_code == 202
+        assert post(1).status_code == 202
+
+
+def test_one_connection_is_enough_to_ingest() -> None:
+    app = create_app(Settings(tokens=(TOKEN,), max_connections=1))
+    with TestClient(app, headers=H) as c:
+        for _ in range(3):
+            assert c.post("/v2/events/default", json={"t": 1}).status_code == 202
+
+
+@pytest.mark.parametrize("bad", [0, -1, 120.5, float("nan"), float("inf")])
+def test_invalid_ingest_timeout(bad: float) -> None:
+    with pytest.raises(ValueError, match="ingest_timeout_s"):
+        Settings(ingest_timeout_s=bad)
+    with pytest.raises(ValueError, match="(?i)ingest_timeout_s"):
+        Settings.from_env({"PATTERNSTUDIO_API_INGEST_TIMEOUT_S": str(bad)})
+
+
+def test_ingest_timeout_from_env() -> None:
+    assert Settings.from_env({}).ingest_timeout_s == 10.0
+    assert Settings.from_env({"PATTERNSTUDIO_API_INGEST_TIMEOUT_S": "120"}).ingest_timeout_s == 120
 
 
 def test_batch_over_its_time_budget_rejects_the_rest_by_index() -> None:
@@ -165,6 +285,7 @@ def test_batch_over_its_time_budget_rejects_the_rest_by_index() -> None:
     assert res.accepted == 21  # the 21st starts at exactly 20 s: not exceeded yet
     assert [r["index"] for r in res.rejected] == list(range(21, 50))
     assert {r["reason"] for r in res.rejected} == {"ingest time budget exceeded"}
+    assert res.failed == list(range(21, 50))  # not processed: to be sent again
     info = b.info()
     assert (info["accepted"], info["rejected"], info["alerts"]) == (21, 29, 21)
     assert b.ingest("default", [{"t": 50}]).accepted == 1  # the budget is per batch

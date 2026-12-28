@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from patternstudio.api.backend import Backend, IngestResult, Rejection
+from patternstudio.api.backend import Backend, BackendError, IngestResult, Rejection
 from patternstudio.api.limits import check_event_limits, exceeds_depth
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.decode import MAX_DEPTH, DecodeError, event_timestamp
@@ -44,7 +44,7 @@ def ingest_events(
 ) -> IngestResult:
     """Validate ``events``, pass the good ones to ``backend`` and merge the rejections.
 
-    Raises whatever ``backend.ingest`` raises (``BackendError``)."""
+    Raises the ``BackendError`` of ``backend.ingest``, with ``failed`` in request indexes."""
     regex_fields = frozenset(backend.info()["regex_fields"])
     good: list[dict[str, Any]] = []
     positions: list[int] = []  # request index of each good event
@@ -60,10 +60,14 @@ def ingest_events(
         backend.note_rejected(len(rejected))
     if not good:
         return IngestResult(0, rejected)
-    result = backend.ingest(stream, good)
+    try:
+        result = backend.ingest(stream, good)
+    except BackendError as exc:
+        exc.failed = tuple(positions if exc.failed is None else (positions[i] for i in exc.failed))
+        raise
     rejected += [
         {"index": positions[r["index"]], "reason": r["reason"][:MAX_REASON]}
         for r in result.rejected
     ]
     rejected.sort(key=lambda r: r["index"])
-    return IngestResult(result.accepted, rejected)
+    return IngestResult(result.accepted, rejected, [positions[i] for i in result.failed])

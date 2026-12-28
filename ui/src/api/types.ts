@@ -94,7 +94,10 @@ export interface paths {
         put?: never;
         /**
          * Ingest Batch
-         * @description Ingest a batch; invalid events are reported by index, the others are accepted.
+         * @description Ingest a batch; the events that were not accepted are reported by index.
+         *
+         *     ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
+         *     storage failed or is unknown. The others would be rejected again.
          */
         post: operations["ingest_batch_v2_events_post"];
         delete?: never;
@@ -581,6 +584,8 @@ export interface components {
         IngestOut: {
             /** Accepted */
             accepted: number;
+            /** Failed */
+            failed: number[];
             /** Rejected */
             rejected: components["schemas"]["Rejection"][];
         };

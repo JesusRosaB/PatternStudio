@@ -51,8 +51,11 @@ the alert streams, so one stream client can keep it from stopping. A program tha
 `if __name__ == "__main__":` guard, because each dry-run starts a child process that imports the
 main module again. Without the guard dry-runs answer 502 `dryrun_failed`.
 
-On a stop signal `serve` waits for open requests for the dry-run timeout plus 5 s (15 s by default)
-and then stops the backend and the webhooks. Give a container a grace period of 45 s.
+On a stop signal `serve` waits for open requests for the dry-run timeout or `INGEST_TIMEOUT_S`, whichever
+is longer, plus 5 s (15 s by default) and then stops the backend and the webhooks. In Kafka mode this takes up to `INGEST_TIMEOUT_S` for the
+messages that are left, 10 s for the reader of the alerts and 2 s for the webhooks. So the grace period of
+a container must be longer than `max(DRYRUN_TIMEOUT_S, INGEST_TIMEOUT_S) + INGEST_TIMEOUT_S + 17` seconds:
+45 s with the defaults, 80 s with `INGEST_TIMEOUT_S=30`.
 
 **Run one API process per database file.** The rule write lock, the embedded engine, the alert
 buffer and the webhooks live in the process, so two processes on one file end up running different
@@ -106,6 +109,8 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Stored rules | 1 000 | `MAX_RULES` | 409 `rule_limit` |
 | Versions kept per rule | 100, the current one included | `MAX_RULE_VERSIONS` | the oldest are deleted |
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
+| Time for the broker to confirm the events of a request (Kafka) | 10 s, at most 120 s | `INGEST_TIMEOUT_S` | the events not confirmed are rejected by index; 503 `backend_unavailable` if none was confirmed |
+| Ingestion requests at once | 128, half of `MAX_CONNECTIONS` | `MAX_CONNECTIONS` | 503 `ingest_busy`, nothing was stored |
 | Wait for another rule change | 5 s | `RULE_LOCK_TIMEOUT_S` | 503 `rules_busy`, nothing was changed |
 | Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
@@ -164,7 +169,7 @@ itself.
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
-| 503 | `backend_unavailable`, `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
+| 503 | `backend_unavailable`, `ingest_busy` (with `Retry-After`), `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
 For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
 entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
@@ -244,8 +249,9 @@ written again or the API restarts.
 ## Events
 
 `POST /v2/events` takes `{"stream": "default", "events": [...]}`, and `POST /v2/events/{stream}` one
-event as the body. Both answer 202 with `{"accepted": n, "rejected": [{"index", "reason"}]}`. **A 202
-can contain rejections**; always check them.
+event as the body. Both answer 202 with
+`{"accepted": n, "rejected": [{"index", "reason"}], "failed": [index]}`. **A 202 can contain
+rejections**; always check them.
 
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
@@ -256,9 +262,34 @@ can contain rejections**; always check them.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202.
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not
-  processed. It is safe to send those events again, in the same order.
-- In Kafka mode `not confirmed by the broker in time` and a 503 are ambiguous: the event may be
-  stored, and sending it again can duplicate it.
+  processed. It is safe to send those events again, in the same order; `failed` lists them.
+- In Kafka mode `not confirmed by the broker in time`, `not delivered to the broker` and a 503
+  `backend_unavailable` are ambiguous: the event may be stored, and sending it again can duplicate it.
+- **Send only the events in `failed` again.** They were valid, but the broker did not confirm them or, in
+  embedded mode, there was no time to process them. Every other rejected event was invalid or is too
+  large for the broker: do not send it again, it would be rejected again. If no event was confirmed the
+  answer is 503 `backend_unavailable` with the list in `error.details.failed`; there too, an event of the
+  request that is not in the list must not be sent again. The 503 gives no reasons for these.
+- **While a partition has no leader** the events of the other partitions are still stored. A request
+  with events for that partition waits up to `INGEST_TIMEOUT_S`. After that, events for it are refused at
+  once for 5 s (`its partition did not answer a moment ago`; these were not sent). Then one request tries
+  it while the others are still refused; each time that fails the pause gets longer, up to 20 s. Until the
+  API has learnt from the broker how many partitions the topic has, the 5 s apply to the whole topic.
+- A partition is **late** when an event has waited for 2 s and the partition has confirmed nothing in the
+  last 2 s; one that is slow but goes on confirming is not. At most a quarter of `MAX_CONNECTIONS` (64)
+  requests wait for late partitions, all of them together. Events of further requests for these partitions
+  are refused at once with the same reason. If more requests than that were waiting already, the newest get
+  `not confirmed by the broker in time`. Until a partition is late its requests are not limited: if more
+  than 128 of them wait, the next requests get `ingest_busy`, whatever their partition.
+- **A healthy broker that pauses for more than 2 s** looks the same. If more than 64 requests wait for it
+  at that moment, those that give up may have their events stored when it goes on, so sending `failed`
+  again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
+- **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
+  answer comes and does not learn which events were stored. That of the Python SDK is 10 s, as long as
+  the default of the server: use `Client(url, token, timeout_s=15)`, or more if the server waits longer.
+- Requests that wait for the broker take up connections, so at most half of `MAX_CONNECTIONS` may do so.
+  The next one gets 503 `ingest_busy` at once, with `Retry-After: 1`, and nothing of it was stored. This
+  holds for the embedded mode too.
 
 ### Embedded mode
 

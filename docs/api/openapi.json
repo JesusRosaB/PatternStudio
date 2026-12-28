@@ -311,6 +311,13 @@
             "title": "Accepted",
             "type": "integer"
           },
+          "failed": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Failed",
+            "type": "array"
+          },
           "rejected": {
             "items": {
               "$ref": "#/components/schemas/Rejection"
@@ -321,7 +328,8 @@
         },
         "required": [
           "accepted",
-          "rejected"
+          "rejected",
+          "failed"
         ],
         "title": "IngestOut",
         "type": "object"
@@ -1248,7 +1256,7 @@
     },
     "/v2/events": {
       "post": {
-        "description": "Ingest a batch; invalid events are reported by index, the others are accepted.",
+        "description": "Ingest a batch; the events that were not accepted are reported by index.\n\n``failed`` lists those of ``rejected`` that are worth sending again: valid events whose\nstorage failed or is unknown. The others would be rejected again.",
         "operationId": "ingest_batch_v2_events_post",
         "requestBody": {
           "content": {

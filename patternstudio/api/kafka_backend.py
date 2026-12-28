@@ -31,10 +31,19 @@ keeps running, on wrongly split events, until they are fixed, disabled or delete
 **Streams.** A worker matches each topic separately and a topic holds one stream, so a rule whose
 sequence, window or ``all_of`` names several streams is refused too.
 
-**Events** are accepted once the broker confirms them; the others are rejected by index, and if
-none was confirmed ``ingest`` raises. An unconfirmed event may still have been stored, so sending
-it again can duplicate it. An events topic holds one stream, the one the workers were given for
-it (``--events TOPIC=STREAM``): events for another stream are rejected.
+**Events** are accepted once the broker confirms them, for which they have ``ingest_timeout_s``; the
+others are rejected by index, and if none was confirmed ``ingest`` raises. ``failed`` lists those to
+send again: all but the ones too large for the broker. An unconfirmed event may still have been
+stored, so sending it again can duplicate it. An events topic holds one stream, the one the workers
+were given for it (``--events TOPIC=STREAM``): events for another stream are rejected.
+
+**A partition without a leader** must not stop the others. The cooldown of events is one per
+partition: only events for a partition that did not answer are refused at once. After it one request
+tries the partition while the others are still refused, and if that fails too the next cooldown is
+longer. A partition is late when a message has been queued for ``LATE_S`` and the partition has
+delivered nothing for as long. At most ``max_late_requests`` wait for late partitions, and no more
+is queued for these once half of the local queue is taken, so that there is room for the events of
+the others. Until the number of partitions is known the cooldown covers the whole topic.
 
 **Alerts** published after :meth:`KafkaBackend.start` are read into an in-memory
 :class:`AlertBuffer`; older ones stay in the topic only. ``start`` waits for the consumer to have
@@ -52,13 +61,16 @@ polls the producers, so that their lines and errors arrive while nothing is sent
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -114,6 +126,17 @@ until the permission counts as granted. The client reports a refusal only once p
 _NO_ANSWER = "not confirmed by the broker in time"
 _TOO_LARGE = "too large for the broker"
 _NOT_DELIVERED = "not delivered to the broker"
+_RESTING = "not sent: its partition did not answer a moment ago"
+LATE_S = 2.0
+"""After how long without a delivery a partition is late. A healthy broker can pause for a second,
+and a request that stops waiting then may have its events stored, and send them again. A longer time
+lets more requests for a dead partition take the places of the others before they are limited."""
+_LOOK_S = 0.25  # how often a request that waits for a late partition counts the others
+_MAX_REST_FACTOR = 4  # of the cooldown, after repeated failures
+_QUEUE_SIZE = "queue.buffering.max.messages"
+_COUNT_AGE_S = 60.0  # how long the number of partitions is used before it is asked for again
+_COUNT_RETRY_S = 5.0  # the same after no answer
+_COUNT_TIMEOUT_S = 5.0
 _TIMEOUT_CODES = frozenset(
     KAFKA_ERROR_CODES[n]
     for n in ("_MSG_TIMED_OUT", "_TIMED_OUT", "_TRANSPORT", "_ALL_BROKERS_DOWN", "_RESOLVE")
@@ -161,39 +184,94 @@ def _key_part(value: Any) -> Any:
     return value
 
 
+def _partition(key: bytes, count: int) -> int:
+    """Where the partitioner ``consistent`` of librdkafka puts a message."""
+    return zlib.crc32(key) % count
+
+
+Part = tuple[int, int]
+"""The number of partitions of the topic (0: not known) and the partition of a message."""
+
+
+def _less(counts: dict[Part, int], part: Part) -> None:
+    left = counts.get(part, 0) - 1
+    if left > 0:
+        counts[part] = left
+    else:
+        counts.pop(part, None)
+
+
 class _Batch:
     """Outcome of the messages of one ``send``: ``None`` delivered, else why not."""
 
-    def __init__(self, size: int) -> None:
+    def __init__(self, parts: Sequence[Part], number: int) -> None:
+        self.parts = parts  # of each message
+        self.number = number  # orders its start among the deliveries
+        self.started = time.monotonic()
+        self.next_look = 0.0  # when to see again whether it may go on waiting
+        self.gave_way = False  # it stopped waiting early, which says nothing of the partition
+        self.blocked_since: float | None = None  # no room in the local queue
         self._lock = threading.Lock()
-        self._outcome: list[str | None] = [_NO_ANSWER] * size
+        self._outcome: list[str | None] = [_NO_ANSWER] * len(parts)
         self._waiting: set[int] = set()
+        # those of them that the local queue took, and when: oldest first
+        self._queued: dict[Part, dict[int, float]] = {}
+        self._open: dict[Part, int] = {}  # how many are waiting or not queued yet
+        for part in parts:
+            self._open[part] = self._open.get(part, 0) + 1
         self._errors: set[str] = set()  # names, for the log
+        self._timeouts: set[int] = set()
         self.timed_out = False
         self.fatal = False
         self.end = 0  # offset after the last message delivered
 
+    def leave_out(self, index: int) -> None:
+        """This message is not sent, as its partition rests or too many wait for it."""
+        with self._lock:
+            self._outcome[index] = _RESTING
+            _less(self._open, self.parts[index])
+
     def expect(self, index: int) -> None:
+        """Before the message is queued, as the answer may come at any moment after that."""
         with self._lock:
             self._waiting.add(index)
 
-    def forget(self, index: int) -> None:
+    def queued(self, index: int) -> None:
+        """The local queue took the message."""
         with self._lock:
+            self.blocked_since = None
+            if index in self._waiting:  # else the answer is here already
+                self._queued.setdefault(self.parts[index], {})[index] = time.monotonic()
+
+    def forget(self, index: int) -> None:
+        """The local queue is full."""
+        with self._lock:
+            if self.blocked_since is None:
+                self.blocked_since = time.monotonic()
             self._waiting.discard(index)
+
+    def _settle(self, index: int, outcome: str | None) -> None:
+        self._outcome[index] = outcome
+        if index in self._waiting:
+            self._waiting.discard(index)
+            _less(self._open, self.parts[index])
+        queued = self._queued.get(self.parts[index])
+        if queued is not None and queued.pop(index, None) is not None and not queued:
+            del self._queued[self.parts[index]]
 
     def fail(self, index: int, code: int | None, name: str) -> None:
         with self._lock:
-            self._waiting.discard(index)
             self._errors.add(name)
-            self.timed_out = self.timed_out or code in _TIMEOUT_CODES
-            self._outcome[index] = _TOO_LARGE if code == ERR_MSG_SIZE_TOO_LARGE else _NOT_DELIVERED
+            if code in _TIMEOUT_CODES:
+                self.timed_out = True
+                self._timeouts.add(index)
+            self._settle(index, _TOO_LARGE if code == ERR_MSG_SIZE_TOO_LARGE else _NOT_DELIVERED)
 
     def report(self, index: int, err: Any, msg: Any) -> None:
-        """Delivery callback; runs on whichever thread polls the producer."""
+        """What the broker said of a message."""
         if err is None:
             with self._lock:
-                self._waiting.discard(index)
-                self._outcome[index] = None
+                self._settle(index, None)
                 self.end = max(self.end, msg.offset() + 1)
         else:
             self.fatal = self.fatal or _is_fatal(err)
@@ -204,6 +282,15 @@ class _Batch:
         with self._lock:
             return bool(self._waiting)
 
+    def queued_before(self, moment: float) -> set[Part]:
+        """The partitions of the messages that were queued by then and have no answer."""
+        with self._lock:
+            return {part for part, q in self._queued.items() if next(iter(q.values())) <= moment}
+
+    def waits_for(self, parts: set[Part]) -> bool:
+        with self._lock:
+            return not parts.isdisjoint(self._open)
+
     def result(self) -> tuple[list[str | None], list[str]]:
         """The outcomes so far, and the names of the errors seen."""
         with self._lock:
@@ -213,9 +300,29 @@ class _Batch:
                 names.add("no answer")
             return list(self._outcome), sorted(names)
 
+    def unanswered(self, patience_s: float) -> set[Part]:
+        """The partitions of messages to which no leader answered, although they were queued for
+        ``patience_s`` or until the client gave them up."""
+        waited = self.queued_before(time.monotonic() - patience_s)
+        with self._lock:
+            return waited | {self.parts[i] for i in self._timeouts}
+
+
+@dataclass
+class _Suspect:
+    """A partition that did not answer in time. After its rest one request tries it."""
+
+    until: float
+    failures: int = 1
+    trial: _Batch | None = None
+
 
 class _Publisher:
-    """Sends messages to one topic and waits, for a bounded time, for their delivery reports."""
+    """Sends messages to one topic and waits, for a bounded time, for their delivery reports.
+
+    After a timeout nothing is sent for ``cooldown_s``: to the topic, or with ``by_partition`` to
+    the partitions that did not answer, as soon as their number is known.
+    """
 
     def __init__(
         self,
@@ -225,6 +332,8 @@ class _Publisher:
         *,
         timeout_s: float,
         cooldown_s: float,
+        by_partition: bool,
+        max_late: int | None,
         monotonic: Callable[[], float],
         client_config: Mapping[str, Any],
     ) -> None:
@@ -235,6 +344,7 @@ class _Publisher:
         self._cooldown_s = cooldown_s
         self._monotonic = monotonic
         self._conf: dict[str, Any] = {
+            _QUEUE_SIZE: 100_000,
             **client_config,
             "bootstrap.servers": bootstrap,
             "acks": "all",
@@ -247,6 +357,19 @@ class _Publisher:
         }
         self._lock = threading.Lock()
         self._down_until = -math.inf
+        self._by_partition = by_partition
+        self.partitions: int | None = None  # of the topic; None: not known
+        self._queue_size = int(self._conf[_QUEUE_SIZE])
+        self._max_late = max_late  # requests that may wait for late partitions; None: all
+        self._active: list[_Batch] = []  # oldest first
+        self._suspects: dict[Part, _Suspect] = {}
+        self._ticks = itertools.count()  # orders the starts of batches and the deliveries
+        # tick and time of the last delivery of each partition, and time of the last one of all; at
+        # first the time from which on they are known
+        self._delivered: dict[Part, tuple[int, float]] = {}
+        self._known_since = self._last_delivery = time.monotonic()
+        self._next_count = -math.inf  # when to ask for the number of partitions again
+        self._counting: Any = None  # the producer that is being asked
         self.end: int | None = None  # offset after the last message known to be delivered
         self._producer = self._connect()
 
@@ -282,12 +405,33 @@ class _Publisher:
         """Why each message was not delivered (``None``: it was). Raises when none was."""
         self._current().poll(0)  # reports a fatal error that happened since the last call...
         producer = self._current()  # ...which replaced the producer
-        deadline = time.monotonic() + self._timeout_s
-        batch = _Batch(len(messages))
+        self._count_partitions(producer)
+        batch, left_out = self._admit([key for key, _ in messages], producer)
+        try:
+            return self._send(producer, batch, left_out, messages)
+        finally:
+            self._leave(batch)
+
+    def _send(
+        self,
+        producer: Any,
+        batch: _Batch,
+        left_out: set[Part],
+        messages: Sequence[tuple[bytes, bytes | None]],
+    ) -> list[str | None]:
         for index, (key, value) in enumerate(messages):
-            if not self._produce(producer, batch, index, key, value, deadline):
+            if batch.parts[index] in left_out:
+                batch.leave_out(index)
+            elif not self._produce(producer, batch, index, key, value):
                 break
-        while batch.waiting and time.monotonic() < deadline:
+        while (
+            batch.waiting
+            and not batch.gave_way
+            and time.monotonic() < batch.started + self._timeout_s
+        ):
+            if self._gives_way(batch):
+                batch.gave_way = True
+                break
             producer.poll(_POLL_S)
         outcome, errors = batch.result()
         if batch.end:
@@ -298,12 +442,161 @@ class _Publisher:
         if errors:
             failed = sum(reason is not None for reason in outcome)
             log.error("%d of %d Kafka messages failed: %s", failed, len(outcome), ", ".join(errors))
-        if outcome and None not in outcome:
-            if batch.timed_out:
-                with self._lock:
-                    self._down_until = self._monotonic() + self._cooldown_s
-            raise BackendError(str(outcome[0]))
+        nothing = bool(outcome) and None not in outcome
+        if batch.timed_out and not batch.gave_way:
+            self._rest(batch, nothing)
+        if nothing:
+            error = BackendError(str(outcome[0]))
+            error.failed = tuple(i for i, why in enumerate(outcome) if why != _TOO_LARGE)
+            raise error
         return outcome
+
+    def _admit(self, keys: Sequence[bytes], producer: Any) -> tuple[_Batch, set[Part]]:
+        """The batch of a new request, and the partitions to which it may not send.
+
+        These are the ones that rest, the ones that another request is trying after their rest,
+        and the late ones while enough requests wait for late partitions already: requests with
+        events for the other partitions need the places and the local queue too.
+        """
+        with self._lock:
+            count = self.partitions if self._by_partition else None
+            parts = [(count, _partition(key, count)) if count else (0, 0) for key in keys]
+            batch = _Batch(parts, next(self._ticks))
+            left_out: set[Part] = set()
+            if self._max_late is not None:
+                late, waiting = self._late()
+                if late and (
+                    len(waiting) >= self._max_late or len(producer) >= self._queue_size // 2
+                ):
+                    left_out = late & set(parts)
+            now = self._monotonic()
+            for part in set(parts) & self._suspects.keys():
+                suspect = self._suspects[part]
+                if now < suspect.until or suspect.trial is not None:
+                    left_out.add(part)
+                elif part not in left_out:
+                    suspect.trial = batch
+            self._active.append(batch)
+            return batch, left_out
+
+    def _leave(self, batch: _Batch) -> None:
+        """However a request ended, it no longer waits and no longer tries a partition."""
+        with self._lock:
+            self._active.remove(batch)
+            for suspect in self._suspects.values():
+                if suspect.trial is batch:
+                    suspect.trial = None
+
+    def _late(self) -> tuple[set[Part], list[_Batch]]:
+        """The late partitions, and the requests that wait for one of them or, while no message at
+        all gets through or some partition is late, for room in the local queue; oldest first.
+        Needs the lock."""
+        old = time.monotonic() - LATE_S
+        late = set().union(*(self._late_for(b, old) for b in self._active))
+        full = bool(late) or self._last_delivery <= old
+        return late, [
+            b for b in self._active if (full and self._blocked(b, old)) or b.waits_for(late)
+        ]
+
+    def _late_for(self, batch: _Batch, old: float) -> set[Part]:
+        """The partitions that have not answered a message of ``batch`` that was queued by ``old``,
+        and that have delivered nothing since then."""
+        if batch.started > old:
+            return set()
+        return {
+            part
+            for part in batch.queued_before(old)
+            if self._delivered.get(part, (0, self._known_since))[1] <= old
+        }
+
+    @staticmethod
+    def _blocked(batch: _Batch, old: float) -> bool:
+        since = batch.blocked_since
+        return since is not None and since <= old
+
+    def _gives_way(self, batch: _Batch) -> bool:
+        """Whether too many older requests wait for late partitions."""
+        now = time.monotonic()
+        old = now - LATE_S
+        if self._max_late is None or batch.started > old or now < batch.next_look:
+            return False
+        batch.next_look = now + min(_LOOK_S, LATE_S / 4)
+        with self._lock:
+            if not self._blocked(batch, old) and not self._late_for(batch, old):
+                return False
+            return batch in self._late()[1][self._max_late :]
+
+    def _rest(self, batch: _Batch, nothing: bool) -> None:
+        """Start the cooldown after a timeout; ``nothing``: no message was delivered."""
+        with self._lock:
+            now = self._monotonic()
+            if not (self._by_partition and self.partitions):
+                if nothing:
+                    self._down_until = now + self._cooldown_s
+                return
+            for part in batch.unanswered(min(LATE_S, self._timeout_s / 2)):
+                tick, _ = self._delivered.get(part, (-1, 0.0))
+                if part[0] != self.partitions or tick > batch.number:
+                    continue  # counted in another way, or it has answered since
+                suspect = self._suspects.get(part)
+                if suspect is None:
+                    self._suspects[part] = _Suspect(now + self._cooldown_s)
+                elif suspect.trial is batch:  # else the same failure, seen by another request
+                    rest = self._cooldown_s * min(2**suspect.failures, _MAX_REST_FACTOR)
+                    suspect.failures = min(suspect.failures + 1, _MAX_REST_FACTOR)
+                    suspect.until = now + rest
+
+    def _report(self, batch: _Batch, index: int, err: Any, msg: Any) -> None:
+        """Delivery callback; runs on whichever thread polls the producer."""
+        batch.report(index, err, msg)
+        if err is None and self._by_partition:
+            part = batch.parts[index]
+            with self._lock:
+                self._last_delivery = time.monotonic()
+                self._delivered[part] = (next(self._ticks), self._last_delivery)
+                self._suspects.pop(part, None)
+
+    def _count_partitions(self, producer: Any) -> None:
+        """Ask for the number of partitions when it is time to. Nobody waits for the answer: the
+        thread is the only one, even if the client never returns."""
+        with self._lock:
+            now = self._monotonic()
+            if (
+                not self._by_partition
+                or self._counting is producer
+                or (now < self._next_count and self._counting is None)
+            ):
+                return
+            self._counting = producer
+        threading.Thread(
+            target=self._ask_count, args=(producer,), name="patternstudio-partitions", daemon=True
+        ).start()
+
+    def _ask_count(self, producer: Any) -> None:
+        count, why = 0, "no answer about the topic"
+        try:
+            meta = producer.list_topics(self.topic, timeout=_COUNT_TIMEOUT_S)
+            topic = meta.topics.get(self.topic)
+            if topic is not None and topic.error is None:
+                count = len(topic.partitions)
+            elif topic is not None:
+                why = _error_name(topic.error)
+        except Exception as exc:  # noqa: BLE001 - what was known before is kept
+            why = type(exc).__name__
+        with self._lock:
+            if self._counting is not producer:
+                return  # replaced meanwhile, and the new one was asked
+            self._counting = None
+            if count != self.partitions and count:
+                self.partitions = count
+                self._suspects.clear()  # they were counted in another way
+                self._delivered.clear()
+                self._known_since = time.monotonic()
+            self._next_count = self._monotonic() + (_COUNT_AGE_S if count else _COUNT_RETRY_S)
+        if not count:
+            more = self._error_logs.check("partitions")
+            if more is not None:
+                log.warning("the partitions of the events topic: %s%s", why, left_out(more))
 
     def _produce(
         self,
@@ -312,19 +605,23 @@ class _Publisher:
         index: int,
         key: bytes,
         value: bytes | None,
-        deadline: float,
     ) -> bool:
-        """Queue one message; false when the local queue stayed full until ``deadline``."""
+        """Queue one message; false when the local queue stayed full for too long."""
         while True:
             batch.expect(index)
             try:
                 producer.produce(
-                    self.topic, key=key, value=value, on_delivery=partial(batch.report, index)
+                    self.topic,
+                    key=key,
+                    value=value,
+                    on_delivery=partial(self._report, batch, index),
                 )
+                batch.queued(index)
                 return True
             except BufferError:
                 batch.forget(index)
-                if time.monotonic() >= deadline:
+                batch.gave_way = self._gives_way(batch)
+                if batch.gave_way or time.monotonic() >= batch.started + self._timeout_s:
                     return False
                 producer.poll(_POLL_S)  # delivery reports free the queue
             except Exception as exc:  # noqa: BLE001 - KafkaException: this message only
@@ -343,6 +640,7 @@ class _Publisher:
         with self._lock:
             producer = self._producer
         if producer is not None:
+            self._count_partitions(producer)
             producer.poll(0)
 
     def drain(self) -> None:
@@ -374,6 +672,8 @@ class KafkaBackend:
         alert_buffer_bytes: int = MAX_BYTES,
         max_regex_field_len: int = MAX_STRING_LEN,
         delivery_timeout_s: float = 10.0,
+        ingest_timeout_s: float | None = None,  # of events; None: delivery_timeout_s
+        max_late_requests: int = 64,
         cooldown_s: float = 5.0,
         start_timeout_s: float = 10.0,
         retry_s: float = 1.0,
@@ -385,6 +685,12 @@ class KafkaBackend:
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
+        if ingest_timeout_s is None:
+            ingest_timeout_s = delivery_timeout_s
+        if not math.isfinite(ingest_timeout_s) or ingest_timeout_s <= 0:
+            raise ValueError("ingest_timeout_s must be a finite number > 0")
+        if max_late_requests < 1:
+            raise ValueError("max_late_requests must be >= 1")
         new_producer, _ = _clients(producer_factory, None, "Producer")
         self._new_consumer, self._tp = _clients(consumer_factory, None, "Consumer")
         self._stream = stream
@@ -403,12 +709,17 @@ class KafkaBackend:
                 topic,
                 bootstrap,
                 new_producer,
-                timeout_s=delivery_timeout_s,
+                timeout_s=timeout_s,
                 cooldown_s=cooldown_s,
+                by_partition=topic_of_events,
+                max_late=max_late_requests if topic_of_events else None,
                 monotonic=monotonic,
                 client_config=self._client_config,
             )
-            for topic in (rules_topic, events_topic)
+            for topic, timeout_s, topic_of_events in (
+                (rules_topic, delivery_timeout_s, False),
+                (events_topic, ingest_timeout_s, True),
+            )
         )
         self._lock = threading.Lock()  # guards the four below; held for a few operations only
         self._loaded: set[str] = set()  # rules the broker confirmed
@@ -532,6 +843,7 @@ class KafkaBackend:
         if self._stopped:
             raise BackendStopped("the backend is stopped")
         rejected: list[Rejection] = []
+        failed: list[int] = []
         messages: list[tuple[bytes, bytes | None]] = []
         positions: list[int] = []  # index in ``events`` of each message
         regex_fields = self._regex_fields
@@ -553,19 +865,23 @@ class KafkaBackend:
         if messages:
             try:
                 outcome = self._events.send(messages)
-            except BackendError:
+            except BackendError as exc:
                 self._count("ingest_errors")
                 self._count("rejected", len(events))
+                if exc.failed is None:
+                    exc.failed = tuple(positions)
+                else:
+                    exc.failed = tuple(positions[i] for i in exc.failed)
                 raise
-            rejected += [
-                {"index": index, "reason": f"event {reason}"}
-                for index, reason in zip(positions, outcome, strict=True)
-                if reason is not None
-            ]
+            for index, why in zip(positions, outcome, strict=True):
+                if why is not None:
+                    if why != _TOO_LARGE:
+                        failed.append(index)
+                    rejected.append({"index": index, "reason": f"event {why}"})
             rejected.sort(key=lambda r: r["index"])
         self._count("accepted", len(events) - len(rejected))
         self._count("rejected", len(rejected))
-        return IngestResult(len(events) - len(rejected), rejected)
+        return IngestResult(len(events) - len(rejected), rejected, failed)
 
     def note_rejected(self, count: int) -> None:
         self._count("rejected", count)

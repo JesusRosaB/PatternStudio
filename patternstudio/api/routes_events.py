@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Annotated, Any, TypedDict
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Body, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -26,6 +28,7 @@ class EventBatch(BaseModel):
 class IngestOut(TypedDict):
     accepted: int
     rejected: list[Rejection]
+    failed: list[int]
 
 
 class AlertsOut(TypedDict):
@@ -35,37 +38,63 @@ class AlertsOut(TypedDict):
 
 def build_events_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["events"])
+    # Ingestion may wait for a broker for a long time, so it does not use the few threads that all
+    # routes share, and it takes at most half of the connections.
+    places = threading.BoundedSemaphore(ctx.settings.ingest_places)
 
-    def _ingest(stream: str, events: list[Any], request: Request) -> IngestOut:
+    async def _ingest(stream: str, events: list[Any], request: Request) -> IngestOut:
+        if not places.acquire(blocking=False):
+            raise ApiError(
+                503,
+                "ingest_busy",
+                "too many ingestion requests are waiting; nothing was stored",
+                headers={"Retry-After": "1"},
+            )
+        try:
+            # ``places`` is the limit; a limiter of its own keeps the call out of the shared one
+            return await to_thread.run_sync(
+                _ingest_now, stream, events, request, limiter=CapacityLimiter(1)
+            )
+        finally:
+            places.release()
+
+    def _ingest_now(stream: str, events: list[Any], request: Request) -> IngestOut:
         try:
             result = ingest_events(ctx.backend, ctx.settings, stream, events)
         except BackendError as exc:
             log.error("ingest failed: %s", type(exc).__name__)
             raise ApiError(
-                503, "backend_unavailable", "the backend could not accept the events"
+                503,
+                "backend_unavailable",
+                "the backend could not accept the events",
+                {"failed": list(exc.failed or ())},
             ) from None
         rejected = translate_details(result.rejected, lang_of(request))
-        return {"accepted": result.accepted, "rejected": rejected}
+        return {"accepted": result.accepted, "rejected": rejected, "failed": result.failed}
 
     @router.post("/events", status_code=202, response_model=IngestOut)
-    def ingest_batch(body: EventBatch, request: Request) -> IngestOut:
-        """Ingest a batch; invalid events are reported by index, the others are accepted."""
+    async def ingest_batch(body: EventBatch, request: Request) -> IngestOut:
+        """Ingest a batch; the events that were not accepted are reported by index.
+
+        ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
+        storage failed or is unknown. The others would be rejected again.
+        """
         if len(body.events) > ctx.settings.max_ingest_batch:
             raise ApiError(
                 413,
                 "batch_too_large",
                 f"at most {ctx.settings.max_ingest_batch} events per batch",
             )
-        return _ingest(body.stream, body.events, request)
+        return await _ingest(body.stream, body.events, request)
 
     @router.post("/events/{stream}", status_code=202, response_model=IngestOut)
-    def ingest_one(
+    async def ingest_one(
         stream: StreamName, event: Annotated[Any, Body()], request: Request
     ) -> IngestOut:
         """Ingest one event: the body is the event object itself."""
         if not isinstance(event, dict):
             raise ApiError(422, "validation_error", "the body must be one JSON object (the event)")
-        return _ingest(stream, [event], request)
+        return await _ingest(stream, [event], request)
 
     @router.get("/alerts", response_model=AlertsOut)
     def query_alerts(

@@ -80,10 +80,13 @@ What these runs showed as limits:
 - **The Kafka client can hang** when a broker dies. In the run with changes of leader, four saves did not return, and the workers replaced
   the client after 11 to 14 s. Before they did that, such a worker stood still until it was ended.
 - **A broker that hangs** without dying holds up alerts longer than one that dies (see [A broker that hangs](#a-broker-that-hangs)).
-- **One dead leader blocks the ingestion through the API for every partition.** After each broker kill nearly
+- **One dead leader blocked the ingestion through the API for every partition** (2.0; changed in 2.1, see below). After each broker kill nearly
   all requests got 503 for 13 to 14 s, and for 20 s while a broker was frozen, although the other partitions had a leader: a batch
   in which nothing was confirmed stops the whole topic for 5 s. Nothing is lost if clients send again, but an event can
   then be stored twice (19 of 64 689 in this run). Producers that write to Kafka directly are not affected.
+  Since 2.1 only the events for the partition without a leader wait or are refused ("Events" in
+  [api.md](api.md#events)). Checked with two brokers and no replicas: with one broker paused, then killed, for
+  30 s each, every request for a partition of the other broker was accepted.
 
 **Rule changes while Kafka fails (2026-12-25).** Three brokers and three workers with a state topic; two clients changed six rules without a pause through the API.
 Every alert was compared with the versions that were possible at that moment. No event, pair or absence was lost, no absence was false,

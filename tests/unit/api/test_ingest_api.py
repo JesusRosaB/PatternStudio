@@ -56,9 +56,9 @@ def code(r: Any) -> str:
 
 def test_ingest_event_matches_rule_and_alert_queryable(c: TestClient) -> None:
     put(c, threshold())
-    assert send(c, {"t": 10}, {"t": 31}) == {"accepted": 2, "rejected": []}
+    assert send(c, {"t": 10}, {"t": 31}) == {"accepted": 2, "rejected": [], "failed": []}
     r = c.post("/v2/events/default", json={"t": 32})
-    assert r.status_code == 202 and r.json() == {"accepted": 1, "rejected": []}
+    assert r.status_code == 202 and r.json() == {"accepted": 1, "rejected": [], "failed": []}
     got = alerts(c)
     assert [(a["rule_id"], a["seq"]) for a in got] == [("hot", 1), ("hot", 2)]
     assert next(iter(got[0]["events"].values())) == [{"t": 31}]
@@ -156,6 +156,7 @@ def test_oversize_event_and_surrogate_rejected_by_index(c: TestClient) -> None:
             {"index": 6, "reason": "value is nested too deeply"},
             {"index": 7, "reason": "value is nested too deeply"},
         ],
+        "failed": [],
     }
 
 
@@ -200,7 +201,7 @@ class RejectingBackend(EmbeddedBackend):
     """Rejects the second event it is given, like a remote backend might."""
 
     def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
-        return IngestResult(len(events) - 1, [{"index": 1, "reason": "queue full"}])
+        return IngestResult(len(events) - 1, [{"index": 1, "reason": "queue full"}], [1])
 
 
 def test_backend_rejections_are_mapped_to_request_indexes() -> None:
@@ -212,6 +213,7 @@ def test_backend_rejections_are_mapped_to_request_indexes() -> None:
         (2, "event must be a JSON object"),
         (3, "queue full"),
     ]
+    assert out["failed"] == [3]
 
 
 def test_backend_failure_is_503_without_details() -> None:
@@ -220,9 +222,13 @@ def test_backend_failure_is_503_without_details() -> None:
             raise BackendError(r"C:\secret\x")
 
     with mk(Down()) as c:
-        r = c.post("/v2/events", json={"events": [{}]})
+        r = c.post("/v2/events", json={"events": [{}, 1, {}]})
+        one = c.post("/v2/events/default", json={})
     assert r.status_code == 503 and code(r) == "backend_unavailable"
     assert "secret" not in r.text
+    # a backend that does not say which: none of the valid ones is confirmed
+    assert r.json()["error"]["details"] == {"failed": [0, 2]}
+    assert one.json()["error"]["details"] == {"failed": [0]}
 
 
 def test_api_rejections_are_counted_by_the_backend() -> None:

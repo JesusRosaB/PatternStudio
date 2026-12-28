@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import threading
 import time
+import zlib
 from collections import deque
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 MSG_TIMED_OUT = -192
@@ -55,7 +57,10 @@ class Producer:
             time.sleep(min(timeout, 0.01))
             return 0
         with self.lock:
-            batch, self.queue = list(self.queue), deque()
+            batch = [m for m in self.queue if not self.cluster.silent_for(m[0], m[1])]
+            self.queue = deque(m for m in self.queue if self.cluster.silent_for(m[0], m[1]))
+        if not batch and self.queue:
+            time.sleep(min(timeout, 0.01))
         for topic, key, value, report in batch:
             code = self.cluster.fail(topic, key, value)
             if code is None:
@@ -64,6 +69,17 @@ class Producer:
             else:
                 report(Err(code, code == FATAL), None)
         return len(batch)
+
+    def __len__(self) -> int:
+        return len(self.queue)
+
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        self.cluster.looks += 1
+        count = self.cluster.partitions
+        if count is None:
+            raise RuntimeError("broker-7 hunter2")
+        meta = SimpleNamespace(error=None, partitions=dict.fromkeys(range(count)))
+        return SimpleNamespace(topics={topic: meta})
 
     def flush(self, timeout: float = -1) -> int:
         self.poll(0)
@@ -159,8 +175,18 @@ class Cluster:
         self.assignable = True
         self.capacity = 1000
         self.rules_end: int | None = 0  # None: the topic does not exist
+        self.partitions: int | None = 1  # of every topic; None: the broker does not say
+        self.dead: set[int] = set()  # partitions of the events topic without a leader
+        self.silent: set[int] = set()  # the same, and their messages have not timed out yet
+        self.looks = 0  # how often the partitions were asked for
+
+    def silent_for(self, topic: str, key: bytes) -> bool:
+        count = self.partitions
+        return topic == "ev" and bool(count) and zlib.crc32(key) % (count or 1) in self.silent
 
     def fail(self, topic: str, key: bytes, value: bytes | None) -> int | None:
+        if topic == "ev" and self.partitions and zlib.crc32(key) % self.partitions in self.dead:
+            return MSG_TIMED_OUT
         return self.fail_all if self.fail_all is not None else self.codes.get(key)
 
     def producer(self, conf: dict[str, Any]) -> Producer:

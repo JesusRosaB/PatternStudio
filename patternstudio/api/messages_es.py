@@ -140,6 +140,7 @@ ES = {
     "event not confirmed by the broker in time": "El broker no confirmó el evento a tiempo.",
     "event too large for the broker": "El evento es demasiado grande para el broker.",
     "event not delivered to the broker": "El evento no llegó al broker.",
+    "event not sent: its partition did not answer a moment ago": "El evento no se envió: su partición no respondía hace un momento.",
     "pending deadlines: pass final_watermark_ms": "Hay plazos sin cerrar: indica final_watermark_ms.",
     # --- the assistant
     "JSON is nested too deeply": "El JSON tiene demasiados niveles.",
@@ -200,6 +201,7 @@ ES = {
     "the dry-run failed": "La prueba falló.",
     "dry-run exceeded {s} seconds": "La prueba tardó más de {s} segundos.",
     "the backend could not accept the events": "El servidor no puede recibir eventos ahora.",
+    "too many ingestion requests are waiting; nothing was stored": "Hay demasiados envíos de eventos en espera; no se guardó nada.",
     "the server has no permission to read the alerts in Kafka; its log says which one is missing": "El servidor no tiene permiso para leer las alertas en Kafka. Su registro dice cuál falta.",
     "the body must be one JSON object (the event)": "El contenido debe ser un objeto JSON: el evento.",
     "Last-Event-ID must be the id of an alert event": "Last-Event-ID debe ser el id de una alerta.",
