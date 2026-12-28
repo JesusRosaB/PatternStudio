@@ -9,7 +9,7 @@ import threading
 import time
 import zlib
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,7 +30,7 @@ from patternstudio.runtime.decode import MAX_DEPTH
 
 from ..timing import within
 from .conftest import TOKEN
-from .fake_kafka import FATAL, MSG_TIMED_OUT, TOO_LARGE, Cluster, Err
+from .fake_kafka import FATAL, MSG_TIMED_OUT, TOO_LARGE, Cluster, Err, Msg
 from .live_rules import absence, rule, threshold
 from .serving import wait_until
 
@@ -538,6 +538,112 @@ def test_requests_that_wait_for_room_in_the_queue_are_limited_too(
         t.join(30)
     assert [r.accepted for r in results[4:]] == [1, 1]
     assert b.ingest("default", [{"k": PART[0]}]).accepted == 1
+
+
+class Slowly:
+    """Delivers the messages of the silent partitions one by one, like a healthy busy broker."""
+
+    def __init__(self, cluster: Cluster) -> None:
+        self.producer = cluster.producers[1]
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self.stopping.wait(0.01):
+            with self.producer.lock:
+                first = self.producer.queue.popleft() if self.producer.queue else None
+            if first is not None:
+                first[3](None, Msg(None, 0))
+
+    def __enter__(self) -> Self:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stopping.set()
+        self.thread.join(30)
+
+
+@pytest.mark.parametrize("queue_size", ["100000", "250"])
+def test_a_busy_partition_that_delivers_is_not_late(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, queue_size: str
+) -> None:
+    monkeypatch.setattr(kafka_backend, "LATE_S", 0.4)
+    b = two_partitions(
+        cluster,
+        delivery_timeout_s=60.0,
+        max_late_requests=2,
+        client_config={"queue.buffering.max.messages": queue_size},
+    )
+    cluster.silent = {1}
+    results: list[Any] = []
+    started = time.monotonic()
+    threads = [spawn(b, results, *[{"k": PART[1]}] * 40) for _ in range(6)]
+    wait_until(lambda: len(cluster.producers[1].queue) == 240)
+    with Slowly(cluster):
+        wait_until(lambda: time.monotonic() - started > 0.8)
+        assert len(cluster.producers[1].queue) > 125  # more than half of the small queue
+        threads.append(spawn(b, results, {"k": PART[1]}))
+        for t in threads:
+            t.join(30)
+    assert sorted(getattr(r, "accepted", -1) for r in results) == [1] + [40] * 6
+
+
+def test_a_partition_that_stops_delivering_becomes_late(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_backend, "LATE_S", 0.4)
+    b = two_partitions(cluster, delivery_timeout_s=60.0, max_late_requests=2)
+    cluster.silent = {1}
+    results: list[Any] = []
+    started = time.monotonic()
+    threads = [spawn(b, results, *[{"k": PART[1]}] * 100) for _ in range(6)]
+    with Slowly(cluster):
+        wait_until(lambda: time.monotonic() - started > 0.6)
+    assert results == []  # all of them are older than LATE_S
+    wait_until(lambda: len(results) == 4)
+    assert reason(b, {"k": PART[1]}) == RESTING
+    cluster.silent = set()
+    for t in threads:
+        t.join(30)
+    assert [r.accepted for r in results[4:]] == [100, 100]
+
+
+def test_an_old_request_does_not_make_a_partition_late_with_a_new_message(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_backend, "LATE_S", 1.0)
+    cluster.capacity = 4
+    b = two_partitions(cluster, delivery_timeout_s=60.0, max_late_requests=2)
+    producer, results = cluster.producers[1], []  # type: ignore[var-annotated]
+    cluster.silent = {0, 1}
+    spawn(b, results, *[{"k": PART[1]}] * 4)
+    wait_until(lambda: len(producer) == 4)
+    spawn(b, results, {"k": PART[0]})  # waits for room
+    time.sleep(1.2)
+    cluster.capacity = 10
+    wait_until(lambda: len(producer) == 5)
+    spawn(b, results, {"k": PART[0]})
+    wait_until(lambda: len(producer) == 6 or bool(results))
+    assert results == []
+    cluster.silent = set()
+    wait_until(lambda: len(results) == 3)
+    assert sorted(r.accepted for r in results) == [1, 1, 4]
+
+
+def test_a_message_queued_just_before_the_deadline_does_not_rest_its_partition(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_backend, "LATE_S", 0.5)
+    b = two_partitions(cluster, delivery_timeout_s=1.0)
+    cluster.capacity, cluster.silent = 0, {0}
+    results: list[Any] = []
+    t = spawn(b, results, {"k": PART[0]})
+    time.sleep(0.8)
+    cluster.capacity = 10
+    t.join(30)
+    assert "not confirmed" in str(results[0])
+    assert b._events._suspects == {}
 
 
 def test_one_request_tries_a_partition_after_its_rest(cluster: Cluster) -> None:

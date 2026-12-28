@@ -40,9 +40,10 @@ were given for it (``--events TOPIC=STREAM``): events for another stream are rej
 **A partition without a leader** must not stop the others. The cooldown of events is one per
 partition: only events for a partition that did not answer are refused at once. After it one request
 tries the partition while the others are still refused, and if that fails too the next cooldown is
-longer. At most ``max_late_requests`` wait for partitions that have not answered for ``LATE_S``, and
-no more is queued for these once half of the local queue is taken, so that there is room for the
-events of the others. Until the number of partitions is known the cooldown covers the whole topic.
+longer. A partition is late when a message has been queued for ``LATE_S`` and the partition has
+delivered nothing for as long. At most ``max_late_requests`` wait for late partitions, and no more
+is queued for these once half of the local queue is taken, so that there is room for the events of
+the others. Until the number of partitions is known the cooldown covers the whole topic.
 
 **Alerts** published after :meth:`KafkaBackend.start` are read into an in-memory
 :class:`AlertBuffer`; older ones stay in the topic only. ``start`` waits for the consumer to have
@@ -126,8 +127,11 @@ _NO_ANSWER = "not confirmed by the broker in time"
 _TOO_LARGE = "too large for the broker"
 _NOT_DELIVERED = "not delivered to the broker"
 _RESTING = "not sent: its partition did not answer a moment ago"
-LATE_S = 1.0
-"""A partition is late when it has not answered a message for so long."""
+LATE_S = 2.0
+"""After how long without a delivery a partition is late. A healthy broker can pause for a second,
+and a request that stops waiting then may have its events stored, and send them again. A longer time
+lets more requests for a dead partition take the places of the others before they are limited."""
+_LOOK_S = 0.25  # how often a request that waits for a late partition counts the others
 _MAX_REST_FACTOR = 4  # of the cooldown, after repeated failures
 _QUEUE_SIZE = "queue.buffering.max.messages"
 _COUNT_AGE_S = 60.0  # how long the number of partitions is used before it is asked for again
@@ -204,15 +208,15 @@ class _Batch:
         self.parts = parts  # of each message
         self.number = number  # orders its start among the deliveries
         self.started = time.monotonic()
-        self.checked = False  # whether it was among those that may wait for a late partition
+        self.next_look = 0.0  # when to see again whether it may go on waiting
         self.gave_way = False  # it stopped waiting early, which says nothing of the partition
-        self.blocked = False  # no room in the local queue
+        self.blocked_since: float | None = None  # no room in the local queue
         self._lock = threading.Lock()
         self._outcome: list[str | None] = [_NO_ANSWER] * len(parts)
         self._waiting: set[int] = set()
-        self._sent: set[int] = set()  # those of them that the local queue took
-        self._queued: dict[Part, int] = {}  # messages that wait for an answer
-        self._open: dict[Part, int] = {}  # the same, and those not queued yet
+        # those of them that the local queue took, and when: oldest first
+        self._queued: dict[Part, dict[int, float]] = {}
+        self._open: dict[Part, int] = {}  # how many are waiting or not queued yet
         for part in parts:
             self._open[part] = self._open.get(part, 0) + 1
         self._errors: set[str] = set()  # names, for the log
@@ -235,16 +239,15 @@ class _Batch:
     def queued(self, index: int) -> None:
         """The local queue took the message."""
         with self._lock:
-            self.blocked = False
+            self.blocked_since = None
             if index in self._waiting:  # else the answer is here already
-                part = self.parts[index]
-                self._sent.add(index)
-                self._queued[part] = self._queued.get(part, 0) + 1
+                self._queued.setdefault(self.parts[index], {})[index] = time.monotonic()
 
     def forget(self, index: int) -> None:
         """The local queue is full."""
         with self._lock:
-            self.blocked = True
+            if self.blocked_since is None:
+                self.blocked_since = time.monotonic()
             self._waiting.discard(index)
 
     def _settle(self, index: int, outcome: str | None) -> None:
@@ -252,9 +255,9 @@ class _Batch:
         if index in self._waiting:
             self._waiting.discard(index)
             _less(self._open, self.parts[index])
-        if index in self._sent:
-            self._sent.discard(index)
-            _less(self._queued, self.parts[index])
+        queued = self._queued.get(self.parts[index])
+        if queued is not None and queued.pop(index, None) is not None and not queued:
+            del self._queued[self.parts[index]]
 
     def fail(self, index: int, code: int | None, name: str) -> None:
         with self._lock:
@@ -279,9 +282,10 @@ class _Batch:
         with self._lock:
             return bool(self._waiting)
 
-    def queued_parts(self) -> set[Part]:
+    def queued_before(self, moment: float) -> set[Part]:
+        """The partitions of the messages that were queued by then and have no answer."""
         with self._lock:
-            return set(self._queued)
+            return {part for part, q in self._queued.items() if next(iter(q.values())) <= moment}
 
     def waits_for(self, parts: set[Part]) -> bool:
         with self._lock:
@@ -296,10 +300,12 @@ class _Batch:
                 names.add("no answer")
             return list(self._outcome), sorted(names)
 
-    def unanswered(self) -> set[Part]:
-        """The partitions of messages that were queued and to which no leader answered."""
+    def unanswered(self, patience_s: float) -> set[Part]:
+        """The partitions of messages to which no leader answered, although they were queued for
+        ``patience_s`` or until the client gave them up."""
+        waited = self.queued_before(time.monotonic() - patience_s)
         with self._lock:
-            return {self.parts[i] for i in self._timeouts | self._waiting}
+            return waited | {self.parts[i] for i in self._timeouts}
 
 
 @dataclass
@@ -358,7 +364,10 @@ class _Publisher:
         self._active: list[_Batch] = []  # oldest first
         self._suspects: dict[Part, _Suspect] = {}
         self._ticks = itertools.count()  # orders the starts of batches and the deliveries
-        self._delivered: dict[Part, int] = {}  # the last one of each partition
+        # tick and time of the last delivery of each partition, and time of the last one of all; at
+        # first the time from which on they are known
+        self._delivered: dict[Part, tuple[int, float]] = {}
+        self._known_since = self._last_delivery = time.monotonic()
         self._next_count = -math.inf  # when to ask for the number of partitions again
         self._counting: Any = None  # the producer that is being asked
         self.end: int | None = None  # offset after the last message known to be delivered
@@ -479,24 +488,42 @@ class _Publisher:
                     suspect.trial = None
 
     def _late(self) -> tuple[set[Part], list[_Batch]]:
-        """The partitions that have not answered some message for ``LATE_S``, and the requests that
-        wait for one of them or for room in the local queue, oldest first. Needs the lock."""
+        """The late partitions, and the requests that wait for one of them or, while no message at
+        all gets through or some partition is late, for room in the local queue; oldest first.
+        Needs the lock."""
         old = time.monotonic() - LATE_S
-        aged = [b for b in self._active if b.started <= old]
-        late = set().union(*(b.queued_parts() for b in aged))
+        late = set().union(*(self._late_for(b, old) for b in self._active))
+        full = bool(late) or self._last_delivery <= old
         return late, [
-            b for b in self._active if (b.blocked and b.started <= old) or b.waits_for(late)
+            b for b in self._active if (full and self._blocked(b, old)) or b.waits_for(late)
         ]
 
+    def _late_for(self, batch: _Batch, old: float) -> set[Part]:
+        """The partitions that have not answered a message of ``batch`` that was queued by ``old``,
+        and that have delivered nothing since then."""
+        if batch.started > old:
+            return set()
+        return {
+            part
+            for part in batch.queued_before(old)
+            if self._delivered.get(part, (0, self._known_since))[1] <= old
+        }
+
+    @staticmethod
+    def _blocked(batch: _Batch, old: float) -> bool:
+        since = batch.blocked_since
+        return since is not None and since <= old
+
     def _gives_way(self, batch: _Batch) -> bool:
-        """Whether too many older requests wait for late partitions. One look is enough: the
-        requests that come once a partition is late are limited when they start."""
-        if self._max_late is None or batch.checked:
+        """Whether too many older requests wait for late partitions."""
+        now = time.monotonic()
+        old = now - LATE_S
+        if self._max_late is None or batch.started > old or now < batch.next_look:
             return False
-        if time.monotonic() < batch.started + LATE_S:
-            return False
-        batch.checked = True
+        batch.next_look = now + min(_LOOK_S, LATE_S / 4)
         with self._lock:
+            if not self._blocked(batch, old) and not self._late_for(batch, old):
+                return False
             return batch in self._late()[1][self._max_late :]
 
     def _rest(self, batch: _Batch, nothing: bool) -> None:
@@ -507,8 +534,9 @@ class _Publisher:
                 if nothing:
                     self._down_until = now + self._cooldown_s
                 return
-            for part in batch.unanswered():
-                if part[0] != self.partitions or self._delivered.get(part, -1) > batch.number:
+            for part in batch.unanswered(min(LATE_S, self._timeout_s / 2)):
+                tick, _ = self._delivered.get(part, (-1, 0.0))
+                if part[0] != self.partitions or tick > batch.number:
                     continue  # counted in another way, or it has answered since
                 suspect = self._suspects.get(part)
                 if suspect is None:
@@ -523,10 +551,10 @@ class _Publisher:
         batch.report(index, err, msg)
         if err is None and self._by_partition:
             part = batch.parts[index]
-            self._delivered[part] = next(self._ticks)
-            if part in self._suspects:
-                with self._lock:
-                    self._suspects.pop(part, None)
+            with self._lock:
+                self._last_delivery = time.monotonic()
+                self._delivered[part] = (next(self._ticks), self._last_delivery)
+                self._suspects.pop(part, None)
 
     def _count_partitions(self, producer: Any) -> None:
         """Ask for the number of partitions when it is time to. Nobody waits for the answer: the
@@ -563,6 +591,7 @@ class _Publisher:
                 self.partitions = count
                 self._suspects.clear()  # they were counted in another way
                 self._delivered.clear()
+                self._known_since = time.monotonic()
             self._next_count = self._monotonic() + (_COUNT_AGE_S if count else _COUNT_RETRY_S)
         if not count:
             more = self._error_logs.check("partitions")

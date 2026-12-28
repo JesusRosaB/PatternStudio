@@ -275,11 +275,15 @@ rejections**; always check them.
   once for 5 s (`its partition did not answer a moment ago`; these were not sent). Then one request tries
   it while the others are still refused; each time that fails the pause gets longer, up to 20 s. Until the
   API has learnt from the broker how many partitions the topic has, the 5 s apply to the whole topic.
-- At most a quarter of `MAX_CONNECTIONS` (64) requests wait for partitions that have not answered for 1 s,
-  all of them together. Events of further requests for these partitions are refused at once with the same
-  reason. If more requests than that were waiting already, the newest get `not confirmed by the broker in
-  time` after about 1 s. If more than 128 requests arrive in that first second, some get `ingest_busy`,
-  whatever their partition.
+- A partition is **late** when an event has waited for 2 s and the partition has confirmed nothing in the
+  last 2 s; one that is slow but goes on confirming is not. At most a quarter of `MAX_CONNECTIONS` (64)
+  requests wait for late partitions, all of them together. Events of further requests for these partitions
+  are refused at once with the same reason. If more requests than that were waiting already, the newest get
+  `not confirmed by the broker in time`. Until a partition is late its requests are not limited: if more
+  than 128 of them wait, the next requests get `ingest_busy`, whatever their partition.
+- **A healthy broker that pauses for more than 2 s** looks the same. If more than 64 requests wait for it
+  at that moment, those that give up may have their events stored when it goes on, so sending `failed`
+  again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
 - **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
   answer comes and does not learn which events were stored. That of the Python SDK is 10 s, as long as
   the default of the server: use `Client(url, token, timeout_s=15)`, or more if the server waits longer.
