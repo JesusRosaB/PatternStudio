@@ -37,6 +37,13 @@ class TooManySubscribers(Exception):
     """The buffer already serves its maximum number of subscribers."""
 
 
+class StoredAlert(dict[str, Any]):
+    """An alert with its ``seq``. ``place`` says where it comes from, if the buffer keeps that."""
+
+    __slots__ = ("place",)
+    place: Any
+
+
 class Subscription:
     """A bounded queue of the alerts published since :meth:`AlertBuffer.subscribe`.
 
@@ -48,7 +55,7 @@ class Subscription:
     def __init__(self, buffer: AlertBuffer, max_queue: int) -> None:
         self._buffer = buffer
         self._max_queue = max_queue
-        self._queue: deque[dict[str, Any]] = deque()
+        self._queue: deque[StoredAlert] = deque()
         self._cond = threading.Condition()
         self._dropped = False
         self._closed = False
@@ -61,7 +68,7 @@ class Subscription:
     def closed(self) -> bool:
         return self._closed
 
-    def get(self, timeout_s: float) -> dict[str, Any] | None:
+    def get(self, timeout_s: float) -> StoredAlert | None:
         """The next alert; ``None`` after ``timeout_s`` or once closed or dropped (check
         ``dropped``/``closed`` to tell them apart)."""
         with self._cond:
@@ -78,7 +85,7 @@ class Subscription:
             self._cond.notify_all()
         self._buffer._unsubscribe(self)
 
-    def _offer(self, alert: dict[str, Any]) -> bool:
+    def _offer(self, alert: StoredAlert) -> bool:
         """Queue ``alert`` without waiting for the consumer; false when it was dropped."""
         with self._cond:
             if self._closed:
@@ -111,7 +118,7 @@ class AlertBuffer:
         self.size = size
         self.max_bytes = max_bytes
         self._lock = threading.Lock()
-        self._ring: deque[dict[str, Any]] = deque()
+        self._ring: deque[StoredAlert] = deque()
         self._sizes: deque[int] = deque()  # JSON size of each alert of the ring
         self._bytes = 0  # their sum
         self._seq = 0
@@ -120,7 +127,14 @@ class AlertBuffer:
         self._subscriber_queue = subscriber_queue
         self._subscribers_dropped = 0
 
-    def publish(self, alert: dict[str, Any]) -> int:
+    def _place_of(self, source: Any) -> Any:
+        """For a subclass: the ``place`` of the alert from ``source``. The lock is held."""
+        return None
+
+    def _forgotten(self, alert: StoredAlert) -> None:
+        """For a subclass: ``alert`` left the ring. The lock is held."""
+
+    def publish(self, alert: dict[str, Any], source: Any = None) -> int:
         """Store a copy of ``alert`` with its ``seq``, hand it to subscribers, return ``seq``.
 
         The oldest alerts are dropped until both bounds hold. An alert bigger than
@@ -135,12 +149,14 @@ class AlertBuffer:
             log.warning("an alert of rule %r is too big for the alert buffer", alert["rule_id"])
         with self._lock:
             self._seq += 1
-            doc = {**alert, "seq": self._seq}
-            self._ring.append(doc if stub is None else {**stub, "seq": self._seq})
+            doc = StoredAlert(alert, seq=self._seq)
+            kept_doc = doc if stub is None else StoredAlert(stub, seq=self._seq)
+            doc.place = kept_doc.place = self._place_of(source)
+            self._ring.append(kept_doc)
             self._sizes.append(nbytes)
             self._bytes += nbytes
             while len(self._ring) > self.size or self._bytes > self.max_bytes:
-                self._ring.popleft()
+                self._forgotten(self._ring.popleft())
                 self._bytes -= self._sizes.popleft()
             kept = [sub for sub in self._subs if sub._offer(doc)]
             self._subscribers_dropped += len(self._subs) - len(kept)
@@ -184,9 +200,13 @@ class AlertBuffer:
         with self._lock:
             if len(self._subs) >= self._max_subscribers:
                 raise TooManySubscribers(f"at most {self._max_subscribers} subscribers")
-            sub = Subscription(self, self._subscriber_queue)
-            self._subs.append(sub)
-            return sub
+            return self._new_subscription()
+
+    def _new_subscription(self) -> Subscription:
+        """The lock is held."""
+        sub = Subscription(self, self._subscriber_queue)
+        self._subs.append(sub)
+        return sub
 
     def _unsubscribe(self, sub: Subscription) -> None:
         with self._lock:

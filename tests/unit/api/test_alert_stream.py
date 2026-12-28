@@ -13,13 +13,16 @@ from fastapi.testclient import TestClient
 from patternstudio.api.alerts import AlertBuffer
 from patternstudio.api.app import create_app
 from patternstudio.api.embedded import EmbeddedBackend
+from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStream
 
 from ..timing import join_all, within
 from .conftest import TOKEN
+from .fake_alerts import AlertTopic
 from .live_rules import rule, threshold
 from .serving import H, serving, wait_until
+from .test_alert_log import backend as kafka
 
 IDLE = 1  # the webhook dispatcher is a subscriber while the app runs
 
@@ -328,3 +331,139 @@ def test_settings() -> None:
     for bad in (0, -1, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="sse_heartbeat_s"):
             Settings(sse_heartbeat_s=bad)
+
+
+# --------------------------------------------------------- replicated mode: cursors for ids
+def cursors(
+    topic: AlertTopic, *, heartbeat_s: float = 15.0, **kw: Any
+) -> tuple[FastAPI, KafkaBackend]:
+    b = kafka(topic, **kw)
+    return create_app(Settings(tokens=(TOKEN,), sse_heartbeat_s=heartbeat_s), backend=b), b
+
+
+def test_a_cursor_as_id_and_an_id_only_frame_on_connect() -> None:
+    topic = AlertTopic()
+    topic.fill(3)
+    app, _ = cursors(topic)
+    with serving(app) as s:
+        sse = s.open("/v2/alerts/stream")
+        assert sse.event() == {"id": "v1.topic-A.1-1-1"}
+        topic.add(1)
+        frame = sse.event()
+        assert frame["id"] == "v1.topic-A.1-2-1" and frame["event"] == "alert"
+        assert json.loads(frame["data"]) == {
+            "match_id": "m4", "rule_id": "r", "ts_ms": 1, "written": 4
+        }  # fmt: skip
+        sse.close()
+        for path, extra in (
+            ("/v2/alerts/stream", {"Last-Event-ID": "v1.topic-A.1-1-1"}),
+            ("/v2/alerts/stream?last_event_id=v1.topic-A.1-1-1", {}),
+        ):
+            sse = s.open(path, {**H, **extra})
+            assert [sse.event()["id"] for _ in range(2)] == [
+                "v1.topic-A.1-1-1", "v1.topic-A.1-2-1"
+            ]  # fmt: skip
+            sse.close()
+
+
+def test_the_heartbeat_has_the_position_also_when_only_other_rules_fire() -> None:
+    topic = AlertTopic(1)
+    app, _ = cursors(topic, heartbeat_s=0.05)
+    with serving(app) as s:
+        sse = s.open("/v2/alerts/stream?rule_id=other")
+        assert sse.event() == {"id": "v1.topic-A.0"}
+        topic.fill(3)
+        seen = [sse.event()]
+        while seen[-1] != {"id": "v1.topic-A.3"}:
+            seen.append(sse.event())
+            assert len(seen) < 200
+        assert all(set(frame) == {"id"} for frame in seen)
+        topic.add(0, "other")
+        while (frame := sse.event()).keys() == {"id"}:
+            pass
+        assert frame["id"] == "v1.topic-A.4" and frame["event"] == "alert"
+        sse.close()
+
+
+def test_integer_id_of_2_0() -> None:
+    """A console tab or client of 2.0 comes back to an instance of 2.1."""
+    topic = AlertTopic()
+    topic.fill(3)
+    app, _ = cursors(topic)
+    with serving(app) as s:
+        for path, extra in (
+            ("/v2/alerts/stream", {"Last-Event-ID": "57"}),
+            ("/v2/alerts/stream?last_event_id=57", {}),
+            ("/v2/alerts/stream", {"Last-Event-ID": "garbage"}),
+        ):
+            sse = s.open(path, {**H, **extra})
+            assert sse.status == 200
+            assert sse.event() == {"event": "gap", "data": '{"cursor": "v1.topic-A.1-1-1"}'}
+            assert sse.event() == {"id": "v1.topic-A.1-1-1"}
+            sse.close()
+
+
+def test_too_many_replays_503() -> None:
+    topic = AlertTopic()
+    topic.fill(30)
+    topic.hold_replays = True
+    app, _ = cursors(topic, alert_buffer=3)
+    old = {**H, "Last-Event-ID": "v1.topic-A.0-0-0"}
+    with serving(app) as s:
+        clients = [s.open("/v2/alerts/stream", old) for _ in range(8)]
+        assert {c.status for c in clients} == {200}
+        ninth = s.open("/v2/alerts/stream", old)
+        assert ninth.status == 503 and ninth.response.headers["retry-after"] == "5"
+        assert json.loads(ninth.response.read())["error"]["code"] == "too_many_replays"
+        assert app.state.alert_streams.active == 8
+        topic.hold_replays = False
+        for c in clients:
+            ids = [c.event()["id"] for _ in range(31)]
+            assert ids[0] == "v1.topic-A.0-0-0" and ids[-1] == "v1.topic-A.10-10-10"
+        for c in [*clients, ninth]:
+            c.close()
+
+
+@pytest.mark.parametrize("text", ["garbage", "-1", "v1.x", "9" * 30, "v1.t." + "1-" * 600 + "1"])
+def test_garbage_in_the_query_is_422_in_replicated_mode(text: str) -> None:
+    app, _ = cursors(AlertTopic())
+    with TestClient(app, headers=H) as c:
+        r = c.get("/v2/alerts/stream", params={"last_event_id": text})
+        assert r.status_code == 422 and r.json()["error"]["code"] == "validation_error"
+
+
+def test_alerts_have_cursors_and_no_seq_in_replicated_mode() -> None:
+    topic = AlertTopic()
+    topic.fill(3)
+    app, _ = cursors(topic)
+    with TestClient(app, headers=H) as c:
+        body = c.get("/v2/alerts").json()
+    assert set(body) == {"alerts", "latest_cursor"}
+    assert body["latest_cursor"] == body["alerts"][-1]["cursor"] == "v1.topic-A.1-1-1"
+    assert not any("seq" in a for a in body["alerts"])
+
+
+def test_alerts_that_were_not_read_yet_are_503_not_an_empty_list() -> None:
+    topic = AlertTopic()
+    topic.topic_id = None
+    app, _ = cursors(topic, start_timeout_s=0.05)
+    with TestClient(app, headers=H) as c:
+        for path in ("/v2/alerts", "/v2/alerts/stream"):
+            r = c.get(path, headers={"Accept-Language": "es"})
+            assert r.status_code == 503 and r.headers["retry-after"] == "5"
+            assert r.json()["error"]["code"] == "alerts_unavailable"
+            assert "todavía" in r.json()["error"]["message"]
+
+
+def test_shutdown_ends_a_replay() -> None:
+    topic = AlertTopic()
+    topic.fill(30)
+    topic.hold_replays = True
+    app, _ = cursors(topic, alert_buffer=3)
+    with serving(app) as s:
+        sse = s.open("/v2/alerts/stream", {**H, "Last-Event-ID": "v1.topic-A.0-0-0"})
+        assert sse.event() == {"id": "v1.topic-A.0-0-0"}
+        assert s.stop() < 5
+        assert sse.event() == {}
+        wait_until(lambda: not topic.replays)
+        sse.close()

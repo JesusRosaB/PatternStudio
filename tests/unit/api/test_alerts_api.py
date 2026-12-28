@@ -23,7 +23,11 @@ def mk(**kw: Any) -> tuple[TestClient, EmbeddedBackend]:
 
 def test_empty() -> None:
     c, _ = mk()
-    assert c.get("/v2/alerts").json() == {"alerts": [], "latest_seq": 0}
+    assert c.get("/v2/alerts").json() == {
+        "alerts": [],
+        "latest_seq": 0,
+        "latest_cursor": "0",
+    }
 
 
 def test_filters_order_and_latest_seq() -> None:
@@ -35,7 +39,8 @@ def test_filters_order_and_latest_seq() -> None:
 
     def seqs(**params: Any) -> list[int]:
         body = c.get("/v2/alerts", params=params).json()
-        assert body["latest_seq"] == 5
+        assert body["latest_seq"] == 5 and body["latest_cursor"] == "5"
+        assert all(a["cursor"] == str(a["seq"]) for a in body["alerts"])
         return [a["seq"] for a in body["alerts"]]
 
     assert seqs() == [1, 2, 3, 4, 5]

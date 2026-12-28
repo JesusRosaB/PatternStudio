@@ -12,6 +12,15 @@ Frames::
     event: gap\\ndata: {"oldest_seq": n}\\n\\n     alerts before n were forgotten
     event: dropped\\ndata: {}\\n\\n                client too slow: reconnect; the stream ends
     : keepalive\\n\\n                              nothing sent for the heartbeat interval
+
+With a feed that has cursors (:class:`patternstudio.api.backend.CursorFeed`), :class:`CursorStream`
+makes the frames. The ids are cursors, a gap says where the stream goes on, and a frame with nothing
+but an id takes the place of the keepalive and also comes at the start, so that a client which got
+no alert has a position too::
+
+    id: <cursor>\\nevent: alert\\ndata: <alert JSON, one line>\\n\\n
+    event: gap\\ndata: {"cursor": "<cursor>"}\\n\\n
+    id: <cursor>\\n\\n
 """
 
 from __future__ import annotations
@@ -24,7 +33,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 import anyio.to_thread
@@ -32,7 +41,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
 from patternstudio.api.alerts import MAX_SUBSCRIBERS, Subscription, TooManySubscribers
-from patternstudio.api.backend import AlertFeed
+from patternstudio.api.backend import AlertFeed, AlertStreamSource, CursorFeed
 
 log = logging.getLogger("patternstudio.api")
 
@@ -52,9 +61,18 @@ class _Stalled(Exception):
     """The client did not take a message within the send timeout."""
 
 
-def _alert_frame(alert: dict[str, Any]) -> bytes:
+def _alert_frame(position: int | str, alert: dict[str, Any]) -> bytes:
     # json.dumps escapes every line break and every non-ASCII character
-    return f"id: {alert['seq']}\nevent: alert\ndata: {json.dumps(alert)}\n\n".encode("ascii")
+    return f"id: {position}\nevent: alert\ndata: {json.dumps(alert)}\n\n".encode("ascii")
+
+
+class _Frames(Protocol):
+    """What a response needs: :class:`AlertStream` or :class:`CursorStream`."""
+
+    @property
+    def sub(self) -> Subscription | AlertStreamSource: ...
+
+    def next_chunk(self) -> bytes | None: ...
 
 
 class AlertStream:
@@ -111,7 +129,7 @@ class AlertStream:
         while self._replay and len(out) < CHUNK_BYTES and not self.sub.closed:
             alert = self._replay.popleft()
             if self._wanted(alert):
-                out += _alert_frame(alert)
+                out += _alert_frame(alert["seq"], alert)
         return bytes(out)
 
     def _live_chunk(self) -> bytes | None:
@@ -121,7 +139,7 @@ class AlertStream:
             left = deadline - time.monotonic()
             alert = self.sub.get(0 if out else min(left, MAX_WAIT_S))
             if alert is not None and alert["seq"] > self._seen and self._wanted(alert):
-                out += _alert_frame(alert)
+                out += _alert_frame(alert["seq"], alert)
             elif alert is None and out:
                 break  # the queue is empty: send what there is
             elif alert is None and (self.sub.dropped or self.sub.closed):
@@ -130,6 +148,50 @@ class AlertStream:
             elif left <= 0:
                 return bytes(out) or KEEPALIVE
         return bytes(out)
+
+
+class CursorStream:
+    """The frames of one client of a :class:`CursorFeed`."""
+
+    def __init__(
+        self, source: AlertStreamSource, *, rule_id: str | None, heartbeat_s: float
+    ) -> None:
+        self.sub = source
+        self._rule_id = rule_id
+        self._heartbeat_s = heartbeat_s
+        self._ended = False
+        self._sent_at = time.monotonic()
+
+    def next_chunk(self) -> bytes | None:
+        """Like :meth:`AlertStream.next_chunk`."""
+        chunk = None if self._ended else self._chunk()
+        self._sent_at = time.monotonic()
+        return chunk
+
+    def _chunk(self) -> bytes | None:
+        out = bytearray()
+        deadline = self._sent_at + self._heartbeat_s
+        while len(out) < CHUNK_BYTES:
+            left = deadline - time.monotonic()
+            step = self.sub.get(0 if out else min(left, MAX_WAIT_S))
+            if step is not None and step.alert is None:
+                if step.gap:
+                    out += f'event: gap\ndata: {{"cursor": "{step.cursor}"}}\n\n'.encode("ascii")
+                out += f"id: {step.cursor}\n\n".encode("ascii")
+            elif step is not None and self._rule_id in (None, (step.alert or {}).get("rule_id")):
+                out += _alert_frame(step.cursor, step.alert or {})
+            elif step is None and out:
+                break  # nothing waits: send what there is
+            elif step is None and (self.sub.dropped or self.sub.closed):
+                self._ended = True
+                return DROPPED if self.sub.dropped else None
+            elif left <= 0:
+                return bytes(out) or self._heartbeat()
+        return bytes(out)
+
+    def _heartbeat(self) -> bytes:
+        cursor = self.sub.cursor()
+        return KEEPALIVE if cursor is None else f"id: {cursor}\n\n".encode("ascii")
 
 
 class AlertStreams:
@@ -145,7 +207,7 @@ class AlertStreams:
         self.send_timeout_s = send_timeout_s
         self._max_streams = max_streams
         self._lock = threading.Lock()
-        self._open: set[Subscription] = set()
+        self._open: set[Subscription | AlertStreamSource] = set()
         self._closing = False
         self._stalled_dropped = 0
         # each stream uses one thread at most and streams are bounded: nothing more to limit
@@ -167,33 +229,42 @@ class AlertStreams:
             self._stalled_dropped += 1
 
     def open(
-        self, feed: AlertFeed, *, rule_id: str | None, last_event_id: int | None
+        self, feed: AlertFeed, *, rule_id: str | None, last_event_id: int | str | None
     ) -> AlertStreamResponse:
         """Subscribe and build the response, which closes the subscription when it ends.
 
-        Raises :class:`TooManySubscribers` or :class:`StreamsClosed`."""
+        ``last_event_id`` is a cursor for a :class:`CursorFeed`, else a number. Raises
+        :class:`TooManySubscribers` or :class:`StreamsClosed`, and what ``subscribe_from`` does."""
+        sub: Subscription | AlertStreamSource
+        stream: _Frames
         with self._lock:
             if self._closing:
                 raise StreamsClosed
             # a dropped subscriber leaves the feed, but its connection may linger: count it here
             if len(self._open) >= self._max_streams:
                 raise TooManySubscribers(f"at most {self._max_streams} streams")
-            sub = feed.subscribe()
+            if isinstance(feed, CursorFeed):
+                source = feed.subscribe_from(None if last_event_id is None else str(last_event_id))
+                sub = source
+                stream = CursorStream(source, rule_id=rule_id, heartbeat_s=self._heartbeat_s)
+            else:
+                sub = feed.subscribe()
             self._open.add(sub)
         try:
-            stream = AlertStream(
-                feed,
-                sub,
-                rule_id=rule_id,
-                last_event_id=last_event_id,
-                heartbeat_s=self._heartbeat_s,
-            )
+            if isinstance(sub, Subscription):
+                stream = AlertStream(
+                    feed,
+                    sub,
+                    rule_id=rule_id,
+                    last_event_id=None if last_event_id is None else int(last_event_id),
+                    heartbeat_s=self._heartbeat_s,
+                )
             return AlertStreamResponse(self, stream)
         except BaseException:
             self.release(sub)
             raise
 
-    def release(self, sub: Subscription) -> None:
+    def release(self, sub: Subscription | AlertStreamSource) -> None:
         sub.close()
         with self._lock:
             self._open.discard(sub)
@@ -217,7 +288,7 @@ class AlertStreamResponse(StreamingResponse):
 
     media_type = "text/event-stream"
 
-    def __init__(self, streams: AlertStreams, stream: AlertStream) -> None:
+    def __init__(self, streams: AlertStreams, stream: _Frames) -> None:
         super().__init__(
             self._chunks(streams, stream),
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
@@ -226,7 +297,7 @@ class AlertStreamResponse(StreamingResponse):
         self._sub = stream.sub
 
     @staticmethod
-    async def _chunks(streams: AlertStreams, stream: AlertStream) -> AsyncIterator[bytes]:
+    async def _chunks(streams: AlertStreams, stream: _Frames) -> AsyncIterator[bytes]:
         yield OPEN
         while True:
             # on cancellation the thread is left behind; releasing the subscription ends it

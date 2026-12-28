@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol, TypedDict
+from typing import Any, NamedTuple, Protocol, TypedDict, runtime_checkable
 
 from patternstudio.api.alerts import Subscription
 from patternstudio.api.deploy import DeployError
@@ -75,6 +75,64 @@ class AlertFeed(Protocol):
     def events_after(self, seq: int) -> list[dict[str, Any]]: ...
 
     def subscribe(self) -> Subscription: ...
+
+
+class AlertsNotRead(Exception):
+    """The alerts topic was not read yet, so nothing can be said about the alerts."""
+
+
+class TooManyReplays(Exception):
+    """As many streams as allowed read old alerts from the topic."""
+
+
+class StreamStep(NamedTuple):
+    """One thing that a stream tells its client; without ``alert`` and ``gap`` only its position."""
+
+    cursor: str
+    """Where the client is after this step."""
+    alert: dict[str, Any] | None = None
+    gap: bool = False
+    """Alerts before ``cursor`` may be lost."""
+
+
+class AlertStreamSource(Protocol):
+    """The alerts for one client, from its cursor on. ``get`` for one thread at a time."""
+
+    @property
+    def dropped(self) -> bool:
+        """The client was too slow. It can come back with its last cursor."""
+        ...
+
+    @property
+    def closed(self) -> bool: ...
+
+    def get(self, timeout_s: float) -> StreamStep | None:
+        """``None`` after ``timeout_s``, or once closed or dropped."""
+        ...
+
+    def cursor(self) -> str | None:
+        """The position after the last step; it also moves over what is no alert. ``None``: not
+        known yet."""
+        ...
+
+    def close(self) -> None:
+        """Never waits; idempotent."""
+        ...
+
+
+@runtime_checkable
+class CursorFeed(AlertFeed, Protocol):
+    """A feed whose positions mean the same on every instance. Its ``query`` gives each alert a
+    ``cursor`` and no ``seq``."""
+
+    def latest_cursor(self) -> str:
+        """Raises :class:`AlertsNotRead`."""
+        ...
+
+    def subscribe_from(self, cursor: str | None) -> AlertStreamSource:
+        """The alerts after ``cursor``, or from now on. A text that is no cursor is a gap. Raises
+        :class:`AlertsNotRead`, :class:`TooManyReplays` or ``TooManySubscribers``."""
+        ...
 
 
 class Backend(Protocol):

@@ -84,8 +84,11 @@ def test_three_instances_are_one_api(three_apis: ThreeApis, tmp_path: Path) -> N
         for api in three_apis:
             assert api.metric("config_foreign_rule_records_total") == 0
         last = n
-        wait(seen_everywhere, "an alert after the restart")
-        assert max(_alerts(one, "a")) > last
+        assert all(_alerts(api, "a") for api in three_apis)  # those from before the restart
+        wait(
+            lambda: seen_everywhere() and all(max(_alerts(api, "a")) > last for api in three_apis),
+            "an alert after the restart",
+        )
     finally:
         worker.terminate()
         try:
