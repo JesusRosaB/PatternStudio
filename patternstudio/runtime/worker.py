@@ -56,7 +56,8 @@ starts still depends on the clock of the worker (:meth:`PartitionRuntime.enter_b
 records that were waiting count then. After a crash the clock would say something else, so a
 partition with open state, or with unsaved records from before, is saved right after the record that
 switched it. If that save fails, the next one is made as usual, and a crash before it repeats the
-switch.
+switch. If already the flush of the sink before it fails, the partition is reset, as after any
+failed flush, and its replay repeats the switch at once.
 
 Each record with an append time, also one that is no event, first moves the partition to that time,
 which fires what was due before it (:meth:`PartitionRuntime.advance_to`); then its event is
@@ -1696,7 +1697,7 @@ class Worker:
         if clock is None:
             self._asleep.pop(tp, None)
             self._waiting.discard(tp)
-            rt.enter_broker_time(arrival, rec.ts_ms)
+            rt.enter_broker_time(arrival, rec.ts_ms, release=tp in self._wm_policies)
             clock = rt.clock
             assert clock is not None
             if tp in self._dirty or rt.engine.state_size():

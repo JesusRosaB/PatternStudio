@@ -588,6 +588,18 @@ def test_without_watermarks_no_deadline_fires() -> None:
     assert world.sink.matches == []
 
 
+def test_without_watermarks_the_switch_releases_nothing() -> None:
+    world = _World(_rule("r", _window("count", ">=", 3, "tumbling")))
+    world.start(watermark=None)
+    world.create(v=1)
+    world.run()
+    world.stop()
+    world.start(watermark=None)
+    world.live(60 * MINUTE, {"t": "x"})  # no "v": it is in no window
+    assert world.runtime.clock is not None
+    assert world.runtime.engine.state_size() == 1
+
+
 def test_a_sink_that_fails_at_a_deadline_gets_the_alert_later() -> None:
     class _Down(MemorySink):
         down = True
