@@ -1,0 +1,601 @@
+"""The worker takes the time from the log: append times, not its own clock."""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from patternstudio.engine.match import Match
+from patternstudio.ir.models import Rule
+from patternstudio.runtime import (
+    EventTimeWatermark,
+    ManualClock,
+    MemoryBroker,
+    MemoryRuleFeed,
+    MemorySink,
+    MemorySnapshotStore,
+    RuleUpdate,
+    Worker,
+    WorkerConfig,
+)
+from patternstudio.runtime.contracts import TIME_HEADER, Record, TransientSinkError
+from patternstudio.runtime.metrics import Metrics
+
+from .test_processing_time import ABSENCE, PAIR, T0, _seq, _step, _window
+from .test_stalls import STALL_MS, _Member
+
+TP = ("t", 0)
+MINUTE = 60_000
+MARKER = ((TIME_HEADER, b"1"),)
+WARNING = "message.timestamp.type"
+
+Entry = tuple[int, dict[str, Any] | None]  # append time after T0, event (None: a time marker)
+
+
+def _rule(rule_id: str, pattern: dict[str, Any], **extra: Any) -> Rule:
+    return Rule.model_validate({"id": rule_id, "name": rule_id, "pattern": pattern, **extra})
+
+
+def _mixed() -> list[Rule]:
+    """Everything that depends on time, for each ``o``."""
+    session = _window("count", ">=", 3, "session")
+    return [
+        _rule("absence", ABSENCE, partition_by=["o"]),
+        _rule("pair", PAIR, partition_by=["o"], cooldown_ms=15_000),
+        _rule("tumbling", _window("count", ">=", 4, "tumbling")),
+        _rule("rate", _window("rate", ">", 0.6)),
+        _rule("session", session, partition_by=["o"]),
+    ]
+
+
+class _DeadLetters:
+    def __init__(self) -> None:
+        self.records: list[tuple[int, str]] = []
+
+    def put(self, record: Record, reason: str) -> None:
+        self.records.append((record.offset, reason))
+
+
+class _World:
+    """One partition, whose worker can be stopped, killed and started again."""
+
+    def __init__(self, *rules: Rule, sink: MemorySink | None = None) -> None:
+        self.broker = MemoryBroker({"t": 1})
+        for i, rule in enumerate(rules):
+            self.broker.publish_rule(RuleUpdate(rule.id, rule, i + 1))
+        self.sink, self.store = sink or MemorySink(), MemorySnapshotStore()
+        self.dead_letters = _DeadLetters()
+        self.clock = ManualClock(T0)
+        self.lives = 0
+
+    def start(self, **config: Any) -> Worker:
+        self.lives += 1
+        self.source = _Member(self.broker.join("g", f"w{self.lives}"))
+        self.worker = Worker(
+            self.source,  # type: ignore[arg-type]
+            MemoryRuleFeed(self.broker),
+            self.sink,
+            self.store,
+            self.clock,
+            WorkerConfig(topics={"t": "default"}, **config),
+            self.dead_letters,
+        )
+        return self.worker
+
+    def stop(self) -> None:
+        self.worker.stop()
+        self.source.close()
+
+    def kill(self) -> None:
+        self.broker.leave("g", f"w{self.lives}", graceful=False)
+
+    def at(self, ms: int) -> None:
+        self.clock.set(T0 + ms)
+
+    def append(self, at: int, event: dict[str, Any] | None = None) -> None:
+        """A record that the broker appended ``at`` ms after T0."""
+        value = b"" if event is None else json.dumps(event).encode()
+        headers = MARKER if event is None else ()
+        self.broker.produce("t", None, value, T0 + at, append_time=True, headers=headers)
+
+    def live(self, at: int, event: dict[str, Any] | None = None) -> None:
+        """The same, read at once."""
+        self.at(at)
+        self.append(at, event)
+        self.worker.step()
+
+    def create(self, **event: Any) -> None:
+        """A record dated by its producer, whose clock is wrong."""
+        self.broker.produce("t", None, json.dumps(event).encode(), T0 - 5_000_000)
+
+    def run(self) -> None:
+        while self.worker.step():
+            pass
+
+    @property
+    def runtime(self) -> Any:
+        return self.worker.partition_runtimes[TP]
+
+    @property
+    def alerts(self) -> list[int]:
+        return [m.ts_ms - T0 for m in self.sink.matches]
+
+
+def _ids(matches: Iterable[Match]) -> list[tuple[str, int]]:
+    """In the order of the first time each was sent."""
+    return list(dict.fromkeys((m.match_id, m.ts_ms) for m in matches))
+
+
+# ------------------------------------------------------------ stalls and downtime
+def _traffic(minutes: int) -> list[Entry]:
+    """An event every 2.5 s: orders, half of them paid in time, and a busy minute now and then."""
+    log: list[Entry] = []
+    for i in range(minutes * 24):
+        order = i // 6
+        kind = {0: "A", 2: "B" if order % 2 else "x"}.get(i % 6, "x")
+        log.append((i * 2500, {"t": kind, "o": order, "v": 1}))
+        if i % 48 < 6:
+            log.append((i * 2500 + 700, {"t": "x", "o": -1, "v": 1}))
+    return log
+
+
+def _paused(log: Sequence[Entry], pause: int, *, down: bool = False) -> _World:
+    """The worker stands still, or is stopped, from 33 s on; the log goes on."""
+    world = _World(*_mixed())
+    world.start()
+    todo = list(log)
+    end = max(log[-1][0], 33_000 + pause) + 5000
+    for now in range(0, end, 1000):
+        world.at(now)
+        while todo and todo[0][0] <= now:
+            world.append(*todo.pop(0))
+        if down and pause and now == 33_000:
+            world.stop()
+        if down and pause and now == 33_000 + pause:
+            world.start()
+        if not 33_000 <= now < 33_000 + pause:
+            world.worker.step()
+    world.run()
+    return world
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["stalled", "restarted"])
+@pytest.mark.parametrize("pause_ms", [10_000, 60_000, 600_000])
+def test_a_pause_changes_nothing(pause_ms: int, down: bool) -> None:
+    log = _traffic(12)
+    without, paused = _paused(log, 0), _paused(log, pause_ms, down=down)
+    assert _ids(paused.sink.matches) == _ids(without.sink.matches)
+    assert {m.rule_id for m in without.sink.matches} == {r.id for r in _mixed()}
+    if not down:
+        assert paused.worker.metrics["stalls"] == 1
+        assert paused.source.confirmations == 1
+
+
+def test_absence_after_downtime() -> None:
+    """2.0 left the downtime out of the limit, and a payment 20 minutes later cancelled it."""
+    absence = _seq(10 * MINUTE, _step("A"), _step("B", mode="not"))
+    world = _World(_rule("r", absence))
+    world.start()
+    world.live(0, {"t": "A"})
+    world.stop()
+    world.at(15 * MINUTE)
+    world.start()
+    world.run()
+    world.live(20 * MINUTE, {"t": "B"})
+    assert world.alerts == [10 * MINUTE]
+
+
+def test_a_payment_of_the_downtime_cancels_when_it_was_in_time() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.live(0, {"t": "A"})
+    world.stop()
+    world.append(10_000, {"t": "B"})  # exactly at the limit
+    world.at(MINUTE)
+    world.start()
+    world.run()
+    world.live(2 * MINUTE)
+    assert world.alerts == []
+
+
+def test_a_stall_asks_for_the_ownership_and_puts_no_partition_to_sleep() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.live(0, {"t": "A"})
+    world.append(9000, {"t": "B"})
+    world.source.lost, world.source.notice = True, 100
+    world.at(STALL_MS)
+    world.run()
+    assert world.runtime.next_offset == 1  # not confirmed: nothing is processed
+    world.source.lost = False
+    world.run()
+    assert world.runtime.next_offset == 2
+    assert world.runtime.stopped_ms is None
+    assert world.runtime.shift_ms == 0
+    world.live(2 * STALL_MS)
+    assert world.alerts == []
+
+
+def test_wall_clock_moves_no_partition_in_broker_time() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.live(0, {"t": "A"})
+    watermark = world.runtime.watermark
+    world.clock.advance(3_600_000)
+    for _ in range(3):
+        world.worker.step()
+    assert world.sink.matches == []
+    assert world.runtime.watermark == watermark
+    world.append(10_001)
+    world.worker.step()
+    assert world.alerts == [10_000]
+
+
+def test_a_quiet_partition_is_not_saved_again() -> None:
+    """Without a clock that runs, a new save would say the same as the last."""
+    world = _World(_rule("r", ABSENCE))
+    world.start(snapshot_every_ms=1000)
+    world.live(0, {"t": "A"})
+    for i in range(1, 100):
+        world.at(i * 2000)
+        world.worker.step()
+    assert world.worker.metrics["checkpoints"] == 1
+
+
+# ------------------------------------------------------------ the switch
+def test_create_time_records_behave_as_2_0() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.create(t="A")
+    world.run()
+    assert world.runtime.clock is None
+    assert "broker_time" not in world.runtime.snapshot()
+    for ms in range(1000, 12_000, 1000):
+        world.at(ms)
+        world.run()  # no record: the clock of the worker is enough
+    assert world.alerts == [10_000]
+
+
+def test_first_append_time_record_switches_for_good(caplog: pytest.LogCaptureFixture) -> None:
+    world = _World(_rule("r", ABSENCE))
+    worker = world.start()
+    world.create(t="x")
+    world.worker.step()
+    assert world.runtime.clock is None
+    world.live(1000, {"t": "A"})
+    assert world.runtime.clock.time_ms == T0 + 1000
+    world.at(5000)
+    for _ in range(3):  # the topic was set back
+        world.create(t="x")
+        world.worker.step()
+    assert world.runtime.clock.time_ms == T0 + 1000  # neither clock counts
+    assert [r.levelno for r in caplog.records if WARNING in r.getMessage()] == [logging.WARNING]
+    world.at(MINUTE)
+    world.create(t="B")  # so it is in time
+    worker.step()
+    world.live(2 * MINUTE)
+    assert world.alerts == []
+
+
+def test_a_sleeping_partition_switches() -> None:
+    """Restored, and its first record is the first one with an append time: the downtime is left
+    out of the limit once more, as 2.0 promised."""
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.create(t="A")
+    world.run()
+    world.stop()
+    world.at(5 * MINUTE)
+    world.start()
+    world.append(5 * MINUTE, {"t": "x"})
+    world.run()
+    assert world.runtime.shift_ms == 5 * MINUTE
+    world.append(5 * MINUTE + 10_000, {"t": "B"})
+    world.run()
+    world.append(9 * MINUTE)
+    world.run()
+    assert world.alerts == []
+
+
+def test_a_restart_in_broker_time_says_nothing_of_an_older_release(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.live(0, {"t": "A"})
+    world.stop()
+    world.start()
+    world.run()
+    assert world.runtime.clock.time_ms == T0
+    assert "older release" not in caplog.text
+
+
+@pytest.mark.parametrize(("ahead", "level"), [(0, logging.INFO), (3_600_000, logging.WARNING)])
+def test_the_switch_says_from_when_time_goes_on(
+    ahead: int, level: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A worker whose clock was ahead, or that was behind: time stands still until then."""
+    caplog.set_level(logging.INFO)
+    world = _World()
+    world.start()
+    world.at(ahead)
+    world.append(0, {"t": "x"})
+    world.append(1, {"t": "x"})
+    world.run()
+    logged = [r for r in caplog.records if "takes the time from the log" in r.getMessage()]
+    assert [r.levelno for r in logged] == [level]
+    assert ("3600 s" in logged[0].getMessage()) == bool(ahead)
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_the_clock_was_set_back_before_the_switch(restarted: bool) -> None:
+    """Partition time starts at the newest event, which is neither the last one nor covered by the
+    watermark, by the clock or by the time of the snapshot."""
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    for at, kind in ((50_000, "x"), (50_500, "A"), (1000, "x")):
+        world.at(at)
+        world.create(t=kind)
+        world.worker.step()
+    assert world.runtime.watermark == T0 + 50_000
+    if restarted:
+        world.stop()
+        world.start()
+    world.append(900, {"t": "B"})
+    world.run()
+    assert world.runtime.clock.time_ms == T0 + 50_500
+    world.live(200_000)
+    assert world.alerts == []
+
+
+# ------------------------------------------------------------ what a record does
+@pytest.mark.parametrize("event_time", [False, True])
+@pytest.mark.parametrize("append_time", [False, True])
+def test_markers_reach_no_rule_and_no_dead_letter(event_time: bool, append_time: bool) -> None:
+    world = _World(_rule("any", {"kind": "event"}))
+    world.start(**({"watermark": EventTimeWatermark()} if event_time else {}))
+    world.broker.produce("t", None, b"", T0, append_time=append_time, headers=MARKER)
+    world.run()
+    assert world.dead_letters.records == []
+    assert world.worker.metrics["dead_lettered"] == world.worker.metrics["events"] == 0
+    assert world.sink.matches == []
+    assert world.runtime.next_offset == 1
+    # the clock that wrote a marker without an append time is a worker's
+    assert (world.runtime.clock is not None) == (append_time and not event_time)
+
+
+def test_a_record_that_is_no_event_moves_the_time_too() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.live(0, {"t": "A"})
+    world.broker.produce("t", None, b"not JSON", T0 + 10_001, append_time=True)
+    world.run()
+    assert world.alerts == [10_000]
+    assert [offset for offset, _ in world.dead_letters.records] == [1]
+
+
+def test_event_time_mode() -> None:
+    append = 7000
+    world = _World(_rule("r", PAIR))
+    world.start(watermark=EventTimeWatermark())
+    world.append(0, {"t": "A"})
+    world.append(3000)  # a marker says nothing about event time
+    world.run()
+    assert world.runtime.watermark == T0 - 1
+    world.append(append, {"t": "B"})
+    world.at(MINUTE)
+    world.run()
+    assert world.alerts == [append]
+    assert "broker_time" not in world.runtime.snapshot()
+
+
+def test_event_time_mode_after_broker_time() -> None:
+    world = _World(_rule("r", PAIR))
+    world.start()
+    world.live(0, {"t": "x"})
+    world.stop()
+    world.start(watermark=EventTimeWatermark())
+    world.append(1000, {"t": "A"})
+    world.append(9000, {"t": "B"})
+    world.run()
+    assert world.alerts == [9000]
+    assert "broker_time" not in world.runtime.snapshot()
+
+
+def test_window_boundaries_by_append_time() -> None:
+    world = _World(_rule("r", _window("count", ">=", 3, "tumbling")))
+    world.start()
+    world.live(0, {"v": 1})
+    start = -T0 % MINUTE
+    at = [start + w * MINUTE + i * 1000 for w in range(3) for i in range(3)]
+    for ms in at:
+        world.append(ms, {"v": 1})
+    world.at(60 * MINUTE)
+    world.worker.step()  # a backlog of three windows in one poll
+    assert world.alerts == at[2::3]
+
+
+def test_without_watermarks_no_deadline_fires() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start(watermark=None)
+    world.live(0, {"t": "A"})
+    world.live(MINUTE, {"t": "x"})
+    assert world.runtime.clock.time_ms == T0 + MINUTE
+    assert world.sink.matches == []
+
+
+def test_a_sink_that_fails_at_a_deadline_gets_the_alert_later() -> None:
+    class _Down(MemorySink):
+        down = True
+        tries = 0
+
+        def emit(self, match: Match) -> None:
+            self.tries += 1
+            if self.down:
+                raise TransientSinkError("no broker")
+            super().emit(match)
+
+    sink = _Down()
+    world = _World(_rule("r", ABSENCE), sink=sink)
+    world.start()
+    world.live(0, {"t": "A"})
+    world.worker.stop()
+    world.append(5000, {"t": "x"})
+    world.append(20_000, {"t": "B"})
+    world.at(20_000)
+    for _ in range(200):
+        world.clock.advance(100)
+        world.worker.step()
+    assert sink.tries < 15  # the records before it are replayed, but that is no progress
+    assert world.dead_letters.records == []
+    sink.down = False
+    for _ in range(400):
+        world.clock.advance(100)
+        world.worker.step()
+    assert world.alerts == [10_000]
+    assert world.runtime.next_offset == 3
+
+
+# ------------------------------------------------------------ a broker clock that went back
+def _gauges(world: _World) -> tuple[Any, Any]:
+    values = Metrics.from_worker(world.worker).snapshot()
+    return values["partitions_broker_time"], values["partitions_create_time"]
+
+
+def test_metrics_of_the_time() -> None:
+    world = _World()
+    world.start()
+    world.worker.step()
+    assert _gauges(world) == (0, 0)  # an empty partition says nothing
+    world.create(t="x")
+    world.worker.step()
+    assert _gauges(world) == (0, 1)
+    world.live(1000)
+    assert _gauges(world) == (1, 0)
+    world.create(t="x")
+    world.worker.step()
+    assert _gauges(world) == (1, 1)  # set back: time stands still
+    world.live(2000)
+    assert _gauges(world) == (1, 0)
+    world.stop()
+    assert _gauges(world) == (0, 0)
+
+
+def test_event_time_mode_does_not_count_the_time_of_partitions() -> None:
+    world = _World()
+    world.start(watermark=EventTimeWatermark())
+    world.create(t="x")
+    world.append(0, {"t": "x"})
+    world.run()
+    assert _gauges(world) == (0, 0)
+
+
+def test_a_broker_clock_that_went_back_is_counted_and_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    world = _World(_rule("r", ABSENCE))
+    worker = world.start()
+    seconds = 0.0
+    worker._monotonic = lambda: seconds
+    world.live(100_000, {"t": "x"})
+    for i in range(61):
+        seconds = float(i)
+        world.append(70_000, {"t": "x"})
+        world.at(100_000 + i * 1000)
+        worker.step()
+        assert worker.troubles() == {}  # it has a minute to go away
+    seconds = 61.0
+    world.append(75_000, {"t": "x"})
+    worker.step()
+    assert worker.troubles() == {TP: (61_000, "broker clock went back 30 s")}
+    assert worker.metrics["append_time_steps_back"] == 1
+    assert len([r for r in caplog.records if "went back 30 s" in r.getMessage()]) == 1
+    assert world.runtime.clock.time_ms == T0 + 100_000
+    world.live(170_000)
+    assert worker.troubles() == {}
+
+
+def test_a_small_step_back_is_not_counted() -> None:
+    world = _World(_rule("r", ABSENCE))
+    world.start()
+    world.live(10_000, {"t": "A"})
+    world.append(7000, {"t": "x"})
+    world.append(20_000, {"t": "B"})
+    world.run()
+    world.live(MINUTE)
+    assert world.alerts == []  # the order counts at 10 s, and so does what came 3 s "before"
+    assert world.worker.metrics["append_time_steps_back"] == 0
+
+
+def test_a_partition_that_moved_away_has_no_trouble_here() -> None:
+    world = _World()
+    worker = world.start()
+    seconds = 0.0
+    worker._monotonic = lambda: seconds
+    world.live(100_000, {"t": "x"})
+    for seconds in (0.0, 61.0):
+        world.append(20_000, {"t": "x"})
+        worker.step()
+    assert list(worker.troubles()) == [TP]
+    world.source.close()
+    assert worker.troubles() == {}
+
+
+# ------------------------------------------------------------ replay
+def _logs() -> st.SearchStrategy[list[Entry]]:
+    event = st.none() | st.fixed_dictionaries(
+        {"t": st.sampled_from("ABx"), "o": st.integers(0, 1), "v": st.just(1)}
+    )
+    gap = st.integers(-12_000, 12_000) | st.integers(0, 90_000)
+
+    def add(entries: list[Entry]) -> list[Entry]:
+        now, log = 0, [(0, {"t": "x", "o": 0})]
+        for wait, what in entries:
+            now += wait
+            log.append((now, what))
+        return log
+
+    return st.lists(st.tuples(gap, event), min_size=1, max_size=40).map(add)
+
+
+def _poll_sizes() -> st.SearchStrategy[list[tuple[int, bool]]]:
+    """How many records each poll returns, and whether the worker is killed after it."""
+    return st.lists(st.tuples(st.integers(1, 9), st.booleans()), max_size=20)
+
+
+def _replayed(log: Sequence[Entry], polls: Sequence[tuple[int, bool]]) -> _World:
+    world = _World(*_mixed())
+    config = {"snapshot_every_events": 4, "state_ttl_ms": 100_000}
+    world.start(**config)
+    world.live(*log[0])
+    world.worker.stop()  # saved in broker time
+    for entry in log[1:]:
+        world.append(*entry)
+    for size, killed in [*polls, (100, False)]:
+        poll = world.source.inner.poll
+        world.source.inner.poll = lambda _=0, poll=poll, size=size: poll(size)
+        world.clock.advance(977)
+        world.worker.step()
+        world.source.inner.poll = poll
+        if killed:
+            world.kill()
+            world.start(**config)
+    world.run()
+    return world
+
+
+@settings(max_examples=200, deadline=None)
+@given(log=_logs(), a=_poll_sizes(), b=_poll_sizes())
+def test_replay_does_not_depend_on_poll_sizes(
+    log: list[Entry], a: list[tuple[int, bool]], b: list[tuple[int, bool]]
+) -> None:
+    one, other = _replayed(log, a), _replayed(log, b)
+    assert _ids(one.sink.matches) == _ids(other.sink.matches)
+    assert one.runtime.next_offset == other.runtime.next_offset == len(log)
+    assert one.runtime.watermark == other.runtime.watermark
