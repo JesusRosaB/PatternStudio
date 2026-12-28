@@ -153,6 +153,10 @@ because a producer or the API then takes the topic for a shared one. A partition
 all its streams: with an event-time policy, a stream whose timestamps are behind those of the others
 is late.
 
+The default stream of a shared topic may be a stream of ``WorkerConfig.topics`` too. Its records are
+then accepted from both, with or without the name, and rules that keep state on it are rejected
+(:mod:`patternstudio.runtime.topics`), so nothing is split.
+
 A misspelled stream is a valid name that matches nothing. :attr:`Worker.stream_events` counts the
 events of each stream, for at most ``MAX_STREAM_SERIES`` names and the rest under ``"other"``, and
 ``metrics["events_without_rule"]`` those that no enabled rule reads.
@@ -2079,11 +2083,8 @@ class Worker:
         :class:`DecodeError` if there is none, or if it belongs to a topic of its own."""
         stream = record_stream(rec.headers, event, shared, unreadable=rec.headers_unreadable)
         topic = self._topic_of.get(stream)
-        if topic is not None and (
-            stream != shared.default
-            or any(name == STREAM_HEADER for name, _ in rec.headers)
-            or shared.field in event
-        ):
+        # (rules with state on the default stream are refused if another topic feeds it too)
+        if topic is not None and stream != shared.default:
             raise DecodeError(
                 f"the record names stream {stream!r}, but this worker takes that stream from "
                 f"topic {topic!r}"

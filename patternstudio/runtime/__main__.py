@@ -42,8 +42,9 @@ topic of one stream and tell them apart by a field.
 which rules can then join. Each record names its stream in the header ``patternstudio-stream``, or,
 if its producer cannot set headers, in the top-level field that ``--stream-field`` names; one that
 does neither belongs to the default stream (``default``). A stream that ``--events`` names is
-refused in a shared topic (:mod:`patternstudio.runtime.worker`, Shared topics). Every worker of the
-group must have the same options.
+refused in a shared topic, unless it is the default stream there
+(:mod:`patternstudio.runtime.worker`, Shared topics). Every worker of the group must have the same
+options.
 
 **Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503
 starting`` until the worker exists, then ``200 ok``. The rule feed is then caught up

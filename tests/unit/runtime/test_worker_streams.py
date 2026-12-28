@@ -247,18 +247,22 @@ def test_a_stream_of_an_events_topic_is_refused_in_the_shared_topic() -> None:
 
 
 def test_a_default_stream_that_an_events_topic_feeds_too() -> None:
-    """A record without a name is accepted: rules that keep state on this stream are refused."""
+    """Accepted with and without the name: rules that keep state on this stream are refused, so
+    nothing is split. A stream that only ``--events`` feeds is still refused."""
     w = _World(
         _single("temp", "temps"),
         _single("calm", "temps", cooldown_ms=1000),
-        topics={"t": "temps"},
-        shared_topics={"s": SharedTopic("temps")},
+        topics={"t": "temps", "u": "doors"},
+        shared_topics={"s": SharedTopic("temps", "kind")},
     )
     w.send()
-    w.send("temps")  # says that it is of a stream of ``t``
+    w.send("temps")  # as the API does
+    w.send(kind="temps")
+    w.send("doors")
     w.run()
-    assert w.fired == ["temp"]
-    assert len(w.reasons) == 1
+    assert w.fired == ["temp"] * 3
+    [reason] = w.reasons
+    assert "'doors'" in reason and "'u'" in reason
     assert list(w.worker.rejected_rules()) == ["calm"]
 
 

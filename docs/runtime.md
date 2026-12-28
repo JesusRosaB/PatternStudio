@@ -824,7 +824,8 @@ different topics), and `--state-topic` or `--state-dir`
 [Rules over several topics](#rules-over-several-topics)). A topic of `--shared-events` holds several streams, which one
 rule can join: each record names its stream in the header `patternstudio-stream`, or else in the top-level field that
 `--stream-field NAME` gives; one that names none is of the default stream (`default`). A record that names no valid
-stream, or one that `--events` takes from another topic, goes to the dead letter. All workers of a group need the
+stream, or one that `--events` takes from another topic, goes to the dead letter. Only the default stream may come from
+an `--events` topic too; rules that keep state on it are then rejected. All workers of a group need the
 same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
