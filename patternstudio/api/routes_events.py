@@ -40,7 +40,7 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["events"])
     # Ingestion may wait for a broker for a long time, so it does not use the few threads that all
     # routes share, and it takes at most half of the connections.
-    places = threading.BoundedSemaphore(max(1, ctx.settings.max_connections // 2))
+    places = threading.BoundedSemaphore(ctx.settings.ingest_places)
 
     async def _ingest(stream: str, events: list[Any], request: Request) -> IngestOut:
         if not places.acquire(blocking=False):
@@ -76,7 +76,8 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
     async def ingest_batch(body: EventBatch, request: Request) -> IngestOut:
         """Ingest a batch; the events that were not accepted are reported by index.
 
-        ``failed`` lists those of ``rejected`` whose storage failed or is unknown.
+        ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
+        storage failed or is unknown. The others would be rejected again.
         """
         if len(body.events) > ctx.settings.max_ingest_batch:
             raise ApiError(

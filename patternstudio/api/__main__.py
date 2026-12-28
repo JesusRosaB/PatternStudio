@@ -181,6 +181,7 @@ def build_backend(args: argparse.Namespace, settings: Settings) -> Backend | Non
         alert_buffer_bytes=settings.alert_buffer_bytes,
         max_regex_field_len=settings.max_event_string_len,
         ingest_timeout_s=settings.ingest_timeout_s,
+        max_late_requests=max(1, settings.ingest_places // 2),
         client_config=connection_config(args.kafka_config_file),
     )
 

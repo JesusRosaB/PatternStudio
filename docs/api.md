@@ -52,8 +52,10 @@ the alert streams, so one stream client can keep it from stopping. A program tha
 main module again. Without the guard dry-runs answer 502 `dryrun_failed`.
 
 On a stop signal `serve` waits for open requests for the dry-run timeout or `INGEST_TIMEOUT_S`, whichever
-is longer, plus 5 s (15 s by default) and then stops the backend and the webhooks. Give a container a grace period of 45 s, and more if
-`INGEST_TIMEOUT_S` is above 10.
+is longer, plus 5 s (15 s by default) and then stops the backend and the webhooks. In Kafka mode this takes up to `INGEST_TIMEOUT_S` for the
+messages that are left, 10 s for the reader of the alerts and 2 s for the webhooks. So the grace period of
+a container must be longer than `max(DRYRUN_TIMEOUT_S, INGEST_TIMEOUT_S) + INGEST_TIMEOUT_S + 17` seconds:
+45 s with the defaults, 80 s with `INGEST_TIMEOUT_S=30`.
 
 **Run one API process per database file.** The rule write lock, the embedded engine, the alert
 buffer and the webhooks live in the process, so two processes on one file end up running different
@@ -260,17 +262,24 @@ rejections**; always check them.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202.
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not
-  processed. It is safe to send those events again, in the same order.
+  processed. It is safe to send those events again, in the same order; `failed` lists them.
 - In Kafka mode `not confirmed by the broker in time`, `not delivered to the broker` and a 503
   `backend_unavailable` are ambiguous: the event may be stored, and sending it again can duplicate it.
-- `failed` (Kafka mode, else empty) lists those of the rejected events that were valid but that the
-  broker did not confirm. Send only these again, except one that is `too large for the broker`, which
-  will fail again. If no event was confirmed the answer is 503 `backend_unavailable`, and the list is in
-  `error.details.failed`.
+- **Send only the events in `failed` again.** They were valid, but the broker did not confirm them or, in
+  embedded mode, there was no time to process them. Every other rejected event was invalid or is too
+  large for the broker: do not send it again, it would be rejected again. If no event was confirmed the
+  answer is 503 `backend_unavailable` with the list in `error.details.failed`; there too, an event of the
+  request that is not in the list must not be sent again. The 503 gives no reasons for these.
 - **While a partition has no leader** the events of the other partitions are still stored. A request
   with events for that partition waits up to `INGEST_TIMEOUT_S`. After that, events for it are refused at
-  once for 5 s (`its partition did not answer a moment ago`; these were not sent). Until the API has
-  learnt from the broker how many partitions the topic has, the 5 s apply to the whole topic.
+  once for 5 s (`its partition did not answer a moment ago`; these were not sent). Then one request tries
+  it while the others are still refused; each time that fails the pause gets longer, up to 20 s. Until the
+  API has learnt from the broker how many partitions the topic has, the 5 s apply to the whole topic.
+- At most a quarter of `MAX_CONNECTIONS` (64) requests wait for partitions that have not answered for 1 s,
+  all of them together. Events of further requests for these partitions are refused at once with the same
+  reason. If more requests than that were waiting already, the newest get `not confirmed by the broker in
+  time` after about 1 s. If more than 128 requests arrive in that first second, some get `ingest_busy`,
+  whatever their partition.
 - **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
   answer comes and does not learn which events were stored. That of the Python SDK is 10 s, as long as
   the default of the server: use `Client(url, token, timeout_s=15)`, or more if the server waits longer.

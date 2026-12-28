@@ -96,7 +96,8 @@ export interface paths {
          * Ingest Batch
          * @description Ingest a batch; the events that were not accepted are reported by index.
          *
-         *     ``failed`` lists those of ``rejected`` whose storage failed or is unknown.
+         *     ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
+         *     storage failed or is unknown. The others would be rejected again.
          */
         post: operations["ingest_batch_v2_events_post"];
         delete?: never;

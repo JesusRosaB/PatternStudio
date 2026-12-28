@@ -269,7 +269,7 @@ class EmbeddedBackend:
             for index in range(done, len(events))
         ]
         self._count("rejected", len(events) - done)
-        return IngestResult(len(events) - len(rejected), rejected)
+        return IngestResult(len(events) - len(rejected), rejected, list(range(done, len(events))))
 
     def _ingest_chunk(
         self,

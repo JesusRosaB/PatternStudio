@@ -289,7 +289,7 @@ def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (seen["bootstrap"], seen["events_topic"], seen["stream"]) == ("k:9092", "ev", "alarms")
     assert (seen["rules_topic"], seen["alerts_topic"]) == ("ru", "al")
     assert (seen["event_key_fields"], seen["alert_buffer"]) == (("k",), 7)
-    assert seen["ingest_timeout_s"] == 30
+    assert (seen["ingest_timeout_s"], seen["max_late_requests"]) == (30, 64)
     args = build_parser().parse_args(["serve", "--bootstrap", "k:9092"])
     build_backend(args, Settings())
     assert (seen["events_topic"], seen["stream"]) == ("patternstudio.events", "default")

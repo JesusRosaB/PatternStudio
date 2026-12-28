@@ -140,6 +140,11 @@ class Settings:
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
             raise ValueError(f"alert_buffer_bytes must be >= {MIN_ALERT_BUFFER_BYTES}")
 
+    @property
+    def ingest_places(self) -> int:
+        """How many ingestion requests may run or wait at once."""
+        return max(1, self.max_connections // 2)
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
         d = cls()

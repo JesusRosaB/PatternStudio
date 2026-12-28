@@ -20,7 +20,7 @@ class BackendError(Exception):
     """The backend could not do what was asked. Messages must hold no paths or secrets."""
 
     failed: tuple[int, ...] | None = None
-    """Raised by ``ingest``: the events whose storage failed or is unknown. ``None``: all."""
+    """Raised by ``ingest``: the events to send again (see ``IngestResult``). ``None``: all."""
 
 
 class PartitionKeyMismatch(BackendError):
@@ -50,7 +50,8 @@ class IngestResult:
     accepted: int
     rejected: list[Rejection] = field(default_factory=list)
     failed: list[int] = field(default_factory=list)
-    """Those of ``rejected`` whose storage failed or is unknown; the others are invalid."""
+    """Those of ``rejected`` that were valid but not stored or processed, or perhaps not: to be sent
+    again. The others would be rejected again."""
 
 
 class AlertFeed(Protocol):

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from patternstudio.api import kafka_backend
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import BackendError, PartitionKeyMismatch, SplitStreams
 from patternstudio.api.kafka_backend import (
@@ -403,7 +404,8 @@ def test_a_partly_confirmed_batch_rests_only_the_partition_that_failed(cluster: 
 def test_an_answer_of_the_broker_does_not_rest_the_partition(cluster: Cluster) -> None:
     b = two_partitions(cluster, monotonic=lambda: 0.0)
     cluster.codes = {PART[1].encode(): TOO_LARGE}
-    assert "too large" in reason(b, {"k": PART[1]})
+    with pytest.raises(BackendError, match="too large"):
+        b.ingest("default", [{"k": PART[1]}])
     cluster.codes = {}
     assert b.ingest("default", [{"k": PART[1]}]).accepted == 1
 
@@ -423,9 +425,11 @@ def test_events_without_any_answer_rest_their_partition(cluster: Cluster) -> Non
     b = two_partitions(cluster, monotonic=lambda: 0.0)
     cluster.stuck = True
     assert "not confirmed" in reason(b, {"k": PART[1]})
-    cluster.stuck = False
     assert reason(b, {"k": PART[1]}) == RESTING
+    cluster.stuck = False
     assert b.ingest("default", [{"k": PART[0]}]).accepted == 1
+    # the message of the first request arrived in the end: the partition is alive
+    assert b.ingest("default", [{"k": PART[1]}]).accepted == 1
 
 
 def test_events_that_never_left_a_full_queue_say_nothing_of_their_partition(
@@ -481,6 +485,151 @@ def test_the_partitions_are_asked_for_once_a_minute_and_never_waited_for(
         assert b._events.partitions == 3
     finally:
         release.set()
+
+
+def spawn(b: KafkaBackend, results: list[Any], *events: dict[str, Any]) -> threading.Thread:
+    def run() -> None:
+        try:
+            results.append(b.ingest("default", events))
+        except Exception as exc:  # noqa: BLE001 - looked at by the test
+            results.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_a_late_partition_cannot_fill_the_local_queue(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_backend, "LATE_S", 0.05)
+    cluster.capacity = 20
+    b = two_partitions(
+        cluster,
+        delivery_timeout_s=60.0,
+        client_config={"queue.buffering.max.messages": "20"},
+    )
+    cluster.silent = {1}
+    bad, producer = {"k": PART[1]}, cluster.producers[1]
+    results: list[Any] = []
+    for queued in (8, 16):
+        spawn(b, results, *[bad] * 8)
+        wait_until(lambda n=queued: len(producer) == n)  # type: ignore[misc]
+        time.sleep(0.1)  # now they are late
+    assert reason(b, *[bad] * 8) == RESTING  # more than half of the queue is taken
+    assert b.ingest("default", [{"k": PART[0]}] * 4).accepted == 4
+    cluster.silent = set()
+    wait_until(lambda: len(results) == 2)
+    assert [r.accepted for r in results] == [8, 8]
+
+
+def test_requests_that_wait_for_room_in_the_queue_are_limited_too(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kafka_backend, "LATE_S", 0.05)
+    b = two_partitions(cluster, delivery_timeout_s=60.0, max_late_requests=2)
+    cluster.capacity = 0
+    results: list[Any] = []
+    threads = [spawn(b, results, {"k": PART[0]}) for _ in range(6)]
+    wait_until(lambda: len(results) == 4)
+    assert all("not confirmed" in str(r) for r in results)
+    cluster.capacity = 10
+    for t in threads:
+        t.join(30)
+    assert [r.accepted for r in results[4:]] == [1, 1]
+    assert b.ingest("default", [{"k": PART[0]}]).accepted == 1
+
+
+def test_one_request_tries_a_partition_after_its_rest(cluster: Cluster) -> None:
+    now = [0.0]
+    b = two_partitions(cluster, delivery_timeout_s=60.0, monotonic=lambda: now[0])
+    good, bad = {"k": PART[0]}, {"k": PART[1]}
+    results: list[Any] = []
+    cluster.silent = {1}
+    first = [spawn(b, results, bad) for _ in range(3)]
+    wait_until(lambda: len(cluster.producers[1].queue) == 3)
+    cluster.silent, cluster.dead = set(), {1}
+    for t in first:
+        t.join(30)
+    now[0] = 5.1  # three requests failed at once: that is one failure, not three
+    for rest in (10.0, 20.0, 20.0):
+        cluster.silent, cluster.dead = {1}, set()
+        trial = spawn(b, results, bad)
+        wait_until(lambda: len(cluster.producers[1].queue) == 1)
+        assert reason(b, bad) == RESTING
+        assert b.ingest("default", [good, bad]).failed == [1]
+        cluster.silent, cluster.dead = set(), {1}
+        trial.join(30)
+        cluster.dead = set()
+        now[0] += rest - 0.1
+        assert reason(b, bad) == RESTING  # the rest gets longer, up to a limit
+        now[0] += 0.2
+    assert len(results) == 6 and all(isinstance(r, BackendError) for r in results)
+    assert b.ingest("default", [bad]).accepted == 1
+    cluster.dead = {1}
+    assert "not delivered" in reason(b, bad)
+    cluster.dead = set()
+    now[0] += 5.1  # after a success the rest is short again
+    assert b.ingest("default", [bad]).accepted == 1
+
+
+@pytest.mark.parametrize("how", ["refused", "raise", "poll", "queue-full"])
+def test_a_trial_without_a_verdict_gives_way_to_the_next(cluster: Cluster, how: str) -> None:
+    now = [0.0]
+    b = two_partitions(cluster, monotonic=lambda: now[0])
+    bad = {"k": PART[1]}
+    cluster.dead = {1}
+    reason(b, bad)
+    cluster.dead, now[0] = set(), 5.1
+    producer = cluster.producers[1]
+    real = producer.poll
+    if how == "refused":
+        cluster.codes = {PART[1].encode(): TOO_LARGE}
+    elif how == "raise":
+        cluster.produce_error = RuntimeError("no")
+    elif how == "queue-full":
+        cluster.capacity = 0
+    else:
+
+        def poll(timeout: float = 0) -> int:
+            if timeout:
+                raise RuntimeError("no")
+            return 0
+
+        producer.poll = poll  # type: ignore[method-assign]
+    with pytest.raises((BackendError, RuntimeError)):
+        b.ingest("default", [bad])
+    cluster.codes, cluster.produce_error, cluster.capacity = {}, None, 10
+    producer.poll = real  # type: ignore[method-assign]
+    assert b.ingest("default", [bad]).accepted == 1
+
+
+def test_a_partition_that_answered_meanwhile_does_not_rest(cluster: Cluster) -> None:
+    b = two_partitions(cluster, delivery_timeout_s=60.0, monotonic=lambda: 0.0)
+    cluster.silent = {1}
+    results: list[Any] = []
+    first, second = ({"k": PART[1], "n": n} for n in (1, 2))
+    t = spawn(b, results, first)
+    wait_until(lambda: len(cluster.producers[1].queue) == 1)
+    old = cluster.producers[1].queue.popleft()
+    cluster.silent = set()
+    assert b.ingest("default", [second]).accepted == 1
+    old[3](Err(MSG_TIMED_OUT), None)
+    t.join(30)
+    assert "not delivered" in str(results[0])
+    assert b.ingest("default", [second]).accepted == 1
+
+
+def test_an_event_too_large_for_the_broker_is_not_to_be_sent_again(cluster: Cluster) -> None:
+    b = mk(cluster, event_key_fields=("k",))
+    cluster.codes = {b"big": TOO_LARGE, b"lost": 7}
+    big, lost = {"k": "big"}, {"k": "lost"}
+    res = b.ingest("default", [big, {"k": "a"}, lost])
+    assert ([r["index"] for r in res.rejected], res.failed) == ([0, 2], [2])
+    for events, failed in (([big, lost], (1,)), ([big], ())):
+        with pytest.raises(BackendError) as info:
+            b.ingest("default", events)
+        assert info.value.failed == failed
 
 
 def test_events_have_a_timeout_of_their_own(cluster: Cluster) -> None:

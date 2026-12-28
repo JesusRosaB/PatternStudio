@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -161,6 +162,7 @@ def test_requests_that_wait_for_a_dead_broker_leave_the_other_routes_alone() -> 
         rules_topic="ru",
         alerts_topic="al",
         ingest_timeout_s=60.0,
+        max_late_requests=128,  # all of them wait: this test is about the places
         producer_factory=cluster.producer,
         consumer_factory=cluster.consumer,
     )
@@ -191,6 +193,62 @@ def test_requests_that_wait_for_a_dead_broker_leave_the_other_routes_alone() -> 
             t.join(30)
         assert [r.status_code for r in answers] == [202] * 128
         assert c.post("/v2/events/default", json={"t": 1}).status_code == 202  # places are free
+
+
+def test_more_requests_than_places_for_a_dead_partition_leave_room_for_the_others() -> None:
+    cluster, now = Cluster(), [0.0]
+    cluster.partitions = 2
+    backend = KafkaBackend(
+        "broker-7:9092",
+        events_topic="ev",
+        rules_topic="ru",
+        alerts_topic="al",
+        event_key_fields=("k",),
+        ingest_timeout_s=60.0,
+        max_late_requests=4,
+        producer_factory=cluster.producer,
+        consumer_factory=cluster.consumer,
+        monotonic=lambda: now[0],
+    )
+    key = {zlib.crc32(k.encode()) % 2: k for k in "abcdefgh"}
+    app = create_app(Settings(tokens=(TOKEN,), max_connections=16), backend=backend)  # 8 places
+    with TestClient(app, headers=H) as c:
+
+        def post(partition: int) -> Any:
+            return c.post("/v2/events/default", json={"k": key[partition]})
+
+        def flood(answers: list[Any]) -> None:
+            for _ in range(20):
+                spawn(lambda: answers.append(post(1)))
+
+        until(lambda: backend._events.partitions == 2)
+        cluster.silent = {1}
+        try:
+            first: list[Any] = []
+            flood(first)
+            until(lambda: post(0).status_code == 202)  # long before the first timeout
+            until(lambda: len(first) == 16)
+            for _ in range(20):
+                assert post(0).status_code == 202
+                r = post(1)
+                assert r.json()["error"]["code"] == "backend_unavailable"
+                assert r.json()["error"]["details"] == {"failed": [0]}
+            assert len(first) == 16
+            cluster.silent, cluster.dead = set(), {1}  # the first timeout
+            until(lambda: len(first) == 20)
+            now[0], cluster.silent, cluster.dead = 5.1, {1}, set()  # after the rest
+            second: list[Any] = []
+            flood(second)
+            until(lambda: len(second) == 19)  # one of them tries
+            for _ in range(20):
+                assert post(0).status_code == 202
+            assert len(second) == 19
+            assert {r.status_code for r in first + second} == {503}
+        finally:
+            cluster.silent, cluster.dead = set(), set()
+        until(lambda: len(second) == 20)
+        assert second[-1].status_code == 202
+        assert post(1).status_code == 202
 
 
 def test_one_connection_is_enough_to_ingest() -> None:
@@ -227,6 +285,7 @@ def test_batch_over_its_time_budget_rejects_the_rest_by_index() -> None:
     assert res.accepted == 21  # the 21st starts at exactly 20 s: not exceeded yet
     assert [r["index"] for r in res.rejected] == list(range(21, 50))
     assert {r["reason"] for r in res.rejected} == {"ingest time budget exceeded"}
+    assert res.failed == list(range(21, 50))  # not processed: to be sent again
     info = b.info()
     assert (info["accepted"], info["rejected"], info["alerts"]) == (21, 29, 21)
     assert b.ingest("default", [{"t": 50}]).accepted == 1  # the budget is per batch
