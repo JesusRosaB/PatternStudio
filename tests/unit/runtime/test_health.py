@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,6 +14,7 @@ from patternstudio.runtime import SourceError
 from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka import KafkaRuleFeed, check_topic_keeps_everything
 from patternstudio.runtime.kafka_probe import Answer, KafkaProbe, View
+from patternstudio.runtime.process_memory import MemoryUse, read_memory
 from tests.unit.runtime.fakes import (
     FakeCluster,
     FakeConsumer,
@@ -356,6 +359,80 @@ def test_troubles_of_the_worker_count_after_a_minute() -> None:
     assert monitor.why() is None
     reading.bad["t", 3] = (60_000, "its state cannot be saved")
     assert monitor.why() == "events: no progress: t[3] its state cannot be saved (for 60 s)"
+
+
+def test_a_worker_that_does_not_keep_up_is_not_healthy(caplog: pytest.LogCaptureFixture) -> None:
+    """The 24 h run of 2.0.0 fell hours behind, and only the lag in the metrics said so."""
+    ends = {("t", 0): 5, ("t", 1): 100_000}
+    monitor, reading, time = _monitor(ends)
+
+    def work(seconds: int, produced: int, processed: int) -> None:
+        for _ in range(seconds // 5):
+            done = reading.at["t", 1][0]
+            ends["t", 1] += produced * 5
+            reading.at["t", 1] = (min(ends["t", 1], done + processed * 5), ends["t", 1])
+            _rounds(monitor, time, 5)
+
+    work(1200, 200, 220)  # catches up slowly
+    assert monitor.why() is None
+    work(590, 200, 200)
+    assert monitor.why() is None
+    work(30, 200, 200)
+    assert "does not keep up: t[1] 7" in (monitor.why() or "")
+    work(60, 200, 2000)
+    assert monitor.why() is None
+    assert [r.levelno for r in caplog.records] == [logging.ERROR, logging.WARNING]
+
+
+def test_a_lag_of_seconds_is_not_behind() -> None:
+    ends = {("t", 0): 5, ("t", 1): 5000}
+    monitor, reading, time = _monitor(ends)
+    reading.at["t", 1] = (0, 5000)
+    for _ in range(300):  # 1000 records a second, always five seconds late
+        ends["t", 1] += 5000
+        reading.at["t", 1] = (ends["t", 1] - 5000, ends["t", 1])
+        _rounds(monitor, time, 5)
+    assert monitor.why() is None
+
+
+def test_a_worker_that_fills_its_memory_is_not_healthy() -> None:
+    monitor, _, time = _monitor({("t", 0): 5, ("t", 1): 9})
+    use = MemoryUse(449 << 20, 500 << 20)
+    monitor._memory = lambda: use
+    _rounds(monitor, time, 120)
+    assert monitor.why() is None
+    use = MemoryUse(460 << 20, 500 << 20)
+    _rounds(monitor, time, 50)
+    assert monitor.why() is None  # a peak
+    _rounds(monitor, time, 20)
+    assert (monitor.why() or "").startswith("memory: 460 of 500 MiB used")
+    use = MemoryUse(460 << 20, None)
+    monitor.round()
+    assert monitor.why() is None
+
+
+@pytest.mark.skipif(not hasattr(os, "sysconf"), reason="needs a POSIX system")
+@pytest.mark.parametrize(
+    ("file", "text", "limit"),
+    [
+        ("memory.max", "536870912\n", 512 << 20),
+        ("memory.max", "max\n", None),
+        ("memory/memory.limit_in_bytes", "536870912\n", 512 << 20),
+        ("memory/memory.limit_in_bytes", "9223372036854771712\n", None),
+        ("other", "", None),
+    ],
+)
+def test_the_memory_limit_of_a_container(
+    tmp_path: Path, file: str, text: str, limit: int | None
+) -> None:
+    statm = tmp_path / "proc/self/statm"
+    statm.parent.mkdir(parents=True)
+    statm.write_text("900 100 50 1 0 80 0")
+    path = tmp_path / "sys/fs/cgroup" / file
+    path.parent.mkdir(parents=True)
+    path.write_text(text)
+    assert read_memory(str(tmp_path)) == MemoryUse(50 * os.sysconf("SC_PAGE_SIZE"), limit)
+    assert read_memory(str(tmp_path / "nothing")) is None
 
 
 def test_a_check_that_hangs_is_not_healthy() -> None:

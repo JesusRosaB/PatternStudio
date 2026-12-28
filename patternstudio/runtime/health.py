@@ -2,7 +2,9 @@
 
 A worker survives nearly every fault of Kafka by trying again, so a process that lives says little.
 A worker that for a minute cannot read, write or save, or does not know whether it has every rule
-change, is *not healthy*. It goes on trying, and is healthy again when it succeeds.
+change, is *not healthy*. It goes on trying, and is healthy again when it succeeds. Neither is one
+that has too much to do: for a minute it has used nearly all the memory it may use, or for ten
+minutes a partition has been more than a minute of work behind and has not caught up at all.
 
 :class:`Monitor` runs in a thread of its own, because the worker may hang. Every ``every_s`` it asks
 the brokers (:mod:`patternstudio.runtime.kafka_probe`), gives the answer to the rule feed, compares
@@ -14,16 +16,48 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from typing import Protocol
 
 from patternstudio.runtime.contracts import TopicPartition
 from patternstudio.runtime.kafka_probe import View
+from patternstudio.runtime.process_memory import MemoryUse, read_memory
 
 logger = logging.getLogger(__name__)
 
 UNHEALTHY_S = 60.0
 MAX_NAMED = 3
+BEHIND_S = 600.0
+"""How long a partition may be behind without getting any closer to the end of its log."""
+BEHIND_RECORDS = 1000
+"""Fewer records than this are never called behind."""
+MEMORY_SHARE = 0.9
+
+
+class _Pace:
+    """Whether a partition keeps up: behind is more than what it processes in a minute."""
+
+    def __init__(self, now: float, position: int) -> None:
+        self.since = now  # when it was not behind, or last got closer than ever since then
+        self.least: int | None = None  # how close that was; None: it was not behind
+        self.lag = 0
+        self._past: deque[tuple[float, int]] = deque([(now, position)])
+
+    def look(self, now: float, position: int, end: int) -> None:
+        past = self._past
+        past.append((now, position))
+        while len(past) > 2 and now - past[1][0] >= UNHEALTHY_S:
+            past.popleft()
+        self.lag = max(0, end - position)
+        # a reset or a new assignment may set the position back
+        done = max(0, position - past[0][1]) * UNHEALTHY_S / max(1.0, now - past[0][0])
+        if self.lag < max(BEHIND_RECORDS, done):
+            self.since, self.least = now, None
+        elif self.least is None:
+            self.least = self.lag
+        elif self.lag < self.least:
+            self.since, self.least = now, self.lag
 
 
 class Reading(Protocol):
@@ -60,6 +94,7 @@ class Monitor:
         every_s: float = 5.0,
         unhealthy_s: float = UNHEALTHY_S,
         monotonic: Callable[[], float] = time.monotonic,
+        memory: Callable[[], MemoryUse | None] = read_memory,
     ) -> None:
         self._feed = feed
         self._look = look
@@ -67,6 +102,9 @@ class Monitor:
         self._every_s = every_s
         self._unhealthy_s = unhealthy_s
         self._monotonic = monotonic
+        self._memory = memory
+        self._full: tuple[float, str] | None = None  # since when, and how much
+        self._pace: dict[TopicPartition, _Pace] = {}
         self.worker: Reading | None = None
         """Set it once the worker exists."""
         # partition -> since when it is not read, its position then, and why
@@ -102,6 +140,9 @@ class Monitor:
 
     def round(self) -> None:
         """Look once, and log if the health changed."""
+        full = _nearly_full(self._memory())
+        since = self._full[0] if self._full else self._monotonic()
+        self._full = None if full is None else (since, full)
         if self._look is not None:
             positions = self._positions()
             wanted = set(positions) | set(self._feed.wanted() if self._feed else ())
@@ -128,20 +169,25 @@ class Monitor:
         look, so the consumer has had the time of one look to get there."""
         now = self._monotonic()
         after = self._positions()
+        pace = {}
+        for tp, (position, fetched) in after.items():
+            end = max(view.ends.get(tp, 0), fetched or 0)
+            pace[tp] = self._pace.get(tp) or _Pace(now, position)
+            pace[tp].look(now, position, end)
+        self._pace = pace
         unread = {}
-        for tp, position in after.items():
+        for tp, seen in after.items():
             if tp not in before:
                 continue
-            end = view.ends.get(tp)
-            fetched = position[1]
-            if end is None:
+            known, fetched = view.ends.get(tp), seen[1]
+            if known is None:
                 why = "its leader does not answer"
-            elif fetched is not None and end > fetched:
-                why = f"the topic reaches {end}, but the consumer has seen only {fetched}"
+            elif fetched is not None and known > fetched:
+                why = f"the topic reaches {known}, but the consumer has seen only {fetched}"
             else:
                 continue
             old = self._unread.get(tp)
-            unread[tp] = old if old and old[1] == position else (now, position, why)
+            unread[tp] = old if old and old[1] == seen else (now, seen, why)
         self._unread = unread
 
     def why(self) -> str | None:
@@ -164,8 +210,28 @@ class Monitor:
             for tp, (ms, why) in self.worker.troubles().items():
                 if ms >= self._unhealthy_s * 1000:
                     bad[tp] = f"{why} (for {ms / 1000:.0f} s)"
-        if not bad:
-            return None
-        named = [f"{t}[{p}] {bad[t, p]}" for t, p in sorted(bad)[:MAX_NAMED]]
-        more = f"; and {len(bad) - MAX_NAMED} more" if len(bad) > MAX_NAMED else ""
-        return f"events: no progress: {'; '.join(named)}{more}"
+        if bad:
+            return f"events: no progress: {_named(bad)}"
+        if self._full is not None and now - self._full[0] >= self._unhealthy_s:
+            return self._full[1]
+        behind = {
+            tp: f"{pace.lag} events behind (not closer for {now - pace.since:.0f} s)"
+            for tp, pace in self._pace.items()
+            if now - pace.since >= BEHIND_S
+        }
+        if behind:
+            return f"load: the worker does not keep up: {_named(behind)}"
+        return None
+
+
+def _named(partitions: Mapping[TopicPartition, str]) -> str:
+    named = [f"{t}[{p}] {partitions[t, p]}" for t, p in sorted(partitions)[:MAX_NAMED]]
+    more = len(partitions) - MAX_NAMED
+    return "; ".join(named) + (f"; and {more} more" if more > 0 else "")
+
+
+def _nearly_full(memory: MemoryUse | None) -> str | None:
+    if memory is None or memory.limit is None or memory.used < MEMORY_SHARE * memory.limit:
+        return None
+    used, limit = memory.used >> 20, memory.limit >> 20
+    return f"memory: {used} of {limit} MiB used: more state than this worker has room for"

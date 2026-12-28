@@ -29,6 +29,9 @@ job of the deployment layer (Plan 3 Task 7).
   ``source_consumer_errors``, ``source_consumer_errors_transport``,
   ``source_lost_partitions``, ``sink_permanent_errors``, ``sink_fatal``,
   ``sink_dedup_suppressed``, ``rule_feed_topic_missing``);
+* ``checkpoint_pause_ms`` (least time between two checkpoints of a partition: it grows when saving
+  takes long), ``process_memory_bytes`` and ``process_memory_limit_bytes`` (Linux; the limit only
+  if the container has one);
 * ``partitions_owned``, ``partitions_pending`` (owned, runtime missing: failed assignment or
   backoff), ``partitions_backing_off``, ``rules``, ``rules_rejected``;
 * per partition (labels ``topic``, ``partition``): ``partition_next_offset`` (partitions with
@@ -44,7 +47,8 @@ replay grows), ``partition_resets`` and ``partition_backoffs`` (a partition keep
 ``records_quarantined`` (poison records skipped to the dead letter), ``dead_letter_failures``
 (skipped records were lost), ``rule_errors`` / ``engine_quarantined_slots`` (a rule is
 faulty), ``assign_failures`` (snapshot store unreachable), ``rule_rejected`` (see
-``Worker.rejected_rules()``). ``partition_lag`` growing means the worker falls behind.
+``Worker.rejected_rules()``). ``partition_lag`` growing means the worker falls behind, and
+``process_memory_bytes`` near its limit that the state no longer fits.
 """
 
 from __future__ import annotations
@@ -55,6 +59,8 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
+
+from patternstudio.runtime.process_memory import read_memory
 
 if TYPE_CHECKING:
     from patternstudio.runtime.worker import Worker
@@ -91,6 +97,10 @@ _HELP: dict[str, str] = {
     "partition_backoffs": "Partition rebuilds delayed by a backoff.",
     "snapshot_corrupt": "Corrupt snapshots (open runs lost).",
     "snapshot_rules_skipped": "Rules left out of a restored snapshot: validation refuses them.",
+    "checkpoint_ms": "Milliseconds spent on successful checkpoints.",
+    "checkpoint_pause_ms": "Least time between two checkpoints of a partition.",
+    "process_memory_bytes": "Resident memory of the worker.",
+    "process_memory_limit_bytes": "Memory limit of its container.",
     "checkpoint_failures": "Checkpoints abandoned (flush or save failed).",
     "commit_failures": "Offset commits that failed.",
     "partition_lag": "Log end offset minus the next offset to process.",
@@ -219,6 +229,12 @@ class Metrics:
         m.set_gauge("partitions_owned", len(runtimes))
         m.set_gauge("partitions_pending", len(worker.pending_partitions()))
         m.set_gauge("partitions_backing_off", len(worker.backing_off()))
+        m.set_gauge("checkpoint_pause_ms", worker.checkpoint_pause_ms())
+        memory = read_memory()
+        if memory is not None:
+            m.set_gauge("process_memory_bytes", memory.used)
+            if memory.limit is not None:
+                m.set_gauge("process_memory_limit_bytes", memory.limit)
         m.set_gauge("rules", len(worker.rules))
         m.set_gauge("rules_rejected", len(worker.rejected_rules()))
         for attr, prefix_ in (

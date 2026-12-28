@@ -124,7 +124,11 @@ the reconcile is skipped (``metrics["rules_reconcile_skipped"]``, logged).
 **Checkpoints (at-least-once).** A partition of a configured topic is checkpointed after
 ``snapshot_every_events`` records since its last checkpoint attempt, when ``snapshot_every_ms``
 of clock time passed since that attempt and records were processed since the last successful
-checkpoint, on revoke, and on :meth:`Worker.stop` (and at the end of :meth:`Worker.run`). The
+checkpoint, on revoke, and on :meth:`Worker.stop` (and at the end of :meth:`Worker.run`). A snapshot
+holds the whole state of its partition, so with much state it takes long: the first two triggers
+wait until ``CKPT_SHARE`` times the time that the last checkpoints of all partitions took has
+passed (at most ``MAX_CKPT_PAUSE_MS``), so that saving leaves most of the time for events. After a
+crash more is replayed then. ``metrics["checkpoint_ms"]`` counts the time spent. The
 order is fixed: (1) ``sink.flush()`` if the sink has one, (2) ``store.save`` of the partition
 snapshot (which holds ``next_offset``), (3) ``source.commit({tp: next_offset})`` with the
 runtime's ``next_offset`` (never the source position, which may be further ahead inside a
@@ -329,6 +333,7 @@ METRIC_NAMES = (
     "partition_resets",
     "records_discarded",
     "checkpoints",
+    "checkpoint_ms",
     "checkpoint_failures",
     "checkpoint_skipped",
     "commit_failures",
@@ -375,6 +380,12 @@ class _Failures:
     poison_offset: int | None = None
     poison_count: int = 0
 
+
+CKPT_SHARE = 10
+"""Of the time of the worker, at most about one part in this many goes to saving state."""
+
+MAX_CKPT_PAUSE_MS = 300_000
+"""But a partition with new records is saved at least this often."""
 
 QUIET_SAVE_MS = 60_000
 """Longest time between two saves of a partition without new records and a pending deadline."""
@@ -553,6 +564,7 @@ class Worker:
         self._pending: set[TopicPartition] = set()  # owned, runtime missing: retried each step
         self._since: dict[TopicPartition, int] = {}  # records since the last checkpoint attempt
         self._last_ckpt_ms: dict[TopicPartition, int] = {}  # clock of that attempt
+        self._ckpt_took: dict[TopicPartition, int] = {}  # ms of the last successful one
         self._quiet_ms: dict[TopicPartition, int] = {}  # wait before the next quiet save
         self._dirty: set[TopicPartition] = set()  # records since the last successful save
         self._skip: set[TopicPartition] = set()  # reset/sought during the current batch
@@ -909,6 +921,7 @@ class Worker:
         self._rule_errors_seen.pop(tp, None)
         self._since.pop(tp, None)
         self._last_ckpt_ms.pop(tp, None)
+        self._ckpt_took.pop(tp, None)
         self._quiet_ms.pop(tp, None)
         self._dirty.discard(tp)
         self._pending.discard(tp)
@@ -1130,6 +1143,9 @@ class Worker:
         rt.shift_ms = 0
         self._stopped.pop(tp, None)
         self.metrics["checkpoints"] += 1
+        took = max(0, self.clock.now_ms() - self._last_ckpt_ms[tp])
+        self._ckpt_took[tp] = took
+        self.metrics["checkpoint_ms"] += took
         self._progress(tp, "flush")
         poison = self._poison.get(tp)
         if poison is not None:  # offsets before the saved next_offset are never replayed
@@ -1151,6 +1167,11 @@ class Worker:
             self._episodes.pop(tp, None)
         return True
 
+    def checkpoint_pause_ms(self) -> int:
+        """The least time from one checkpoint of a partition to the next (module doc,
+        Checkpoints)."""
+        return min(MAX_CKPT_PAUSE_MS, CKPT_SHARE * sum(self._ckpt_took.values()))
+
     # -- health -----------------------------------------------------------------------------
 
     def _trouble(self, tp: TopicPartition, why: str, *, save: bool = False) -> None:
@@ -1163,7 +1184,8 @@ class Worker:
             since = now
         again = self.config.backoff_max_ms
         if save:
-            again = max(again, self.config.snapshot_every_ms, QUIET_SAVE_MS)
+            pause = self.checkpoint_pause_ms()
+            again = max(again, self.config.snapshot_every_ms, QUIET_SAVE_MS, pause)
         self._episodes[tp] = (since, now, again * 3 // 2, why[:_MAX_REASON])
 
     def troubles(self) -> dict[TopicPartition, tuple[int, str]]:
@@ -1217,11 +1239,12 @@ class Worker:
 
     def _checkpoint_due(self) -> None:
         now = self.clock.now_ms()
+        pause = self.checkpoint_pause_ms()
         if not self._event_time and self._wm_policies:
             first = min(self.config.snapshot_every_ms, QUIET_SAVE_MS)
             for tp in sorted(set(self._runtimes) - self._dirty - set(self._asleep) - self._lost):
                 wait = self._quiet_ms.get(tp, first)
-                if 0 <= now - self._last_ckpt_ms[tp] < wait:
+                if 0 <= now - self._last_ckpt_ms[tp] < max(wait, pause):
                     continue  # (below 0: the clock jumped backwards)
                 self._last_ckpt_ms[tp] = now
                 self._quiet_ms[tp] = min(2 * wait, QUIET_SAVE_MS)
@@ -1229,7 +1252,7 @@ class Worker:
                     self._checkpoint(tp)
         if not self._dirty:
             return
-        every = self.config.snapshot_every_ms
+        every = max(self.config.snapshot_every_ms, pause)
         for tp in sorted(self._dirty):
             last = self._last_ckpt_ms.get(tp, now)
             if now < last:  # the clock jumped backwards: restart the interval
@@ -1719,7 +1742,10 @@ class Worker:
                     wm = self._next_watermark(tp, rt, self._wm_policies[tp], event_ts, now)
                     if wm is not None and not self._apply_watermark(tp, rt, wm):
                         continue  # reset: the rest of the batch is redelivered
-                if n >= every:
+                # (below 0: the clock jumped backwards)
+                if n >= every and not (
+                    0 <= clock_ms() - self._last_ckpt_ms[tp] < self.checkpoint_pause_ms()
+                ):
                     self._checkpoint(tp)
         finally:  # counters stay exact if a crash (BaseException) escapes mid-batch
             metrics = self.metrics
