@@ -708,7 +708,7 @@ def test_skew_is_measured_against_the_append_time(read_at: int, event_time: bool
     world.at(read_at)
     world.run()
     assert [offset for offset, _ in world.dead_letters.records] == [1]
-    assert "is 3600001 ms ahead" in world.dead_letters.records[0][1]
+    assert "is 3600001 ms ahead of the append time (" in world.dead_letters.records[0][1]
     assert world.worker.metrics["future_timestamps"] == 1
     assert len(world.sink.matches) == 2
 
@@ -724,6 +724,50 @@ def test_skew_after_the_clock_of_the_broker_went_back() -> None:
     world.run()
     assert world.dead_letters.records == []
     assert world.alerts == []
+
+
+def _far_back(world: _World) -> None:
+    """A good event, stored by a broker whose clock is two hours behind that of the last one."""
+    world.live(1000, {"n": 1, "timestamp": T0 + 1000})
+    world.append(1000 - 2 * HOUR, {"n": 2, "timestamp": T0 + 2000})
+    world.run()
+
+
+def test_skew_with_event_time_after_the_clock_of_the_broker_went_back() -> None:
+    world = _World(_rule("r", {"kind": "event"}))
+    world.start(watermark=EventTimeWatermark())
+    _far_back(world)
+    assert world.dead_letters.records == []
+    assert len(world.sink.matches) == 2
+
+
+def test_with_event_time_a_new_owner_does_not_know_the_largest_append_time() -> None:
+    """Nothing saves it. Until a broker with the right clock stores a record, good events are
+    refused, as when the clock is wrong from the first record on."""
+    world = _World(_rule("r", {"kind": "event"}))
+    world.start(watermark=EventTimeWatermark())
+    _far_back(world)
+    world.stop()
+    world.start(watermark=EventTimeWatermark())
+    world.append(2000 - 2 * HOUR, {"n": 3, "timestamp": T0 + 3000})
+    world.append(4000, {"n": 4, "timestamp": T0 + 4000})
+    world.append(5000 - 2 * HOUR, {"n": 5, "timestamp": T0 + 5000})
+    world.run()
+    assert [offset for offset, _ in world.dead_letters.records] == [2]
+
+
+def test_the_clock_of_the_worker_does_not_accept_what_the_append_time_refuses() -> None:
+    """Read late, an event from the future would look good, and move the watermark ahead of the
+    events that were stored after it: they would be dropped as late, but not if read at once."""
+    world = _World(_rule("r", PAIR, partition_by=["o"], time_semantics="event"))
+    world.start(watermark=EventTimeWatermark())
+    world.append(0, {"t": "A", "o": 1, "timestamp": T0 + 2 * HOUR})
+    world.append(1000, {"t": "A", "o": 2, "timestamp": T0 + 1000})
+    world.append(2000, {"t": "B", "o": 2, "timestamp": T0 + 2000})
+    world.at(3 * HOUR)
+    world.run()
+    assert [offset for offset, _ in world.dead_letters.records] == [0]
+    assert len(world.sink.matches) == 1
 
 
 def test_skew_of_create_time_records_is_measured_against_the_clock_of_the_worker() -> None:

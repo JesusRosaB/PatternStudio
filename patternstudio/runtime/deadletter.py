@@ -4,7 +4,7 @@ The worker hands a record to its dead-letter sink when it cannot be processed an
 
 * records whose value does not decode (:class:`~patternstudio.runtime.decode.DecodeError`:
   not UTF-8, not strict JSON, not an object, bad ``timestamp``, nesting too deep) or whose
-  timestamp is too far ahead of the clock (``WorkerConfig.max_future_skew_ms``); the reason is
+  timestamp is too far in the future (``WorkerConfig.max_future_skew_ms``); the reason is
   the error's ``reason``;
 * **poison** records: a record on which the **engine** raised (``WorkerConfig.strict``)
   ``WorkerConfig.quarantine_after_resets`` consecutive times at the same offset (see the
