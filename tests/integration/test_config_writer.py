@@ -274,8 +274,9 @@ def test_a_rules_topic_that_is_deleted(topics: _Topics) -> None:
                 writer.run(_increment, LIMIT_S)
         assert not topics.exist()
         topics.create(topics.rules)
-        with pytest.raises(WriterUnavailable, match="created again"):
-            writer.run(_increment, 30)
+        for _ in range(8):  # more than the offsets that the old topic had
+            with pytest.raises(WriterUnavailable, match="created again"):
+                writer.run(_increment, 30)
         head = writer._reader.state.rule(RULE)
         assert head is not None and head.version == 3
     sw.wait_until_settled(BOOTSTRAP, topics.rules)

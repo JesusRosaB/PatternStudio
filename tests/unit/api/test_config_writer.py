@@ -786,6 +786,12 @@ def test_a_rules_topic_that_was_created_again_is_refused(s: _Setup, document: by
     with pytest.raises(WriterUnavailable, match="'rules' was deleted and created again"):
         s.writer.run(lambda _, op: (None, Draft([("c", document)], lambda _: [stream("c")])), 5)
     assert s.log.committed(T) == before and len(s.log.committed(R)) == 2
+    # the refused record took an offset too, so the next ones would pass
+    end = s.log.end_of(R)
+    for _ in range(5):
+        with pytest.raises(WriterUnavailable, match="created again"):
+            s.run()
+    assert s.log.committed(T) == before and s.log.end_of(R) <= end + 1  # the marker of the abort
 
 
 def test_a_missing_topic_is_named_and_never_created(s: _Setup) -> None:

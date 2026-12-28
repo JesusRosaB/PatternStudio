@@ -29,11 +29,12 @@ first call of a new producer get half of the time that is left, so that a call t
 or a commit without an answer, leaves time to try again.
 
 **A topic that was created again** is noticed here by its offsets: a barrier below what was read
-before, or a rule that is not behind every rule that the state knows. The change is refused then. If
-the new topic has already grown past that offset, the writer cannot tell. For the config topic the
-reader notices when it asks the brokers the next time, and a change made in the seconds before is
-decided against the old state; for the rules topic nobody notices here. A missing topic is never
-created by this client, whatever the brokers allow: it would get their default settings.
+before, or a rule that is not behind every rule that the state knows. No change is made after that,
+until the process is started again. If the new topic has already grown past that offset, the writer
+cannot tell. For the config topic the reader notices when it asks the brokers the next time, and a
+change made in the seconds before is decided against the old state; for the rules topic nobody
+notices here. A missing topic is never created by this client, whatever the brokers allow: it would
+get their default settings.
 """
 
 from __future__ import annotations
@@ -216,6 +217,7 @@ class ConfigWriter:
         socket_ms = min(int(self._conf["socket.timeout.ms"]), TRANSACTION_TIMEOUT_MS)
         self._conf["socket.timeout.ms"] = socket_ms
         self._closed = threading.Event()
+        self._other_topic: str | None = None  # why no change is made any more
         self._lock = threading.Lock()  # guards what follows
         self._producer: Any = None
         self._open = False  # a transaction that nobody has tried to commit
@@ -274,7 +276,9 @@ class ConfigWriter:
     def _run[T](self, change: _Change[T]) -> Written[T]:
         fenced = False
         while True:
-            if self._closed.is_set():
+            if self._other_topic is not None:
+                failure = _Failed(self._other_topic, final=True)
+            elif self._closed.is_set():
                 failure = _Failed("the writer is closed", final=True)
             else:
                 try:
@@ -308,10 +312,8 @@ class ConfigWriter:
         first = (_BARRIER, encode_value(Barrier(change.operation)))
         [barrier] = self._store(change, self.config_topic, [first], begin=True)
         if barrier < known:
-            raise _Failed(
-                f"config topic {self.config_topic!r} was deleted and created again: a new record "
-                f"got the offset {barrier}, but {known} was read before",
-                final=True,
+            raise self._created_again(
+                f"config topic {self.config_topic!r}", barrier, f"{known} was read before"
             )
         if not reader.wait_for(barrier, change.left()):
             raise self._not_read()
@@ -333,10 +335,9 @@ class ConfigWriter:
         offsets = self._store(change, self.rules_topic, rules)
         newest = state.newest_rules_offset()
         if offsets and min(offsets) <= newest:
-            raise _Failed(
-                f"rules topic {self.rules_topic!r} was deleted and created again: a new record got "
-                f"the offset {min(offsets)}, but the config topic names {newest}",
-                final=True,
+            raise self._created_again(
+                *(f"rules topic {self.rules_topic!r}", min(offsets)),
+                f"the config topic names {newest}",
             )
         by_id = {rule_id: offset for (rule_id, _), offset in zip(draft.rules, offsets, strict=True)}
         records = self._ask(
@@ -354,6 +355,15 @@ class ConfigWriter:
         change.unknown = False
         reader.wait_for(written.config_position, change.left())  # late or not, it is written
         return written
+
+    def _created_again(self, topic: str, offset: int, known: str) -> _Failed:
+        """No change is made any more by this process: the record that was refused took an offset
+        too, so after some more of them the offsets would look right."""
+        self._other_topic = (
+            f"{topic} was deleted and created again: a new record got the offset {offset}, but "
+            f"{known}. Stop every instance before you start one with the new topic"
+        )
+        return _Failed(self._other_topic, final=True)
 
     def _ask[A](self, change: _Change[Any], barrier: int, question: Callable[[], A]) -> A:
         """The answer of the code that wants the change. If it raises, the transaction ends."""
