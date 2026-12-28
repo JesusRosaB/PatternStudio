@@ -319,6 +319,8 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
 
     def on_signal(signum: int, frame: object) -> None:
         server.should_exit = True
+        if replica is not None:
+            replica.cancel()  # before uvicorn has its own handlers; see ApiServer.handle_exit
 
     # uvicorn has its own handlers while it serves; after a clean stop it restores these and
     # raises the signal again, which must not turn the exit code into a failure

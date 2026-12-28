@@ -53,6 +53,7 @@ log = logging.getLogger("patternstudio.api")
 
 __all__ = [
     "ForeignRules",
+    "LookAgain",
     "RepairReport",
     "RulesFollower",
     "RulesTopic",
@@ -73,6 +74,11 @@ NewestRules = Mapping[str, tuple[int, bytes | None]]
 
 class StartRefused(Exception):
     """This instance must not run with this config topic. The text is for the log."""
+
+
+class LookAgain(StartRefused):
+    """Rules were changed while the topics were compared, so newer records may say otherwise. After
+    some more looks it is a reason not to start."""
 
 
 class RulesTopic:
@@ -135,8 +141,9 @@ def settle_meta(
     A config topic without any rule beside a rules topic with rules is refused, with ``["meta"]`` or
     not: :func:`repair` would take all of them away from the workers. So whatever brings rules in
     from elsewhere (an import) must write them into the config topic before an instance starts.
-    ``rules_changed`` is :attr:`ConfigState.rules_changed` before ``newest_rules`` was read: if it
-    is another one now, instances that run have made and deleted rules since.
+    ``rules_changed`` is :attr:`ConfigState.rules_changed` before ``newest_rules`` was read. If it
+    is another one now, a live rule may be one that was made and deleted since, or not:
+    :class:`LookAgain`, with newer records.
 
     If several instances start together, one writes it and the others compare. This is a transaction
     even if there is nothing to write, so it also shows whether this user may make changes. Raises
@@ -145,9 +152,9 @@ def settle_meta(
     def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
         check_settings(writer.config_topic, state, expected)
         live = sorted(rule_id for rule_id, (_, value) in newest_rules.items() if value)
-        same = rules_changed is None or rules_changed == state.rules_changed
-        if live and same and not state.holds_rules:
-            raise StartRefused(
+        if live and not state.holds_rules:
+            same = rules_changed is None or rules_changed == state.rules_changed
+            raise (StartRefused if same else LookAgain)(
                 f"config topic {writer.config_topic!r} holds no rule, but rules topic "
                 f"{writer.rules_topic!r} holds {len(live)} ({_some(live)}). This instance would "
                 "take them away from the workers. Was the config topic deleted, or do the rules "

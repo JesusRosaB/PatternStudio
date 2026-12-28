@@ -454,6 +454,78 @@ def test_rules_beside_a_config_topic_without_any_refuse_the_start(
     assert (cluster.values(RULES), cluster.log.committed(CONFIG)) == before
 
 
+def come_and_go(
+    made: Replica, other: TestClient, monkeypatch: pytest.MonkeyPatch, times: int
+) -> list[str]:
+    """While ``made`` compares, ``other`` creates a rule that is read as live, and deletes it."""
+    gone: list[str] = []
+    rules, confirmed = made._rules_reader, made._rules_reader.wait_confirmed
+    newest = rules.state.newest
+
+    def wait_confirmed(timeout_s: float) -> bool:
+        if len(gone) < times:
+            rule_id = f"n{len(gone)}"
+            assert other.post("/v2/rules", json=threshold(rule_id, **KEYED)).status_code == 201
+        return confirmed(timeout_s)
+
+    def then_delete() -> dict[str, tuple[int, bytes | None]]:
+        found = newest()
+        if len(gone) < times:
+            gone.append(f"n{len(gone)}")
+            assert found[gone[-1]][1]
+            assert other.delete(f"/v2/rules/{gone[-1]}").status_code == 204
+            there = other.app.state.replica.state.position  # type: ignore[attr-defined]
+            eventually(lambda: made.state.position >= there)
+        return found
+
+    monkeypatch.setattr(rules, "wait_confirmed", wait_confirmed)
+    monkeypatch.setattr(rules.state, "newest", then_delete)
+    return gone
+
+
+@pytest.mark.parametrize("times", [1, 1000])
+def test_rules_that_come_and_go_do_not_let_live_ones_be_taken_away(
+    cluster: Instances,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    times: int,
+) -> None:
+    other = cluster.start()
+    cluster.log.append(RULES, b"x", b"{}")
+    made = replica(cluster.log)
+    gone = come_and_go(made, other, monkeypatch, times)
+    with pytest.raises(Exception), cluster.app(made):  # noqa: B017
+        pass
+    assert "cannot start" in caplog.text and "holds no rule" in caplog.text
+    assert cluster.values(RULES)["x"] == {}
+    assert 1 <= len(gone) <= 10  # it gives up
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_rule_that_comes_and_goes_is_not_foreign(
+    cluster: Instances, monkeypatch: pytest.MonkeyPatch, kept: bool
+) -> None:
+    other = cluster.start()
+    if kept:
+        other.post("/v2/rules", json=threshold("a", **KEYED))
+    made = replica(cluster.log)
+    assert come_and_go(made, other, monkeypatch, 1) == []
+    with cluster.app(made) as client:
+        assert metric(client, "config_foreign_rule_records_total") == 0
+
+
+def test_a_start_among_many_changes_goes_on(
+    cluster: Instances, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = cluster.start()
+    other.post("/v2/rules", json=threshold("a", **KEYED))
+    made = replica(cluster.log)
+    gone = come_and_go(made, other, monkeypatch, 1000)
+    with cluster.app(made) as client:
+        assert client.get("/v2/rules/a").status_code == 200
+    assert 1 <= len(gone) <= 10
+
+
 def test_a_wrong_config_topic_is_refused_before_anything_is_written(
     cluster: Instances, caplog: pytest.LogCaptureFixture
 ) -> None:

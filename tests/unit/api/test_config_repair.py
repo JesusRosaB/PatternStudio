@@ -22,6 +22,7 @@ from patternstudio.api.config_records import (
 )
 from patternstudio.api.config_repair import (
     ForeignRules,
+    LookAgain,
     RepairReport,
     RulesFollower,
     RulesTopic,
@@ -412,14 +413,21 @@ def test_a_config_topic_without_rules_does_not_take_them_away_later(
     settle_meta(one.writer, META, live)  # it holds rules, so "a" is a foreign record
 
 
-def test_a_rule_that_came_and_went_meanwhile_refuses_nothing(one: Instance) -> None:
+def test_a_rule_that_came_and_went_meanwhile_asks_for_another_look(
+    cluster: Cluster, one: Instance
+) -> None:
+    """The live rule may be the one that went, or a foreign one: only newer records tell."""
     settle_meta(one.writer, META, {})
     changes = one.state.rules_changed
     create(one, "a")
     one.do(lambda change: change.rules.delete("a"))
-    settle_meta(one.writer, META, {"a": (0, b"{}")}, rules_changed=changes)
-    with pytest.raises(StartRefused):
+    before = cluster.log.committed(CONFIG)
+    with pytest.raises(LookAgain):
+        settle_meta(one.writer, META, {"a": (0, b"{}")}, rules_changed=changes)
+    with pytest.raises(StartRefused) as info:
         settle_meta(one.writer, META, {"a": (0, b"{}")}, rules_changed=one.state.rules_changed)
+    assert not isinstance(info.value, LookAgain)
+    assert cluster.log.committed(CONFIG) == before
 
 
 def test_a_topic_of_something_else_is_not_empty(cluster: Cluster, one: Instance) -> None:

@@ -29,10 +29,13 @@ from patternstudio.api.__main__ import (
     main,
     serve,
 )
+from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
 
 from ..envs import clean_env
 from .conftest import TOKEN
+from .fake_log import FakeLog
+from .kafka_changes import replica
 from .live_rules import threshold
 
 # Windows has no SIGTERM to send: Ctrl+Break, which reaches the whole process group
@@ -285,6 +288,27 @@ def test_a_stop_signal_ends_a_start_that_waits_for_kafka(tmp_path: Path) -> None
         proc.wait(20)
     text = log.read_text(errors="replace")
     assert "stopped before the start was complete" in text and "cannot start" not in text
+
+
+def test_a_signal_before_uvicorn_listens_for_it_ends_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uvicorn has handlers of its own, but only from its start on."""
+    handlers: dict[int, Any] = {}
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+    monkeypatch.setattr("patternstudio.api.__main__.signal.signal", handlers.__setitem__)
+    made = replica(FakeLog())
+    monkeypatch.setattr("patternstudio.api.__main__.build_replica", lambda *_: made)
+    monkeypatch.setattr("patternstudio.api.__main__.build_backend", lambda *_: EmbeddedBackend())
+
+    def run(server: Any) -> None:
+        handlers[signal.SIGINT](signal.SIGINT, None)
+        assert made.cancelled
+        raise SystemExit(3)  # as uvicorn does when the start fails
+
+    monkeypatch.setattr("patternstudio.api.server.ApiServer.run", run)
+    args = build_parser().parse_args(["serve", *REPLICATED])
+    assert serve(args, Settings(tokens=("t" * 32,))) == 0
 
 
 def test_unusable_database_exits_1_without_its_path(

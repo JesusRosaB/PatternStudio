@@ -27,6 +27,7 @@ from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import FORMAT, ConfigState, Meta, WebhookDefinition
 from patternstudio.api.config_repair import (
     ForeignRules,
+    LookAgain,
     RulesFollower,
     RulesTopic,
     StartRefused,
@@ -61,6 +62,7 @@ LOAD_TIMEOUT_S = 60.0
 TEND_EVERY_S = 1.0
 CHECK_EVERY = 5  # rounds of the thread between two looks for foreign records
 STOP_TIMEOUT_S = 5.0
+LOOKS = 5  # at both topics, while other instances change rules
 
 Allowed = Callable[[str], Collection[str] | None]
 """Topic to the operations that this user may do with it; ``None`` if that is not known."""
@@ -149,12 +151,23 @@ class Replica:
         # before others are disturbed by a transaction, or it writes into a topic of others
         check_settings(self._reader.topic, self.state, self._expected)
         self._load(self._rules_reader)
-        # in this order: see "What is compared" in config_repair
-        changed, known = self.state.rules_changed, self.state.rule_stamps()
-        if not self._rules_reader.wait_confirmed(limit):
-            raise StartRefused(self._not_read(self._rules_reader))
-        end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
-        settle_meta(self._writer, self._expected, newest, rules_changed=changed, timeout_s=limit)
+        for look in range(1, LOOKS + 1):
+            # in this order: see "What is compared" in config_repair
+            changed, known = self.state.rules_changed, self.state.rule_stamps()
+            if not self._rules_reader.wait_confirmed(limit):
+                raise StartRefused(self._not_read(self._rules_reader))
+            end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
+            try:
+                settle_meta(
+                    self._writer, self._expected, newest, rules_changed=changed, timeout_s=limit
+                )
+            except LookAgain:
+                if look == LOOKS:
+                    raise
+                continue
+            # else a rule that was made and deleted meanwhile looks like a foreign one
+            if self.state.rules_changed == changed:
+                break
         report = repair(self._writer, self._reader, newest, known=known, end=end, timeout_s=limit)
         self._foreign.add(len(report.foreign))
         self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
