@@ -125,7 +125,9 @@ services:
         set -e
         T=/opt/kafka/bin/kafka-topics.sh
         B="--bootstrap-server kafka:9092"
-        $$T $$B --create --if-not-exists --topic patternstudio.events --partitions $${EVENT_PARTITIONS} --replication-factor 1
+        # the time of an event is the one at which Kafka stored it. This does not change a topic that exists:
+        # docs/runtime.md, "The time setting of the events topic"
+        $$T $$B --create --if-not-exists --topic patternstudio.events --partitions $${EVENT_PARTITIONS} --replication-factor 1 --config message.timestamp.type=LogAppendTime
         $$T $$B --create --if-not-exists --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
         $$T $$B --create --if-not-exists --topic patternstudio.alerts --partitions 3 --replication-factor 1
         $$T $$B --create --if-not-exists --topic patternstudio.dead-letter --partitions 1 --replication-factor 1

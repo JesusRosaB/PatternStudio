@@ -194,7 +194,7 @@ class EmbeddedBackend:
 
     def _publish(self, matches: list[Match]) -> None:
         for match in matches:
-            self._alerts.publish(match_to_dict(match))
+            self._alerts.publish(match_to_dict(match, self._clock.now_ms()))
             self._count("alerts")
 
     def _count(self, name: str, n: int = 1) -> None:

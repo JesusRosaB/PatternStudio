@@ -51,6 +51,19 @@ def rule_streams(rule: Rule) -> frozenset[str]:
     return frozenset(out)
 
 
+def shortest_within_ms(rule: Rule) -> int | None:
+    """The shortest ``within_ms`` in ``rule``; ``None`` if it has none."""
+    found: list[int] = []
+    nodes: list[PatternNode] = [rule.pattern]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, (SequenceNode, AllOf)) and node.within_ms is not None:
+            found.append(node.within_ms)
+        if isinstance(node, (AllOf, AnyOf)):
+            nodes.extend(node.items)
+    return min(found, default=None)
+
+
 class _Linter:
     def __init__(self, streams: StreamRegistry, aliases: dict[str, str]) -> None:
         self.streams = streams

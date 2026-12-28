@@ -9,7 +9,9 @@ from a worker that has lost the partition.
 
 :class:`Markers` decides, for the partitions of one worker; a :class:`MarkerWriter` writes. "Due" is
 an estimate by the clock of the worker and the difference to the clock of the broker, as far as the
-append times have shown it. A marker that turns out to be early is followed by another one.
+append times have shown it. A marker that turns out to be early is followed by another one. The
+first marker of a partition does not wait until an alert is due, only until one is pending: the
+clock of the worker may be behind by any amount, and nothing else shows that in a quiet partition.
 """
 
 from __future__ import annotations
@@ -56,7 +58,9 @@ class MarkerWriter(Protocol):
     def write(self, topic: str, partition: int, done: MarkerDone) -> None:
         """Queue one marker, without waiting. ``done`` is called once, now or during a later
         :meth:`serve`. Without an offset a marker cannot be recognised when it is read: it then
-        teaches less, and keeps the next one back for ``FAILING_S``."""
+        teaches less, and keeps the next one back for ``FAILING_S``. A writer that never gives
+        one therefore writes a marker a minute to each partition as long as an alert is pending
+        there, and an absence can come up to a minute late."""
         ...
 
     def serve(self) -> None:
@@ -94,7 +98,9 @@ class _Partition:
     def __init__(self) -> None:
         self.difference = 0  # broker minus worker clock, in ms
         self.known = False  # whether anything was learnt about it
-        self.inexact = False  # the clock of the worker is behind, by the difference or by more
+        # the clock of the worker may be behind by more than the difference: no own marker was read
+        # yet, or a record came from the future since
+        self.inexact = True
         self.last: _Marker | None = None
         self.last_s = -math.inf  # when it was written (monotonic)
         self.under_way = False  # neither both stored and read, nor refused

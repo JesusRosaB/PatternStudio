@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from patternstudio.api import kafka_backend
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import BackendError, PartitionKeyMismatch, SplitStreams
+from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.kafka_backend import (
     MAX_ALERT_DEPTH,
     BackendStopped,
@@ -989,6 +990,34 @@ def test_rule_warnings_name_the_worker_not_the_embedded_api(cluster: Cluster) ->
     assert "--event-time" in first and "embedded" not in first
     assert "cannot join" in joined
     assert "alarms" in unfed and max(map(len, warnings)) <= 160
+
+
+def test_short_within_ms_warns_in_kafka_mode_only(cluster: Cluster) -> None:
+    b = mk(cluster, event_key_fields=())
+
+    def warnings_of(within_ms: int, wrap: str = "") -> str:
+        pattern: dict[str, Any] = {**seq("default", "default"), "within_ms": within_ms}
+        if wrap:
+            pattern = {"kind": wrap, "items": [pattern, ev("default")]}
+        doc = rule({**threshold(partition_by=[]), "pattern": pattern})
+        found = b.rule_warnings(doc)
+        assert all(len(w) <= 160 for w in found)
+        assert EmbeddedBackend().rule_warnings(doc) == []
+        return " ".join(found)
+
+    assert "at least 60" in warnings_of(within_ms=59_999)
+    assert not warnings_of(within_ms=60_000)
+    assert "at least 60" in warnings_of(1000, "any_of")
+    assert "at least 60" in warnings_of(1000, "all_of")
+    b.stop()
+
+
+def test_short_within_ms_of_an_event_time_rule_is_no_problem(cluster: Cluster) -> None:
+    """Its events carry their own time, which an outage does not change."""
+    b = mk(cluster, event_key_fields=())
+    doc = {**threshold(partition_by=[]), "pattern": seq("default", "default")}
+    [warning] = b.rule_warnings(rule({**doc, "time_semantics": "event"}))
+    assert "--event-time" in warning
 
 
 def test_module_imports_without_confluent_kafka_and_the_constructor_says_what_to_install() -> None:

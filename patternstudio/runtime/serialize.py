@@ -8,12 +8,17 @@ would omit it)::
       "match_id": "<sha1 hex>",          # deterministic: dedup key (Kafka message key)
       "rule_id": "...", "rule_name": "...", "severity": "...",
       "ts_ms": 1700000000000,            # match time (epoch ms)
+      "emitted_at_ms": 1700000000250,    # when the alert was sent, only if the caller says so
       "partition_key": [...],            # values of the rule's partition_by fields
       "events": {"<alias>": [{...event...}, ...]},
       "event_ts": {"<alias>": [ts_ms, ...]},
       "event_ids": ["<topic>:<partition>:<offset>", ...],
       "details": {...}
     }
+
+``ts_ms`` can be long before ``emitted_at_ms``: an absence that was due during an outage alerts
+after it, with the time at which it was due. A repeated alert has the same ``match_id`` and another
+``emitted_at_ms``.
 
 The result is always strict JSON (``json.dumps(..., allow_nan=False)`` cannot fail on it):
 tuples and sets become lists (sets sorted by ``repr``), dict keys become ``str``, non-finite
@@ -53,14 +58,20 @@ def to_jsonable(value: Any) -> Any:
     return repr(value)
 
 
-def match_to_dict(match: Match) -> dict[str, Any]:
-    """The alert document of ``match`` (strict-JSON-ready, ``match_id`` included)."""
+def _times(match: Match, emitted_at_ms: int | None) -> dict[str, int]:
+    times = {"ts_ms": match.ts_ms}
+    return times if emitted_at_ms is None else {**times, "emitted_at_ms": emitted_at_ms}
+
+
+def match_to_dict(match: Match, emitted_at_ms: int | None = None) -> dict[str, Any]:
+    """The alert document of ``match`` (strict-JSON-ready, ``match_id`` included).
+    ``emitted_at_ms``: the clock at which the alert is sent; ``None`` leaves the field out."""
     return {
         "match_id": match.match_id,
         "rule_id": match.rule_id,
         "rule_name": match.rule_name,
         "severity": match.severity,
-        "ts_ms": match.ts_ms,
+        **_times(match, emitted_at_ms),
         "partition_key": to_jsonable(match.partition_key),
         "events": to_jsonable(match.events),
         "event_ts": to_jsonable(match.event_ts),
@@ -69,15 +80,15 @@ def match_to_dict(match: Match) -> dict[str, Any]:
     }
 
 
-def match_to_truncated_json(match: Match) -> bytes:
+def match_to_truncated_json(match: Match, emitted_at_ms: int | None = None) -> bytes:
     """A small fallback alert for a match too large for the sink: identity, rule, partition
-    key, time and event ids, ``"truncated": true``; no ``events``, ``event_ts``, ``details``."""
+    key, times and event ids, ``"truncated": true``; no ``events``, ``event_ts``, ``details``."""
     doc = {
         "match_id": match.match_id,
         "rule_id": match.rule_id,
         "rule_name": match.rule_name,
         "severity": match.severity,
-        "ts_ms": match.ts_ms,
+        **_times(match, emitted_at_ms),
         "partition_key": to_jsonable(match.partition_key),
         "event_ids": to_jsonable(match.event_ids),
         "truncated": True,
@@ -85,9 +96,12 @@ def match_to_truncated_json(match: Match) -> bytes:
     return json.dumps(doc, allow_nan=False, ensure_ascii=True, separators=(",", ":")).encode()
 
 
-def match_to_json(match: Match) -> bytes:
+def match_to_json(match: Match, emitted_at_ms: int | None = None) -> bytes:
     """Compact, ASCII-only strict JSON of :func:`match_to_dict` (UTF-8/ASCII bytes)."""
     text = json.dumps(
-        match_to_dict(match), allow_nan=False, ensure_ascii=True, separators=(",", ":")
+        match_to_dict(match, emitted_at_ms),
+        allow_nan=False,
+        ensure_ascii=True,
+        separators=(",", ":"),
     )
     return text.encode("ascii")

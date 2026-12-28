@@ -207,6 +207,7 @@ from typing import Any, NoReturn
 from patternstudio.engine.match import Match
 from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.contracts import (
     CommitFailedError,
     FatalSinkError,
@@ -236,6 +237,7 @@ __all__ = [
     "KafkaUnavailableError",
     "check_topic_keeps_everything",
     "parse_rule_document",
+    "read_topic_config",
 ]
 
 KAFKA_INSTALL_HINT = "pip install patternstudio[kafka]"
@@ -402,6 +404,24 @@ def _config_reader(bootstrap: str, config: Mapping[str, Any], timeout_s: float) 
 CONFIG_TRIES = 3
 
 
+def read_topic_config(
+    topic: str, read: ConfigReader, sleep: Callable[[float], None] = time.sleep
+) -> tuple[Mapping[str, str] | None, Exception | None]:
+    """The settings of ``topic``, or ``None`` and why they could not be read: the ACL is missing, or
+    ``CONFIG_TRIES`` failures."""
+    failure: Exception | None = None
+    for attempt in range(CONFIG_TRIES):
+        if attempt:
+            sleep(1.0)
+        try:
+            return read(topic), None
+        except Exception as exc:  # noqa: BLE001 - any client error
+            failure = exc
+            if _exc_code(exc) in AUTHORIZATION_CODES:
+                break
+    return None, failure
+
+
 def check_topic_keeps_everything(
     what: str,
     topic: str,
@@ -414,20 +434,7 @@ def check_topic_keeps_everything(
     about. ``read=None``: no check (injected clients)."""
     if read is None:
         return
-    failure: Exception | None = None
-    for attempt in range(CONFIG_TRIES):
-        if attempt:
-            sleep(1.0)
-        try:
-            config = read(topic)
-            break
-        except Exception as exc:  # noqa: BLE001 - any client error
-            failure = exc
-            if _exc_code(exc) in AUTHORIZATION_CODES:
-                config = None
-                break
-    else:
-        config = None
+    config, failure = read_topic_config(topic, read, sleep)
     if config is None:
         logger.warning(
             "%s topic %r: its settings could not be read (%s); make sure that it has "
@@ -1350,6 +1357,7 @@ class KafkaSink:
         buffer_retries: int = 5,
         buffer_wait_s: float = 0.5,
         producer_factory: ClientFactory | None = None,
+        now_ms: Callable[[], int] | None = None,
     ) -> None:
         conf = _merge_config(
             {
@@ -1364,6 +1372,7 @@ class KafkaSink:
         factory, _ = _clients(producer_factory, None, "Producer")
         self.topic = topic
         self.config = conf
+        self._now_ms = SystemClock().now_ms if now_ms is None else now_ms
         self.flush_timeout_s = flush_timeout_s
         self.buffer_retries = buffer_retries
         self.buffer_wait_s = buffer_wait_s
@@ -1460,7 +1469,7 @@ class KafkaSink:
         )
         self._produce(
             match.match_id.encode("ascii"),
-            match_to_truncated_json(match),
+            match_to_truncated_json(match, self._now_ms()),
             match,
             truncated=True,
             retries=0,
@@ -1470,7 +1479,7 @@ class KafkaSink:
         self._check_fatal()
         self._produce(
             match.match_id.encode("ascii"),
-            match_to_json(match),
+            match_to_json(match, self._now_ms()),
             match,
             truncated=False,
             retries=self.buffer_retries,

@@ -32,6 +32,7 @@ from .test_stalls import STALL_MS, _Member
 
 TP = ("t", 0)
 MINUTE = 60_000
+HOUR = 60 * MINUTE
 MARKER = ((TIME_HEADER, b"1"),)
 WARNING = "message.timestamp.type"
 
@@ -564,6 +565,45 @@ def test_event_time_mode_after_broker_time() -> None:
     world.run()
     assert world.alerts == [9000]
     assert "broker_time" not in world.runtime.snapshot()
+
+
+@pytest.mark.parametrize("event_time", [False, True])
+@pytest.mark.parametrize("read_at", [0, HOUR, 48 * HOUR, -2 * HOUR])
+def test_skew_is_measured_against_the_append_time(read_at: int, event_time: bool) -> None:
+    """Whenever the record is read, and whatever the clock of the worker says."""
+    world = _World(_rule("r", {"kind": "event"}))
+    world.start(**({"watermark": EventTimeWatermark()} if event_time else {}))
+    world.append(1000, {"n": 1, "timestamp": T0 + 1000 + HOUR})
+    world.append(1000, {"n": 2, "timestamp": T0 + 1000 + HOUR + 1})
+    world.append(1000, {"n": 3})
+    world.at(read_at)
+    world.run()
+    assert [offset for offset, _ in world.dead_letters.records] == [1]
+    assert "is 3600001 ms ahead" in world.dead_letters.records[0][1]
+    assert world.worker.metrics["future_timestamps"] == 1
+    assert len(world.sink.matches) == 2
+
+
+def test_skew_after_the_clock_of_the_broker_went_back() -> None:
+    """The largest append time counts, as for the time of the partition: a broker whose clock is
+    hours behind must not make the payment disappear."""
+    world = _World(_rule("r", ABSENCE, partition_by=["o"]))
+    world.start()
+    world.live(0, {"t": "A", "o": 1})
+    world.append(-2 * HOUR, {"t": "B", "o": 1, "timestamp": T0 + 5000})
+    world.append(60_000, {"t": "x"})
+    world.run()
+    assert world.dead_letters.records == []
+    assert world.alerts == []
+
+
+def test_skew_of_create_time_records_is_measured_against_the_clock_of_the_worker() -> None:
+    world = _World(_rule("r", {"kind": "event"}))
+    world.start()
+    world.create(n=1, timestamp=T0 + HOUR)
+    world.create(n=2, timestamp=T0 + HOUR + 1)
+    world.run()
+    assert [offset for offset, _ in world.dead_letters.records] == [1]
 
 
 def test_window_boundaries_by_append_time() -> None:
