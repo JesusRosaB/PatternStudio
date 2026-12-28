@@ -44,14 +44,17 @@ class _Pace:
         self.lag = 0
         self._past: deque[tuple[float, int]] = deque([(now, position)])
 
+    def set_back(self, position: int) -> bool:
+        """By a reset or a new assignment: how close it was says nothing any more."""
+        return position < self._past[-1][1]
+
     def look(self, now: float, position: int, end: int) -> None:
         past = self._past
         past.append((now, position))
         while len(past) > 2 and now - past[1][0] >= UNHEALTHY_S:
             past.popleft()
         self.lag = max(0, end - position)
-        # a reset or a new assignment may set the position back
-        done = max(0, position - past[0][1]) * UNHEALTHY_S / max(1.0, now - past[0][0])
+        done = (position - past[0][1]) * UNHEALTHY_S / max(1.0, now - past[0][0])
         if self.lag < max(BEHIND_RECORDS, done):
             self.since, self.least = now, None
         elif self.least is None:
@@ -172,8 +175,11 @@ class Monitor:
         pace = {}
         for tp, (position, fetched) in after.items():
             end = max(view.ends.get(tp, 0), fetched or 0)
-            pace[tp] = self._pace.get(tp) or _Pace(now, position)
-            pace[tp].look(now, position, end)
+            was = self._pace.get(tp)
+            if was is None or was.set_back(position):
+                was = _Pace(now, position)
+            was.look(now, position, end)
+            pace[tp] = was
         self._pace = pace
         unread = {}
         for tp, seen in after.items():

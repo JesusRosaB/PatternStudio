@@ -66,6 +66,19 @@ def test_a_minority_of_the_brokers_proves_nothing() -> None:
         assert set(view.problems) == {"k1:9092", "k3:9092"}
 
 
+def test_an_end_is_proven_only_by_a_majority_that_names_it() -> None:
+    other = ("other", 0)
+    answers: dict[str, Answer | None] = {
+        "k1:9092": Answer(ALL, {RULES: 2, other: 5}, "id"),  # cut off
+        "k2:9092": None,  # the new leader of the rules
+        "k3:9092": Answer(ALL, {other: 5}, "id"),
+    }
+    view = _probe(answers).look([RULES, other])
+    assert view.conclusive and view.ends == {RULES: 2, other: 5} and view.proven == {other}
+    answers["k3:9092"] = Answer(ALL, {RULES: 4, other: 5}, "id")
+    assert _probe(answers).look([RULES, other]).proven == {RULES, other}
+
+
 def test_a_broker_that_is_gone_for_good_is_forgotten() -> None:
     left = frozenset({"k1:9092"})
     probe = _probe({"k1:9092": Answer(left, {RULES: 2})}, "k1:9092,k2:9092")
@@ -114,7 +127,17 @@ class _Feed:
         [tp] = self.feed.wanted()
         self.time.now += 0.1
         end = len(self.new.logs[tp]) if end is None else end
-        self.feed.offer(View(self.time.now, conclusive, {tp: end}, {tp: "k1:9092"}, topic_id))
+        proven = frozenset([tp] if conclusive else [])
+        where = {tp: "k1:9092"}
+        self.feed.offer(View(self.time.now, conclusive, {tp: end}, where, topic_id, proven=proven))
+
+    def probe(self, answers: dict[str, Answer | None], seconds: float = 0.1) -> list[str]:
+        """What the feed reads after a look of the real probe."""
+        self.time.now += seconds
+        probe = _probe(answers, "k1:9092,k2:9092,k3:9092")
+        probe._monotonic = self.time
+        self.feed.offer(probe.look(self.feed.wanted()))
+        return [u.rule_id for u in self.feed.poll()]
 
     def start(self) -> None:
         assert [u.rule_id for u in self.feed.poll()] == ["a"]
@@ -166,6 +189,48 @@ def test_a_worker_does_not_start_with_the_rules_of_a_broker_that_is_cut_off() ->
     f.look()
     f.feed.poll()
     assert f.feed.caught_up()
+
+
+def test_a_feed_does_not_believe_the_end_of_one_broker() -> None:
+    """The old leader is cut off, the new one does not answer, and the third cannot tell the end."""
+    f = _Feed()
+    f.new.produce("rules", 0, b"b", _rule_json("b"))
+    answers: dict[str, Answer | None] = {
+        "k1:9092": None,
+        "k2:9092": Answer(ALL, {RULES: 1}, "id"),
+        "k3:9092": Answer(ALL, {}, "id"),
+    }
+    assert [u.rule_id for u in f.feed.poll()] == ["a"]
+    for _ in range(29):
+        assert f.probe(answers, 1) == [] and not f.feed.caught_up()
+    f.probe(answers, 2)
+    assert "not known" in (f.feed.trouble() or "")
+    answers["k1:9092"] = Answer(ALL, {RULES: 2}, "id")
+    assert f.probe(answers) + f.probe(answers, 3) + f.probe(answers) == ["b"]
+    f.probe(answers)
+    assert f.feed.trouble() is None
+
+
+def test_a_feed_follows_the_higher_end_of_a_minority() -> None:
+    f = _Feed()
+    f.start()
+    f.new.produce("rules", 0, b"b", _rule_json("b"))
+    answers = {"k1:9092": Answer(ALL, {RULES: 2}, "id"), "k2:9092": None}
+    answers["k3:9092"] = Answer(ALL, {}, "id")
+    assert f.probe(answers) + f.probe(answers, 3) + f.probe(answers) == ["b"]
+    f.probe(answers, 31)
+    assert "not known" in (f.feed.trouble() or "")
+
+
+def test_the_end_of_one_broker_is_no_sign_of_a_new_topic() -> None:
+    """A snapshot asks for a version that the only broker with an end does not know."""
+    f = _Feed()
+    f.start()
+    assert not f.feed.require(2)
+    answers = {"k1:9092": None, "k2:9092": Answer(ALL, {RULES: 1}, "id")}
+    answers["k3:9092"] = Answer(ALL, {}, "id")
+    for _ in range(5):
+        f.probe(answers, 1)
 
 
 def test_a_feed_that_nobody_confirms_starts_after_a_while_but_says_so(
@@ -382,6 +447,19 @@ def test_a_worker_that_does_not_keep_up_is_not_healthy(caplog: pytest.LogCapture
     work(60, 200, 2000)
     assert monitor.why() is None
     assert [r.levelno for r in caplog.records] == [logging.ERROR, logging.WARNING]
+
+
+def test_a_partition_that_was_set_back_starts_anew() -> None:
+    """A reset makes the lag larger than ever, but the worker catches up all the time."""
+    ends = {("t", 0): 5, ("t", 1): 1_090_000}
+    monitor, reading, time = _monitor(ends)
+    done = 1_000_000
+    for i in range(300):
+        done += 5000 - (300_000 if i == 12 else 0)
+        ends["t", 1] += 4000
+        reading.at["t", 1] = (done, ends["t", 1])
+        _rounds(monitor, time, 5)
+        assert monitor.why() is None
 
 
 def test_a_lag_of_seconds_is_not_behind() -> None:

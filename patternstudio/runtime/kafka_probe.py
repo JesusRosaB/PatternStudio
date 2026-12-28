@@ -46,13 +46,18 @@ class View:
     started: float
     """On the monotonic clock: what was written before is in ``ends``."""
     conclusive: bool
-    """More than half of the brokers answered, so not only ones that were cut off."""
+    """More than half of the brokers answered, so not only ones that were cut off. This says
+    nothing about an end: see ``proven``."""
     ends: Mapping[TopicPartition, int] = field(default_factory=dict)
     where: Mapping[TopicPartition, str] = field(default_factory=dict)
     """A broker that knows the end in ``ends``."""
     topic_id: str | None = None
     """Kafka gives a topic that is created again another one. ``None``: not known."""
     problems: Mapping[str, str] = field(default_factory=dict)
+    proven: frozenset[TopicPartition] = frozenset()
+    """The partitions for which more than half of the brokers named an end. The end of any other
+    may come only from a former leader that is cut off, while those that know better could not
+    tell: it can show that there is more to read, but never that there is not."""
 
 
 Ask = Callable[[str, Collection[TopicPartition]], Answer]
@@ -144,6 +149,7 @@ class KafkaProbe:
             for tp, end in answer.ends.items():
                 if end > ends.get(tp, -1):
                     ends[tp], where[tp] = end, address
+        naming = [tp for answer in answers.values() for tp in answer.ends]
         ids = [a.topic_id for a in answers.values() if a.topic_id is not None]
         return View(
             started,
@@ -152,6 +158,7 @@ class KafkaProbe:
             where,
             max(set(ids), key=ids.count) if ids else None,
             problems,
+            frozenset(tp for tp in ends if 2 * naming.count(tp) > len(asked)),
         )
 
     def _ask_all(
