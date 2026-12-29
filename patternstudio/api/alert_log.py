@@ -531,6 +531,9 @@ class LogStream:
             return False
         self.position, self._gap = shorter, True
         self._since = dict.fromkeys(range(len(shorter)), self._log.monotonic())
+        with self._using:  # what it fetched before would move the position up again
+            client, self._client = self._client, None
+        _drop(client)
         return True
 
     # -- from the topic -----------------------------------------------------------------------

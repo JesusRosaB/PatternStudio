@@ -22,7 +22,7 @@ from patternstudio.api.cursor import Cursor
 from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.sse import CursorStream
 
-from .fake_alerts import OUT_OF_RANGE, TOPIC, AlertTopic, Msg
+from .fake_alerts import EOF_CODE, OUT_OF_RANGE, TOPIC, AlertTopic, Msg
 from .fake_kafka import Cluster, Err
 from .serving import wait_until
 
@@ -488,6 +488,33 @@ def test_a_lost_end_is_noticed_during_a_replay(start: Instances) -> None:
     while len(alerts_of(got)) < 18:
         got += steps(stream, None)
     assert new in alerts_of(got) and len(set(alerts_of(got))) == 18
+
+
+def test_what_a_replay_had_fetched_before_the_end_was_lost_is_not_used(start: Instances) -> None:
+    topic = AlertTopic(2)
+    topic.fill(40)
+    log = start(topic, alert_buffer=4, look_every_s=60)
+    topic.hold_reader = topic.hold_replays = True
+    for _ in range(5):
+        topic.add(0)  # this instance has not read them
+    stream = log.subscribe_from(at(25, 3))
+    steps(stream, None)
+    [replay] = topic.replays
+    queued: list[Msg | None] = [Msg(0, 25, err=Err(EOF_CODE))]
+    after = replay._next
+    replay._next = lambda: queued.pop() if queued else after()  # type: ignore[method-assign]
+    with topic.lock:
+        del topic.logs[0][20:]
+    time.sleep(0.05)  # the clock of Windows moves in steps
+    log.note_ends({0: 20, 1: 20}, time.monotonic())
+    assert stream.get(0.05) == StreamStep(at(20, 3), gap=True)
+    new = [topic.add(0) for _ in range(3)]
+    topic.hold_reader = topic.hold_replays = False
+    got: list[StreamStep] = []
+    end = time.monotonic() + 5
+    while len(alerts_of(got)) < 20 and time.monotonic() < end:
+        got += steps(stream, None)
+    assert [n for n in alerts_of(got) if n in new] == new and len(alerts_of(got)) == 20
 
 
 def test_an_error_does_not_drop_the_rest_of_a_batch(start: Instances) -> None:
