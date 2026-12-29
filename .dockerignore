@@ -26,3 +26,5 @@ tests/benchmarks/env.*
 *.db
 *.db-*
 ca.pem
+pki
+env

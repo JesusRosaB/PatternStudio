@@ -7,6 +7,10 @@
 #   export PATTERNSTUDIO_CLUSTER_PASSWORD=...           # the one of the first machine
 #   docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
 #
+# For the three machines of docker-compose.ha.yml, take the values from the worker.env that deploy/ha/new-cluster.sh
+# writes: PATTERNSTUDIO_BOOTSTRAP then has three addresses, so that the workers go on without any one of them, and
+# PATTERNSTUDIO_CLUSTER_USER is worker (docs/high-availability.md, "Adding workers").
+#
 # The workers need nothing else: rules, events and state come from Kafka, and they connect to it, never
 # the other way round. They are in the same group as the workers of the first machine, so Kafka divides
 # the partitions among all of them. More workers than partitions of the events topic leave some idle:
@@ -48,12 +52,12 @@ services:
     environment:
       PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL: SASL_SSL
       PATTERNSTUDIO_KAFKA_SASL_MECHANISM: PLAIN
-      PATTERNSTUDIO_KAFKA_SASL_USERNAME: patternstudio
-      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_CLUSTER_PASSWORD:?use the password of the first machine}
+      PATTERNSTUDIO_KAFKA_SASL_USERNAME: ${PATTERNSTUDIO_CLUSTER_USER:-patternstudio}  # worker, with docker-compose.ha.yml
+      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_CLUSTER_PASSWORD:?use the password of the first machine, or of the user worker}
       PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION: /certs/ca.pem
     command:
       - worker
-      - --bootstrap=${PATTERNSTUDIO_BOOTSTRAP:?set it to HOST:9094 of the first machine}
+      - --bootstrap=${PATTERNSTUDIO_BOOTSTRAP:?HOST:9094 of the first machine, or of all three with commas}
       - --shared-events=patternstudio.events=default
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
