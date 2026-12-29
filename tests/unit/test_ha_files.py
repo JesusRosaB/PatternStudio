@@ -102,16 +102,21 @@ def test_the_image_is_pinned() -> None:
     ]  # fmt: skip
 
 
-def test_only_kafka_is_published_on_the_network() -> None:
+def test_only_kafka_and_the_api_with_tls_are_published_on_the_network() -> None:
     ports = re.findall(r'^      - "([^"]+:\d+)"', COMPOSE, re.MULTILINE)
     bind = "PATTERNSTUDIO_BIND_ADDRESS:?"
-    assert [p.partition("}:")[2] for p in ports if bind in p] == ["9094:9094", "9093:9093"]
-    others = [p for p in ports if bind not in p]
-    # the API too while it has no TLS
-    assert others == [
-        "127.0.0.1:9111-9120:9100",
-        "${PATTERNSTUDIO_API_BIND_ADDRESS:-127.0.0.1}:8000:8000",
-    ]
+    published = [p.rpartition("}:")[2] for p in ports if bind in p]
+    assert published == ["9094:9094", "9093:9093", "8000:8000"]
+    assert [p for p in ports if bind not in p] == ["127.0.0.1:9111-9120:9100"]
+    # the address of the machine unless another is given
+    assert "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000" in ports
+    api = _service("api")
+    assert (
+        "      - --tls-cert=/certs/node.crt" in api and "      - --tls-key=/certs/node.key\n" in api
+    )
+    for name in ("node.crt", "node.key"):
+        mount = f"certs}}/{name}\n        target: /certs/{name}\n        read_only: true\n"
+        assert mount in api, name
 
 
 def test_every_client_knows_the_three_machines() -> None:
@@ -609,7 +614,76 @@ def test_an_sd_card_gives_a_warning_and_an_emmc_does_not(
 def test_the_api_is_healthy_when_it_is_ready() -> None:
     check = re.search(r"^    healthcheck:\n      test: (\[.*\])\n", _service("api"), re.MULTILINE)
     assert check, "the api has no healthcheck"
-    assert json.loads(check[1])[-1].endswith(
-        "u.urlopen('http://127.0.0.1:8000/v2/ready', timeout=4)"
-    )
+    code = json.loads(check[1])[-1]
+    assert "c = ssl.create_default_context(cafile='/certs/ca.pem')" in code
+    assert code.endswith("u.urlopen('https://127.0.0.1:8000/v2/ready', timeout=4, context=c)")
     assert "      - --port=8000\n" in _service("api")
+
+
+# ------------------------------------------------------------ load balancers
+HAPROXY_IMAGE = (
+    "haproxy:3.0.7-alpine@sha256:7965ed622cc3be1311e9fc52c70a3f509b6bdcd9601f2b83e4eac05c3f8d829b"
+)
+NGINX_IMAGE = (
+    "nginx:1.27.3-alpine@sha256:814a8e88df978ade80e584cc5b333144b9372a8e3c98872d07137dbf3b44d0e4"
+)
+
+
+def test_the_load_balancers_check_readiness_every_2_s_and_do_not_buffer() -> None:
+    """What tests/integration/test_load_balancers.py cannot see: nginx passes small frames at once
+    even when it buffers, and a longer read timeout looks the same in a short test."""
+    haproxy = (HA / "haproxy.cfg").read_text(encoding="utf-8")
+    assert "http-check send meth GET uri /v2/ready " in haproxy
+    assert "    default-server check inter 2s " in haproxy
+    assert "    timeout server 60s\n" in haproxy
+    assert not re.search(r"^\s*(option http-buffer-request|compression)", haproxy, re.MULTILINE)
+    assert re.findall(r"^    server api\d (\S+):8000 verifyhost (\S+)$", haproxy, re.MULTILINE) == [
+        (f"node{n}.example.org", f"node{n}.example.org") for n in (1, 2, 3)
+    ]
+    assert "ssl-default-bind-options ssl-min-ver TLSv1.2" in haproxy
+    nginx = (HA / "nginx.conf").read_text(encoding="utf-8")
+    assert "js_periodic ready.check interval=2s;" in nginx
+    assert "proxy_pass https://$target/v2/ready;" in nginx
+    assert "proxy_buffering off;" in nginx and "proxy_request_buffering off;" in nginx
+    assert "proxy_read_timeout 60s;" in nginx and "proxy_ssl_verify on;" in nginx
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in nginx
+
+
+def test_the_port_of_the_nginx_checks_is_written_once() -> None:
+    """The script takes it from nginx: changing the listen port cannot leave the checks behind."""
+    nginx = (HA / "nginx.conf").read_text(encoding="utf-8")
+    ready = (HA / "nginx-ready.js").read_text(encoding="utf-8")
+    assert not re.search(r"\b8081\b", ready)
+    assert "s.variables.ready_port" in ready
+    assert re.findall(r"^\s*(\S+) 127\.0\.0\.1:(\d+);", nginx, re.MULTILINE) == [("listen", "8081")]
+    assert "    js_var $ready_port 8081;\n" in nginx
+    assert nginx.count("8081") == 2
+
+
+def test_the_load_balancers_fail_fast_limit_clients_and_forward_who_asked() -> None:
+    haproxy = (HA / "haproxy.cfg").read_text(encoding="utf-8")
+    nginx = (HA / "nginx.conf").read_text(encoding="utf-8")
+    # a machine that is off answers nothing: 2 s, not 5, before another one is tried
+    assert "    timeout connect 2s\n" in haproxy and "    proxy_connect_timeout 2s;\n" in nginx
+    # per client address, and the times of the API for a head and a body
+    assert "tcp-request connection reject if { sc_conn_cur(0) gt 64 }" in haproxy
+    assert "    timeout http-request 10s\n" in haproxy
+    assert " maxconn 200 " in haproxy and "    timeout queue 10s\n" in haproxy
+    assert "    limit_conn per_address 64;\n" in nginx
+    assert "client_header_timeout 10s;" in nginx and "client_body_timeout 10s;" in nginx
+    assert "    option forwardfor\n" in haproxy
+    assert "http-request set-header X-Forwarded-Proto https" in haproxy
+    for header in (
+        "Host $host",
+        "X-Forwarded-For $proxy_add_x_forwarded_for",
+        "X-Forwarded-Proto https",
+    ):
+        assert f"proxy_set_header {header};" in nginx, header
+
+
+def test_the_load_balancer_images_are_pinned_by_digest() -> None:
+    haproxy = (HA / "haproxy.cfg").read_text(encoding="utf-8")
+    nginx = (HA / "nginx.conf").read_text(encoding="utf-8")
+    test = (ROOT / "tests" / "integration" / "test_load_balancers.py").read_text(encoding="utf-8")
+    assert f"     {HAPROXY_IMAGE}\n" in haproxy and f" {NGINX_IMAGE}\n" in nginx
+    assert f'"haproxy": "{HAPROXY_IMAGE}"' in test and f'"nginx": "{NGINX_IMAGE}"' in test

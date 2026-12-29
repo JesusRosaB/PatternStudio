@@ -1,7 +1,7 @@
-"""The cases of ``test_slow_connections.py`` with TLS, served by ``ApiServer`` with a certificate.
+"""The cases of ``test_slow_connections.py`` with TLS, served as ``serve --tls-cert --tls-key`` does.
 
-The limits of ``ApiServer`` start when the handshake is done: until then asyncio alone has the
-connection, and it gives it 60 s.
+The handshake has the time of a request head; the other limits of ``ApiServer`` start when it is
+done.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import math
 import socket
 import ssl
 import time
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -18,8 +19,9 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 
+from patternstudio.api.__main__ import build_server
 from patternstudio.api.app import create_app
-from patternstudio.api.server import ApiServer
+from patternstudio.api.server import ApiServer, tls_context
 from patternstudio.api.settings import Settings
 
 from ..certs import TestCerts, make_test_certs
@@ -47,19 +49,18 @@ class TlsServed(Served):
         read_s: float = READ_TIMEOUT_S,
         limit: int = LIMIT,
     ) -> None:
-        config = uvicorn.Config(
-            app,
-            log_config=None,
-            lifespan="on",
-            limit_concurrency=limit,
-            timeout_keep_alive=1,
-            ssl_certfile=str(certs.cert),
-            ssl_keyfile=str(certs.key),
+        settings = Settings(
+            tokens=(TOKEN,),
+            max_connections=limit,
+            keep_alive_s=1,
+            request_head_timeout_s=head_s,
+            request_body_timeout_s=BODY_TIMEOUT_S,
+            response_read_timeout_s=read_s,
         )
-        server = ApiServer(
-            config, head_timeout_s=head_s, body_timeout_s=BODY_TIMEOUT_S, read_timeout_s=read_s
-        )
+        tls = tls_context(certs.cert, certs.key)
+        server = build_server(app, settings, host="127.0.0.1", port=0, tls=tls)
         super().__init__(app, lambda _: server)
+        self.ca = certs.ca
         self.context = ssl.create_default_context(cafile=str(certs.ca))
 
     def connections(self) -> int:
@@ -139,15 +140,45 @@ def seconds_until_closed(sock: socket.socket) -> float:
     return time.monotonic() - started
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="ApiServer's timers start after the handshake; asyncio gives it 60 s "
-    "(ssl_handshake_timeout), which uvicorn does not set",
-)
 def test_client_that_never_finishes_the_handshake_is_cut(tls_server: TlsServed) -> None:
     assert seconds_until_closed(connect_only(tls_server.port)) < HEAD_TIMEOUT_S + 2
     assert tls_server.connections() == 0
+
+
+def test_tls_below_1_2_is_refused(tls_server: TlsServed) -> None:
+    assert tls_server.server.config.ssl.minimum_version >= ssl.TLSVersion.TLSv1_2
+    old = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    old.check_hostname, old.verify_mode = False, ssl.CERT_NONE
+    with warnings.catch_warnings():  # a client that is not modern on purpose
+        warnings.simplefilter("ignore", DeprecationWarning)
+        old.maximum_version = ssl.TLSVersion.TLSv1_1
+    with pytest.raises(OSError), connect_only(tls_server.port) as sock:  # SSLError or a reset
+        old.wrap_socket(sock).close()
+
+
+def test_a_context_that_allows_less_is_raised_to_1_2(certs: TestCerts) -> None:
+    tls = tls_context(certs.cert, certs.key)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        tls.minimum_version = ssl.TLSVersion.TLSv1
+    app = create_app(Settings(tokens=(TOKEN,)))
+    config = uvicorn.Config(app, log_config=None, lifespan="on", http="h11")
+    served = Served(app, lambda _: ApiServer(config, tls=tls))
+    served.start()
+    try:
+        assert tls.minimum_version == ssl.TLSVersion.TLSv1_2
+    finally:
+        served.stop()
+
+
+def test_tls_1_2_is_served(tls_server: TlsServed) -> None:
+    context = ssl.create_default_context(cafile=str(tls_server.ca))
+    context.maximum_version = ssl.TLSVersion.TLSv1_2
+    with (
+        connect_only(tls_server.port) as sock,
+        context.wrap_socket(sock, server_hostname="127.0.0.1") as tls,
+    ):
+        assert tls.version() == "TLSv1.2"
 
 
 def test_connections_without_a_handshake_take_no_place(tls_server: TlsServed) -> None:
@@ -318,22 +349,20 @@ def test_a_closing_connection_still_delivers_to_a_slow_reader(tls_server: TlsSer
     assert received.count(b"HTTP/1.1 ") == 351
 
 
-def test_a_slow_reader_is_not_cut(certs: TestCerts) -> None:
+def test_a_slow_reader_is_not_cut(tls_server: TlsServed) -> None:
     """The time starts again whenever the client has made room.
 
-    With TLS "room" is much more than without: asyncio's TLS layer holds 512 KiB, not 64, before
-    it pauses, and the client has to take about that within the read time. So the time here is
-    longer than in the other tests.
+    As without TLS, "room" is 64 KiB: asyncio's TLS layer would hold 512 KiB before it pauses, and
+    the client would have to take about that within the read time.
     """
-    read_s = 1.5
-    with serving_tls(certs, read_s=read_s) as served, _pipelining(served) as sock:
-        wait_until(lambda: _stalled(served) == 1)
+    with _pipelining(tls_server) as sock:
+        wait_until(lambda: _stalled(tls_server) == 1)
         started, received = time.monotonic(), 0
-        while time.monotonic() < started + 3 * read_s:
-            received += len(_read(sock, 16384))
+        while time.monotonic() < started + 3 * READ_TIMEOUT_S:
+            received += len(_read(sock, 4096))  # 200 KB/s
             time.sleep(0.02)
         assert received > 0
-        assert served.connections() == 1
+        assert tls_server.connections() == 1
 
 
 class TlsSse(Sse):

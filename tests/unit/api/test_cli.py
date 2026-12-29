@@ -5,8 +5,11 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import os
+import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -36,6 +39,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.topic_checks import ClusterAnswer, Replication
 
+from ..certs import TestCerts, make_test_certs
 from ..envs import clean_env
 from .conftest import TOKEN
 from .fake_log import FakeLog
@@ -120,6 +124,8 @@ def test_cli_embedded_starts_and_serves_health(tmp_path: Path) -> None:
         ["serve", "--embedded", "--port", "70000"],
         ["serve", "--bootstrap", "k:9092", "--events-topic", "=x"],
         ["serve", "--bootstrap", "k:9092", "--events-topic", "a", "--shared-events-topic", "b"],
+        ["serve", "--embedded", "--tls-cert", "server.crt"],
+        ["serve", "--embedded", "--tls-key", "server.key"],
     ],
 )
 def test_usage_errors_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -663,3 +669,161 @@ def test_the_api_does_not_wait_for_the_answer(monkeypatch: pytest.MonkeyPatch) -
 def test_the_embedded_api_asks_no_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
     text, asked = _served_metrics(monkeypatch, None, ["--embedded"], lambda: True)
     assert asked == [] and "topics_not_durable" not in text
+
+
+# ------------------------------------------------------------------------------------- TLS
+@pytest.fixture(scope="module")
+def certs(tmp_path_factory: pytest.TempPathFactory) -> TestCerts:
+    return make_test_certs(tmp_path_factory.mktemp("certs"), ["127.0.0.1"])
+
+
+@pytest.fixture
+def no_logging_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``serve`` in this process: its handlers would stay on the root logger for later tests."""
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+
+
+@pytest.fixture(scope="module")
+def other_certs(tmp_path_factory: pytest.TempPathFactory) -> TestCerts:
+    return make_test_certs(tmp_path_factory.mktemp("other"), ["127.0.0.1"])
+
+
+def _key_lines(key: Path) -> list[str]:
+    return [line for line in key.read_text().splitlines() if line and "-----" not in line]
+
+
+@pytest.mark.parametrize(
+    "cert, key, named, why",
+    [
+        ("missing", "key", "missing", "cannot be read"),
+        ("cert", "missing", "missing", "cannot be read"),
+        ("key", "key", "key", "no certificate"),
+        ("cert", "cert", "cert", "no private key"),
+        ("cert", "other_key", "other_key", "does not match"),
+        ("cert", "rsa_key", "rsa_key", "does not match"),  # a good key of another type
+    ],
+)
+@pytest.mark.usefixtures("no_logging_setup")
+def test_tls_files_that_cannot_serve_exit_1_naming_the_file(
+    certs: TestCerts,
+    other_certs: TestCerts,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    cert: str,
+    key: str,
+    named: str,
+    why: str,
+) -> None:
+    rsa_key = tmp_path / "rsa.key"
+    openssl = shutil.which("openssl")
+    assert openssl is not None  # make_test_certs had it
+    subprocess.run(
+        [openssl, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+         "-out", str(rsa_key)],
+        check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+    )  # fmt: skip
+    files = {
+        "rsa_key": rsa_key,
+        "cert": certs.cert,
+        "key": certs.key,
+        "other_key": other_certs.key,
+        "missing": tmp_path / "missing.pem",
+    }
+    code = main(
+        ["serve", "--embedded", "--tls-cert", str(files[cert]), "--tls-key", str(files[key])]
+    )
+    err = capsys.readouterr().err
+    assert code == EXIT_FAILURE, err
+    assert str(files[named]) in err and why in err, err
+    for line in _key_lines(certs.key) + _key_lines(other_certs.key) + _key_lines(rsa_key):
+        assert line not in err
+
+
+@pytest.mark.usefixtures("no_logging_setup")
+def test_an_encrypted_key_is_refused_without_asking_for_its_password(
+    certs: TestCerts, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    openssl = shutil.which("openssl")
+    assert openssl is not None  # make_test_certs had it
+    locked = tmp_path / "locked.key"
+    subprocess.run(
+        [openssl, "pkey", "-in", str(certs.key), "-aes256", "-passout", "pass:secret-word",
+         "-out", str(locked)],
+        check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+    )  # fmt: skip
+    code = main(["serve", "--embedded", "--tls-cert", str(certs.cert), "--tls-key", str(locked)])
+    err = capsys.readouterr().err
+    assert code == EXIT_FAILURE and str(locked) in err and "password" in err, err
+
+
+def test_a_key_that_everyone_can_read_is_warned_about(
+    certs: TestCerts,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from patternstudio.api import server
+
+    key = tmp_path / "open.key"
+    shutil.copyfile(certs.key, key)
+    key.chmod(0o644)  # on Windows only the read-only bit changes, and every file looks open
+    monkeypatch.setattr(server, "POSIX", True)
+    caplog.set_level(logging.WARNING, "patternstudio.api")
+    server.tls_context(certs.cert, key)
+    [warning] = [r.getMessage() for r in caplog.records if str(key) in r.getMessage()]
+    assert "every user" in warning
+    if os.name == "posix":
+        caplog.clear()
+        key.chmod(0o600)
+        server.tls_context(certs.cert, key)
+        assert not [r for r in caplog.records if str(key) in r.getMessage()]
+
+
+def test_tls_is_at_least_1_2(certs: TestCerts) -> None:
+    from patternstudio.api.server import tls_context
+
+    context = tls_context(certs.cert, certs.key)
+    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+    assert context.verify_mode == ssl.CERT_NONE  # clients have tokens, not certificates
+
+
+def test_cli_serves_https_with_tls(certs: TestCerts, tmp_path: Path) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = int(s.getsockname()[1])
+    log = tmp_path / "api.log"
+    args = ["--embedded", "--tls-cert", str(certs.cert), "--tls-key", str(certs.key)]
+    with log.open("wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "patternstudio.api", "serve", "--port", str(port), *args],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env(),
+            cwd=tmp_path,
+            creationflags=NEW_GROUP,
+        )
+    context = ssl.create_default_context(cafile=str(certs.ca))
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            assert proc.poll() is None, log.read_text(errors="replace")
+            assert time.monotonic() < deadline, log.read_text(errors="replace")
+            conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=context)
+            try:
+                conn.request("GET", "/v2/ready")
+                assert conn.getresponse().status == 200
+                break
+            except OSError:
+                time.sleep(0.05)
+            finally:
+                conn.close()
+        with pytest.raises(http.client.RemoteDisconnected):  # plain HTTP is not answered
+            request(port, "GET", "/v2/health")
+        proc.send_signal(STOP)
+        assert proc.wait(20) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(20)
+    text = log.read_text(errors="replace")
+    assert f"https://127.0.0.1:{port}" in text
+    assert not any(line in text for line in _key_lines(certs.key))

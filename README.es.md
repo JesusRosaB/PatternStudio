@@ -557,7 +557,7 @@ El servidor se configura con variables de entorno. Las más usadas:
 | `PATTERNSTUDIO_API_CORS` | ninguno | orígenes web que pueden llamar a la API |
 | `PATTERNSTUDIO_KAFKA_*` | ninguno | cómo conectar con Kafka: TLS, usuario, contraseña |
 
-`serve` admite además `--host` (`127.0.0.1`) y `--port` (`8000`). Todas las opciones están en `--help`:
+`serve` admite además `--host` (`127.0.0.1`), `--port` (`8000`), y `--tls-cert FICHERO --tls-key FICHERO` para servir HTTPS. Todas las opciones están en `--help`:
 
 ```
 python -m patternstudio.api serve --help
@@ -573,8 +573,9 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ## Límites y seguridad
 
-- **Acceso.** Cualquier token permite hacerlo todo; no hay roles. El servidor no usa TLS y escucha en `127.0.0.1`.
-  Pon un proxy inverso con TLS por delante antes de que otros puedan llegar a él. El broker de Kafka del fichero de
+- **Acceso.** Cualquier token permite hacerlo todo; no hay roles. El servidor escucha en `127.0.0.1`, y sin
+  `--tls-cert` no usa TLS: dale un certificado, o pon un proxy inverso con TLS por delante, antes de que otros puedan
+  llegar a él. El broker de Kafka del fichero de
   compose no tiene contraseña.
 - **Solo en memoria.** Las alertas recientes y los webhooks se pierden cuando la API se detiene. Con un solo servidor,
   también las ventanas y secuencias abiertas. Con Kafka, las alertas quedan en su topic y los workers guardan su estado.

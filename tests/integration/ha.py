@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import subprocess
 import time
 import uuid
@@ -232,8 +233,13 @@ class HaStack:
     def http(self, node: int) -> httpx.Client:
         port = self.compose(node, "port", "api", "8000").stdout.strip().rpartition(":")[2]
         token = self.env["PATTERNSTUDIO_API_TOKENS"]
+        # HTTPS with the certificate of the node. Neither its name nor its CA is checked: the port is
+        # 127.0.0.1, and the renewal test changes the CA under the client (TLS itself: tests/unit/api)
+        tls = ssl.create_default_context()
+        tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
         return httpx.Client(
-            base_url=f"http://127.0.0.1:{port}",
+            base_url=f"https://127.0.0.1:{port}",
+            verify=tls,
             headers={"Authorization": f"Bearer {token}"},
             timeout=60,
         )
