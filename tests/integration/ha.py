@@ -3,7 +3,8 @@
 The fixture ``ha_stack`` (``conftest.py``) gives a :class:`HaStack`: the Compose file, scripts and images as
 they are, with one project per node. Only what one computer cannot have three times differs: the nodes
 reach each other as ``node1.test`` to ``node3.test`` over a network of Docker instead of published ports. So
-the ports, the address they are bound to and the firewall are not under test. With ``PATTERNSTUDIO_HA_LOGS=DIRECTORY``
+the ports, the address they are bound to and the firewall are not under test. The services of one node share one
+volume of certificates, and the names begin with ``PATTERNSTUDIO_HA_PREFIX`` (``ps-ha``). With ``PATTERNSTUDIO_HA_LOGS=DIRECTORY``
 the logs of all containers are written there at the end. The
 secrets and certificates are made for each run, by the scripts of ``deploy/ha``, in volumes: files that a
 container reads as another user do not work the same from a directory of Windows.
@@ -42,9 +43,11 @@ services:
   worker:
     image: {name}-runtime
     ports: !reset []
+    volumes: !override ["certs:/certs:ro"]
   api:
     image: {name}-api
     ports: !override ["127.0.0.1::8000"]
+    volumes: !override ["certs:/certs:ro"]
 networks:
   default: !override {{external: true, name: {name}}}
 volumes:
@@ -127,7 +130,7 @@ def wait(condition: Callable[[], Any], what: str, limit_s: float = 90) -> None:
 class HaStack:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self.name = f"ps-ha-{uuid.uuid4().hex[:8]}"
+        self.name = f"{os.environ.get('PATTERNSTUDIO_HA_PREFIX', 'ps-ha')}-{uuid.uuid4().hex[:8]}"
         self.client = f"{self.name}-client"
         self.volumes = [f"{self.name}-{v}" for v in ("certs1", "certs2", "certs3", "root")]
         self.ca = f"{directory / 'ca.pem'}:/certs/ca.pem:ro"

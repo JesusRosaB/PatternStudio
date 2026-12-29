@@ -51,14 +51,20 @@ job of the deployment layer (Plan 3 Task 7).
   partition without runtime: failed assignment or backoff); omitted otherwise, and for a
   partition whose ``end_offset`` fails or is negative (unknown).
 
+:func:`certificate_text` renders, apart from the worker and at each scrape,
+``certificate_days_left{file=...}`` for every certificate file of the connections and of
+``--certificate``, and ``certificate_unreadable{file=...} 1`` for one that cannot be read
+(:mod:`patternstudio.runtime.certificates`).
+
 **Alerting.** Counters that should page someone when they grow: ``snapshot_corrupt`` (open
 runs were lost), ``checkpoint_failures`` and ``commit_failures`` (offsets do not advance;
 replay grows), ``partition_resets`` and ``partition_backoffs`` (a partition keeps failing),
 ``records_quarantined`` (poison records skipped to the dead letter), ``dead_letter_failures``
 (skipped records were lost), ``rule_errors`` / ``engine_quarantined_slots`` (a rule is
 faulty), ``assign_failures`` (snapshot store unreachable), ``rule_rejected`` (see
-``Worker.rejected_rules()``). ``partition_lag`` growing means the worker falls behind, and
-``process_memory_bytes`` near its limit that the state no longer fits.
+``Worker.rejected_rules()``). ``partition_lag`` growing means the worker falls behind,
+``process_memory_bytes`` near its limit that the state no longer fits, and
+``certificate_days_left`` below 30 that a certificate must be renewed.
 """
 
 from __future__ import annotations
@@ -73,6 +79,7 @@ from typing import TYPE_CHECKING
 from patternstudio.runtime.process_memory import read_memory
 
 if TYPE_CHECKING:
+    from patternstudio.runtime.certificates import CertificateWatch
     from patternstudio.runtime.worker import Worker
 
 Number = int | float
@@ -129,6 +136,8 @@ _HELP: dict[str, str] = {
     "engine_runs_capped": "Sequence runs dropped: too many events bound to one run.",
     "engine_rule_runs_capped": "Sequence runs of one rule dropped: too many events in one run.",
     "engine_state_size": "Live partition states over the owned partitions.",
+    "certificate_days_left": "Days until the first certificate in the file ends (<0: expired).",
+    "certificate_unreadable": "1: the certificate file cannot be read; the log says why.",
 }
 
 
@@ -299,3 +308,19 @@ class Metrics:
         for tp in sorted(lag):
             m.set_gauge("partition_lag", lag[tp], {"topic": tp[0], "partition": tp[1]})
         return m
+
+    def add_certificates(self, watch: CertificateWatch) -> None:
+        """``certificate_days_left`` and ``certificate_unreadable``, with the label ``file``."""
+        for path, days in watch.gauges().items():
+            self.set_gauge("certificate_days_left", days, {"file": path})
+        for path in watch.unreadable():
+            self.set_gauge("certificate_unreadable", 1, {"file": path})
+
+
+def certificate_text(watch: CertificateWatch, prefix: str = PREFIX) -> str:
+    """The certificate metrics alone, read now (any thread); empty without files."""
+    if not watch.paths:
+        return ""
+    metrics = Metrics(prefix)
+    metrics.add_certificates(watch)
+    return metrics.render_prometheus()

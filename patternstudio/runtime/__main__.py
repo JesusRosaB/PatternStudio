@@ -101,6 +101,11 @@ that is more; 0 switches it off), the process ends with exit code 6
 (:mod:`patternstudio.runtime.watchdog`). ``/healthz`` answers ``503 no progress for N s`` from half
 that time on.
 
+**Certificates.** The certificate files of the connection (``ssl.ca.location``,
+``ssl.certificate.location``) and those of ``--certificate`` are read at each scrape: metric
+``certificate_days_left{file=...}`` (:mod:`patternstudio.runtime.certificates`). Below 30 days the
+log has a warning at the start and once a day, an error once one has expired.
+
 ``python -m patternstudio.runtime delete-state`` removes the snapshot of one partition from a state
 topic.
 """
@@ -119,6 +124,7 @@ from typing import TYPE_CHECKING, Any
 
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.assignment import IdleMember, ask_group
+from patternstudio.runtime.certificates import CertificateWatch, certificate_files
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
@@ -130,6 +136,7 @@ from patternstudio.runtime.kafka_config import (
     refused_config,
 )
 from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
+from patternstudio.runtime.metrics import certificate_text
 from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
@@ -331,6 +338,15 @@ def build_parser() -> argparse.ArgumentParser:
         "%(default)s; a container needs 0.0.0.0)",
     )
     w.add_argument("--metrics-interval-ms", type=_positive, default=5000)
+    w.add_argument(
+        "--certificate",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a certificate file to watch besides those of the connection (ssl.ca.location, "
+        "ssl.certificate.location), e.g. that of the broker on this machine (repeatable): metric "
+        "certificate_days_left, and a warning below 30 days",
+    )
     for flag, what in (
         ("--consumer-config", "the event consumer"),
         ("--rules-config", "the rule feed consumer (e.g. security/SASL)"),
@@ -557,6 +573,8 @@ def run(
 
     clock = SystemClock() if clock is None else clock
     sleep = time.sleep if idle_sleep is None else idle_sleep
+    configs = (shared, consumer_config, rules_config, producer_config)
+    certificates = CertificateWatch(certificate_files(configs, args.certificate))
     watchdog = Watchdog(limit_s, end=end_process, tick_s=min(1.0, (limit_s or 1.0) / 10))
     stuck_limit_s = (limit_s or DEFAULT_LIMIT_S) / 2
 
@@ -650,10 +668,12 @@ def run(
     code = EXIT_OK
     watchdog.start()
     monitor.start()
+    certificates.start()  # a warning now and once a day if one ends soon
     try:
         if args.metrics_port is not None:
             server = MetricsServer(
-                lambda: endpoint["text"](),
+                # the files are read at each scrape: a renewed certificate shows without a restart
+                lambda: endpoint["text"]() + certificate_text(certificates),
                 args.metrics_host,
                 args.metrics_port,
                 health=lambda: endpoint["health"](),
@@ -760,6 +780,7 @@ def run(
         logger.exception("worker failed")
         code = EXIT_FAILURE
     finally:
+        certificates.stop()
         monitor.stop()
         monitor.worker = None
         if code != EXIT_OK and source is not None:

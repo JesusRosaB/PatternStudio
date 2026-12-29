@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -128,11 +128,25 @@ def test_workers_have_the_same_options_as_those_of_other_machines() -> None:
     def options(text: str) -> list[str]:
         [command] = re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE)
         lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
-        return [line for line in lines if not line.startswith("bootstrap=")]
+        # the certificate of the broker of the same machine is no option of the partitions
+        return [line for line in lines if not line.startswith(("bootstrap=", "certificate="))]
 
     assert options(COMPOSE) == options(WORKER)
     assert "${PATTERNSTUDIO_CLUSTER_USER:-patternstudio}" in WORKER
     assert "      - --config-topic=patternstudio.config\n" in COMPOSE and "--db" not in COMPOSE
+
+
+def test_the_worker_watches_the_certificate_of_its_broker() -> None:
+    """Kafka exports no such metric itself; the worker mounts the same file, without the key."""
+    worker = _service("worker")
+    assert re.search(r"^      - --certificate=/certs/node.crt(  #.*)?$", worker, re.MULTILINE)
+    mount = (
+        "      - type: bind\n"
+        "        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.crt\n"
+        "        target: /certs/node.crt\n"
+        "        read_only: true\n"
+    )
+    assert mount in worker and "node.key" not in worker
 
 
 def test_the_api_outlasts_a_change_of_leader_and_has_time_to_stop() -> None:
@@ -284,6 +298,25 @@ def test_certificates(tmp_path: Path) -> None:
 
 
 @needs_bash
+def test_no_certificate_outlives_its_ca(tmp_path: Path) -> None:
+    """Renewing with an old CA: a certificate of 825 days would fail when the CA ends."""
+    script = (
+        "openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
+        '-keyout "$1/ca.key" -out "$1/ca.pem" -days 100 -subj /CN=old 2>&1'
+    )
+    done = subprocess.run(
+        [BASH, "-c", script, "sh", tmp_path.as_posix()],
+        env=os.environ | {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"},
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stdout
+    made = _run("make-certs.sh", "node", tmp_path.as_posix(), "node1", "10.0.0.1")
+    assert made.returncode == 1 and not (tmp_path / "node1").exists()
+    assert "ca.pem ends on " in made.stderr and "before the certificate would" in made.stderr
+    assert "make-certs.sh ca" in made.stderr
+
+
+@needs_bash
 def test_a_failure_says_why_and_leaves_nothing(tmp_path: Path) -> None:
     ca = tmp_path.as_posix()
     assert _run("make-certs.sh", "ca", ca).returncode == 0
@@ -359,6 +392,32 @@ class Node:
             (path / "certs" / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
         self.mountinfo = "1 0 0:1 / / rw - overlay overlay rw\n"
         self.clock("0 (clock synchronized)")
+        self.ends(node_days=800, ca_days=3000)
+
+    def ends(self, node_days: float, ca_days: float, *more_ca_days: float) -> None:
+        """What keytool says of the files: when each certificate in them ends, from now."""
+
+        def lines(*days: float) -> str:
+            now = datetime.now(UTC)
+            out = []
+            for n, d in enumerate(days, 1):
+                end = (now + timedelta(days=d)).strftime("%a %b %d %H:%M:%S UTC %Y")
+                out += [
+                    f"Certificate[{n}]:",
+                    f"Valid from: Mon Jan 01 00:00:00 UTC 2024 until: {end}",
+                ]
+            return "\n".join(out)
+
+        tool = self.path / "bin" / "keytool"
+        tool.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in\n  *node.crt*) cat <<"END"\n{lines(node_days)}\nEND\n;;\n'
+            f'  *ca.pem*) cat <<"END"\n{lines(ca_days, *more_ca_days)}\nEND\n;;\n'
+            "  *) echo 'keytool error: java.lang.Exception: Failed to parse input'; exit 1;;\nesac\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        tool.chmod(0o755)
 
     def clock(self, value: str) -> None:
         tool = self.path / "bin" / "adjtimex"
@@ -413,6 +472,90 @@ def test_a_missing_certificate_file_is_named(node: Node, name: str) -> None:
     done = node.check("echo", "kafka starts")
     assert (done.returncode, done.stdout) == (1, "")
     assert f"/certs/{name} does not exist" in done.stderr
+
+
+def test_a_certificate_that_ends_soon_gives_a_warning(node: Node) -> None:
+    node.ends(20.5, 3000, 10.5)
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n"
+    warnings = [line for line in done.stderr.splitlines() if "WARNING" in line]
+    assert len(warnings) == 2
+    assert "/certs/node.crt ends in 20 days" in warnings[0]
+    assert "/certs/ca.pem ends in 10 days" in warnings[1]
+
+
+def test_an_expired_certificate_of_the_broker_stops_it_with_the_file(node: Node) -> None:
+    node.ends(node_days=-2.5, ca_days=3000)
+    done = node.check("echo", "started")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert (
+        "ERROR: a certificate in " in done.stderr and "/certs/node.crt expired on " in done.stderr
+    )
+
+
+def test_an_expired_ca_besides_others_is_only_a_warning(node: Node) -> None:
+    """Until the old CA is taken out of the trust file after a renewal."""
+    node.ends(800, -1, 3000)
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n"
+    assert (
+        "WARNING: a certificate in " in done.stderr and "/certs/ca.pem expired on " in done.stderr
+    )
+
+
+def test_an_expired_certificate_points_to_the_way_out(node: Node) -> None:
+    """The steps for valid certificates do not work once they have expired: the cluster is down."""
+    node.ends(node_days=-2.5, ca_days=3000)
+    assert '"Already expired"' in node.check("echo", "started").stderr
+
+
+def test_the_certificates_are_checked_once_the_clock_is_right(node: Node) -> None:
+    """With a wrong clock the days are wrong too, and a good certificate could be refused."""
+    order = (node.path / "order").as_posix()
+    tool = node.path / "bin" / "adjtimex"
+    tool.write_text(
+        f"#!/bin/sh\necho clock >> '{order}'\n"
+        f"[ $(grep -c clock '{order}') -ge 2 ] && echo 'return value: 0' || echo 'return value: 5'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    keytool = node.path / "bin" / "keytool"
+    text = keytool.read_text(encoding="utf-8")
+    keytool.write_text(
+        text.replace("#!/bin/sh\n", f"#!/bin/sh\necho keytool >> '{order}'\n", 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n", done.stderr
+    lines = (node.path / "order").read_text(encoding="utf-8").split()
+    assert lines == ["clock", "clock", "keytool", "keytool"]
+
+
+def test_an_end_date_that_cannot_be_read_is_named(node: Node) -> None:
+    keytool = node.path / "bin" / "keytool"
+    keytool.write_text(
+        "#!/bin/sh\necho 'Valid from: Mon Jan 01 00:00:00 UTC 2024 until: Xyz Abc 99 25:61:00 UTC 2029'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    done = node.check("echo", "started")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert "check-node: ERROR: the end date of a certificate in " in done.stderr
+    assert "/certs/node.crt cannot be read" in done.stderr
+
+
+def test_a_file_without_a_certificate_is_named(node: Node) -> None:
+    (node.path / "certs" / "node.crt").rename(node.path / "certs" / "other")
+    (node.path / "certs" / "node.crt").write_text("not a certificate\n", encoding="utf-8")
+    (node.path / "bin" / "keytool").write_text(
+        "#!/bin/sh\necho 'keytool error: java.lang.Exception: Failed to parse input'\nexit 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    done = node.check("echo", "started")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert "/certs/node.crt holds no certificate that keytool can read" in done.stderr
 
 
 def test_kafka_waits_for_the_clock(node: Node) -> None:
