@@ -83,6 +83,15 @@ TEMPORARY_CONSUMER: Mapping[str, Any] = {
 }
 """Options of a consumer that reads old alerts for one client. By default each one fetches up to
 64 MB ahead, also while its client reads nothing. A larger record still arrives."""
+
+
+def bounded(config: Mapping[str, Any]) -> dict[str, Any]:
+    """``config`` with :data:`TEMPORARY_CONSUMER`. ``message.max.bytes``, which only limits what a
+    producer sends, is left out: the client refuses a smaller ``fetch.max.bytes``."""
+    kept = {name: value for name, value in config.items() if name != "message.max.bytes"}
+    return {**kept, **TEMPORARY_CONSUMER}
+
+
 MAX_ALERT_DEPTH = MAX_DEPTH + 16
 """Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
 levels; the alerts route cannot serialise much more than this (it fails near 100)."""
@@ -197,6 +206,9 @@ class AlertLog(AlertBuffer):
         self._positions: list[int] = []
         self._floor: list[int] = []
         self._ends: tuple[float, dict[int, int]] = (float("-inf"), {})  # asked at; proven ends
+        self._known_at = float("-inf")  # the last time that the ends were known
+        self._behind_since: dict[int, float] = {}  # partitions with more to read, not moving
+        self._former: tuple[str, tuple[int, ...]] = ("", ())
         self._streams: set[LogStream] = set()
         self._replays = 0
 
@@ -210,6 +222,39 @@ class AlertLog(AlertBuffer):
         """The next offset to read of each partition."""
         with self._lock:
             return tuple(self._positions)
+
+    def ends(self) -> tuple[int, ...]:
+        """How far each partition reaches, as far as is known: what the brokers named can be more
+        than was read."""
+        with self._lock:
+            return self._known_ends()
+
+    def _known_ends(self) -> tuple[int, ...]:
+        named = self._ends[1]
+        return tuple(max(at, named.get(p, 0)) for p, at in enumerate(self._positions))
+
+    @property
+    def former(self) -> tuple[str, tuple[int, ...]]:
+        """The id and the known ends of the topic before the last :meth:`reset`."""
+        return self._former
+
+    def stalled_s(self) -> float:
+        """For how long this instance does not read what is there, or cannot know it; infinite if it
+        has read nothing yet. An open transaction can hide records for some time too."""
+        with self._lock:
+            return self.monotonic() - min([self._known_at, *self._behind_since.values()])
+
+    def oldest_after(self, position: Cursor) -> dict[str, Any] | None:
+        """The first alert in memory that ``position`` does not cover."""
+        at = position.offsets
+        with self._lock:
+            if self._topic_id != position.topic_id:
+                return None
+            for alert in self._ring:
+                p, offset = alert.place.partition, alert.place.offset
+                if offset >= (at[p] if p < len(at) else 0):
+                    return alert
+        return None
 
     def begin(
         self,
@@ -228,6 +273,8 @@ class AlertLog(AlertBuffer):
         with self._lock:
             _advance(self._positions, positions)
             self._topic_id = topic_id
+            self._known_at = self.monotonic()
+            self._behind_since = {}
 
     def add(self, partition: int, offset: int, alert: dict[str, Any] | None) -> None:
         """A record was read; ``alert`` is ``None`` if it holds none."""
@@ -244,7 +291,10 @@ class AlertLog(AlertBuffer):
     def reset(self) -> None:
         """Forget everything and end the streams."""
         with self._lock:
+            if self._topic_id is not None:
+                self._former = (self._topic_id, self._known_ends())
             self._topic_id = None
+            self._behind_since = {}
             self._positions, self._floor = [], []
             self._ends = (float("-inf"), {})
             self._ring.clear()
@@ -258,12 +308,25 @@ class AlertLog(AlertBuffer):
         """More than half of the brokers say that these partitions reached so far."""
         with self._lock:
             self._ends = (asked_at, dict(ends))
+            self._known_at = max(self._known_at, asked_at)
+            self._behind_since = {
+                p: self._behind_since.get(p, asked_at)
+                for p, end in ends.items()
+                if p < len(self._positions) and end > self._positions[p]
+            }
 
     def _reach(self, partition: int, position: int) -> None:
         missing = partition + 1 - len(self._positions)
         self._positions.extend([0] * missing)
         self._floor.extend([0] * missing)
-        self._positions[partition] = max(self._positions[partition], position)
+        if position <= self._positions[partition]:
+            return
+        self._positions[partition] = position
+        if partition in self._behind_since:
+            if position >= self._ends[1].get(partition, 0):
+                del self._behind_since[partition]
+            else:
+                self._behind_since[partition] = self.monotonic()
 
     def _place_of(self, source: Any) -> Place:
         partition, offset = source
@@ -278,10 +341,7 @@ class AlertLog(AlertBuffer):
     # -- for the routes -----------------------------------------------------------------------
 
     def latest_cursor(self) -> str:
-        with self._lock:
-            if self._topic_id is None:
-                raise AlertsNotRead
-            return Cursor(self._topic_id, tuple(self._positions)).encode()
+        return self.latest().encode()
 
     def query(
         self, *, rule_id: str | None = None, since_ms: int | None = None, limit: int = 100
@@ -291,15 +351,26 @@ class AlertLog(AlertBuffer):
         found: list[Any] = super().query(rule_id=rule_id, since_ms=since_ms, limit=limit)
         return [_public(alert) | {"cursor": alert.place.after.encode()} for alert in found]
 
-    def subscribe_from(self, cursor: str | None) -> LogStream:
+    def latest(self) -> Cursor:
+        """The position of this instance. Raises ``AlertsNotRead``."""
+        with self._lock:
+            if self._topic_id is None:
+                raise AlertsNotRead
+            return Cursor(self._topic_id, tuple(self._positions))
+
+    def subscribe_from(self, cursor: str | Cursor | None, *, counted: bool = True) -> LogStream:
+        """``counted=False``: for a reader that is no client. It takes no place of theirs, and
+        whoever calls this limits the replays."""
         wanted: Cursor | None = None
-        if cursor is not None:
+        if isinstance(cursor, Cursor):
+            wanted = cursor
+        elif cursor is not None:
             with suppress(ValueError):
                 wanted = Cursor.parse(cursor)
         with self._lock:
             if self._topic_id is None:
                 raise AlertsNotRead
-            if len(self._streams) >= self._max_subscribers:
+            if counted and sum(s.counted for s in self._streams) >= self._max_subscribers:
                 raise TooManySubscribers(f"at most {self._max_subscribers} streams")
             count = len(self._positions)
             gap = cursor is not None
@@ -313,10 +384,13 @@ class AlertLog(AlertBuffer):
                 position = list(wanted.offsets)
                 position += [0] * (count - len(position))
             replay = bool(self._behind(position))
-            if replay and self._replays >= self._max_replays:
-                raise TooManyReplays
-            self._replays += replay
-            stream = LogStream(self, self._topic_id, position, gap=gap, replay=replay)
+            if counted and replay:
+                if self._replays >= self._max_replays:
+                    raise TooManyReplays
+                self._replays += 1
+            stream = LogStream(
+                self, self._topic_id, position, gap=gap, replay=replay, counted=counted
+            )
             self._streams.add(stream)
             if not replay:
                 self._enter(stream)
@@ -390,9 +464,17 @@ class LogStream:
     ``AlertStreamSource``."""
 
     def __init__(
-        self, source: AlertLog, topic_id: str, position: list[int], *, gap: bool, replay: bool
+        self,
+        source: AlertLog,
+        topic_id: str,
+        position: list[int],
+        *,
+        gap: bool,
+        replay: bool,
+        counted: bool = True,
     ) -> None:
         self.topic_id = topic_id
+        self.counted = counted
         self.position = position
         self._log = source
         self._gap = gap
@@ -423,9 +505,16 @@ class LogStream:
     def replaying(self) -> bool:
         return self._replaying
 
-    def cursor(self) -> str | None:
+    def place(self) -> Cursor | None:
+        """:meth:`cursor`, not as text."""
         # a position after a gap is told with the gap, never before it
-        return self._here() if self._settled and not self._gap else None
+        if not self._settled or self._gap:
+            return None
+        return Cursor(self.topic_id, tuple(self.position))
+
+    def cursor(self) -> str | None:
+        place = self.place()
+        return None if place is None else place.encode()
 
     def _here(self) -> str:
         return Cursor(self.topic_id, tuple(self.position)).encode()
@@ -447,7 +536,8 @@ class LogStream:
     def _release(self) -> None:
         with self._using:
             client, self._client = self._client, None
-        self._log.end_replay()
+        if self.counted:
+            self._log.end_replay()
         if client is not None:
             _close_quietly(client)
 

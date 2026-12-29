@@ -50,6 +50,7 @@ from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
 from patternstudio.api.store import RuleStore, SqliteRuleStore
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
+from patternstudio.api.webhook_delivery import WebhookDelivery
 from patternstudio.api.webhooks import WebhookRegistry, Webhooks
 from patternstudio.nl.provider import NLProvider
 
@@ -211,6 +212,7 @@ def create_app(
     streams: StreamRegistry | None = None,
     webhooks: WebhookRegistry | None = None,
     replica: Replica | None = None,
+    delivery: WebhookDelivery | None = None,
 ) -> FastAPI:
     """Build the app.
 
@@ -227,7 +229,8 @@ def create_app(
     ``replica`` keeps rules, streams and webhooks in Kafka; then ``backend`` must be one that takes
     the rules from there, and ``store``, ``streams`` and ``deployer`` are not used. The app starts
     the replica in place of the publication of the stored rules, and stops it last. It can be
-    started once.
+    started once. ``delivery`` sends the alerts to the webhooks of the replica; without it they are
+    only stored.
     """
     if backend is None:
         backend = EmbeddedBackend(
@@ -255,7 +258,7 @@ def create_app(
     shown_webhooks: Webhooks
     if replica is not None:
         changes = replica.changes
-        shown_webhooks = StoredWebhooks(replica.webhooks, webhooks)
+        shown_webhooks = StoredWebhooks(replica.webhooks, webhooks, delivery)
     else:
         changes = LocalChanges(
             store,

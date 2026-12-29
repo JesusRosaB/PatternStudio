@@ -53,17 +53,17 @@ def rule(rule_id: str, t: str, **extra: Any) -> dict[str, Any]:
 
 
 class Topics:
-    """``config``, ``rules``, ``events`` and ``alerts``, and a group for workers.
+    """``config``, ``rules``, ``events``, ``alerts`` and ``webhooks``, and a group for workers.
     ``rules2`` is another rules topic, which is not there before :meth:`create`."""
 
     def __init__(self, prefix: str = "ps-ra") -> None:
         from confluent_kafka.admin import AdminClient
 
         run = uuid.uuid4().hex[:8]
-        names = ("config", "rules", "events", "alerts", "group", "rules2")
+        names = ("config", "rules", "events", "alerts", "webhooks", "group", "rules2")
         self.names = {name: f"{prefix}-{name}-{run}" for name in names}
         self.admin: Any = AdminClient({"bootstrap.servers": BOOTSTRAP})
-        self.create("config", "rules", "events", "alerts")
+        self.create("config", "rules", "events", "alerts", "webhooks")
 
     def __getitem__(self, name: str) -> str:
         return self.names[name]
@@ -73,11 +73,12 @@ class Topics:
 
         new = []
         for name in names:
-            compacted = name in ("config", "rules", "rules2")
+            compacted = name in ("config", "rules", "rules2", "webhooks")
+            partitions = {"webhooks": 12}.get(name, 1 if compacted else 3)
             settings = {"cleanup.policy": "compact"} if compacted else {}
             if CLUSTER:
                 settings["min.insync.replicas"] = "2"
-            new.append(NewTopic(self[name], 1 if compacted else 3, REPLICAS, config=settings))
+            new.append(NewTopic(self[name], partitions, REPLICAS, config=settings))
         make_topics(self.admin, new)
 
     def exists(self, name: str) -> bool:
@@ -110,6 +111,7 @@ class Api:
         self.name = name
         self.rules = rules
         self.events_option = "--events-topic"
+        self.bootstrap = BOOTSTRAP
         self.topics = topics
         self.env = env
         self.log = logs / f"{name}.log"
@@ -125,9 +127,9 @@ class Api:
     def start(self) -> None:
         command = [
             sys.executable, "-m", "patternstudio.api", "serve", "--port", str(self.port),
-            "--bootstrap", BOOTSTRAP, "--config-topic", self.topics["config"],
+            "--bootstrap", self.bootstrap, "--config-topic", self.topics["config"],
             "--rules-topic", self.topics[self.rules], self.events_option, self.topics["events"],
-            "--alerts-topic", self.topics["alerts"],
+            "--alerts-topic", self.topics["alerts"], "--webhooks-topic", self.topics["webhooks"],
         ]  # fmt: skip
         own = {
             "PYTHONPATH": str(REPO),

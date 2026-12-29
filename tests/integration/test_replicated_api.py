@@ -29,7 +29,10 @@ from test_kafka_worker import _worker
 
 def _state(api: Api) -> list[Any]:
     paths = ("/v2/rules", "/v2/rules/a/versions", "/v2/streams", "/v2/webhooks")
-    return [documents(api.http.get(path)) for path in paths]
+    state = [documents(api.http.get(path)) for path in paths]
+    for webhook in state[3]["webhooks"]:  # these differ: one instance delivers it
+        del webhook["owned"], webhook["stats"]
+    return state
 
 
 def _alerts(api: Api, rule_id: str) -> set[int]:

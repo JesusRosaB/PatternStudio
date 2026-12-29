@@ -118,6 +118,17 @@ test("webhooks: what the server tells, add with a secret that is never shown, de
   await waitFor(() => expect(list.queryByText("Night shift")).toBeNull());
 });
 
+test("a webhook that another instance delivers has no numbers here", async () => {
+  await openApp("#/settings", {
+    ...HEALTH,
+    "GET /v2/webhooks": () => reply({ webhooks: [{ ...HOOK, stats: null, owned: false }] }),
+  });
+  const list = await card("Webhooks");
+  await list.findByText("Night shift");
+  expect(list.getByText(/^Another instance of the server/)).toBeTruthy();
+  expect(list.queryByText(/^Sent:/)).toBeNull();
+});
+
 test("a refused webhook keeps what was written", async () => {
   const { user } = await openApp("#/settings", {
     ...HEALTH,

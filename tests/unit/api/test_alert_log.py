@@ -574,6 +574,15 @@ def test_replays_have_small_buffers(start: Instances) -> None:
     assert not reader.conf.keys() & TEMPORARY_CONSUMER.keys()
 
 
+def test_a_limit_for_producers_does_not_break_a_replay(start: Instances) -> None:
+    """The client refuses ``fetch.max.bytes`` below ``message.max.bytes``."""
+    topic = AlertTopic()
+    topic.fill(60)
+    log = start(topic, alert_buffer=6, client_config={"message.max.bytes": 9_000_000})
+    steps(log.subscribe_from(at(0, 0, 0)), None)
+    assert "message.max.bytes" not in topic.consumers[1].conf
+
+
 def test_retention_during_an_outage_of_the_reader(start: Instances) -> None:
     """The memory would have a hole, so it is filled again."""
     topic = AlertTopic(1)

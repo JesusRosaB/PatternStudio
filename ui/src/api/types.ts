@@ -431,15 +431,20 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Webhooks */
+        /**
+         * List Webhooks
+         * @description With a config topic one instance delivers each webhook. The others answer
+         *     ``owned: false`` and ``stats: null``.
+         */
         get: operations["list_webhooks_v2_webhooks_get"];
         put?: never;
         /**
          * Create Webhook
          * @description POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.
          *
-         *     Best effort, in memory: registrations are lost when the server restarts. Header values
-         *     and the URL path are never returned.
+         *     On a single server: best effort, in memory, registrations are lost when it restarts. With a
+         *     config topic: kept, and every alert is sent at least once, with its ``match_id`` in the
+         *     header ``Idempotency-Key``. Header values and the URL path are never returned.
          */
         post: operations["create_webhook_v2_webhooks_post"];
         delete?: never;
@@ -740,12 +745,14 @@ export interface components {
             header_names: string[];
             /** Id */
             id: string;
+            /** Owned */
+            owned: boolean;
             /** Rule Ids */
             rule_ids: string[];
             /** Stats */
             stats: {
                 [key: string]: number;
-            };
+            } | null;
             /** Url */
             url: string;
         };
@@ -2718,6 +2725,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, or shutting down. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     get_webhook_v2_webhooks__webhook_id__get: {
@@ -2829,6 +2845,15 @@ export interface operations {
             };
             /** @description Internal server error. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Backend unavailable, busy for too long, or shutting down. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

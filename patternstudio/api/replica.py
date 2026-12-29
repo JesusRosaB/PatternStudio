@@ -19,10 +19,11 @@ and refuses every change.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from collections.abc import Callable, Collection, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from patternstudio.api.backend import AlertFeed
 from patternstudio.api.config_reader import ConfigFollower
@@ -50,11 +51,14 @@ from patternstudio.api.config_writer import (
     RulesBusy,
     WriterUnavailable,
 )
-from patternstudio.api.webhooks import WebhookOut, WebhookRegistry, describe
+from patternstudio.api.webhooks import DRAIN_S, WebhookOut, WebhookRegistry, describe
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka import _confluent
 from patternstudio.runtime.kafka_config import connection_options, principal
 from patternstudio.runtime.kafka_logs import client_logger
+
+if TYPE_CHECKING:
+    from patternstudio.api.webhook_delivery import WebhookDelivery, WebhookStats
 
 log = logging.getLogger("patternstudio.api")
 
@@ -234,6 +238,10 @@ class Replica:
         self._rules_reader.stop()
         self._reader.stop()
 
+    def confirmed_age_s(self) -> float:
+        """For how long nobody has confirmed that :attr:`state` holds everything."""
+        return self._reader.confirmed_age_s()
+
     def info(self) -> dict[str, Any]:
         """For the metrics, in addition to those of the backend."""
         return {
@@ -246,37 +254,65 @@ class Replica:
 
 
 class StoredWebhooks:
-    """The webhooks of the config topic, for the routes. They are kept, but **not delivered**: that
-    needs a way to divide them among the instances."""
+    """The webhooks of the config topic, for the routes. Without ``delivery`` they are only kept."""
 
-    def __init__(self, store: KafkaWebhookStore, registry: WebhookRegistry) -> None:
+    def __init__(
+        self,
+        store: KafkaWebhookStore,
+        registry: WebhookRegistry,
+        delivery: WebhookDelivery | None = None,
+    ) -> None:
         self._store = store
         self._registry = registry  # only checks new ones
+        self._delivery = delivery
 
     def define(self, *args: Any, **kwargs: Any) -> WebhookDefinition:
-        return self._registry.define(*args, **kwargs)
+        """Raises ``AlertsNotRead`` if it is not known where the alerts of the webhook begin."""
+        found = self._registry.define(*args, **kwargs)
+        if self._delivery is None:
+            return found
+        # stored with it, so that it misses nothing until an instance begins to deliver
+        return dataclasses.replace(found, start=self._delivery.alerts.latest())
+
+    def _of(self, definition: WebhookDefinition) -> StoredWebhook:
+        stats = (self.delivery() or {}).get(definition.id)
+        return StoredWebhook(definition, None if stats is None else stats.counters())
+
+    def created(self, definition: WebhookDefinition) -> WebhookOut:
+        return self._of(definition).describe()
+
+    def delivery(self) -> Mapping[str, WebhookStats] | None:
+        return None if self._delivery is None else self._delivery.stats()
+
+    def delivering(self) -> bool | None:
+        return None if self._delivery is None else self._delivery.active()
 
     def get(self, webhook_id: str) -> StoredWebhook:
-        return StoredWebhook(self._store.get(webhook_id))
+        return self._of(self._store.get(webhook_id))
 
     def list(self) -> list[StoredWebhook]:
-        return [StoredWebhook(found) for found in self._store.list()]
+        return [self._of(found) for found in self._store.list()]
 
     def start(self, feed: AlertFeed) -> None:
+        if self._delivery is not None:
+            self._delivery.start()
+            return
         count = len(self._store.list())
         if count:
-            log.warning("%d webhooks are stored, but with a config topic none is delivered", count)
+            log.warning("%d webhooks are stored, but by this instance none is delivered", count)
 
     def stop(self) -> None:
-        """Nothing was started."""
+        if self._delivery is not None:
+            self._delivery.stop(DRAIN_S)
 
 
 class StoredWebhook:
-    def __init__(self, definition: WebhookDefinition) -> None:
+    def __init__(self, definition: WebhookDefinition, stats: dict[str, int] | None) -> None:
         self._definition = definition
+        self._stats = stats
 
     def describe(self) -> WebhookOut:
-        return describe(self._definition)
+        return describe(self._definition, self._stats)
 
 
 def connect(

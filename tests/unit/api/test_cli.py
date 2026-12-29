@@ -25,6 +25,7 @@ from patternstudio.api.__main__ import (
     EXIT_USAGE,
     SafeFormatter,
     build_backend,
+    build_delivery,
     build_parser,
     build_replica,
     graceful_timeout_s,
@@ -391,6 +392,8 @@ REPLICATED = ["--bootstrap", "k:9092", "--config-topic", "cfg"]
         ([*REPLICATED, "--events-topic", "cfg=s"], {}, "--events-topic name the same topic"),
         ([*REPLICATED, "--shared-events-topic", "cfg"], {}, "--shared-events-topic name the same"),
         ([*REPLICATED, "--webhooks-topic", "cfg"], {}, "--webhooks-topic name the same topic"),
+        ([*REPLICATED, "--webhooks-topic", "ru", "--rules-topic", "ru"], {}, "--webhooks-topic"),
+        ([*REPLICATED, "--webhooks-topic", "patternstudio.alerts"], {}, "--webhooks-topic"),
     ],
 )
 def test_a_config_topic_that_does_not_fit_exits_2(
@@ -438,6 +441,27 @@ def test_config_flags_reach_the_replica(monkeypatch: pytest.MonkeyPatch) -> None
     assert seen["shared"] is False
     assert (seen["event_key_fields"], seen["max_versions"], seen["timeout_s"]) == (("k",), 7, 3)
     assert build_replica(build_parser().parse_args(["serve", "--embedded"]), settings) is None
+
+
+def test_webhooks_are_delivered_with_a_config_topic(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(allow_private_webhooks=True, webhook_use_env_proxy=True)
+    parser = build_parser()
+    args = parser.parse_args(["serve", *REPLICATED, "--webhooks-topic", "wh"])
+    replica = build_replica(args, settings)
+    backend = build_backend(args, settings, replica)
+    seen: list[Any] = []
+
+    def made(*given: Any, **kw: Any) -> str:
+        seen.extend([given, kw])
+        return "made"
+
+    monkeypatch.setattr("patternstudio.api.webhook_delivery.WebhookDelivery", made)
+    assert replica is not None and backend is not None
+    assert build_delivery(args, settings, replica, backend) == "made"
+    assert seen[0] == ("k:9092", "wh", backend.alerts(), replica.state)
+    assert (seen[1]["allow_private"], seen[1]["use_env_proxy"]) == (True, True)
+    args = parser.parse_args(["serve", "--bootstrap", "k:9092"])
+    assert build_delivery(args, settings, None, backend) is None
 
 
 @pytest.mark.parametrize(
@@ -599,7 +623,7 @@ def test_topics_that_do_not_survive_a_lost_broker_are_in_the_metrics(
     argv += ["--alerts-topic", "al"]
     text, asked = _served_metrics(monkeypatch, describe, argv, _check_ended)
     assert "patternstudio_topics_not_durable 1\n" in text
-    assert topics == [["ev", "ru", "al", "cfg"]]
+    assert topics == [["ev", "ru", "al", "cfg", "patternstudio.webhooks"]]
     assert asked == [("k:9092", {})]
     warnings = [r.getMessage() for r in caplog.records if "min.insync.replicas" in r.getMessage()]
     assert len(warnings) == 1 and "'al' (replicas 1, min.insync.replicas 1)" in warnings[0]

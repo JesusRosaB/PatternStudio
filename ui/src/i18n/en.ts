@@ -656,6 +656,7 @@ export const en = {
   "webhooks.header.incomplete": "Each header needs a name and a value, and a name can be there only once.",
   "webhooks.sends": "With headers: {names}",
   "webhooks.stats": "Sent: {sent}. Waiting: {waiting}. Lost: {lost}.",
+  "webhooks.elsewhere": "Another instance of the server sends these alerts and has the numbers.",
   "webhooks.error.invalid_webhook": "The server does not take this webhook: {message}",
   "webhooks.error.busy": "The server is busy with other webhooks. Try again in a moment.",
 } as const;

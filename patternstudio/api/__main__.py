@@ -5,7 +5,7 @@ Examples::
     python -m patternstudio.api serve --embedded --db rules.db
     python -m patternstudio.api serve --bootstrap kafka:9092 --db rules.db
     python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 \\
-        --config-topic patternstudio.config
+        --config-topic patternstudio.config --webhooks-topic patternstudio.webhooks
 
 ``--embedded`` matches events inside the API process. Without it ``--bootstrap`` is required:
 rules and events go to Kafka and workers (``python -m patternstudio.runtime worker``) match them;
@@ -21,10 +21,11 @@ wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
 
 Run one process per database file. With ``--config-topic`` instead of a database, rules, streams and
 webhooks are in that Kafka topic, and any number of processes with the same topics and
-``PATTERNSTUDIO_API_EVENT_KEY_FIELDS`` serve them (:mod:`patternstudio.api.replica`). A process with
-other settings ends with code 1. On SIGINT or SIGTERM the server ends the alert streams and
-waits for open requests for the dry-run timeout plus 5 s (15 s by default), then stops the backend
-and the webhooks: give a container a longer grace period (45 s). At most
+``PATTERNSTUDIO_API_EVENT_KEY_FIELDS`` serve them (:mod:`patternstudio.api.replica`). They share the
+delivery of the webhooks through ``--webhooks-topic`` (:mod:`patternstudio.api.webhook_delivery`). A
+process with other settings ends with code 1. On SIGINT or SIGTERM the server ends the alert streams
+and waits for open requests for the dry-run timeout plus 5 s (15 s by default), then stops the
+backend and the webhooks: give a container a longer grace period (45 s). At most
 ``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
 others get 503. A connection that is silent or sends its request too slowly is closed.
 
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from patternstudio.api.backend import Backend
     from patternstudio.api.metrics import Metrics
     from patternstudio.api.replica import Replica
+    from patternstudio.api.webhook_delivery import WebhookDelivery
 
 log = logging.getLogger("patternstudio.api")
 
@@ -181,8 +183,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=_topic,
         default="patternstudio.webhooks",
         metavar="TOPIC",
-        help="with --config-topic: how far the webhooks were delivered (reserved: this build does "
-        "not deliver webhooks with a config topic)",
+        help="with --config-topic: compacted topic that divides the webhooks among the instances "
+        "and holds how far each was delivered (default: patternstudio.webhooks)",
     )
     s.add_argument(
         "--kafka-config-file",
@@ -226,7 +228,11 @@ def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
         "--webhooks-topic": args.webhooks_topic,
     }
     same = [option for option, topic in others.items() if topic == args.config_topic]
-    return f"--config-topic and {same[0]} name the same topic" if same else None
+    if same:
+        return f"--config-topic and {same[0]} name the same topic"
+    webhooks_topic = others.pop("--webhooks-topic")
+    same = [option for option, topic in others.items() if topic == webhooks_topic]
+    return f"--webhooks-topic and {same[0]} name the same topic" if same else None
 
 
 def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | None:
@@ -279,6 +285,32 @@ def build_backend(
     )
 
 
+def build_delivery(
+    args: argparse.Namespace, settings: Settings, replica: Replica | None, backend: Backend | None
+) -> WebhookDelivery | None:
+    """What delivers the webhooks of the config topic; ``None`` without ``--config-topic``."""
+    if replica is None or backend is None:
+        return None
+    from patternstudio.api import webhook_delivery
+    from patternstudio.api.alert_log import AlertLog
+    from patternstudio.runtime.kafka_config import connection_config
+
+    alerts = backend.alerts()
+    if not isinstance(alerts, AlertLog):  # it is one if the backend takes the rules from Kafka
+        return None
+    return webhook_delivery.WebhookDelivery(
+        args.bootstrap,
+        args.webhooks_topic,
+        alerts,
+        replica.state,
+        config_topic=args.config_topic,
+        confirmed_age_s=replica.confirmed_age_s,
+        allow_private=settings.allow_private_webhooks,
+        use_env_proxy=settings.webhook_use_env_proxy,
+        client_config=connection_config(args.kafka_config_file),
+    )
+
+
 CLUSTER_TIMEOUT_S = 5.0
 
 
@@ -291,8 +323,9 @@ def start_durability_check(
 
     config = connection_config(args.kafka_config_file)
     describe = ask_cluster(args.bootstrap, config, CLUSTER_TIMEOUT_S)
-    used = (events_source(args)[0], args.rules_topic, args.alerts_topic, args.config_topic)
-    topics = [topic for topic in used if topic is not None]
+    topics = [events_source(args)[0], args.rules_topic, args.alerts_topic]
+    if args.config_topic is not None:
+        topics += [args.config_topic, args.webhooks_topic]
 
     def check() -> None:
         metrics.topics_not_durable = check_durability(
@@ -334,6 +367,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
             log.info("connecting to Kafka at %s as %s", args.bootstrap, user)
         replica = build_replica(args, settings)
         backend = build_backend(args, settings, replica)
+        delivery = build_delivery(args, settings, replica, backend)
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_EXTRA
@@ -347,7 +381,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE
     try:
-        app = create_app(settings, backend=backend, replica=replica)
+        app = create_app(settings, backend=backend, replica=replica, delivery=delivery)
     except (sqlite3.Error, StoreError) as exc:
         log.error("the rule database could not be opened: %s", type(exc).__name__)
         return EXIT_FAILURE

@@ -7,7 +7,8 @@ from typing import Annotated, TypedDict
 from fastapi import APIRouter, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from patternstudio.api.context import ApiContext
+from patternstudio.api.backend import AlertsNotRead
+from patternstudio.api.context import ApiContext, alerts_not_read
 from patternstudio.api.errors import ApiError
 from patternstudio.api.schemas import RULE_ID_PATTERN
 from patternstudio.api.webhooks import (
@@ -16,7 +17,6 @@ from patternstudio.api.webhooks import (
     WebhookLimit,
     WebhookNotFound,
     WebhookOut,
-    describe,
 )
 
 HeaderName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,64}$")]
@@ -50,8 +50,9 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
     def create_webhook(body: WebhookIn, response: Response) -> WebhookOut:
         """POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.
 
-        Best effort, in memory: registrations are lost when the server restarts. Header values
-        and the URL path are never returned."""
+        On a single server: best effort, in memory, registrations are lost when it restarts. With a
+        config topic: kept, and every alert is sent at least once, with its ``match_id`` in the
+        header ``Idempotency-Key``. Header values and the URL path are never returned."""
         try:
             definition = ctx.webhooks.define(
                 body.url,
@@ -62,6 +63,8 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
             ctx.changes.run(lambda change: change.webhooks.add(definition), rules=False)
         except ValueError as exc:  # messages are written for the client, without its values
             raise ApiError(422, "invalid_webhook", str(exc)) from None
+        except AlertsNotRead:
+            raise alerts_not_read() from None
         except WebhookLimit:
             raise ApiError(409, "webhook_limit", "too many webhooks; delete one first") from None
         except RegistrationsBusy:
@@ -69,10 +72,12 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
                 429, "busy", "too many registrations at once", headers={"Retry-After": "1"}
             ) from None
         response.headers["Location"] = f"/v2/webhooks/{definition.id}"
-        return describe(definition)
+        return ctx.webhooks.created(definition)
 
     @router.get("", response_model=WebhooksOut)
     def list_webhooks() -> WebhooksOut:
+        """With a config topic one instance delivers each webhook. The others answer
+        ``owned: false`` and ``stats: null``."""
         return {"webhooks": [w.describe() for w in ctx.webhooks.list()]}
 
     @router.get("/{webhook_id}", response_model=WebhookOut)
