@@ -78,7 +78,13 @@ def ask_broker(config: Mapping[str, Any], topic: str, timeout_s: float) -> Ask:
     options = {**connection_options(config), "socket.timeout.ms": int(timeout_s * 1000)}
 
     def ask(address: str, parts: Collection[TopicPartition]) -> Answer:
-        conf = {**options, "bootstrap.servers": address, "logger": client_logger()}
+        conf = {
+            **options,
+            "bootstrap.servers": address,
+            "logger": client_logger(),
+            # an admin client is a producer inside, and to ask about a missing topic creates it
+            "allow.auto.create.topics": False,
+        }
         admin = ck.AdminClient(conf)
         meta = admin.list_topics(topic, timeout=timeout_s)
         topic_id = None

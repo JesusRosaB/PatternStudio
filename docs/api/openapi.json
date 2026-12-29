@@ -324,12 +324,20 @@
             },
             "title": "Rejected",
             "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
           }
         },
         "required": [
           "accepted",
           "rejected",
-          "failed"
+          "failed",
+          "warnings"
         ],
         "title": "IngestOut",
         "type": "object"
@@ -1256,7 +1264,7 @@
     },
     "/v2/events": {
       "post": {
-        "description": "Ingest a batch; the events that were not accepted are reported by index.\n\n``failed`` lists those of ``rejected`` that are worth sending again: valid events whose\nstorage failed or is unknown. The others would be rejected again.",
+        "description": "Ingest a batch; the events that were not accepted are reported by index.\n\n``failed`` lists those of ``rejected`` that are worth sending again: valid events whose\nstorage failed or is unknown. The others would be rejected again. ``warnings`` is empty\nunless the server takes several streams and this one is not among the registered ones.",
         "operationId": "ingest_batch_v2_events_post",
         "requestBody": {
           "content": {

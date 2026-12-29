@@ -25,6 +25,9 @@ process can go on.
 **Broken clients.** Every call of a client is bounded (:mod:`patternstudio.runtime.kafka_calls`).
 After an error or a hung call there is a new client, which starts at the position of the state, so
 nothing is skipped.
+
+:class:`TopicFollower` does this for any compacted topic with one partition;
+:class:`ConfigFollower` adds what belongs to the config topic.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
 from patternstudio.api.config_records import (
     ConfigRecordError,
@@ -53,6 +56,7 @@ from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
     CONSUMER_TOLERATED,
     ERR_PARTITION_EOF,
+    KAFKA_ERROR_CODES,
     OFFSET_BEGINNING,
     OPEN_TRANSACTION_S,
     REPLACE_AFTER_S,
@@ -71,12 +75,13 @@ from patternstudio.runtime.kafka import (
     check_topic_keeps_everything,
 )
 from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
+from patternstudio.runtime.kafka_config import principal
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.kafka_probe import KafkaProbe, View, ask_broker
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["ConfigFollower", "ConfigUnavailableError"]
+__all__ = ["ConfigFollower", "ConfigUnavailableError", "TopicFollower"]
 
 PROBE_TIMEOUT_S = 3.0
 BATCH_RECORDS = 500
@@ -88,6 +93,11 @@ _META = encode_key(("meta",))
 _ONE_RECORD: dict[str, Any] = {"fetch.wait.max.ms": 5, "fetch.message.max.bytes": 65_536}
 """For a client that jumps from record to record. It asks for what follows each record too, and the
 next jump waits until the broker has answered that. A larger record still comes whole."""
+
+
+_NO_GROUP = KAFKA_ERROR_CODES["GROUP_AUTHORIZATION_FAILED"]
+"""No right on the group. It is only a name that a client must have: nobody joins it, nor commits
+to it. A new client reports this once, and reads all the same."""
 
 
 class ConfigUnavailableError(Exception):
@@ -102,18 +112,40 @@ class _ClientError(Exception):
     """An error that the client reported and does not recover from."""
 
 
-class ConfigFollower:
+class Followed(Protocol):
+    """What a :class:`TopicFollower` keeps up to date. Only the thread that reads changes it."""
+
+    @property
+    def position(self) -> int:
+        """The offset of the next record to read."""
+        ...
+
+    def advance(self, position: int) -> None:
+        """The topic was read up to ``position``."""
+        ...
+
+    def apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+        """Raises :class:`ConfigRecordError` if nothing after this record can be understood."""
+        ...
+
+
+class TopicFollower[S: Followed]:
     """See the module doc. ``config`` holds connection options. ``look`` replaces the
     :class:`KafkaProbe`, the factories the clients and ``read_config`` the request for the settings
     of the topic, in tests; whoever injects ``consumer_factory`` injects ``look`` too.
 
     :meth:`start` once, :meth:`stop` once. The other methods are for any thread."""
 
+    kind = "config"
+    """What the topic holds, for the messages."""
+    held_back: bytes | None = None
+    """The key of which the load judges only the newest record."""
+
     def __init__(
         self,
         bootstrap: str,
         topic: str,
-        state: ConfigState,
+        state: S,
         *,
         config: Mapping[str, Any] | None = None,
         look: Callable[[Collection[TopicPartition]], View] | None = None,
@@ -164,6 +196,7 @@ class ConfigFollower:
             raise ValueError("consumer_factory needs look")
         self._look = look
         self._read_config = read_config
+        self._principal = principal(self._conf)
 
         self._threads: list[threading.Thread] = []
         self._stopping = threading.Event()  # also set when the reader stops for good
@@ -182,7 +215,7 @@ class ConfigFollower:
         self._answers: deque[tuple[View, int]] = deque(maxlen=64)
         self._pending: deque[tuple[int, float]] = deque(maxlen=64)
         self._client: Any = None
-        self._meta: tuple[int, bytes | None] | None = None  # the newest of the load
+        self._newest: tuple[int, bytes | None] | None = None  # of ``held_back``
         self._topic_id: str | None = None
         self._other_topic = 0
         self._next_replace = float("-inf")
@@ -202,10 +235,14 @@ class ConfigFollower:
         wrong, or if there was no answer for ``fail_after_s``. Then use :meth:`wait_loaded`."""
         self._check_topic()
         self._started_at = self._monotonic()
-        for name, target in (("config-reader", self._follow), ("config-probe", self._ask)):
-            thread = threading.Thread(target=target, name=name, daemon=True)
+        for name, target in (("reader", self._follow), ("probe", self._ask)):
+            thread = threading.Thread(target=target, name=f"{self.kind}-{name}", daemon=True)
             self._threads.append(thread)
             thread.start()
+
+    def cancel(self) -> None:
+        """End what waits for this reader, and the reader; :meth:`stop` is needed all the same."""
+        self._end()
 
     def stop(self) -> None:
         self._closed = True
@@ -228,6 +265,13 @@ class ConfigFollower:
         """Whether everything committed before the offset ``position`` is in the state. False when
         the reader has stopped: the offset may be one of another topic."""
         return self._wait(lambda: self.state.position >= position, timeout_s)
+
+    def wait_confirmed(self, timeout_s: float) -> bool:
+        """Whether everything that was committed before this call is in the state."""
+        asked = self._monotonic()
+        self._ask_now.set()
+        # not at the same time: that may be before, as the clock of some systems moves in steps
+        return self._wait(lambda: (self._confirmed_at or 0.0) > asked, timeout_s)
 
     def _wait(self, reached: Callable[[], bool], timeout_s: float) -> bool:
         def done() -> bool:
@@ -261,7 +305,7 @@ class ConfigFollower:
             else f"changes are missing for {age:.0f} s (read up to {self.state.position} of "
             f"{late[0]})"
         )
-        return f"config topic {self.topic!r}: {why}{f'; last error: {error}' if error else ''}"
+        return f"{self.kind} topic {self.topic!r}: {why}{f'; last error: {error}' if error else ''}"
 
     # -- the start ----------------------------------------------------------------------------
 
@@ -271,7 +315,8 @@ class ConfigFollower:
                 **self._conf,
                 **settings,
                 "bootstrap.servers": bootstrap or self._bootstrap,
-                "group.id": f"patternstudio-config-{uuid.uuid4().hex}",  # never joins nor commits
+                # never joins the group, nor commits
+                "group.id": f"patternstudio-{self.kind}-{uuid.uuid4().hex}",
             }
         )
 
@@ -287,15 +332,15 @@ class ConfigFollower:
                 break
             waited = self._monotonic() - began
             if waited >= self._fail_after_s or self._stopping.is_set():
-                raise SourceError(f"config topic {self.topic!r}: {why} (for {waited:.0f} s)")
-            logger.warning("config topic %r: %s; trying again", self.topic, why)
+                raise SourceError(f"{self.kind} topic {self.topic!r}: {why} (for {waited:.0f} s)")
+            logger.warning("%s topic %r: %s; trying again", self.kind, self.topic, why)
             self._stopping.wait(self._retry_s)
         read = self._read_config
         if read is not None:
             # the request keeps to its timeout, plus a second
             limit = self._timeout_s + 1
             check_topic_keeps_everything(
-                "config", self.topic, lambda t: self._calls.run(lambda _: read(t), limit)
+                self.kind, self.topic, lambda t: self._calls.run(lambda _: read(t), limit)
             )
 
     def _count_partitions(self) -> str | None:
@@ -319,14 +364,17 @@ class ConfigFollower:
             return "it does not exist" + ("" if err is None else f" ({_error_text(err)})")
         if len(found.partitions) != 1:
             raise SourceError(
-                f"config topic {self.topic!r} has {len(found.partitions)} partitions, but it must "
-                "have one, which gives all changes one order. Make a new topic with one partition"
+                f"{self.kind} topic {self.topic!r} has {len(found.partitions)} partitions, but it "
+                "must have one, which gives all changes one order. Make a new topic with one "
+                "partition"
             )
         return None
 
     def _denied(self, operation: str, err: Any) -> str:
         text = _error_text(err)
-        return f"no permission: the user needs {operation} on topic {self.topic!r} ({text})"
+        return (
+            f"no permission: {self._principal} needs {operation} on topic {self.topic!r} ({text})"
+        )
 
     # -- the thread that asks the brokers -----------------------------------------------------
 
@@ -337,7 +385,7 @@ class ConfigFollower:
             try:
                 self._answers.append((self._look([(self.topic, 0)]), asked_at))
             except Exception:
-                logger.exception("the brokers could not be asked about the config topic")
+                logger.exception("the brokers could not be asked about the %s topic", self.kind)
             loading = self._confirmed_at is None
             self._ask_now.wait(min(1.0, self._check_every_s) if loading else self._check_every_s)
 
@@ -348,7 +396,7 @@ class ConfigFollower:
             try:
                 self._step()
             except _StopForGood as exc:
-                why = f"config topic {self.topic!r}: {exc}"
+                why = f"{self.kind} topic {self.topic!r}: {exc}"
                 logger.error("%s. No change is read any more", why)
                 with self._changed:
                     self._stopped_why = why
@@ -375,7 +423,8 @@ class ConfigFollower:
         if more is not None:
             expected = isinstance(exc, (ClientHungError, _ClientError))
             logger.warning(
-                "config topic %r: connecting again after an error: %s%s",
+                "%s topic %r: connecting again after an error: %s%s",
+                self.kind,
                 self.topic,
                 exc,
                 left_out(more),
@@ -415,13 +464,15 @@ class ConfigFollower:
             offset, key, value = msg.offset(), msg.key() or b"", msg.value()
             if offset < self.state.position:
                 return
-            if key == _META and self._confirmed_at is None:
-                self._meta = (offset, value)
+            if key == self.held_back and self._confirmed_at is None:
+                self._newest = (offset, value)
                 self.state.advance(offset + 1)
             else:
                 self._apply(offset, key, value)
         elif _code(err) == ERR_PARTITION_EOF:
             self.state.advance(msg.offset())
+        elif _code(err) == _NO_GROUP:
+            pass
         elif _code(err) in CONSUMER_TOLERATED:  # the client recovers
             self._note(_error_text(err))
         elif _code(err) in AUTHORIZATION_CODES:
@@ -487,9 +538,9 @@ class ConfigFollower:
             return
         still = [(end, started) for end, started in self._pending if end > position]
         self._pending = deque(still, maxlen=self._pending.maxlen)
-        if self._confirmed_at is None and self._meta is not None:
-            offset, value = self._meta
-            self._apply(offset, _META, value)
+        if self._confirmed_at is None and self._newest is not None and self.held_back is not None:
+            offset, value = self._newest
+            self._apply(offset, self.held_back, value)
         with self._changed:
             self._confirmed_at = max(*reached, self._confirmed_at or reached[0])
             self._last_error = None
@@ -513,15 +564,19 @@ class ConfigFollower:
             return
         self._next_replace = now + REPLACE_EVERY_S
         logger.error(
-            "config changes are late: read up to %d, but broker %s has %d. The broker that this "
+            "%s changes are late: read up to %d, but broker %s has %d. The broker that this "
             "instance reads from may be cut off from the others; connecting again",
-            *(position, address, end),
+            *(self.kind, position, address, end),
         )
         # not to every broker: the client could choose the one that is cut off again
         self._client = self._assigned(address)
         self._drop(client)
 
-    # -- old versions -------------------------------------------------------------------------
+
+class ConfigFollower(TopicFollower[ConfigState]):
+    """Follows the config topic; reads old versions from it too."""
+
+    held_back = _META
 
     def read_version(
         self, rule_id: str, version: int, timeout_s: float | None = None
@@ -598,7 +653,7 @@ def _read_one(client: Any, part: Any, timeout_s: float) -> Any | None:
                 return msg
             if _code(err) == ERR_PARTITION_EOF:
                 return None
-            if _code(err) not in CONSUMER_TOLERATED:
+            if _code(err) not in CONSUMER_TOLERATED and _code(err) != _NO_GROUP:
                 raise _ClientError(_error_text(err))
         return None
     finally:

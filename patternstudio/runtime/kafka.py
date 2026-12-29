@@ -223,6 +223,7 @@ from patternstudio.runtime.kafka_config import connection_options
 from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
 from patternstudio.runtime.kafka_probe import View
 from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
+from patternstudio.runtime.streams import STREAM_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -405,14 +406,22 @@ CONFIG_TRIES = 3
 
 
 def read_topic_config(
-    topic: str, read: ConfigReader, sleep: Callable[[float], None] = time.sleep
+    topic: str,
+    read: ConfigReader,
+    sleep: Callable[[float], None] = time.sleep,
+    *,
+    stop: Callable[[], bool] = lambda: False,
+    beat: Callable[[], None] = lambda: None,
 ) -> tuple[Mapping[str, str] | None, Exception | None]:
     """The settings of ``topic``, or ``None`` and why they could not be read: the ACL is missing, or
-    ``CONFIG_TRIES`` failures."""
+    ``CONFIG_TRIES`` failures. ``stop`` ends the tries; ``beat`` is called before each."""
     failure: Exception | None = None
     for attempt in range(CONFIG_TRIES):
         if attempt:
             sleep(1.0)
+            if stop():
+                break
+        beat()
         try:
             return read(topic), None
         except Exception as exc:  # noqa: BLE001 - any client error
@@ -1595,8 +1604,8 @@ class KafkaDeadLetter:
         self._producer.poll(0)
 
     def _produce(self, record: Record, headers: dict[str, str], *, whole: bool) -> None:
-        """``whole=False``: without key and value, which the topic or the client finds too large;
-        the headers say where the record is."""
+        """``whole=False``: without key, value and stream, which the topic or the client finds too
+        large; the headers say where the record is."""
 
         def delivered(err: Any, msg: Any) -> None:
             if whole and err is not None and _code(err) == _MSG_SIZE_TOO_LARGE:
@@ -1609,11 +1618,15 @@ class KafkaDeadLetter:
 
         if not whole:
             headers = {**headers, "value-left-out": f"{len(record.value or b'')} bytes"}
+        out: list[tuple[str, bytes | None]]
+        out = [(k, v.encode("utf-8", "replace")) for k, v in headers.items()]
+        if whole:  # as it was: sent again without it, the event would be of the default stream
+            out += [(k, v) for k, v in record.headers if k == STREAM_HEADER]
         self._producer.produce(
             self.topic,
             key=record.key if whole else None,
             value=record.value if whole else None,
-            headers=[(k, v.encode("utf-8", "replace")) for k, v in headers.items()],
+            headers=out,
             on_delivery=delivered,
         )
 

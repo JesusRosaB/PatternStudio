@@ -13,7 +13,7 @@ from patternstudio.api.backend import BackendError, Rejection
 from patternstudio.api.context import ApiContext, ensure_alerts_readable, log
 from patternstudio.api.errors import ApiError
 from patternstudio.api.ingest import ingest_events
-from patternstudio.api.messages import lang_of, translate_details
+from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.schemas import RULE_ID_PATTERN, STREAM_NAME_PATTERN, StreamName
 
 _INT64 = 2**63 - 1
@@ -29,11 +29,28 @@ class IngestOut(TypedDict):
     accepted: int
     rejected: list[Rejection]
     failed: list[int]
+    warnings: list[str]
 
 
 class AlertsOut(TypedDict):
     alerts: list[dict[str, Any]]
     latest_seq: int
+
+
+def _stream_warnings(ctx: ApiContext, stream: str) -> list[str]:
+    """A misspelled stream is valid, and on a shared topic nothing else would tell the sender."""
+    if not ctx.backend.info().get("shared_events"):
+        return []
+    try:
+        registered = ctx.streams.names()
+    except Exception as exc:  # noqa: BLE001 - the events are stored: an error would repeat them
+        log.warning("the registered streams could not be read: %s", type(exc).__name__)
+        return []
+    if not registered or stream in registered:
+        return []
+    return [
+        f"stream {stream!r} is not registered: if its name is misspelled, no rule sees the events"
+    ]
 
 
 def build_events_router(ctx: ApiContext) -> APIRouter:
@@ -69,15 +86,21 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
                 "the backend could not accept the events",
                 {"failed": list(exc.failed or ())},
             ) from None
-        rejected = translate_details(result.rejected, lang_of(request))
-        return {"accepted": result.accepted, "rejected": rejected, "failed": result.failed}
+        lang = lang_of(request)
+        return {
+            "accepted": result.accepted,
+            "rejected": translate_details(result.rejected, lang),
+            "failed": result.failed,
+            "warnings": [translate(w, lang) for w in _stream_warnings(ctx, stream)],
+        }
 
     @router.post("/events", status_code=202, response_model=IngestOut)
     async def ingest_batch(body: EventBatch, request: Request) -> IngestOut:
         """Ingest a batch; the events that were not accepted are reported by index.
 
         ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
-        storage failed or is unknown. The others would be rejected again.
+        storage failed or is unknown. The others would be rejected again. ``warnings`` is empty
+        unless the server takes several streams and this one is not among the registered ones.
         """
         if len(body.events) > ctx.settings.max_ingest_batch:
             raise ApiError(

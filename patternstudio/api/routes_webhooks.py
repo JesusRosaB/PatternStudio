@@ -11,8 +11,8 @@ from patternstudio.api.context import ApiContext
 from patternstudio.api.errors import ApiError
 from patternstudio.api.schemas import RULE_ID_PATTERN
 from patternstudio.api.webhooks import (
+    Described,
     RegistrationsBusy,
-    Webhook,
     WebhookLimit,
     WebhookNotFound,
     WebhookOut,
@@ -40,7 +40,7 @@ class WebhooksOut(TypedDict):
 def build_webhooks_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2/webhooks", tags=["webhooks"])
 
-    def _find(webhook_id: str) -> Webhook:
+    def _find(webhook_id: str) -> Described:
         try:
             return ctx.webhooks.get(webhook_id)
         except WebhookNotFound:

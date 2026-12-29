@@ -229,7 +229,7 @@ class _Partition:
                 Record(record.topic, record.partition, record.offset, None, record.value,
                        record.ts_ms)
             )  # fmt: skip
-            check_future_skew(ts_ms, record.ts_ms, max_skew_ms)
+            check_future_skew(ts_ms, self.time, max_skew_ms, "the append time")
         except DecodeError:
             return matches  # the worker sends it to the dead letter
         event_id = f"{record.topic}:{record.partition}:{record.offset}"

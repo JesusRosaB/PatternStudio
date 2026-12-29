@@ -174,6 +174,20 @@ class Metrics:
                 "patternstudio_rule_feed_position has it.",
             )
             out.append(f"patternstudio_rules_position {_number(position)}")
+        foreign = backend.get("foreign_rule_records")
+        if foreign is not None:
+            name = "patternstudio_config_foreign_rule_records_total"
+            family(name, "counter", "Rule records that did not come through the config topic.")
+            out.append(f"{name} {_number(foreign)}")
+        readers = backend.get("config_readers")
+        if readers is not None:
+            family(
+                "patternstudio_config_reader_up",
+                "gauge",
+                "0: what this instance knows of the topic may be old; see its log.",
+            )
+            for topic, up in readers.items():
+                out.append(f"patternstudio_config_reader_up{_labels(topic=topic)} {int(up)}")
         family(
             "patternstudio_webhook_events",
             "gauge",

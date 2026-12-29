@@ -202,8 +202,9 @@ def test_stream_registry_crud_and_limit(make: Any) -> None:
     assert reg.put("a", StreamSchema({"t": "number"}, "d")) is True
     assert reg.put("a", StreamSchema({"t": "string"}, "d2")) is False
     assert reg.get("a") == StreamSchema({"t": "string"}, "d2")
-    assert [n for n, _ in reg.list()] == ["a"]
+    assert [n for n, _ in reg.list()] == ["a"] and reg.names() == {"a"}
     assert reg.delete("a") is True and reg.delete("a") is False
+    assert reg.names() == frozenset()
     for i in range(MAX_STREAMS):
         reg.put(f"s{i}", StreamSchema())
     with pytest.raises(StreamLimitError):

@@ -26,16 +26,21 @@ class FairLock:
         with self._mutex:
             return len(self._gates)
 
-    def acquire(self) -> None:
+    def acquire(self, timeout: float | None = None) -> bool:
+        """Whether the lock was taken: always, unless ``timeout`` seconds passed before."""
         with self._mutex:
             if not self._held:
                 self._held = True
-                return
+                return True
+            if timeout is not None and timeout <= 0:
+                return False
             gate = threading.Lock()
             gate.acquire()
             self._gates.append(gate)
         try:
-            gate.acquire()  # opened by ``release``, which leaves ``_held`` true for us
+            # opened by ``release``, which leaves ``_held`` true for us
+            if gate.acquire(timeout=-1 if timeout is None else timeout):
+                return True
         except BaseException:  # e.g. KeyboardInterrupt: never strand the lock
             with self._mutex:
                 handed_over = gate not in self._gates
@@ -44,6 +49,11 @@ class FairLock:
             if handed_over:
                 self.release()
             raise
+        with self._mutex:
+            if gate not in self._gates:  # handed over at the last moment
+                return True
+            self._gates.remove(gate)
+            return False
 
     def release(self) -> None:
         with self._mutex:

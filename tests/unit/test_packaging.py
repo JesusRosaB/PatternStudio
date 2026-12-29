@@ -89,6 +89,14 @@ def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
     assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
 
 
+def test_the_api_and_the_workers_of_the_compose_files_share_the_events_topic() -> None:
+    """The API names the stream of every event, which only a worker with this option reads."""
+    text = (ROOT / "docker-compose.runtime.yml").read_text(encoding="utf-8")
+    assert "      - --shared-events-topic=patternstudio.events=default\n" in text
+    assert text.count("      - --shared-events=patternstudio.events=default\n") == 2
+    assert "--events-topic=patternstudio" not in text.replace("--shared-events-topic", "")
+
+
 def test_the_events_topic_of_the_compose_file_has_append_times() -> None:
     text = (ROOT / "docker-compose.runtime.yml").read_text(encoding="utf-8")
     [create] = [ln for ln in text.splitlines() if "--topic patternstudio.events " in ln]

@@ -7,7 +7,8 @@ Example::
         --event-time --max-out-of-orderness-ms 2000 --metrics-port 9100
 
 It builds a :class:`~patternstudio.runtime.kafka.KafkaSource` (group ``--group``, every
-``--events`` topic), a :class:`~patternstudio.runtime.kafka.KafkaRuleFeed`, a
+``--events`` and ``--shared-events`` topic), a
+:class:`~patternstudio.runtime.kafka.KafkaRuleFeed`, a
 :class:`~patternstudio.runtime.kafka.KafkaSink` wrapped in a
 :class:`~patternstudio.runtime.sinks.DedupSink` and a snapshot store
 (:class:`~patternstudio.runtime.kafka_state.KafkaSnapshotStore` in ``--state-topic`` or
@@ -34,8 +35,16 @@ writes one marker otherwise: exit code 1 if it is refused
 
 **Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
 that needs events of two topics together (a sequence, a window, ``all_of``, a cooldown) is rejected
-when it arrives (``rule_rejected`` and the log). Publish such events to one topic and tell them
-apart by a field.
+when it arrives (``rule_rejected`` and the log). Publish such events to one shared topic, or to one
+topic of one stream and tell them apart by a field.
+
+**Shared topics.** ``--shared-events TOPIC[=DEFAULT_STREAM]`` reads a topic that holds many streams,
+which rules can then join. Each record names its stream in the header ``patternstudio-stream``, or,
+if its producer cannot set headers, in the top-level field that ``--stream-field`` names; one that
+does neither belongs to the default stream (``default``). A stream that ``--events`` names is
+refused in a shared topic, unless it is the default stream there
+(:mod:`patternstudio.runtime.worker`, Shared topics). Every worker of the group must have the same
+options.
 
 **Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503
 starting`` until the worker exists, then ``200 ok``. The rule feed is then caught up
@@ -118,6 +127,7 @@ from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
 from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
+from patternstudio.runtime.streams import SharedTopic
 from patternstudio.runtime.watchdog import DEFAULT_LIMIT_S, EXIT_STUCK, Watchdog
 from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 from patternstudio.runtime.worker import Worker, WorkerConfig
@@ -147,6 +157,33 @@ def parse_events(values: Sequence[str]) -> dict[str, str]:
         if topic in out:
             raise ValueError(f"topic {topic!r} given twice in --events")
         out[topic] = stream
+    return out
+
+
+def parse_shared_events(
+    values: Sequence[str] | None, stream_field: str | None = None
+) -> dict[str, SharedTopic]:
+    """``["topic", "topic=default_stream", ...]`` -> ``{topic: SharedTopic}``; ``ValueError`` if
+    malformed or a topic repeats. ``stream_field`` is for all of them."""
+    if stream_field is not None:
+        stream_field = stream_field.strip()
+        if not stream_field:
+            raise ValueError("--stream-field must not be empty")
+        if not values:
+            raise ValueError("--stream-field needs --shared-events")
+    out: dict[str, SharedTopic] = {}
+    for value in values or ():
+        topic, sep, stream = value.partition("=")
+        topic = topic.strip()
+        if not topic:
+            raise ValueError(f"--shared-events expects topic or topic=stream, got {value!r}")
+        if topic in out:
+            raise ValueError(f"topic {topic!r} given twice in --shared-events")
+        default = stream.strip() if sep else SharedTopic.default
+        try:
+            out[topic] = SharedTopic(default, stream_field)
+        except ValueError as exc:
+            raise ValueError(f"--shared-events {value!r}: {exc}") from None
     return out
 
 
@@ -191,10 +228,24 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument(
         "--events",
         action="append",
-        required=True,
         metavar="TOPIC=STREAM",
         help="event topic and the engine stream its events belong to (repeatable; rules "
         "cannot correlate events of different topics)",
+    )
+    w.add_argument(
+        "--shared-events",
+        action="append",
+        metavar="TOPIC[=DEFAULT_STREAM]",
+        help="event topic that holds several streams, which rules can correlate: each record "
+        "names its stream in the header patternstudio-stream, else it is of the default stream "
+        "(default: default; repeatable). This or --events is required",
+    )
+    w.add_argument(
+        "--stream-field",
+        default=None,
+        metavar="NAME",
+        help="top-level field that names the stream of an event of the shared topics if its "
+        "record has no header, for producers that cannot set one",
     )
     state = w.add_mutually_exclusive_group(required=True)
     state.add_argument(
@@ -354,7 +405,10 @@ def delete_state(
 
 def build_config(args: argparse.Namespace) -> WorkerConfig:
     """The :class:`WorkerConfig` of parsed ``worker`` arguments (``ValueError`` if invalid)."""
-    topics = parse_events(args.events)
+    topics = parse_events(args.events or ())
+    shared_topics = parse_shared_events(args.shared_events, args.stream_field)
+    if not topics and not shared_topics:
+        raise ValueError("--events or --shared-events is required")
     bound = args.max_out_of_orderness_ms
     if args.lateness_ms is not None:
         logger.warning("--lateness-ms is deprecated: use --max-out-of-orderness-ms")
@@ -374,6 +428,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         )
     return WorkerConfig(
         topics=topics,
+        shared_topics=shared_topics,
         state_ttl_ms=args.state_ttl_ms,
         max_run_events=args.max_run_events,
         max_future_skew_ms=args.max_future_skew_ms,
@@ -391,7 +446,7 @@ def _dead_letter_topic(args: argparse.Namespace, config: WorkerConfig) -> str | 
         return None
     if not topic.strip():
         raise ValueError("--dead-letter-topic must not be empty")
-    if topic in {*config.topics, args.rules_topic, args.alerts_topic}:
+    if topic in {*config.events_topics, args.rules_topic, args.alerts_topic}:
         raise ValueError("--dead-letter-topic must be a topic of its own")
     return str(topic)
 
@@ -402,7 +457,7 @@ def _check_state_topic(args: argparse.Namespace, config: WorkerConfig) -> None:
         return
     if not topic.strip():
         raise ValueError("--state-topic must not be empty")
-    others = {*config.topics, args.rules_topic, args.alerts_topic, args.dead_letter_topic}
+    others = {*config.events_topics, args.rules_topic, args.alerts_topic, args.dead_letter_topic}
     if topic in others:
         raise ValueError("--state-topic must be a topic of its own")
 
@@ -613,8 +668,7 @@ def run(
         if read_config is None and consumer_factory is None:
             read_config = _config_reader(args.bootstrap, consumer_config, CONFIG_TIMEOUT_S)
         if marker_writer is not None and read_config is not None:
-            for topic in config.topics:
-                watchdog.beat()
+            for topic in config.events_topics:
                 check_events_topic(
                     topic,
                     read_config,
@@ -624,11 +678,13 @@ def run(
                     beat=watchdog.beat,
                     sleep=sleep,
                 )
+                if stop():
+                    return EXIT_OK
         try:
             source = KafkaSource(
                 args.bootstrap,
                 args.group,
-                list(config.topics),
+                list(config.events_topics),
                 config=consumer_config,
                 consumer_factory=consumer_factory,
             )

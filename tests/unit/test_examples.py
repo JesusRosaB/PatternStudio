@@ -15,8 +15,11 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from .envs import clean_env
 
@@ -133,3 +136,42 @@ def test_api_quickstart_without_a_token_says_what_to_set(tmp_path: Path) -> None
     pytest.importorskip("httpx")
     done = _run("api_quickstart.py", tmp_path)
     assert done.returncode == 2 and "PATTERNSTUDIO_TOKEN" in done.stderr
+
+
+KEY_VALUES = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(),
+    st.floats(allow_nan=False, allow_infinity=False),
+    st.text(),  # hypothesis makes no lone surrogates, which are not UTF-8
+)
+
+
+@given(
+    event=st.dictionaries(st.sampled_from("abc"), KEY_VALUES),
+    fields=st.lists(st.sampled_from("abc"), unique=True),
+)
+def test_the_shared_topic_producer_makes_the_keys_of_the_api(
+    event: dict[str, Any], fields: list[str]
+) -> None:
+    pytest.importorskip("confluent_kafka")
+    from examples import shared_topic_producer as example
+    from patternstudio.api.kafka_backend import event_key
+
+    assert example.event_key(event, fields) == event_key(event, fields)
+
+
+@pytest.mark.parametrize("value", [[1], {"a": 1}, float("inf"), "\ud800"])
+def test_the_shared_topic_producer_refuses_a_key_that_it_cannot_make(value: Any) -> None:
+    pytest.importorskip("confluent_kafka")
+    from examples import shared_topic_producer as example
+
+    for fields in (["a"], ["a", "b"]):
+        with pytest.raises(ValueError):
+            example.event_key({"a": value}, fields)
+
+
+def test_the_shared_topic_producer_says_how_it_is_called(tmp_path: Path) -> None:
+    pytest.importorskip("confluent_kafka")
+    done = _run("shared_topic_producer.py", tmp_path)
+    assert done.returncode == 2 and "usage:" in done.stderr

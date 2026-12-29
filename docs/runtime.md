@@ -175,7 +175,7 @@ Kafka topic (`kafka_state.py`), in files and in memory (`snapshot.py`).
 - Events are UTF-8 strict-JSON objects (no `NaN`/`Infinity`, nesting at most 64 levels). The event
   timestamp is the `timestamp` field (int or float, **epoch milliseconds**) or, if absent, the
   record timestamp. An event whose `timestamp` is more than `--max-future-skew-ms` (default one hour) ahead of the
-  time at which the broker stored it is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
+  time at which the broker stored it (of the largest such time read so far in the partition) is not processed: it is dead-lettered and counted in `future_timestamps`. One such event, from
   a device with a wrong clock or a producer that sends microseconds, would otherwise move the
   event-time watermark ahead of everybody else, and every later event would be dropped as late, also
   after a restart. An event under the limit still moves the watermark ahead by up to that much, so
@@ -526,7 +526,7 @@ sequences and windows, because 2.0 does not read the state that is saved from th
 | State TTL | Counted in the time of the partition | A partition without events keeps its keys until its next record. Its state cannot grow meanwhile |
 | A rule without state (one event, no cooldown) | The alert has the event's own `timestamp`, if there is one | None. The field says when the thing happened, and nothing else depends on it |
 | Other alerts: `ts_ms` | Append time of the last event, or the time at which the absence was due | Can be long before the alert is sent, which is in `emitted_at_ms` (clock of the worker) |
-| `--max-future-skew-ms` | The event's own `timestamp` is compared with the append time (the largest one read so far) | Does not depend on when the event is read |
+| `--max-future-skew-ms` | The event's own `timestamp` is compared with the largest append time read so far in the partition | Does not depend on when the event is read. With `--event-time` that time is not saved: a worker that takes the partition over starts with the next record |
 
 With `--event-time` only the last row applies, and an event without a `timestamp` gets the append time.
 
@@ -539,7 +539,10 @@ With `--event-time` only the last row applies, and an event without a `timestamp
 - **The clocks of the brokers count, so synchronise them (NTP).** The time of a partition never goes back. If a broker takes over whose clock
   is behind, time stands still until it has caught up: more than 10 s are logged and counted (`append_time_steps_back`), and after a minute
   `/healthz` answers 503. A broker whose clock is ahead makes absences alert early. `broker_clock_difference_ms` shows the difference to the
-  worker, and more than 5 s are logged. The clock of a worker should be right as well: it dates `emitted_at_ms`, and tells roughly when an absence is due.
+  worker, and more than 5 s are logged. **A broker whose clock is behind by more than `--max-future-skew-ms` from the first record on makes the
+  workers refuse all good events that have a `timestamp`**, because they seem to come from the future: `future_timestamps` grows, and they are lost
+  unless there is a `--dead-letter-topic`. If the clock goes back later, the largest append time protects them; with `--event-time` only until the worker restarts
+  or the partition moves. The worker does not ask its own clock instead: read late, an event from the future would look good to it. The clock of a worker should be right as well: it dates `emitted_at_ms`, and tells roughly when an absence is due.
 
 **Time markers.** In a partition without new events nothing tells what time it is. So when an absence is due there, the worker writes a
 *time marker* to the events topic and reads it back: a record without a value, with the header `patternstudio-time`. Everything
@@ -678,7 +681,8 @@ with longer limits, had none. This was one fast computer. The run of 24 h on thr
   Under the CLI bad records are counted, and the first one of each partition is
   logged (undecodable and too far ahead separately). They are **stored only with `--dead-letter-topic
   NAME`**: the topic then gets the original key and value, and the headers `reason`, `topic`,
-  `partition`, `offset` and `timestamp`. Create the topic first and restrict who reads it: it holds event data.
+  `partition`, `offset` and `timestamp`, and `patternstudio-stream` as the record had it. Whoever sends the event again must
+  copy that last one, or it counts for the default stream of a shared topic. Create the topic first and restrict who reads it: it holds event data.
   If the record is too large for the topic (the producer allows 1 000 000 bytes, headers included), only its
   headers are stored, with `value-left-out` and its size. To keep such records whole, raise
   `message.max.bytes` with `--producer-config` and `max.message.bytes` of the topic.
@@ -785,7 +789,75 @@ must be configured with this in mind; nothing in the runtime detects a violation
 keys the events it ingests by its `event_key_fields` setting and refuses rules that break this condition
 (409 `partition_key_mismatch`).
 
-## Rules over several topics
+## Several streams in one topic
+
+A rule can join events of several streams, such as "order without payment", if they are in **one shared topic**. Start
+the workers with `--shared-events TOPIC` in place of `--events`, and the API with `--shared-events-topic TOPIC`. The Compose files do so.
+
+**The stream of an event** is the first of these that the record has:
+
+1. the Kafka header `patternstudio-stream`, a stream name in UTF-8. The API always writes it;
+2. the top-level field of the event that `--stream-field NAME` of the workers gives, for producers that cannot set headers. The
+   field stays in the event. Add the option only [when every API writes the header](api.md#from-one-stream-to-a-shared-topic);
+3. the default stream of the topic: `default`, or the one in `--shared-events TOPIC=STREAM`. So a topic of one stream can become shared
+   as it is, and its old events still count.
+
+A name has 1 to 64 letters without accents, digits, `_`, `.` and `-`. A record with another name, or with the header twice and
+different values, goes to the dead letter.
+
+**The key.** All events that a rule joins must have the same message key, so all streams of the topic use the same key
+fields, with the same names, and `partition_by` of the rule has all of them ([Co-partitioning limit](#co-partitioning-limit)). If one stream says
+`user` and another `user_id`, the producer has to rename one: there is no setting for it.
+
+### Producing without the API
+
+**Every producer of the topic must send a key to the same partition as the API. If one does not, rules miss events, absences alert falsely, and nothing
+reports it.** Two complete programs do it right; both read events from standard input and are tested against the API:
+
+- [`examples/shared_topic_producer.py`](../examples/shared_topic_producer.py), with `confluent-kafka`;
+- [`examples/SharedTopicProducer.java`](../examples/SharedTopicProducer.java), with `kafka-clients` and Jackson, for Java 19 or newer.
+
+The bytes of the key, with the fields in the order of `PATTERNSTUDIO_API_EVENT_KEY_FIELDS`:
+
+| Key fields | Values | Key |
+|---|---|---|
+| one | text `A-1` | `A-1`, as it is, in UTF-8 |
+| one | number `7`, `7.0` | `7` |
+| one | `true`, `false` | `1`, `0` |
+| one | `null`, or the event has no such field | `null` |
+| one | empty text | `""` (two quotes) |
+| several | `A-1` and `7` | `["A-1",7]`: JSON without spaces, letters with accents as they are |
+| none | | `all` |
+
+In JSON, `"`, `\` and control characters are written as `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and the other ones below 32 as `\u001f`, in small letters. A fraction is
+written with the fewest digits that give the same number, as Python does (`0.5`, `1e-05`). It is easier to use text or whole numbers as keys. The API also takes
+lists and objects; the examples refuse them.
+
+**The partition** is the CRC32 of the key, as an unsigned number, modulo the number of partitions. That is the partitioner `consistent` of
+librdkafka. Its default, `consistent_random`, does the same for a key that is not empty, and none is empty here. **The Java client uses another one
+(murmur2)**, so a Java producer computes the partition and gives it with each record, as the example does. Tools and connectors that are built on the Java client,
+such as `kafka-console-producer.sh` and Kafka Connect, choose the partition as it does.
+
+### What to know
+
+- **Order.** Two events meet in the order in which they are in the partition. If different producers send an order and its payment at the same
+  moment, either can be first. If the payment is, a sequence "order, then payment" does not match, and **"order without payment" gives a false
+  alert**. If that can happen, send both from one producer, the second after the first. For a rule that waits for both events, an `all_of`,
+  which takes any order, is another way; for an absence there is none.
+- **Misspelled names.** `paymnet` is a valid name that matches nothing. Look at the metric `events_without_rule`, and at `stream_events`, which counts
+  the events of each stream. The API answers with a warning if the stream is not registered and any other is.
+- **Give every worker of the group `--shared-events` before you create rules that join streams.** One without it takes all events
+  of the topic for its own stream, so joins are lost, and absences can alert falsely, even after the partition has moved to a worker with the option:
+  - if the rule uses the stream of that worker, it rejects the rule, and removes it with its open sequences from the saved state of each partition it takes over;
+  - if not, it **accepts the rule without a word** and keeps the open sequences, but never sees the events that continue or cancel them.
+
+  So `rule_rejected` does not show every case. Watch `foreign_stream_events`, which must stay at 0: it counts the events whose header names another
+  stream, and the log has a warning. A worker of 2.0 has neither.
+- **With `--event-time`, all streams of a partition have one watermark.** A stream whose timestamps are behind those of the others is late
+  and can be dropped, so set `--max-out-of-orderness-ms` for the slowest. Events of streams that no rule reads, or with a misspelled name, move the watermark too.
+- **Sending a dead letter again:** copy its header `patternstudio-stream`, or the event counts for the default stream.
+
+### Rules over several topics
 
 The worker keeps one engine per `(topic, partition)`, so **events of different topics never meet in one
 rule**. A rule that needs them together would miss its matches, and "order without payment" would
@@ -797,14 +869,14 @@ active until the worker restarts. Rejected are rules in which a sequence, a wind
 - covers a stream that this worker is fed and another one that it is not.
 
 Branches of an `any_of` are independent, so each may use its own topic. A rule none of whose streams is
-fed is accepted and does nothing here, since other workers may share the rules topic. The API is
-stricter: it answers 409 `streams_not_joinable` for any sequence, window or `all_of` over several
-streams, because no worker can run it.
+fed is accepted and does nothing here, since other workers may share the rules topic. If its topic is in truth a shared one, that
+loses joins ([What to know](#what-to-know)).
 
-To correlate two kinds of events, publish both to **one topic**, mapped to one stream, with the same
-message key, and tell them apart by a field (`type == "order"`, `type == "payment"`). A topic has
-exactly one stream, so a sequence whose steps name different streams (the `order_payment_join` template,
-for example) only works in the embedded engine and must be rewritten that way for the workers.
+- `--events TOPIC=STREAM` gives one topic to one stream and ignores the header. With `--events-topic` the API answers 409
+  `streams_not_joinable` for any sequence, window or `all_of` over several streams. Two kinds of events in one stream can still be told apart by
+  a field (`type == "order"`, `type == "payment"`).
+- **A worker with two shared topics** rejects a rule that keeps state, a cooldown included, unless all streams of the rule have a topic
+  of their own in `--events`: any other stream may be in both shared topics. Use one shared topic, or one group of workers for each.
 
 ## CLI
 
@@ -814,10 +886,18 @@ python -m patternstudio.runtime worker --bootstrap kafka:9092 \
     --event-time --max-out-of-orderness-ms 2000 --metrics-port 9100
 ```
 
-Required: `--bootstrap`, `--events TOPIC=STREAM` (repeatable), and `--state-topic` or `--state-dir`
+Required: `--bootstrap`, `--events TOPIC=STREAM` or `--shared-events TOPIC[=DEFAULT_STREAM]` (both repeatable, for
+different topics), and `--state-topic` or `--state-dir`
 ([Where the state lives](#where-the-state-lives)). A second
 `--events` adds an independent topic, not a join (see
-[Rules over several topics](#rules-over-several-topics)). Common options:
+[Rules over several topics](#rules-over-several-topics)). A topic of `--shared-events` holds several streams, which one
+rule can join: each record names its stream in the header `patternstudio-stream`, or else in the top-level field that
+`--stream-field NAME` gives (add that option only
+[when every API writes the header](api.md#from-one-stream-to-a-shared-topic)); one that names none is of the default stream (`default`). A record that names no valid
+stream, or one that `--events` takes from another topic, goes to the dead letter. Only the default stream may come from
+an `--events` topic too; rules that keep state on it are then rejected. So is a rule on
+a stream whose name no record can carry (letters, digits, `_`, `.` and `-`, at most 64), unless `--events` feeds it. All workers of a group need the
+same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
@@ -926,7 +1006,7 @@ to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker 
 
 ### Permissions
 
-The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3.8:
+The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3.8 (the lines about `--config-topic` with PLAIN):
 
 | User of | Resource | Operation |
 |---|---|---|
@@ -941,6 +1021,9 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | API | rules topic, events topics | Write |
 | API | alerts topic | Read |
 | API | groups with the prefix `patternstudio-api-` | Read |
+| API with `--config-topic` | config topic, rules topic | Read, Write |
+| API with `--config-topic` | transactional id `CONFIG_TOPIC-writer` | Write |
+| API with `--config-topic`, better with | config topic, rules topic | DescribeConfigs, as for the workers |
 
 Describe need not be granted: it comes with Read and Write. The reader of the rules has a group name `patternstudio-rules-...` and never
 joins the group. Without rights on it, the log of each worker has one harmless `GROUP_AUTHORIZATION_FAILED`.
@@ -957,6 +1040,8 @@ What happens if one is missing, as tried:
 | Worker: dead-letter Write | warning; a refused record is counted, but not kept |
 | API: rules Write | rule changes answer 502 `deploy_failed`; reason in the log |
 | API: events Write | 503 `backend_unavailable`; reason in the log |
+| API with `--config-topic`: Read or Write on the config topic or the rules topic | exit code 1 within seconds, and the log names the user, the operation and the topic |
+| API with `--config-topic`: transactional id Write | exit code 1 after about a minute, and the log names the user and the id |
 | API: alerts Read, groups Read | `GET /v2/alerts` and its stream answer 503 `alerts_unavailable`; the log names the permission |
 
 If a permission is taken away from a running worker: without events Read or group Read it ends with code 1. Without rules Read, state Write, alerts Write
@@ -982,7 +1067,10 @@ most, and closes any further one.
   `seek_pending_discards`, `rules_reconcile_skipped`, `metrics_publish_failures`, `metrics_publish_timeouts`,
   `stalls`, `append_time_steps_back` (the clock of a broker went back by more than 10 s),
   `time_markers_written` and `time_marker_errors` (records without a value, with which a worker asks a quiet partition for the time
-  when an absence is due, [Time markers](#the-time-setting-of-the-events-topic)).
+  when an absence is due, [Time markers](#the-time-setting-of-the-events-topic)),
+  `stream_events` (label `stream`: events of each stream, for the first 100 names, the rest under `other`), `events_without_rule`
+  (events of a stream that no enabled rule reads: a misspelled name, for example) and `foreign_stream_events` (events of an
+  `--events` topic whose header names another stream: the topic is probably a shared one, and needs `--shared-events`).
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
   the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
@@ -1022,7 +1110,8 @@ security fixes of the base images. The workers forget what has no end of its own
 ```
 docker compose -f docker-compose.runtime.yml up -d --build
 # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
-# events: topic patternstudio.events, stream "default"; key events by the rules' partition_by
+# events: topic patternstudio.events, shared by all streams: the header patternstudio-stream names the stream of an
+#         event, "default" without it; key events by the rules' partition_by
 # alerts: topic patternstudio.alerts, key = match_id
 # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
 ```
