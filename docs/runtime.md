@@ -1051,12 +1051,17 @@ or the transactional ids it goes on trying, `/healthz` answers 503 after 30 s to
 ### Topics and a lost broker
 
 If the cluster has three or more brokers, a worker and the API look at their start whether each topic they use has at least three
-replicas and `min.insync.replicas` of at least 2, no matter whether the topic or the broker sets it. With less, the loss of one broker can
-stop a topic or lose what it confirmed. One warning then names the topics and their values, and the gauge `topics_not_durable` counts them.
-The process starts all the same. With one or two brokers nothing is reported. The worker asks with the connection options of its
-events consumer (`--consumer-config`), so that user needs DescribeConfigs on the other topics too. If the answer is missing for some topics, a
-warning names them, and there is no `topics_not_durable` unless another topic is known to be weak. The check is not repeated: restart
-the process after a change.
+replicas and `min.insync.replicas` of at least 2 and below the number of replicas, no matter whether the topic or the broker sets it. With
+less, the loss of one broker can stop a topic or lose what it confirmed; with `min.insync.replicas` as high as the replicas, it stops every
+write. One warning then names the topics and their values, and the gauge `topics_not_durable` says how many there are at least: topics that
+could not be read are not in it, and if no other one is weak there is no sample. Another warning names those. The process starts all the same. With
+one or two brokers nothing is reported.
+
+- The worker asks with the connection options of its events consumer (`--consumer-config`), so that user needs Describe and DescribeConfigs
+  on the other topics too.
+- A broker that is down is counted only if it holds a replica of one of these topics.
+- If Kafka stops answering just then, a worker starts up to about 20 s later; the API does not wait.
+- The check is not repeated: after three tries without an answer, or after a change of the topics, restart the process.
 
 ## Metrics
 

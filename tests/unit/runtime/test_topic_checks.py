@@ -14,6 +14,7 @@ import pytest
 from patternstudio.runtime import MarkerDone, MemoryBroker
 from patternstudio.runtime.__main__ import EXIT_FAILURE, EXIT_OK, build_parser, run
 from patternstudio.runtime.contracts import SourceError
+from patternstudio.runtime.kafka import _config_reader
 from patternstudio.runtime.topic_checks import (
     MARKER_WAIT_S,
     ClusterAnswer,
@@ -306,7 +307,7 @@ def _count(cluster: _Cluster, **more: Any) -> int | None:
     return check_durability(list(cluster.topics), cluster, **{"sleep": lambda s: None, **more})
 
 
-@pytest.mark.parametrize("values", [(1, 1), (3, 1), (2, 2), (1, 2)])
+@pytest.mark.parametrize("values", [(1, 1), (3, 1), (2, 2), (1, 2), (3, 3), (5, 5)])
 def test_a_weak_topic_is_listed_and_warned_about_once(
     values: tuple[int, int], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -358,11 +359,72 @@ def test_no_answer_is_a_warning_with_the_topics(caplog: pytest.LogCaptureFixture
     [record] = caplog.records
     assert "'e'" in record.getMessage() and "'r'" in record.getMessage()
     assert "_TIMED_OUT" in record.getMessage()
+    assert "DescribeConfigs" not in record.getMessage()  # it would not help
 
 
 def test_a_second_try_may_get_the_answer(caplog: pytest.LogCaptureFixture) -> None:
     assert _count(_Cluster(3, failures=1, e=(3, 2))) == 0
     assert not caplog.records
+
+
+def test_only_the_topics_without_an_answer_are_asked_about_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One whose leader is just changing, for example. A refusal stays one."""
+    cluster = _Cluster(3, e=(1, 1), r=SILENT, x=DENIED)
+
+    def sleep(seconds: float) -> None:
+        cluster.topics["r"] = (3, 1)
+
+    assert _count(cluster, sleep=sleep) == 2
+    assert cluster.asked == [["e", "r", "x"], ["r"]]
+    unknown, weak = (r.getMessage() for r in caplog.records)
+    assert "'x'" in unknown and "'r'" not in unknown
+    assert "'e'" in weak and "'r'" in weak
+
+
+def test_a_topic_that_never_answers_is_unknown(caplog: pytest.LogCaptureFixture) -> None:
+    cluster = _Cluster(3, e=(3, 2), r=SILENT)
+    assert _count(cluster) is None
+    assert cluster.asked == [["e", "r"], ["r"], ["r"]]
+    [record] = caplog.records
+    assert "'r'" in record.getMessage() and "'e'" not in record.getMessage()
+    assert "DescribeConfigs" not in record.getMessage()
+
+
+def test_an_error_without_a_text_is_named(caplog: pytest.LogCaptureFixture) -> None:
+    _count(_Cluster(3, e=TimeoutError()))
+    assert "'e' (TimeoutError)" in caplog.text
+
+
+def test_what_was_known_stays_when_the_next_try_fails(caplog: pytest.LogCaptureFixture) -> None:
+    cluster = _Cluster(3, e=(1, 1), r=SILENT)
+
+    def sleep(seconds: float) -> None:
+        cluster.failures = 99
+
+    assert _count(cluster, sleep=sleep) == 1
+    assert len(caplog.records) == 2
+
+
+@pytest.mark.parametrize("check", ["events topic", "durability"])
+def test_the_value_of_a_refused_option_is_not_logged(
+    check: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It can be a secret in the wrong place. The client library quotes it."""
+    pytest.importorskip("confluent_kafka")
+    options = {"security.protocol": "hunter2"}
+    slept: list[float] = []
+    if check == "durability":
+        describe = ask_cluster("127.0.0.1:1", options, 1.0)
+        assert check_durability(["e"], describe, sleep=slept.append) is None
+    else:
+        read = _config_reader("127.0.0.1:1", options, 1.0)
+        assert check_events_topic("e", read, _Writer(), "", sleep=slept.append).kind == "unknown"
+    [record] = caplog.records
+    assert "refused the option security.protocol" in record.getMessage()
+    assert "hunter2" not in caplog.text
+    assert slept == []  # the answer would be the same
 
 
 def test_a_stop_ends_the_durability_check(caplog: pytest.LogCaptureFixture) -> None:

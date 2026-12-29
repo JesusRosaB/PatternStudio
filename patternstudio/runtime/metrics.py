@@ -120,8 +120,7 @@ _HELP: dict[str, str] = {
     "broker_clock_difference_ms": "Clock of the broker minus clock of the worker (the largest).",
     "partitions_broker_time": "Partitions that take the time from the append times of their log.",
     "partitions_create_time": "Partitions whose last record had no append time.",
-    "topics_not_durable": "Topics with fewer than 3 replicas or min.insync.replicas below 2, on 3 "
-    "or more brokers, at the start.",
+    "topics_not_durable": "Topics that can stop or lose records if a broker is lost (at least).",
     "checkpoint_failures": "Checkpoints abandoned (flush or save failed).",
     "commit_failures": "Offset commits that failed.",
     "partition_lag": "Log end offset minus the next offset to process.",

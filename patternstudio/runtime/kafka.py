@@ -219,7 +219,7 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
     TransientSinkError,
 )
-from patternstudio.runtime.kafka_config import connection_options
+from patternstudio.runtime.kafka_config import connection_options, refused_config
 from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
 from patternstudio.runtime.kafka_probe import View
 from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
@@ -381,6 +381,40 @@ def _clients(
     return factory, _TopicPartition if tp_factory is None else tp_factory
 
 
+class RefusedOptionsError(ValueError):
+    """The client library refused an option. The message names it, but not its value."""
+
+
+def admin_client(bootstrap: str, config: Mapping[str, Any]) -> Any:
+    """An ``AdminClient`` with the connection options of ``config``, which may be of another client.
+    :class:`RefusedOptionsError` in place of the error of the library, which quotes the value: that
+    can be a secret."""
+    _confluent()
+    from confluent_kafka import admin as module
+
+    ck: Any = module
+    options = {
+        **connection_options(config),
+        "bootstrap.servers": bootstrap,
+        # an admin client is a producer inside, and to ask about a missing topic creates it
+        "allow.auto.create.topics": False,
+    }
+    try:
+        return ck.AdminClient({**options, "logger": client_logger()})
+    except Exception as exc:
+        why = refused_config(exc, options)
+        if why is None:
+            raise
+        raise RefusedOptionsError(why) from None
+
+
+def may_change(failure: Exception) -> bool:
+    """Whether another try can end differently: not without a permission or with a bad option."""
+    if isinstance(failure, RefusedOptionsError):
+        return False
+    return _exc_code(failure) not in AUTHORIZATION_CODES
+
+
 ConfigReader = Callable[[str], Mapping[str, str]]
 """Topic name -> its settings (``cleanup.policy``, ``retention.ms``, ...)."""
 
@@ -389,12 +423,10 @@ def _config_reader(bootstrap: str, config: Mapping[str, Any], timeout_s: float) 
     """Asks the broker; ``config`` may hold the options of another client."""
 
     def read(topic: str) -> Mapping[str, str]:
-        _confluent()
+        admin = admin_client(bootstrap, config)
         from confluent_kafka import admin as module
 
         ck: Any = module
-        conf = {**connection_options(config), "bootstrap.servers": bootstrap}
-        admin = ck.AdminClient({**conf, "logger": client_logger()})
         resource = ck.ConfigResource(ck.ResourceType.TOPIC, topic)
         [answer] = admin.describe_configs([resource], request_timeout=timeout_s).values()
         return {name: str(entry.value) for name, entry in answer.result(timeout_s + 1).items()}
@@ -413,8 +445,9 @@ def read_topic_config(
     stop: Callable[[], bool] = lambda: False,
     beat: Callable[[], None] = lambda: None,
 ) -> tuple[Mapping[str, str] | None, Exception | None]:
-    """The settings of ``topic``, or ``None`` and why they could not be read: the ACL is missing, or
-    ``CONFIG_TRIES`` failures. ``stop`` ends the tries; ``beat`` is called before each."""
+    """The settings of ``topic``, or ``None`` and why they could not be read: the ACL is missing, an
+    option is refused, or ``CONFIG_TRIES`` failures. ``stop`` ends the tries; ``beat`` is called
+    before each."""
     failure: Exception | None = None
     for attempt in range(CONFIG_TRIES):
         if attempt:
@@ -426,7 +459,7 @@ def read_topic_config(
             return read(topic), None
         except Exception as exc:  # noqa: BLE001 - any client error
             failure = exc
-            if _exc_code(exc) in AUTHORIZATION_CODES:
+            if not may_change(exc):
                 break
     return None, failure
 

@@ -185,8 +185,7 @@ class Metrics:
             family(
                 "patternstudio_topics_not_durable",
                 "gauge",
-                "Topics with fewer than 3 replicas or min.insync.replicas below 2, on 3 or more "
-                "brokers, at the start.",
+                "Topics that can stop or lose records if a broker is lost (at least).",
             )
             out.append(f"patternstudio_topics_not_durable {self.topics_not_durable}")
         readers = backend.get("config_readers")

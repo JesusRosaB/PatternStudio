@@ -8,8 +8,9 @@ the log says how to change it. If it has append times, the worker writes one tim
 first absence is pending.
 
 **Every topic** (:func:`check_durability`, the API too). On three or more brokers a topic should
-have three replicas and ``min.insync.replicas`` of 2, so that it neither stops nor loses what it
-confirmed when a broker is lost. Another setting is only a warning and the metric
+have three replicas or more, and ``min.insync.replicas`` of 2 or more but below the number of
+replicas, so that it neither stops nor loses what it confirmed when a broker is lost. Another
+setting is only a warning and the metric
 ``topics_not_durable``: an administrator may want it.
 """
 
@@ -27,11 +28,11 @@ from patternstudio.runtime.kafka import (
     CONFIG_TRIES,
     KAFKA_ERROR_CODES,
     ConfigReader,
-    _confluent,
+    _exc_code,
+    admin_client,
+    may_change,
     read_topic_config,
 )
-from patternstudio.runtime.kafka_config import connection_options
-from patternstudio.runtime.kafka_logs import client_logger
 from patternstudio.runtime.markers import MarkerWriter
 
 logger = logging.getLogger(__name__)
@@ -197,7 +198,8 @@ Describe = Callable[[Sequence[str]], ClusterAnswer]
 
 @dataclass(frozen=True)
 class WeakTopic:
-    """A topic that has fewer replicas than three, or confirms a record that only one has."""
+    """A topic that has fewer replicas than three, confirms a record that only one has, or takes
+    none unless all have it."""
 
     topic: str
     replicas: int
@@ -215,7 +217,11 @@ def durability(topics: Sequence[str], describe: Describe) -> list[WeakTopic]:
         WeakTopic(name, found.replicas, found.min_in_sync)
         for name in names
         if isinstance(found := answer.topics.get(name), Replication)
-        and (found.replicas < REPLICAS or found.min_in_sync < MIN_IN_SYNC)
+        and (
+            found.replicas < REPLICAS
+            or found.min_in_sync < MIN_IN_SYNC
+            or found.min_in_sync >= found.replicas
+        )
     ]
 
 
@@ -227,11 +233,13 @@ def check_durability(
     beat: Callable[[], None] = lambda: None,
     sleep: Callable[[float], object] = time.sleep,
 ) -> int | None:
-    """How many of ``topics`` :func:`durability` lists, with one warning that names them. ``None``
-    if that is not known: no answer in ``CONFIG_TRIES`` tries, or none of them is listed but some
-    could not be read; a warning names those. Never raises. ``stop`` ends the tries; ``beat`` is
+    """How many of ``topics`` :func:`durability` lists, with one warning that names them. If some
+    could not be read in ``CONFIG_TRIES`` tries, another warning names those, and the result is the
+    least number, or ``None`` if it would be 0. Never raises. ``stop`` ends the tries; ``beat`` is
     called before each."""
-    failure: Exception | None = None
+    found: dict[str, Replication | Exception] = {}
+    brokers = 0  # not known
+    pending = list(dict.fromkeys(topics))
     for attempt in range(CONFIG_TRIES):
         if attempt:
             sleep(1.0)
@@ -239,26 +247,28 @@ def check_durability(
             return None
         beat()
         try:
-            answer = describe(list(dict.fromkeys(topics)))
-            break
+            answer = describe(pending)
         except Exception as exc:  # noqa: BLE001 - any client error
-            failure = exc
-    else:
-        _warn_unknown(dict.fromkeys(topics, failure))
-        return None
+            found.update(dict.fromkeys(pending, exc))
+        else:
+            found.update(answer.topics)
+            brokers = max(brokers, answer.brokers)
+            if brokers < REPLICAS:
+                return 0
+        pending = [t for t in pending if isinstance(e := found[t], Exception) and may_change(e)]
+        if not pending:
+            break
     if stop():
         return None
-    weak = durability(topics, lambda _: answer)
-    unknown: dict[str, Exception | None] = {}
-    if answer.brokers >= REPLICAS:
-        unknown = {t: why for t, why in answer.topics.items() if isinstance(why, Exception)}
+    unknown = {topic: why for topic, why in found.items() if isinstance(why, Exception)}
     if unknown:
         _warn_unknown(unknown)
+    weak = durability(topics, lambda _: ClusterAnswer(brokers, found))
     if weak:
         logger.warning(
             "the cluster has %d brokers, but if one is lost these topics can stop or lose what "
             "they confirmed: %s. They should have %d replicas and %s=%d",
-            answer.brokers,
+            brokers,
             ", ".join(
                 f"{w.topic!r} (replicas {w.replicas}, {IN_SYNC_SETTING} {w.min_in_sync})"
                 for w in weak
@@ -270,12 +280,17 @@ def check_durability(
     return None if unknown and not weak else len(weak)
 
 
-def _warn_unknown(topics: Mapping[str, Exception | None]) -> None:
+def _warn_unknown(topics: Mapping[str, Exception]) -> None:
+    refused = [t for t, why in topics.items() if _exc_code(why) in AUTHORIZATION_CODES]
     logger.warning(
-        "it is not known whether these topics survive the loss of a broker: %s. To check their "
-        "replicas and %s this user needs the permission DescribeConfigs on them",
-        ", ".join(f"{topic!r} ({why})" for topic, why in topics.items()),
+        "it is not known whether these topics survive the loss of a broker, because their replicas "
+        "and %s could not be read: %s%s",
         IN_SYNC_SETTING,
+        ", ".join(f"{topic!r} ({str(why) or type(why).__name__})" for topic, why in topics.items()),
+        ". This user needs the permissions Describe and DescribeConfigs on "
+        + ", ".join(map(repr, refused))
+        if refused
+        else "",
     )
 
 
@@ -283,20 +298,13 @@ def ask_cluster(bootstrap: str, config: Mapping[str, Any], timeout_s: float) -> 
     """Asks the brokers; ``config`` may hold the options of another client."""
 
     def describe(topics: Sequence[str]) -> ClusterAnswer:
-        kafka = _confluent()
+        admin = admin_client(bootstrap, config)
+        import confluent_kafka
         from confluent_kafka import admin as module
 
+        kafka: Any = confluent_kafka
         ck: Any = module
         names = list(dict.fromkeys(topics))
-        admin = ck.AdminClient(
-            {
-                **connection_options(config),
-                "bootstrap.servers": bootstrap,
-                "logger": client_logger(),
-                # to ask about a missing topic would create it
-                "allow.auto.create.topics": False,
-            }
-        )
         until = time.monotonic() + timeout_s + 1
 
         def result(future: Any) -> Any:

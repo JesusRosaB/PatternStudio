@@ -33,8 +33,8 @@ joins its group it reads the setting of each events topic, warns if that is ``Cr
 writes one marker otherwise: exit code 1 if it is refused
 (:mod:`patternstudio.runtime.topic_checks`).
 
-**Lost brokers.** At the same moment it warns about each topic it uses that has fewer than three
-replicas or ``min.insync.replicas`` below 2 while the cluster has three or more brokers, and counts
+**Lost brokers.** At the same moment it warns about each topic it uses that can stop or lose
+records if one of three or more brokers is lost (its replicas and ``min.insync.replicas``), counts
 them in the gauge ``topics_not_durable``. It starts all the same.
 
 **Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
