@@ -662,6 +662,8 @@ class Worker:
         self.config = config
         self.dead_letter = dead_letter
         self.metrics: dict[str, int] = dict.fromkeys(METRIC_NAMES, 0)
+        # for the metrics only: what the start check found, None if it is not known
+        self.topics_not_durable: int | None = None
         self._events_topics = frozenset(config.events_topics)
         self._topic_of = {stream: topic for topic, stream in config.topics.items()}
         self._stream_events: dict[str, int] = {}  # at most MAX_STREAM_SERIES names

@@ -33,6 +33,10 @@ joins its group it reads the setting of each events topic, warns if that is ``Cr
 writes one marker otherwise: exit code 1 if it is refused
 (:mod:`patternstudio.runtime.topic_checks`).
 
+**Lost brokers.** At the same moment it warns about each topic it uses that has fewer than three
+replicas or ``min.insync.replicas`` below 2 while the cluster has three or more brokers, and counts
+them in the gauge ``topics_not_durable``. It starts all the same.
+
 **Several topics.** ``--events`` can be repeated, but each topic is matched on its own: a rule
 that needs events of two topics together (a sequence, a window, ``all_of``, a cooldown) is rejected
 when it arrives (``rule_rejected`` and the log). Publish such events to one shared topic, or to one
@@ -111,7 +115,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.runtime.clock import Clock, SystemClock
@@ -131,6 +135,9 @@ from patternstudio.runtime.streams import SharedTopic
 from patternstudio.runtime.watchdog import DEFAULT_LIMIT_S, EXIT_STUCK, Watchdog
 from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 from patternstudio.runtime.worker import Worker, WorkerConfig
+
+if TYPE_CHECKING:
+    from patternstudio.runtime.topic_checks import Describe
 
 logger = logging.getLogger("patternstudio.runtime.cli")
 
@@ -506,11 +513,13 @@ def run(
     monotonic: Callable[[], float] = time.monotonic,
     end_process: Callable[[int], object] = os._exit,
     read_config: Callable[[str], Mapping[str, str]] | None = None,
+    describe: Describe | None = None,
 ) -> int:
     """Run the ``worker`` command until ``stop()``; returns the exit code (see module doc).
     The factories replace the confluent-kafka clients (tests), ``end_process`` what the watchdog
-    calls, ``read_config`` what asks for the settings of the events topics (with a
-    ``consumer_factory`` and without it they are not checked)."""
+    calls, ``read_config`` what asks for the settings of the events topics, ``describe`` what asks
+    for the replication of all topics (with a ``consumer_factory`` and without them nothing is
+    checked)."""
     try:
         config = build_config(args)
         dead_letter_topic = _dead_letter_topic(args, config)
@@ -538,7 +547,11 @@ def run(
     )
     from patternstudio.runtime.kafka_markers import KafkaMarkerWriter
     from patternstudio.runtime.kafka_state import KafkaSnapshotStore
-    from patternstudio.runtime.topic_checks import check_events_topic
+    from patternstudio.runtime.topic_checks import (
+        ask_cluster,
+        check_durability,
+        check_events_topic,
+    )
 
     clock = SystemClock() if clock is None else clock
     sleep = time.sleep if idle_sleep is None else idle_sleep
@@ -680,6 +693,20 @@ def run(
                 )
                 if stop():
                     return EXIT_OK
+        if describe is None and consumer_factory is None:
+            describe = ask_cluster(args.bootstrap, consumer_config, CONFIG_TIMEOUT_S)
+        not_durable = None
+        if describe is not None:
+            used = (args.rules_topic, args.alerts_topic, dead_letter_topic, args.state_topic)
+            not_durable = check_durability(
+                [*config.events_topics, *(topic for topic in used if topic is not None)],
+                describe,
+                stop=stop,
+                beat=watchdog.beat,
+                sleep=sleep,
+            )
+            if stop():
+                return EXIT_OK
         try:
             source = KafkaSource(
                 args.bootstrap,
@@ -708,6 +735,7 @@ def run(
             beat=watchdog.beat,
             marker_writer=marker_writer,
         )
+        worker.topics_not_durable = not_durable
         monitor.worker = worker
         if server is not None:
             worker.publish_metrics()

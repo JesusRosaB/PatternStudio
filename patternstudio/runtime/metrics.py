@@ -42,6 +42,8 @@ job of the deployment layer (Plan 3 Task 7).
   if the partition was in broker time, its time stands still). Both are 0 with an event-time policy;
 * ``broker_clock_difference_ms``: the clock of the broker minus that of the worker, the largest over
   the partitions; left out while it is not known (:mod:`patternstudio.runtime.markers`);
+* ``topics_not_durable``: topics that do not survive a lost broker, as the start of the worker found
+  them (:func:`patternstudio.runtime.topic_checks.check_durability`); left out while not known;
 * per partition (labels ``topic``, ``partition``): ``partition_next_offset`` (partitions with
   a runtime) and, when the source has an ``end_offset(topic, partition)`` method,
   ``partition_lag`` = log end offset (the source's optional ``cached_end_offset``, else
@@ -118,6 +120,8 @@ _HELP: dict[str, str] = {
     "broker_clock_difference_ms": "Clock of the broker minus clock of the worker (the largest).",
     "partitions_broker_time": "Partitions that take the time from the append times of their log.",
     "partitions_create_time": "Partitions whose last record had no append time.",
+    "topics_not_durable": "Topics with fewer than 3 replicas or min.insync.replicas below 2, on 3 "
+    "or more brokers, at the start.",
     "checkpoint_failures": "Checkpoints abandoned (flush or save failed).",
     "commit_failures": "Offset commits that failed.",
     "partition_lag": "Log end offset minus the next offset to process.",
@@ -261,6 +265,8 @@ class Metrics:
         difference = worker.broker_clock_difference_ms()
         if difference is not None:
             m.set_gauge("broker_clock_difference_ms", difference)
+        if worker.topics_not_durable is not None:
+            m.set_gauge("topics_not_durable", worker.topics_not_durable)
         m.set_gauge("checkpoint_pause_ms", worker.checkpoint_pause_ms())
         memory = read_memory()
         if memory is not None:

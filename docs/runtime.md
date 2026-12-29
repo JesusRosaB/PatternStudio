@@ -1018,6 +1018,7 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | Worker | transactional ids with the prefix `GROUP-state-` | Write |
 | Worker, better with | rules topic, state topic | DescribeConfigs: without it nobody checks that the topics are compacted, and the log warns |
 | Worker, better with | events topics | DescribeConfigs: without it the worker checks neither the time setting nor its permission to write markers, and the log warns |
+| Worker and API, better with, on three or more brokers | every topic they use | DescribeConfigs: without it nobody checks that the topics [survive a lost broker](#topics-and-a-lost-broker), and the log warns |
 | API | rules topic, events topics | Write |
 | API | alerts topic | Read |
 | API | groups with the prefix `patternstudio-api-` | Read |
@@ -1047,6 +1048,16 @@ What happens if one is missing, as tried:
 If a permission is taken away from a running worker: without events Read or group Read it ends with code 1. Without rules Read, state Write, alerts Write
 or the transactional ids it goes on trying, `/healthz` answers 503 after 30 s to about a minute, and it recovers by itself when it has the permission again.
 
+### Topics and a lost broker
+
+If the cluster has three or more brokers, a worker and the API look at their start whether each topic they use has at least three
+replicas and `min.insync.replicas` of at least 2, no matter whether the topic or the broker sets it. With less, the loss of one broker can
+stop a topic or lose what it confirmed. One warning then names the topics and their values, and the gauge `topics_not_durable` counts them.
+The process starts all the same. With one or two brokers nothing is reported. The worker asks with the connection options of its
+events consumer (`--consumer-config`), so that user needs DescribeConfigs on the other topics too. If the answer is missing for some topics, a
+warning names them, and there is no `topics_not_durable` unless another topic is known to be weak. The check is not repeated: restart
+the process after a change.
+
 ## Metrics
 
 `GET /metrics` (Prometheus text 0.0.4), refreshed every `--metrics-interval-ms`, and `/healthz` are on `--metrics-port`.
@@ -1074,7 +1085,7 @@ most, and closes any further one.
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
   the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
-  `process_memory_limit_bytes` (see [Capacity](#capacity)), `rules`,
+  `process_memory_limit_bytes` (see [Capacity](#capacity)), `topics_not_durable` ([Topics and a lost broker](#topics-and-a-lost-broker)), `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,

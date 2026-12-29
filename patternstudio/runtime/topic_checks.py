@@ -1,4 +1,4 @@
-"""What a worker checks about the topics it depends on before it reads its first event.
+"""What a worker, and in part the API, checks at its start about the topics it depends on.
 
 **The events topics** (:func:`check_events_topic`). Without ``--event-time`` the append times of the
 log decide when things happened, if the topic has them (``message.timestamp.type=LogAppendTime``,
@@ -6,23 +6,32 @@ log decide when things happened, if the topic has them (``message.timestamp.type
 the log says how to change it. If it has append times, the worker writes one time marker
 (:mod:`patternstudio.runtime.markers`): a missing permission would otherwise show only when the
 first absence is pending.
+
+**Every topic** (:func:`check_durability`, the API too). On three or more brokers a topic should
+have three replicas and ``min.insync.replicas`` of 2, so that it neither stops nor loses what it
+confirmed when a broker is lost. Another setting is only a warning and the metric
+``topics_not_durable``: an administrator may want it.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
+    CONFIG_TRIES,
     KAFKA_ERROR_CODES,
     ConfigReader,
+    _confluent,
     read_topic_config,
 )
+from patternstudio.runtime.kafka_config import connection_options
+from patternstudio.runtime.kafka_logs import client_logger
 from patternstudio.runtime.markers import MarkerWriter
 
 logger = logging.getLogger(__name__)
@@ -157,3 +166,163 @@ def _check_marker(
         topic,
         error,
     )
+
+
+# ------------------------------------------------------------ topics and a lost broker
+REPLICAS = 3
+MIN_IN_SYNC = 2
+IN_SYNC_SETTING = "min.insync.replicas"
+
+
+@dataclass(frozen=True)
+class Replication:
+    """``replicas``: of the partition that has the fewest. ``min_in_sync``: the value in force,
+    whether it is a setting of the topic or of the broker."""
+
+    replicas: int
+    min_in_sync: int
+
+
+@dataclass(frozen=True)
+class ClusterAnswer:
+    """The number of brokers, and of each topic its replication or why it is not known."""
+
+    brokers: int
+    topics: Mapping[str, Replication | Exception]
+
+
+Describe = Callable[[Sequence[str]], ClusterAnswer]
+"""Asks the cluster about topics; raises if it does not answer."""
+
+
+@dataclass(frozen=True)
+class WeakTopic:
+    """A topic that has fewer replicas than three, or confirms a record that only one has."""
+
+    topic: str
+    replicas: int
+    min_in_sync: int
+
+
+def durability(topics: Sequence[str], describe: Describe) -> list[WeakTopic]:
+    """The ``topics`` that do not survive a lost broker although the cluster has three or more.
+    Those whose settings are not known are left out."""
+    names = list(dict.fromkeys(topics))
+    answer = describe(names)
+    if answer.brokers < REPLICAS:
+        return []
+    return [
+        WeakTopic(name, found.replicas, found.min_in_sync)
+        for name in names
+        if isinstance(found := answer.topics.get(name), Replication)
+        and (found.replicas < REPLICAS or found.min_in_sync < MIN_IN_SYNC)
+    ]
+
+
+def check_durability(
+    topics: Sequence[str],
+    describe: Describe,
+    *,
+    stop: Callable[[], bool] = lambda: False,
+    beat: Callable[[], None] = lambda: None,
+    sleep: Callable[[float], object] = time.sleep,
+) -> int | None:
+    """How many of ``topics`` :func:`durability` lists, with one warning that names them. ``None``
+    if that is not known: no answer in ``CONFIG_TRIES`` tries, or none of them is listed but some
+    could not be read; a warning names those. Never raises. ``stop`` ends the tries; ``beat`` is
+    called before each."""
+    failure: Exception | None = None
+    for attempt in range(CONFIG_TRIES):
+        if attempt:
+            sleep(1.0)
+        if stop():
+            return None
+        beat()
+        try:
+            answer = describe(list(dict.fromkeys(topics)))
+            break
+        except Exception as exc:  # noqa: BLE001 - any client error
+            failure = exc
+    else:
+        _warn_unknown(dict.fromkeys(topics, failure))
+        return None
+    if stop():
+        return None
+    weak = durability(topics, lambda _: answer)
+    unknown: dict[str, Exception | None] = {}
+    if answer.brokers >= REPLICAS:
+        unknown = {t: why for t, why in answer.topics.items() if isinstance(why, Exception)}
+    if unknown:
+        _warn_unknown(unknown)
+    if weak:
+        logger.warning(
+            "the cluster has %d brokers, but if one is lost these topics can stop or lose what "
+            "they confirmed: %s. They should have %d replicas and %s=%d",
+            answer.brokers,
+            ", ".join(
+                f"{w.topic!r} (replicas {w.replicas}, {IN_SYNC_SETTING} {w.min_in_sync})"
+                for w in weak
+            ),
+            REPLICAS,
+            IN_SYNC_SETTING,
+            MIN_IN_SYNC,
+        )
+    return None if unknown and not weak else len(weak)
+
+
+def _warn_unknown(topics: Mapping[str, Exception | None]) -> None:
+    logger.warning(
+        "it is not known whether these topics survive the loss of a broker: %s. To check their "
+        "replicas and %s this user needs the permission DescribeConfigs on them",
+        ", ".join(f"{topic!r} ({why})" for topic, why in topics.items()),
+        IN_SYNC_SETTING,
+    )
+
+
+def ask_cluster(bootstrap: str, config: Mapping[str, Any], timeout_s: float) -> Describe:
+    """Asks the brokers; ``config`` may hold the options of another client."""
+
+    def describe(topics: Sequence[str]) -> ClusterAnswer:
+        kafka = _confluent()
+        from confluent_kafka import admin as module
+
+        ck: Any = module
+        names = list(dict.fromkeys(topics))
+        admin = ck.AdminClient(
+            {
+                **connection_options(config),
+                "bootstrap.servers": bootstrap,
+                "logger": client_logger(),
+                # to ask about a missing topic would create it
+                "allow.auto.create.topics": False,
+            }
+        )
+        until = time.monotonic() + timeout_s + 1
+
+        def result(future: Any) -> Any:
+            return future.result(max(0.0, until - time.monotonic()))
+
+        # all at once: together they take no longer than one
+        cluster = admin.describe_cluster(request_timeout=timeout_s)
+        described = admin.describe_topics(kafka.TopicCollection(names), request_timeout=timeout_s)
+        settings = admin.describe_configs(
+            [ck.ConfigResource(ck.ResourceType.TOPIC, name) for name in names],
+            request_timeout=timeout_s,
+        )
+        settings = {resource.name: future for resource, future in settings.items()}
+        # the cluster lists only the brokers that are up; the others are still among the replicas
+        brokers = {node.id for node in result(cluster).nodes}
+        found: dict[str, Replication | Exception] = {}
+        for name in names:
+            try:
+                partitions = [
+                    {node.id for node in p.replicas} for p in result(described[name]).partitions
+                ]
+                brokers.update(*partitions)
+                entry = result(settings[name])[IN_SYNC_SETTING]
+                found[name] = Replication(min(map(len, partitions)), int(entry.value))
+            except Exception as exc:  # noqa: BLE001 - e.g. no permission, or no such topic
+                found[name] = exc
+        return ClusterAnswer(len(brokers), found)
+
+    return describe

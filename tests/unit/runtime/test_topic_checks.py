@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from patternstudio.runtime import MarkerDone
+from patternstudio.runtime import MarkerDone, MemoryBroker
 from patternstudio.runtime.__main__ import EXIT_FAILURE, EXIT_OK, build_parser, run
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.topic_checks import (
     MARKER_WAIT_S,
+    ClusterAnswer,
+    Replication,
     TimeSetting,
     TopicCheckError,
+    WeakTopic,
+    ask_cluster,
+    check_durability,
     check_events_topic,
+    durability,
 )
 
 from .fakes import FakeCluster, FakeError, FakeKafkaException, FakeProducer, _rule_json
@@ -212,7 +219,11 @@ class _Refusing(FakeProducer):
 
 
 def _run(
-    tmp_path: Path, settings: dict[str, str], *extra: str, stop_when_asked: bool = False
+    tmp_path: Path,
+    settings: dict[str, str],
+    *extra: str,
+    stop_when_asked: bool = False,
+    describe: Any = None,
 ) -> tuple[int, list[Any], list[str]]:
     cluster = FakeCluster()
     cluster.produce("rules", 0, b"a", _rule_json("a"))
@@ -233,6 +244,7 @@ def _run(
         consumer_factory=consumer_factory,
         producer_factory=_Refusing,
         read_config=read,
+        describe=describe,
         idle_sleep=lambda s: None,
     )
     return code, consumers, asked
@@ -264,3 +276,222 @@ def test_a_stop_during_the_check_does_not_join_the_group(tmp_path: Path) -> None
 def test_event_time_needs_no_check(tmp_path: Path) -> None:
     code, _, asked = _run(tmp_path, APPEND, "--event-time")
     assert (code, asked) == (EXIT_OK, [])
+
+
+# ------------------------------------------------------------ topics and a lost broker
+DENIED = FakeKafkaException(FakeError(29, "TOPIC_AUTHORIZATION_FAILED"))
+SILENT = FakeKafkaException(FakeError(-185, "_TIMED_OUT"))
+
+
+class _Cluster:
+    """Answers with ``topics``: (replicas, min.insync.replicas), or why it does not tell."""
+
+    def __init__(self, brokers: int, failures: int = 0, **topics: tuple[int, int] | Exception):
+        self.brokers, self.failures = brokers, failures
+        self.topics = topics
+        self.asked: list[list[str]] = []
+
+    def __call__(self, topics: Sequence[str]) -> ClusterAnswer:
+        self.asked.append(list(topics))
+        if len(self.asked) <= self.failures:
+            raise SILENT
+        found = {t: self.topics[t] for t in topics}
+        return ClusterAnswer(
+            self.brokers,
+            {t: v if isinstance(v, Exception) else Replication(*v) for t, v in found.items()},
+        )
+
+
+def _count(cluster: _Cluster, **more: Any) -> int | None:
+    return check_durability(list(cluster.topics), cluster, **{"sleep": lambda s: None, **more})
+
+
+@pytest.mark.parametrize("values", [(1, 1), (3, 1), (2, 2), (1, 2)])
+def test_a_weak_topic_is_listed_and_warned_about_once(
+    values: tuple[int, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    cluster = _Cluster(3, e=values, r=(3, 2))
+    assert durability(["e", "r", "e"], cluster) == [WeakTopic("e", *values)]
+    assert _count(cluster) == 1
+    [record] = caplog.records
+    text = record.getMessage()
+    assert record.levelno == logging.WARNING
+    assert f"'e' (replicas {values[0]}, min.insync.replicas {values[1]})" in text
+    assert "'r'" not in text
+
+
+def test_strong_topics_are_not_listed(caplog: pytest.LogCaptureFixture) -> None:
+    assert _count(_Cluster(3, e=(3, 2), r=(5, 3))) == 0
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("brokers", [1, 2])
+def test_a_small_cluster_has_no_weak_topics(brokers: int, caplog: pytest.LogCaptureFixture) -> None:
+    """Nothing could be better there, so what is not known does not matter either."""
+    cluster = _Cluster(brokers, e=(1, 1), r=DENIED)
+    assert durability(["e", "r"], cluster) == []
+    assert _count(cluster) == 0
+    assert not caplog.records
+
+
+def test_a_refused_topic_is_named_and_the_others_are_checked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cluster = _Cluster(3, e=DENIED, r=(1, 1))
+    assert _count(cluster) == 1
+    assert len(cluster.asked) == 1
+    unknown, weak = (r.getMessage() for r in caplog.records)
+    assert "'e'" in unknown and "DescribeConfigs" in unknown and "AUTHORIZATION" in unknown
+    assert "'r'" in weak and "'e'" not in weak
+
+
+def test_what_is_not_known_is_not_zero(caplog: pytest.LogCaptureFixture) -> None:
+    assert _count(_Cluster(3, e=DENIED, r=(3, 2))) is None
+    assert len(caplog.records) == 1
+
+
+def test_no_answer_is_a_warning_with_the_topics(caplog: pytest.LogCaptureFixture) -> None:
+    time, beats = _Time(), []
+    cluster = _Cluster(3, failures=99, e=(1, 1), r=(1, 1))
+    assert _count(cluster, sleep=time.sleep, beat=lambda: beats.append(time.now)) is None
+    assert beats == [0, 1, 2]
+    [record] = caplog.records
+    assert "'e'" in record.getMessage() and "'r'" in record.getMessage()
+    assert "_TIMED_OUT" in record.getMessage()
+
+
+def test_a_second_try_may_get_the_answer(caplog: pytest.LogCaptureFixture) -> None:
+    assert _count(_Cluster(3, failures=1, e=(3, 2))) == 0
+    assert not caplog.records
+
+
+def test_a_stop_ends_the_durability_check(caplog: pytest.LogCaptureFixture) -> None:
+    cluster = _Cluster(3, failures=1, e=(1, 1))
+    assert _count(cluster, stop=lambda: bool(cluster.asked)) is None
+    assert len(cluster.asked) == 1
+    assert not caplog.records
+
+
+# what the client library answers
+class _Future:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    def result(self, timeout: float) -> Any:
+        if isinstance(self.value, Exception):
+            raise self.value
+        return self.value
+
+
+def _nodes(*ids: int) -> list[Any]:
+    return [SimpleNamespace(id=i) for i in ids]
+
+
+def _admin(
+    monkeypatch: pytest.MonkeyPatch,
+    up: Sequence[int],
+    partitions: Mapping[str, list[Sequence[int]] | Exception],
+    settings: Mapping[str, Mapping[str, Any] | Exception],
+) -> list[dict[str, Any]]:
+    module = pytest.importorskip("confluent_kafka.admin")
+    made: list[dict[str, Any]] = []
+
+    class Admin:
+        def __init__(self, conf: dict[str, Any]) -> None:
+            made.append(conf)
+
+        def describe_cluster(self, **_: Any) -> Any:
+            return _Future(SimpleNamespace(nodes=_nodes(*up)))
+
+        def describe_topics(self, topics: Any, **_: Any) -> Any:
+            def described(value: Any) -> Any:
+                if isinstance(value, Exception):
+                    return value
+                return SimpleNamespace(
+                    partitions=[SimpleNamespace(replicas=_nodes(*ids)) for ids in value]
+                )
+
+            return {name: _Future(described(value)) for name, value in partitions.items()}
+
+        def describe_configs(self, resources: Any, **_: Any) -> Any:
+            return {r: _Future(settings[r.name]) for r in resources}
+
+    monkeypatch.setattr(module, "AdminClient", Admin)
+    return made
+
+
+def _min(value: str, **more: Any) -> dict[str, Any]:
+    return {"min.insync.replicas": SimpleNamespace(value=value, **more)}
+
+
+def test_the_question_to_the_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The partition with the fewest replicas counts, and a value that comes from the broker's own
+    settings as much as one of the topic."""
+    made = _admin(
+        monkeypatch,
+        [1, 2, 3],
+        {"e": [[1, 2, 3], [2]], "r": [[1, 2, 3]], "x": DENIED, "y": [[1, 2, 3]]},
+        {"e": _min("1"), "r": _min("2", source=4, is_default=True), "x": _min("2"), "y": DENIED},
+    )
+    config = {"security.protocol": "SSL", "group.id": "g", "auto.offset.reset": "earliest"}
+    answer = ask_cluster("k:1", config, 1.0)(["e", "r", "x", "y", "e"])
+    assert answer.brokers == 3
+    assert answer.topics == {
+        "e": Replication(1, 1),
+        "r": Replication(3, 2),
+        "x": DENIED,
+        "y": DENIED,
+    }
+    [conf] = made
+    assert (conf["bootstrap.servers"], conf["security.protocol"]) == ("k:1", "SSL")
+    assert conf["allow.auto.create.topics"] is False
+    assert "group.id" not in conf
+
+
+def test_a_broker_that_is_down_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cluster lists only the brokers that are up; the replicas name the third."""
+    _admin(monkeypatch, [1, 2], {"e": [[1], [3]], "r": [[2]]}, {"e": _min("1"), "r": _min("1")})
+    assert ask_cluster("k:1", {}, 1.0)(["e", "r"]).brokers == 3
+
+
+def test_an_answer_without_the_setting_is_not_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    _admin(monkeypatch, [1, 2, 3], {"e": [[1, 2, 3]]}, {"e": {}})
+    assert isinstance(ask_cluster("k:1", {}, 1.0)(["e"]).topics["e"], Exception)
+
+
+def test_the_worker_checks_every_topic_it_uses(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from patternstudio.runtime import Worker
+
+    seen: list[int | None] = []
+    monkeypatch.setattr(Worker, "run", lambda self, *_, **__: seen.append(self.topics_not_durable))
+    names = {"t": (3, 2), "rules": (1, 1), "patternstudio.alerts": (3, 1), "dead": (3, 2)}
+    cluster = _Cluster(3, **names)  # type: ignore[arg-type]
+    options = ("--event-time", "--dead-letter-topic", "dead")
+    code, _, _ = _run(tmp_path, CREATE, *options, describe=cluster)
+    assert code == EXIT_OK
+    assert cluster.asked == [["t", "rules", "patternstudio.alerts", "dead"]]
+    assert seen == [2]
+    assert "'rules' (replicas 1, min.insync.replicas 1)" in caplog.text
+
+
+def test_the_worker_starts_without_an_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    code, consumers, _ = _run(tmp_path, CREATE, "--event-time", describe=_Cluster(3, failures=99))
+    assert code == EXIT_OK
+    assert any(c.conf["group.id"] == "g1" for c in consumers)
+    assert "min.insync.replicas" in caplog.text
+
+
+@pytest.mark.parametrize("n", [0, 2])
+def test_the_metric_of_the_worker(n: int) -> None:
+    from patternstudio.runtime.metrics import Metrics
+
+    from .test_worker_core import _worker
+
+    worker, _ = _worker(MemoryBroker({"t": 1}))
+    assert "topics_not_durable" not in Metrics.from_worker(worker).snapshot()
+    worker.topics_not_durable = n
+    assert Metrics.from_worker(worker).snapshot()["topics_not_durable"] == n
