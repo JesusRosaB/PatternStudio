@@ -29,6 +29,10 @@ backend and the webhooks: give a container a longer grace period (45 s). At most
 ``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
 others get 503. A connection that is silent or sends its request too slowly is closed.
 
+With Kafka, a thread asks once at the start whether the topics survive a lost broker
+(:func:`patternstudio.runtime.topic_checks.check_durability`): a warning and the metric
+``topics_not_durable`` tell if not. The server does not wait for it.
+
 **Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
 the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
 the error only. uvicorn's access log is off, because it would show query strings; the API's own
@@ -58,6 +62,7 @@ from patternstudio.api.streams import STREAM_NAME_RE
 
 if TYPE_CHECKING:
     from patternstudio.api.backend import Backend
+    from patternstudio.api.metrics import Metrics
     from patternstudio.api.replica import Replica
     from patternstudio.api.webhook_delivery import WebhookDelivery
 
@@ -305,6 +310,30 @@ def build_delivery(
     )
 
 
+CLUSTER_TIMEOUT_S = 5.0
+
+
+def start_durability_check(
+    args: argparse.Namespace, metrics: Metrics, stopped: threading.Event
+) -> None:
+    """Checks the topics in a thread of its own, because Kafka may not answer yet."""
+    from patternstudio.runtime.kafka_config import connection_config
+    from patternstudio.runtime.topic_checks import ask_cluster, check_durability
+
+    config = connection_config(args.kafka_config_file)
+    describe = ask_cluster(args.bootstrap, config, CLUSTER_TIMEOUT_S)
+    topics = [events_source(args)[0], args.rules_topic, args.alerts_topic]
+    if args.config_topic is not None:
+        topics += [args.config_topic, args.webhooks_topic]
+
+    def check() -> None:
+        metrics.topics_not_durable = check_durability(
+            topics, describe, stop=stopped.is_set, sleep=stopped.wait
+        )
+
+    threading.Thread(target=check, name="durability", daemon=True).start()
+
+
 def serve(args: argparse.Namespace, settings: Settings) -> int:
     """Run the server until a signal; returns the exit code (see the module doc)."""
     from patternstudio.runtime.kafka import KafkaUnavailableError
@@ -380,11 +409,16 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), on_signal)
+    stopped = threading.Event()
+    if not args.embedded:
+        start_durability_check(args, app.state.metrics, stopped)
     try:
         server.run()
     except SystemExit:  # uvicorn's own codes for a failed bind or startup; its 3 is not ours
-        stopped = replica is not None and replica.cancelled  # by a signal, during the start
-        return EXIT_OK if stopped else EXIT_FAILURE
+        cancelled = replica is not None and replica.cancelled  # by a signal, during the start
+        return EXIT_OK if cancelled else EXIT_FAILURE
+    finally:
+        stopped.set()
     return EXIT_OK if server.started else EXIT_FAILURE
 
 

@@ -9,13 +9,15 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from patternstudio.api.__main__ import (
     EXIT_FAILURE,
@@ -32,6 +34,7 @@ from patternstudio.api.__main__ import (
 )
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
+from patternstudio.runtime.topic_checks import ClusterAnswer, Replication
 
 from ..envs import clean_env
 from .conftest import TOKEN
@@ -553,3 +556,94 @@ def test_log_lines_hold_the_error_type_but_no_traceback() -> None:
     assert "4111" not in line and "Traceback" not in line and "secret" not in line
     assert "\n" not in line
     assert record.exc_text is not None  # the record itself is left alone
+
+
+# ------------------------------------------------------------ topics and a lost broker
+def _served_metrics(
+    monkeypatch: pytest.MonkeyPatch, describe: Any, argv: list[str], done: Callable[[], bool]
+) -> tuple[str, list[Any]]:
+    """What ``GET /v2/metrics`` says once ``done()``, and which clusters were asked."""
+    asked: list[Any] = []
+    shown: list[str] = []
+
+    def ask_cluster(bootstrap: str, config: Any, timeout_s: float) -> Any:
+        asked.append((bootstrap, dict(config)))
+        return describe
+
+    def run(server: Any) -> None:
+        deadline = time.monotonic() + 30
+        while not done():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        client = TestClient(server.config.app)  # without its lifespan: no broker is needed
+        shown.append(client.get("/v2/metrics").text)
+        server.started = True
+
+    monkeypatch.setattr("patternstudio.runtime.topic_checks.ask_cluster", ask_cluster)
+    monkeypatch.setattr("patternstudio.api.server.ApiServer.run", run)
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+    monkeypatch.setattr("patternstudio.api.__main__.signal.signal", lambda *_: None)
+    settings = Settings(auth_disabled=True)
+    assert serve(build_parser().parse_args(["serve", *argv]), settings) == 0
+    return shown[0], asked
+
+
+def _check_ended() -> bool:
+    return not any(t.name == "durability" for t in threading.enumerate())
+
+
+def test_topics_that_do_not_survive_a_lost_broker_are_in_the_metrics(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pytest.importorskip("confluent_kafka")
+    topics: list[list[str]] = []
+
+    def describe(names: Any) -> ClusterAnswer:
+        topics.append(list(names))
+        strong = {name: Replication(3, 2) for name in names}
+        return ClusterAnswer(3, strong | {"al": Replication(1, 1)})
+
+    argv = [*REPLICATED, "--shared-events-topic", "ev", "--rules-topic", "ru"]
+    argv += ["--alerts-topic", "al"]
+    text, asked = _served_metrics(monkeypatch, describe, argv, _check_ended)
+    assert "patternstudio_topics_not_durable 1\n" in text
+    assert topics == [["ev", "ru", "al", "cfg", "patternstudio.webhooks"]]
+    assert asked == [("k:9092", {})]
+    warnings = [r.getMessage() for r in caplog.records if "min.insync.replicas" in r.getMessage()]
+    assert len(warnings) == 1 and "'al' (replicas 1, min.insync.replicas 1)" in warnings[0]
+
+
+def test_no_answer_about_the_topics_does_not_stop_the_api(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pytest.importorskip("confluent_kafka")
+
+    def describe(names: Any) -> ClusterAnswer:
+        raise RuntimeError("no broker")
+
+    argv = ["--bootstrap", "k:9092", "--events-topic", "ev"]
+    text, _ = _served_metrics(monkeypatch, describe, argv, _check_ended)
+    assert "topics_not_durable" not in text
+    [warning] = [r.getMessage() for r in caplog.records if "no broker" in r.getMessage()]
+    assert "'ev'" in warning and "'patternstudio.rules'" in warning
+
+
+def test_the_api_does_not_wait_for_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("confluent_kafka")
+    asked, release = threading.Event(), threading.Event()
+
+    def describe(names: Any) -> ClusterAnswer:
+        asked.set()
+        assert release.wait(30)
+        return ClusterAnswer(1, {})
+
+    try:
+        text, _ = _served_metrics(monkeypatch, describe, ["--bootstrap", "k:9092"], asked.is_set)
+        assert "topics_not_durable" not in text
+    finally:
+        release.set()
+
+
+def test_the_embedded_api_asks_no_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    text, asked = _served_metrics(monkeypatch, None, ["--embedded"], lambda: True)
+    assert asked == [] and "topics_not_durable" not in text

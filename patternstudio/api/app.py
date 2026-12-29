@@ -314,6 +314,7 @@ def create_app(
     app.state.backend = backend
     app.state.replica = replica
     app.state.alert_streams = ctx.alert_streams
+    app.state.metrics = ctx.metrics
     app.state.token_digests = digests(settings.tokens)
 
     @app.exception_handler(ApiError)
