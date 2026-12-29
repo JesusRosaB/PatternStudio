@@ -42,10 +42,17 @@ def rules_follower(log: FakeLog, **kw: Any) -> RulesFollower:
     return RulesFollower(BOOTSTRAP, RULES, RulesTopic(), **(follower_options(log) | kw))
 
 
-def replica(log: FakeLog, expected: Meta = META, **kw: Any) -> Replica:
-    """One instance, not started."""
+def replica(
+    log: FakeLog,
+    expected: Meta = META,
+    *,
+    monotonic: Callable[[], float] | None = None,
+    **kw: Any,
+) -> Replica:
+    """One instance, not started. ``monotonic`` is the clock of its config reader."""
     options = {"max_versions": 100, "timeout_s": 5.0, "load_timeout_s": 3.0, "tend_every_s": 0.01}
-    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **follower_options(log))
+    clock = {} if monotonic is None else {"monotonic": monotonic, "look": log.probe(monotonic)}
+    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **(follower_options(log) | clock))
     writer = ConfigWriter(BOOTSTRAP, CONFIG, RULES, reader, producer_factory=log.producer)
     return Replica(reader, rules_follower(log), writer, expected, **(options | kw))
 

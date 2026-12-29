@@ -3,6 +3,7 @@ loss of one, without Docker. ``tests/integration/test_ha_stack.py`` starts them.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -460,3 +461,12 @@ def test_an_sd_card_gives_a_warning_and_an_emmc_does_not(
     done = node.check("echo", "started")
     assert done.stdout == "started\n"
     assert ("on an SD card (mmcblk0)" in done.stderr) is warned
+
+
+def test_the_api_is_healthy_when_it_is_ready() -> None:
+    check = re.search(r"^    healthcheck:\n      test: (\[.*\])\n", _service("api"), re.MULTILINE)
+    assert check, "the api has no healthcheck"
+    assert json.loads(check[1])[-1].endswith(
+        "u.urlopen('http://127.0.0.1:8000/v2/ready', timeout=4)"
+    )
+    assert "      - --port=8000\n" in _service("api")

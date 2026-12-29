@@ -374,6 +374,19 @@
         "title": "LimitsOut",
         "type": "object"
       },
+      "ReadyOut": {
+        "properties": {
+          "ready": {
+            "title": "Ready",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ready"
+        ],
+        "title": "ReadyOut",
+        "type": "object"
+      },
       "Rejection": {
         "properties": {
           "index": {
@@ -390,6 +403,77 @@
           "reason"
         ],
         "title": "Rejection",
+        "type": "object"
+      },
+      "RuleChangeOut": {
+        "description": "The answer of a rule change: ``rules_position`` is the offset after the change in the rules\ntopic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing\nwas written there, or there is no rules topic.",
+        "properties": {
+          "created_at_ms": {
+            "title": "Created At Ms",
+            "type": "integer"
+          },
+          "deploy_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deploy Error"
+          },
+          "deploy_status": {
+            "title": "Deploy Status",
+            "type": "string"
+          },
+          "invalid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalid"
+          },
+          "rule": {
+            "additionalProperties": true,
+            "title": "Rule",
+            "type": "object"
+          },
+          "rules_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rules Position"
+          },
+          "updated_at_ms": {
+            "title": "Updated At Ms",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rule",
+          "version",
+          "deploy_status",
+          "deploy_error",
+          "created_at_ms",
+          "updated_at_ms",
+          "invalid",
+          "rules_position"
+        ],
+        "title": "RuleChangeOut",
         "type": "object"
       },
       "RuleListOut": {
@@ -910,7 +994,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Ai Generate",
@@ -1029,7 +1113,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Query Alerts",
@@ -1147,7 +1231,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Stream Alerts",
@@ -1368,7 +1452,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Ingest Batch",
@@ -1480,7 +1564,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Ingest One",
@@ -1659,6 +1743,46 @@
         ]
       }
     },
+    "/v2/ready": {
+      "get": {
+        "description": "Open (no token), for load balancers. 200 once the instance has started, unless it is\nstopping; with a config topic also only while its state was confirmed within the last\n30 s. Otherwise 503 ``not_ready``, without details.",
+        "operationId": "ready_v2_ready_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
+          }
+        },
+        "security": [],
+        "summary": "Ready"
+      }
+    },
     "/v2/rules": {
       "get": {
         "description": "The stored rules by id. ``invalid`` says why this release refuses a rule that an older\none stored; it does not run and must be replaced or deleted.",
@@ -1725,6 +1849,26 @@
               ],
               "title": "After"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -1736,7 +1880,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -1775,6 +1927,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "List Rules",
@@ -1799,11 +1969,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StoredRuleOut"
+                  "$ref": "#/components/schemas/RuleChangeOut"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1891,7 +2069,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Create Rule",
@@ -2008,7 +2186,21 @@
         ],
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "PatternStudio-Rules-Position": {
+                "description": "With a config topic, when the rules topic was written: the offset after the change, as rules_position in the other answers of rule changes.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2076,7 +2268,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Delete Rule",
@@ -2096,6 +2288,26 @@
               "title": "Rule Id",
               "type": "string"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -2107,7 +2319,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2135,7 +2355,15 @@
                 }
               }
             },
-            "description": "Not found."
+            "description": "Not found.",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -2156,6 +2384,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Get Rule",
@@ -2229,11 +2475,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StoredRuleOut"
+                  "$ref": "#/components/schemas/RuleChangeOut"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -2331,7 +2585,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Replace Rule",
@@ -2360,11 +2614,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StoredRuleOut"
+                  "$ref": "#/components/schemas/RuleChangeOut"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2432,7 +2694,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Disable Rule",
@@ -2461,11 +2723,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StoredRuleOut"
+                  "$ref": "#/components/schemas/RuleChangeOut"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2543,7 +2813,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Enable Rule",
@@ -2579,6 +2849,26 @@
               "title": "Lang",
               "type": "string"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -2590,7 +2880,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2618,7 +2916,15 @@
                 }
               }
             },
-            "description": "Not found."
+            "description": "Not found.",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -2639,6 +2945,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Explain Stored",
@@ -2691,6 +3015,26 @@
               ],
               "title": "Before"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -2702,7 +3046,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2730,7 +3082,15 @@
                 }
               }
             },
-            "description": "Not found."
+            "description": "Not found.",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -2751,6 +3111,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "List Versions",
@@ -2783,6 +3161,26 @@
               "title": "Version",
               "type": "integer"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -2794,7 +3192,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2822,7 +3228,15 @@
                 }
               }
             },
-            "description": "Not found."
+            "description": "Not found.",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -2843,6 +3257,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Get Version",
@@ -2882,11 +3314,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StoredRuleOut"
+                  "$ref": "#/components/schemas/RuleChangeOut"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -2964,7 +3404,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Restore Version",
@@ -2976,6 +3416,28 @@
     "/v2/streams": {
       "get": {
         "operationId": "list_streams_v2_streams_get",
+        "parameters": [
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2985,7 +3447,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3005,6 +3475,16 @@
               }
             }
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation error."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -3014,6 +3494,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "List Streams",
@@ -3039,7 +3537,15 @@
         ],
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3088,6 +3594,16 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Delete Stream",
@@ -3107,6 +3623,26 @@
               "title": "Name",
               "type": "string"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -3118,7 +3654,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3146,7 +3690,15 @@
                 }
               }
             },
-            "description": "Not found."
+            "description": "Not found.",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -3167,6 +3719,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Get Stream",
@@ -3207,7 +3777,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "201": {
             "content": {
@@ -3217,7 +3795,15 @@
                 }
               }
             },
-            "description": "The stream was created."
+            "description": "The stream was created.",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -3286,6 +3872,16 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Put Stream",
@@ -3352,6 +3948,28 @@
       "get": {
         "description": "With a config topic one instance delivers each webhook. The others answer\n``owned: false`` and ``stats: null``.",
         "operationId": "list_webhooks_v2_webhooks_get",
+        "parameters": [
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3361,7 +3979,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3381,6 +4007,16 @@
               }
             }
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation error."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -3390,6 +4026,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "List Webhooks",
@@ -3419,7 +4073,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -3507,7 +4169,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Create Webhook",
@@ -3533,7 +4195,15 @@
         ],
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Config-Position": {
+                "description": "With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3591,7 +4261,7 @@
                 }
               }
             },
-            "description": "Backend unavailable, busy for too long, or shutting down."
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready)."
           }
         },
         "summary": "Delete Webhook",
@@ -3610,6 +4280,26 @@
               "title": "Webhook Id",
               "type": "string"
             }
+          },
+          {
+            "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+            "in": "header",
+            "name": "PatternStudio-Config-Position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The highest position that the client got in an answer of a change: the answer includes that change.",
+              "title": "Patternstudio-Config-Position"
+            }
           }
         ],
         "responses": {
@@ -3621,7 +4311,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -3649,7 +4347,15 @@
                 }
               }
             },
-            "description": "Not found."
+            "description": "Not found.",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -3670,6 +4376,24 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready).",
+            "headers": {
+              "PatternStudio-Stale": {
+                "description": "With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Get Webhook",

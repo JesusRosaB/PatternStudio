@@ -429,6 +429,10 @@ Nothing has to be done. The partitions that it led get another leader, and its w
 10 s. Requests that send events wait up to 30 s for that; a client that gets no answer or a 503 sends the events again, and some can then be stored twice.
 Clients that used the API of the lost machine must change to another one.
 
+A load balancer in front of the three APIs checks `/v2/ready` on each, with `GET`, `HEAD` or `OPTIONS` and no token: 200 means
+the API may get requests, 503 `not_ready` that it is starting, stopping, cannot confirm its state with Kafka, or waits for an
+import. `/v2/health` only says that the process lives; do not use it for this.
+
 Until the machine is back, the loss of a second one stops everything, so repair it soon. When it returns, Kafka copies what it missed.
 `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing once that is done.
 

@@ -9,17 +9,20 @@ from fastapi import APIRouter, Body, Query, Request, Response
 from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict
 
-from patternstudio.api.changes import Change
+from patternstudio.api.changes import Change, Done
 from patternstudio.api.context import (
     ApiContext,
+    config_read,
     ensure_runnable,
     ensure_safe_regex,
     log,
+    position_headers,
     store_errors,
 )
 from patternstudio.api.errors import ApiError
 from patternstudio.api.messages import lang_of, translate
 from patternstudio.api.schemas import (
+    RuleChangeOut,
     RuleId,
     StoredRuleOut,
     VersionOut,
@@ -81,11 +84,20 @@ def _version_out(v: RuleVersion | InvalidVersion, lang: Lang) -> VersionOut:
     }
 
 
+def _changed(done: Done[StoredRule], response: Response) -> RuleChangeOut:
+    """The answer of a rule change. ``rules_position`` can be compared with
+    ``patternstudio_rule_feed_position`` of the workers; ``None`` when nothing was written to the
+    rules topic, or without one."""
+    response.headers.update(position_headers(done))
+    return {**stored_out(done.value), "rules_position": done.rules_position}
+
+
 def build_rules_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["rules"])
+    reads = [config_read(ctx)]
 
-    @router.post("/rules", status_code=201, response_model=StoredRuleOut)
-    def create_rule(payload: Payload, response: Response) -> StoredRuleOut:
+    @router.post("/rules", status_code=201, response_model=RuleChangeOut)
+    def create_rule(payload: Payload, response: Response) -> RuleChangeOut:
         rule = parse_rule_payload(payload, ctx.settings)
         ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
@@ -100,11 +112,11 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 stored = change.rules.create(rule)
             return change.publish(stored)
 
-        stored = ctx.changes.run(work).value
+        done = ctx.changes.run(work)
         response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
-        return stored_out(stored)
+        return _changed(done, response)
 
-    @router.get("/rules", response_model=RuleListOut)
+    @router.get("/rules", response_model=RuleListOut, dependencies=reads)
     def list_rules(
         request: Request,
         enabled: bool | None = None,
@@ -129,7 +141,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         ensure_safe_regex(rule, ctx.settings)
         return _explain_out(explain(rule, body.lang))
 
-    @router.get("/rules/{rule_id}/explain", response_model=ExplainOut)
+    @router.get("/rules/{rule_id}/explain", response_model=ExplainOut, dependencies=reads)
     def explain_stored(
         rule_id: RuleId, lang: Annotated[Literal["en", "es"], Query()] = "en"
     ) -> ExplainOut:
@@ -137,7 +149,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             stored = ctx.store.get(rule_id)
         return _explain_out(explain(stored.rule, lang))
 
-    @router.get("/rules/{rule_id}", response_model=StoredRuleOut)
+    @router.get("/rules/{rule_id}", response_model=StoredRuleOut, dependencies=reads)
     def get_rule(rule_id: RuleId) -> StoredRuleOut:
         with store_errors():
             return stored_out(ctx.store.get(rule_id))
@@ -162,13 +174,14 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             {"version": now[0], "updated_at_ms": now[1]},
         )
 
-    @router.put("/rules/{rule_id}", response_model=StoredRuleOut)
+    @router.put("/rules/{rule_id}", response_model=RuleChangeOut)
     def replace_rule(
         rule_id: RuleId,
         payload: Payload,
+        response: Response,
         expected_version: Annotated[int | None, Query(ge=1, le=MAX_VERSION_NO)] = None,
         expected_updated_at_ms: Annotated[int | None, Query(ge=0, le=_INT64)] = None,
-    ) -> StoredRuleOut:
+    ) -> RuleChangeOut:
         """Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from
         the stored rule, only if it has not changed since: else 409 ``version_conflict``."""
         rule = parse_rule_payload(payload, ctx.settings)
@@ -185,7 +198,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 stored = change.rules.replace(rule)
             return change.publish(stored)
 
-        return stored_out(ctx.changes.run(work).value)
+        return _changed(ctx.changes.run(work), response)
 
     @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
     def delete_rule(rule_id: RuleId) -> Response:
@@ -215,10 +228,10 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                     },
                 ) from None
 
-        ctx.changes.run(work)
-        return Response(status_code=204)
+        done = ctx.changes.run(work)
+        return Response(status_code=204, headers=position_headers(done))
 
-    def _set_enabled(rule_id: str, enabled: bool) -> StoredRuleOut:
+    def _set_enabled(rule_id: str, enabled: bool, response: Response) -> RuleChangeOut:
         def work(change: Change) -> StoredRule:
             with store_errors():
                 rule = change.rules.get(rule_id).rule  # an unreadable one: refused before the write
@@ -229,17 +242,17 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 stored = change.rules.set_enabled(rule_id, enabled)
             return change.publish(stored)
 
-        return stored_out(ctx.changes.run(work).value)
+        return _changed(ctx.changes.run(work), response)
 
-    @router.post("/rules/{rule_id}/enable", response_model=StoredRuleOut)
-    def enable_rule(rule_id: RuleId) -> StoredRuleOut:
-        return _set_enabled(rule_id, True)
+    @router.post("/rules/{rule_id}/enable", response_model=RuleChangeOut)
+    def enable_rule(rule_id: RuleId, response: Response) -> RuleChangeOut:
+        return _set_enabled(rule_id, True, response)
 
-    @router.post("/rules/{rule_id}/disable", response_model=StoredRuleOut)
-    def disable_rule(rule_id: RuleId) -> StoredRuleOut:
-        return _set_enabled(rule_id, False)
+    @router.post("/rules/{rule_id}/disable", response_model=RuleChangeOut)
+    def disable_rule(rule_id: RuleId, response: Response) -> RuleChangeOut:
+        return _set_enabled(rule_id, False, response)
 
-    @router.get("/rules/{rule_id}/versions", response_model=VersionListOut)
+    @router.get("/rules/{rule_id}/versions", response_model=VersionListOut, dependencies=reads)
     def list_versions(
         request: Request,
         rule_id: RuleId,
@@ -257,13 +270,15 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             "next_before": page[-1].version if len(found) > limit else None,
         }
 
-    @router.get("/rules/{rule_id}/versions/{version}", response_model=VersionOut)
+    @router.get(
+        "/rules/{rule_id}/versions/{version}", response_model=VersionOut, dependencies=reads
+    )
     def get_version(rule_id: RuleId, version: VersionNo, request: Request) -> VersionOut:
         with store_errors():
             return _version_out(ctx.store.get_version(rule_id, version), lang_of(request))
 
-    @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=StoredRuleOut)
-    def restore_version(rule_id: RuleId, version: VersionNo) -> StoredRuleOut:
+    @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=RuleChangeOut)
+    def restore_version(rule_id: RuleId, version: VersionNo, response: Response) -> RuleChangeOut:
         def work(change: Change) -> StoredRule:
             with store_errors():
                 old = change.rules.get_version(rule_id, version)
@@ -277,6 +292,6 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 stored = change.rules.replace(rule, note=f"restore of version {version}")
             return change.publish(stored)
 
-        return stored_out(ctx.changes.run(work).value)
+        return _changed(ctx.changes.run(work), response)
 
     return router

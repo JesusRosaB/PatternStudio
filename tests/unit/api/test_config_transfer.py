@@ -527,6 +527,45 @@ def test_instances_that_start_during_an_import_are_not_ready_until_its_end(
         waiting.stop()
 
 
+def test_during_an_import_the_api_is_not_ready_and_refuses_changes(
+    cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from patternstudio.api.app import create_app
+    from patternstudio.api.settings import Settings
+
+    from .conftest import TOKEN
+
+    path = many(tmp_path / "many.db")
+    monkeypatch.setattr(config_transfer, "BATCH_RECORDS", 7)
+    kill_after(monkeypatch, 2)
+    with pytest.raises(Killed):
+        imported(path, cluster.instance())
+    monkeypatch.setattr(config_transfer, "_persist", PERSIST)
+    app = create_app(Settings(tokens=(TOKEN,)), replica=replica(cluster.log))
+    with TestClient(
+        app, raise_server_exceptions=False, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as client:
+        for method in ("GET", "HEAD", "OPTIONS"):
+            r = client.request(method, "/v2/ready")
+            assert r.status_code == 503, method
+        assert client.get("/v2/ready").json()["error"]["code"] == "not_ready"
+        ends = cluster.log.end_of(CONFIG)
+        changes = [
+            client.post("/v2/rules", json=threshold("new")),
+            client.put("/v2/streams/s", json={"fields": {"t": "number"}}),
+            client.delete("/v2/rules/r00"),
+        ]
+        for r in changes:
+            assert (r.status_code, r.json()["error"]["code"]) == (503, "not_ready"), r.text
+        assert cluster.log.end_of(CONFIG) == ends
+        imported(path, cluster.instance())
+        until(lambda: client.get("/v2/ready").status_code == 200)
+        assert client.get("/v2/ready").json() == {"ready": True}
+        assert client.post("/v2/rules", json=threshold("new")).status_code == 201
+
+
 def until(condition: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 20
     while not condition():

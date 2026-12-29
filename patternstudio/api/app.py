@@ -27,7 +27,12 @@ from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorize
 from patternstudio.api.backend import Backend, BackendDeployer
 from patternstudio.api.changes import Changes, LocalChanges
 from patternstudio.api.console import console_routes, is_console_request
-from patternstudio.api.context import ApiContext
+from patternstudio.api.context import (
+    CONFIG_POSITION,
+    POSITION_HEADERS,
+    ApiContext,
+    stale_headers,
+)
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
@@ -57,6 +62,9 @@ from patternstudio.nl.provider import NLProvider
 log = logging.getLogger("patternstudio.api")
 
 MAX_LOC_PARTS = 10  # of the location of one validation error
+OPEN = frozenset(
+    {("GET", "/v2/health"), *((method, "/v2/ready") for method in ("GET", "HEAD", "OPTIONS"))}
+)  # without a token; load balancers check /v2/ready with HEAD or OPTIONS as well
 
 _HTTP_CODES = {
     400: "bad_request",
@@ -153,10 +161,31 @@ class HealthOut(TypedDict):
     limits: LimitsOut
 
 
+class ReadyOut(TypedDict):
+    ready: bool
+
+
+class Readiness:
+    """Whether this instance should get requests (``GET /v2/ready``): it has started and is not
+    stopping, and with a config topic its state was confirmed within the last ``CONFIRMED_S``.
+    Alerts that cannot be read are no reason: rules and ingestion still work."""
+
+    def __init__(self, replica: Replica | None) -> None:
+        self._replica = replica
+        self.started = False
+        self.stopping = False
+
+    def ready(self) -> bool:
+        if not self.started or self.stopping:
+            return False
+        return self._replica is None or self._replica.confirmed()
+
+
 class AuthMiddleware:
     """Default-deny auth for every http/websocket request.
 
-    Open are ``GET /v2/health`` and, unless it is off, the static files of the console.
+    Open are ``GET /v2/health``, ``GET``, ``HEAD`` and ``OPTIONS /v2/ready`` and, unless it is
+    off, the static files of the console.
     """
 
     def __init__(self, app: ASGIApp, settings: Settings, cors: bool) -> None:
@@ -178,7 +207,7 @@ class AuthMiddleware:
         headers = Headers(scope=scope)
         if kind == "http":
             method = scope["method"]
-            if method == "GET" and scope["path"] == "/v2/health":
+            if (method, scope["path"]) in OPEN:
                 await self.app(scope, receive, send)
                 return
             if self.console and is_console_request(scope):
@@ -279,6 +308,7 @@ def create_app(
         alert_streams=AlertStreams(settings.sse_heartbeat_s, settings.sse_send_timeout_s),
         nl=nl,
     )
+    readiness = Readiness(replica)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -291,8 +321,10 @@ def create_app(
             try:
                 await _lifespan_step("backend start", ctx.backend.start)
                 await _lifespan_step("webhooks start", ctx.webhooks.start, ctx.backend.alerts())
+                readiness.started = True
                 yield
             finally:
+                readiness.stopping = True
                 ctx.alert_streams.close_all()
                 try:
                     await _lifespan_step("backend stop", ctx.backend.stop)
@@ -315,6 +347,7 @@ def create_app(
     app.state.replica = replica
     app.state.alert_streams = ctx.alert_streams
     app.state.metrics = ctx.metrics
+    app.state.readiness = readiness
     app.state.token_digests = digests(settings.tokens)
 
     @app.exception_handler(ApiError)
@@ -322,7 +355,8 @@ def create_app(
         lang = lang_of(request)
         message = translate(exc.message, lang)
         details = translate_details(exc.details, lang)
-        return error_response(exc.status, exc.code, message, details, exc.headers)
+        headers = {**stale_headers(request), **(exc.headers or {})}
+        return error_response(exc.status, exc.code, message, details, headers or None)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -368,6 +402,20 @@ def create_app(
             },
         }
 
+    @app.get("/v2/ready", response_model=ReadyOut)
+    async def ready() -> ReadyOut:
+        """Open (no token), for load balancers. 200 once the instance has started, unless it is
+        stopping; with a config topic also only while its state was confirmed within the last
+        30 s. Otherwise 503 ``not_ready``, without details."""
+        if not readiness.ready():
+            raise ApiError(503, "not_ready", "this instance is not ready")
+        return {"ready": True}
+
+    @app.api_route("/v2/ready", methods=["HEAD", "OPTIONS"], include_in_schema=False)
+    async def ready_check() -> ReadyOut:
+        """The same, for the checks of load balancers that do not send ``GET``."""
+        return await ready()
+
     app.include_router(build_rules_router(ctx))
     app.include_router(build_validate_router(ctx))
     app.include_router(build_streams_router(ctx))
@@ -393,7 +441,8 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
+            allow_headers=["Authorization", "Content-Type", "Last-Event-ID", CONFIG_POSITION],
+            expose_headers=list(POSITION_HEADERS),
             allow_credentials=False,
         )
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
