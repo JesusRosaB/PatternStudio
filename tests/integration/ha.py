@@ -2,7 +2,9 @@
 
 The fixture ``ha_stack`` (``conftest.py``) gives a :class:`HaStack`: the Compose file, scripts and images as
 they are, with one project per node. Only what one computer cannot have three times differs: the nodes
-reach each other as ``node1.test`` to ``node3.test`` over a network of Docker instead of published ports. The
+reach each other as ``node1.test`` to ``node3.test`` over a network of Docker instead of published ports. So
+the ports, the address they are bound to and the firewall are not under test. With ``PATTERNSTUDIO_HA_LOGS=DIRECTORY``
+the logs of all containers are written there at the end. The
 secrets and certificates are made for each run, by the scripts of ``deploy/ha``, in volumes: files that a
 container reads as another user do not work the same from a directory of Windows.
 """
@@ -10,6 +12,7 @@ container reads as another user do not work the same from a directory of Windows
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -43,7 +46,7 @@ services:
     image: {name}-api
     ports: !override ["127.0.0.1::8000"]
 networks:
-  default: {{external: true, name: {name}}}
+  default: !override {{external: true, name: {name}}}
 volumes:
   certs: {{external: true, name: {name}-certs{node}}}
 """
@@ -160,6 +163,7 @@ class HaStack:
 
     def close(self) -> None:
         """Removes what this run made, and nothing else."""
+        self._keep_logs()
         docker("rm", "-f", self.client, check=False)
         for node in NODES:
             if (self.directory / f"override{node}.yml").exists():
@@ -168,6 +172,15 @@ class HaStack:
             docker("volume", "rm", volume, check=False)
         docker("network", "rm", self.name, check=False)
         docker("image", "rm", f"{self.name}-runtime", f"{self.name}-api", check=False)
+
+    def _keep_logs(self) -> None:
+        directory = os.environ.get("PATTERNSTUDIO_HA_LOGS")
+        if directory:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            for node in NODES:
+                if (self.directory / f"override{node}.yml").exists():
+                    text = self.compose(node, "logs", "--timestamps", check=False).stdout
+                    (Path(directory) / f"node{node}.log").write_text(text, encoding="utf-8")
 
     def compose(self, node: int, *args: str, check: bool = True) -> Any:
         return docker(

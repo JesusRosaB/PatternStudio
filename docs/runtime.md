@@ -1017,7 +1017,7 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | Worker | state topic | Read, Write |
 | Worker | group `GROUP` (`--group`) | Read |
 | Worker | transactional ids with the prefix `GROUP-state-` | Write |
-| Worker, better with | groups with the prefix `patternstudio-rules-` | Describe: without it the log of each worker has one harmless `GROUP_AUTHORIZATION_FAILED` |
+| Worker, better with | groups with the prefixes `patternstudio-rules-` and `GROUP-state-reader-` | Describe, see below |
 | Worker, better with | rules topic, state topic | DescribeConfigs: without it nobody checks that the topics are compacted, and the log warns |
 | Worker, better with | events topics | DescribeConfigs: without it the worker checks neither the time setting nor its permission to write markers, and the log warns |
 | Worker and API, better with, on three or more brokers | every topic they use | DescribeConfigs: without it nobody checks that the topics [survive a lost broker](#topics-and-a-lost-broker), and the log warns |
@@ -1028,9 +1028,11 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | API with `--config-topic` | webhooks topic | Read, Write |
 | API with `--config-topic` | transactional id `CONFIG_TOPIC-writer` | Write |
 | API with `--config-topic`, better with | config topic, rules topic | DescribeConfigs, as for the workers |
+| API with `--config-topic`, better with | groups with the prefixes `patternstudio-config-` and `patternstudio-rules-` | Describe, see below |
 
-Except in that line, Describe need not be granted: it comes with Read and Write. The reader of the rules has a group name
-`patternstudio-rules-...` and never joins the group.
+Describe on topics need not be granted: it comes with Read and Write. The groups with Describe belong to readers that never join
+them. Without that right everything works, and the log has a `GROUP_AUTHORIZATION_FAILED`, but each reader asks again for ever, and the brokers log every
+refusal: with three workers and three APIs that was at a rate of 100 to 200 MB a day in `kafka-authorizer.log`, which Kafka does not delete by itself.
 
 What happens if one is missing, as tried:
 

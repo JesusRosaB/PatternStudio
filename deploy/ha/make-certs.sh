@@ -15,12 +15,23 @@ CA_DAYS=3650
 
 usage() { sed -n '4,5s/^# *//p' "$0" >&2; exit 2; }
 fail() { echo "error: $*" >&2; exit 1; }
-new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2> /dev/null; }
+# openssl reports progress on stderr: show it only if it fails
+quietly() { local said; said=$("$@" 2>&1) || { echo "$said" >&2; return 1; }; }
+new_key() { quietly openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"; }
+
+unfinished=()  # removed if something fails, so that the next try can start again
+clean() {
+  local code=$?
+  [ "$code" -eq 0 ] || [ "${#unfinished[@]}" -eq 0 ] || rm -rf -- "${unfinished[@]}"
+  exit "$code"
+}
+trap clean EXIT
 
 make_ca() {
   local dir=$1
   mkdir -p "$dir"
   [ ! -e "$dir/ca.key" ] && [ ! -e "$dir/ca.pem" ] || fail "$dir has a CA already"
+  unfinished=("$dir/ca.key" "$dir/ca.pem" "$dir/ca.cnf")
   cat > "$dir/ca.cnf" <<CONFIG
 [req]
 distinguished_name = name
@@ -34,7 +45,7 @@ keyUsage = critical, keyCertSign, cRLSign
 subjectKeyIdentifier = hash
 CONFIG
   new_key "$dir/ca.key"
-  openssl req -x509 -new -sha256 -config "$dir/ca.cnf" -key "$dir/ca.key" -days "$CA_DAYS" -out "$dir/ca.pem"
+  quietly openssl req -x509 -new -sha256 -config "$dir/ca.cnf" -key "$dir/ca.key" -days "$CA_DAYS" -out "$dir/ca.pem"
   rm "$dir/ca.cnf"
   chmod 644 "$dir/ca.pem"  # no secret
   echo "made $dir/ca.key (secret: keep it off the three machines) and $dir/ca.pem"
@@ -52,6 +63,7 @@ make_node() {
   [ -n "$names" ] || usage
   [ ! -e "$out" ] || fail "$out exists already"
   mkdir "$out"
+  unfinished=("$out")
   cat > "$out/node.cnf" <<CONFIG
 [req]
 distinguished_name = name
@@ -67,10 +79,10 @@ authorityKeyIdentifier = keyid
 subjectAltName = $names
 CONFIG
   new_key "$out/node.key"
-  openssl req -new -sha256 -config "$out/node.cnf" -key "$out/node.key" -out "$out/node.csr"
-  openssl x509 -req -sha256 -in "$out/node.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+  quietly openssl req -new -sha256 -config "$out/node.cnf" -key "$out/node.key" -out "$out/node.csr"
+  quietly openssl x509 -req -sha256 -in "$out/node.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
     -set_serial "0x$(openssl rand -hex 15)" -days "$DAYS" \
-    -extfile "$out/node.cnf" -extensions node -out "$out/node.crt" 2> /dev/null
+    -extfile "$out/node.cnf" -extensions node -out "$out/node.crt"
   rm "$out/node.cnf" "$out/node.csr"
   cp "$dir/ca.pem" "$out/ca.pem"
   chmod 644 "$out/node.crt" "$out/ca.pem"

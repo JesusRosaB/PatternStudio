@@ -51,17 +51,19 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs:
-      - /tmp:exec  # Java unpacks its libraries for compression there
+      - /tmp:exec,size=64m  # Java unpacks its libraries for compression there. It counts as memory of the container
       - /opt/kafka/config:uid=10001,mode=0700  # the settings with the passwords, only in memory
     mem_limit: 896m
     logging: *logging
     # the check runs at every start, also after a power cut, when Docker starts the container without Compose
     entrypoint: ["/bin/sh", "/ha/check-node.sh"]
-    # the tools of Kafka need the log settings before it writes its own
-    command: ["/bin/sh", "-c", "cp /etc/kafka/docker/*log4j.properties /opt/kafka/config/ && exec /etc/kafka/docker/run"]
+    command: ["/etc/kafka/docker/run"]
     environment:
       KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
-      LOG_DIR: /tmp/logs
+      # no log files, they would fill the memory: the log goes to stdout, and there is none of the garbage collector
+      KAFKA_LOG4J_OPTS: -Dlog4j.configuration=file:/ha/log4j.properties
+      EXTRA_ARGS: -name kafkaServer
+      LOG_DIR: /tmp/logs  # Kafka makes this directory, and it stays empty
       PATTERNSTUDIO_CLOCK_CHECK: ${PATTERNSTUDIO_CLOCK_CHECK:-wait}
       # for the check that the env file is the one of this machine
       PATTERNSTUDIO_NODE: ${PATTERNSTUDIO_NODE:?1, 2 or 3}
@@ -112,6 +114,7 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
     volumes:
       - ./deploy/ha/check-node.sh:/ha/check-node.sh:ro
+      - ./deploy/ha/log4j.properties:/ha/log4j.properties:ro
       - type: bind
         source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}
         target: /certs
@@ -235,6 +238,12 @@ services:
       - *ca
     ports:
       - "${PATTERNSTUDIO_API_BIND_ADDRESS:-127.0.0.1}:8000:8000"
+
+networks:
+  default:
+    driver_opts:
+      # a fixed name for the rule of the firewall: docs/high-availability.md, "The firewall"
+      com.docker.network.bridge.name: patternstudio
 
 volumes:
   kafka-data:

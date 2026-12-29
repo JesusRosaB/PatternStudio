@@ -144,7 +144,18 @@ def test_the_check_runs_at_every_start_of_kafka() -> None:
     """Not as a service of its own: after a power cut Docker starts the containers without Compose."""
     service = _service("kafka")
     assert '    entrypoint: ["/bin/sh", "/ha/check-node.sh"]\n' in service
-    assert ' && exec /etc/kafka/docker/run"]\n' in service
+    assert '    command: ["/etc/kafka/docker/run"]\n' in service
+
+
+def test_kafka_writes_no_log_files() -> None:
+    """They would be in memory, and nothing deletes them."""
+    assert KAFKA["KAFKA_LOG4J_OPTS"] == "-Dlog4j.configuration=file:/ha/log4j.properties"
+    assert "-loggc" not in KAFKA["EXTRA_ARGS"]  # the default of kafka-server-start.sh has it
+    assert "/tmp:exec,size=64m" in _service("kafka")
+    text = (HA / "log4j.properties").read_text(encoding="utf-8")
+    assert re.findall(r"^log4j\.appender\.\w+=(.*)$", text, re.MULTILINE) == [
+        "org.apache.log4j.ConsoleAppender"
+    ]
 
 
 @pytest.mark.parametrize("name", ["kafka", "worker", "api"])
@@ -204,7 +215,7 @@ def test_the_rows_of_the_guide_are_what_init_allows() -> None:
     ):
         kind = re.sub(r"^(topic|group|transactional id)s", r"\1", resource.partition(" `")[0])
         said |= {(user, kind, name, operations) for name in re.findall(r"`(.+?)`", resource)}
-    assert said == allowed and len(allowed) == 16
+    assert said == allowed and len(allowed) == 19
 
 
 # ------------------------------------------------------------ the scripts
@@ -228,6 +239,7 @@ def _run(script: str, *args: str, **env: str) -> subprocess.CompletedProcess[str
         stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
+        errors="replace",  # openssl on Windows writes paths in another encoding
         timeout=120,
         check=False,
     )
@@ -268,6 +280,19 @@ def test_certificates(tmp_path: Path) -> None:
     assert _run("make-certs.sh", "ca", ca.as_posix()).returncode == 1  # nothing is overwritten
     assert _run("make-certs.sh", "node", ca.as_posix(), "node1", "10.0.0.1").returncode == 1
     assert (ca / "ca.key").read_bytes() == key
+
+
+@needs_bash
+def test_a_failure_says_why_and_leaves_nothing(tmp_path: Path) -> None:
+    ca = tmp_path.as_posix()
+    assert _run("make-certs.sh", "ca", ca).returncode == 0
+    key = (tmp_path / "ca.key").read_bytes()
+    (tmp_path / "ca.key").write_text("not a key\n", encoding="utf-8")
+    done = _run("make-certs.sh", "node", ca, "node1", "10.0.0.1")
+    assert done.returncode != 0 and "ca.key" in done.stderr
+    assert not (tmp_path / "node1").exists()
+    (tmp_path / "ca.key").write_bytes(key)
+    assert _run("make-certs.sh", "node", ca, "node1", "10.0.0.1").returncode == 0
 
 
 @needs_bash

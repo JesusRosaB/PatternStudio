@@ -8,6 +8,8 @@ For one machine, use `docker-compose.runtime.yml` ([Docker compose](runtime.md#d
 one of three.
 
 - [What you need](#what-you-need)
+- [The firewall](#the-firewall)
+- [The address after a power cut](#the-address-after-a-power-cut)
 - [Clocks](#clocks)
 - [Certificates and passwords](#certificates-and-passwords)
 - [First start](#first-start)
@@ -15,7 +17,7 @@ one of three.
 - [Adding workers](#adding-workers)
 - [Producers that write to Kafka](#producers-that-write-to-kafka)
 - [Kafka that you have already](#kafka-that-you-have-already)
-- [Topics that differ](#topics-that-differ)
+- [Topics and permissions that differ](#topics-and-permissions-that-differ)
 - [When a machine is lost](#when-a-machine-is-lost)
 - [Replacing a machine](#replacing-a-machine)
 - [All machines lose power](#all-machines-lose-power)
@@ -25,7 +27,8 @@ one of three.
 passwords and the permissions. It checks the start in the order below, alerts from one node to another, the permissions, what the log
 says about a wrong password, a wrong address and a key that cannot be read, a node that is killed, and one that comes back empty.
 Not tested yet: three real machines, arm64, a power cut, and the load that small machines can take. The memory limits are therefore
-estimates.
+estimates. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
+nodes in containers that run Docker.
 
 ## What you need
 
@@ -45,11 +48,46 @@ These ports must be open between the machines, and only for them and for your cl
 | 9093 | the controllers of Kafka | the three machines |
 | 8000 | the API, on `127.0.0.1` unless you change it | your clients, through something that adds TLS |
 
-Ports that Docker publishes go past the rules of `ufw` and of the `INPUT` chain. Use the `DOCKER-USER` chain, as in
-[Workers on several machines](runtime.md#workers-on-several-machines), step 2.
-
 **The API has no TLS of its own yet.** Tokens and events would cross the network in clear text. So it listens on `127.0.0.1`: put a reverse
 proxy with TLS on each machine, or set `PATTERNSTUDIO_API_BIND_ADDRESS` if the network is private and you trust everyone in it.
+
+## The firewall
+
+Two different rules are needed on each machine, because a connection takes another way inside Linux depending on where it comes from.
+
+**1. Connections from other machines** go past the rules of `ufw` and of the `INPUT` chain, as with every port that Docker publishes. So `ufw` does
+not protect these ports. Use the `DOCKER-USER` chain, with your network card, your network and your three machines:
+
+```bash
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9093 -j DROP
+for machine in 192.168.1.11 192.168.1.12 192.168.1.13; do   # each -I goes before the rules above it
+  sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9093 -s $machine -j RETURN
+done
+```
+
+These rules are gone after a restart of the machine, unless you save them (for example with `iptables-persistent`).
+
+**2. Connections from the containers to their own machine** do go through `INPUT`. Kafka, the workers and the API call the broker of their own machine by
+its address, like the other two. If `ufw` is on, or the `INPUT` chain drops what it does not know, allow it. The Docker network of `docker-compose.ha.yml` has the name
+`patternstudio` for this:
+
+```bash
+sudo ufw allow in on patternstudio to any port 9093,9094 proto tcp
+# without ufw:
+sudo iptables -I INPUT -i patternstudio -p tcp -m multiport --dports 9093,9094 -j ACCEPT
+```
+
+## The address after a power cut
+
+Docker publishes the ports of Kafka on the address of the machine. If the machine does not have that address yet when Docker starts, for example because the
+router or the switch starts more slowly, the container fails with `cannot assign requested address`, and Docker does not try again. Allow
+an address that comes later, on **every** machine:
+
+```bash
+echo net.ipv4.ip_nonlocal_bind=1 | sudo tee /etc/sysctl.d/60-patternstudio.conf
+sudo sysctl --system
+```
 
 ## Clocks
 
@@ -69,8 +107,18 @@ sudo systemctl enable systemd-time-wait-sync.service   # with systemd-timesyncd;
 ```
 
 **If the network has no internet**, or could lose it together with the power, run an NTP server inside it, for example on your router, and point the three
-machines to it. Without any time source Kafka waits for ever. `PATTERNSTUDIO_CLOCK_CHECK=warn` in the env file starts it anyway: do that only after you
-have compared the clocks yourself.
+machines to it. Without any time source Kafka waits for ever, and with `wait-for-time.conf` and `systemd-time-wait-sync` Docker does too. To start anyway, do both, but only
+after you have compared the clocks yourself:
+
+```bash
+sudo systemctl disable --now systemd-time-wait-sync.service   # only with wait-for-time.conf: now Docker starts
+echo PATTERNSTUDIO_CLOCK_CHECK=warn >> /etc/patternstudio/node.env
+ha up -d                                                      # `ha` is the alias of "First start"
+```
+
+Undo both when there is a time source again. `chrony-wait` gives up by itself after some minutes, so with chrony only the second part is needed.
+
+The clock is checked only when Kafka starts. If it goes wrong later, nothing here notices: watch it with the monitoring of your machines.
 
 ## Certificates and passwords
 
@@ -269,18 +317,21 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `worker` | topics `patternstudio.alerts`, `patternstudio.dead-letter` | Write, DescribeConfigs |
 | `worker` | group `patternstudio-worker` | Read |
 | `worker` | groups with the prefix `patternstudio-rules-` | Describe |
+| `worker` | groups with the prefix `patternstudio-worker-state-reader-` | Describe |
 | `worker` | transactional ids with the prefix `patternstudio-worker-state-` | Write |
 | `api` | topics `patternstudio.rules`, `patternstudio.config`, `patternstudio.webhooks` | Read, Write, DescribeConfigs |
 | `api` | topic `patternstudio.events` | Write, DescribeConfigs |
 | `api` | topic `patternstudio.alerts` | Read, DescribeConfigs |
 | `api` | groups with the prefix `patternstudio-api-` | Read |
+| `api` | groups with the prefix `patternstudio-config-` | Describe |
+| `api` | groups with the prefix `patternstudio-rules-` | Describe |
 | `api` | transactional id `patternstudio.config-writer` | Write |
 | `producer` | topic `patternstudio.events` | Write |
 
 Give workers and API the address and the login with the variables of [Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl), and the options that
 `docker-compose.ha.yml` has under `command`. Wait some seconds between making the topics and starting the workers.
 
-## Topics that differ
+## Topics and permissions that differ
 
 If a topic exists with other settings, `init` says so and leaves it as it is:
 
@@ -293,6 +344,13 @@ patternstudio.events: partitions: 3, expected 6
 - **Settings:** `kafka-configs.sh --alter --entity-type topics --entity-name TOPIC --add-config NAME=VALUE`, run with `init` as above.
 - **`message.timestamp.type` of the events topic:** read [The time setting of the events topic](runtime.md#the-time-setting-of-the-events-topic) first.
 - **Replicas** below 3: use `kafka-reassign-partitions.sh`, as the documentation of Kafka explains.
+
+`permission that this script does not give: ...` names something that `worker`, `api` or `producer` may do and that is not in the table above, from an older version or
+added by hand. `init` does not remove it. If nobody needs it, do that yourself, for example:
+
+```bash
+ha --profile init run --rm init kafka-acls.sh --remove --force --allow-principal User:producer --operation Read --topic patternstudio.alerts
+```
 
 ## When a machine is lost
 
@@ -323,13 +381,16 @@ Kafka confirms an event when two brokers have it in memory; the operating system
 still have it. If **all** lose power in the same moment, the last moments before that can be lost, although they were confirmed. A small UPS for
 one of the machines avoids it.
 
-When the power is back, everything starts by itself: Docker waits for the clock (with `wait-for-time.conf`), Kafka checks the clock again, and the cluster works as soon as
+When the power is back, everything starts by itself, if you allowed [an address that comes later](#the-address-after-a-power-cut): Docker waits for the clock (with `wait-for-time.conf`), Kafka checks the clock again, and the cluster works as soon as
 two machines are up. Workers and APIs that start earlier end with code 1 after about a minute and are started again; that is normal. Look at
 `ha ps` on each machine afterwards.
 
 If a machine does not come back, see [Replacing a machine](#replacing-a-machine).
 
 ## When something does not start
+
+`healthy` for Kafka means that it has joined the cluster once since it started, and listens. A broker that is cut off from the others later still says `healthy`; the command
+for under-replicated partitions in [Everyday commands](#everyday-commands), run on another machine, shows it.
 
 `ha logs kafka`, `ha logs worker`, `ha logs api`. What they say, and why:
 
@@ -343,4 +404,7 @@ If a machine does not come back, see [Replacing a machine](#replacing-a-machine)
 | `certificate verify failed` | `ca.pem` is of another CA, or the address is not one of those in the certificate: `openssl x509 -in node.crt -noout -ext subjectAltName` |
 | `no permission`, `AUTHORIZATION_FAILED` | step 2 of the [first start](#first-start) was not done |
 | `rules topic 'patternstudio.rules' unavailable` | the same, or fewer than two machines run Kafka |
+| `cannot assign requested address`, from `ha up` or `docker inspect` | [The address after a power cut](#the-address-after-a-power-cut). `ha up -d` starts it once the address is there |
+| timeouts to the address of the machine itself, while the other two answer | [The firewall](#the-firewall), rule 2 |
+| `is Denied` in the log of Kafka | a client asked for something that its user may not do; the line names the user |
 | `init` says `only 2 of 3 brokers answer` | Kafka does not run on one machine, or a firewall closes 9094 or 9093 |

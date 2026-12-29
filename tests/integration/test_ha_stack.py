@@ -48,17 +48,21 @@ HOT = {
 }
 
 
-def _alert_arrives(stack: HaStack, sender: int, reader: int, sensor: str) -> None:
-    """An event sent through one API gives an alert that another one shows."""
+def _alerts_arrive(stack: HaStack, sender: int, reader: int, name: str) -> None:
+    """Events sent through one API give alerts that another one shows. There is one for each of 30 sensors, so
+    that every partition has some, whichever node leads it and whichever worker owns it."""
+    missing = {f"{name}-{n:02}" for n in range(30)}
     with stack.http(sender) as sends, stack.http(reader) as reads:
 
         def seen() -> bool:
-            events = {"events": [{"sensor_id": sensor, "temp": 95}]}
+            events = {"events": [{"sensor_id": sensor, "temp": 95} for sensor in sorted(missing)]}
             assert sends.post("/v2/events", json=events).status_code in (202, 503)
             answer = reads.get("/v2/alerts", params={"rule_id": "hot", "limit": 1000})
-            return answer.status_code == 200 and sensor in answer.text
+            if answer.status_code == 200:
+                missing.difference_update([sensor for sensor in missing if sensor in answer.text])
+            return not missing
 
-        wait(seen, f"an alert for {sensor}", 120)
+        wait(seen, f"an alert for each sensor of {name}", 120)
 
 
 def _rule(stack: HaStack) -> None:
@@ -69,7 +73,7 @@ def _rule(stack: HaStack) -> None:
 
 def test_a_node_starts_and_an_alert_arrives(ha_stack: HaStack) -> None:
     _rule(ha_stack)
-    _alert_arrives(ha_stack, 1, 2, "first")
+    _alerts_arrive(ha_stack, 1, 2, "first")
     for node in NODES:
         assert ha_stack.container(node, "kafka")["State"]["Health"]["Status"] == "healthy"
         for service in ("kafka", "worker", "api"):
@@ -78,7 +82,7 @@ def test_a_node_starts_and_an_alert_arrives(ha_stack: HaStack) -> None:
 
 def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) -> None:
     _rule(ha_stack)
-    _alert_arrives(ha_stack, 2, 3, "second")
+    _alerts_arrive(ha_stack, 2, 3, "second")
     code = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
 
     def owned(node: int) -> int:
@@ -97,6 +101,17 @@ def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) 
     assert refused == []
 
 
+def test_the_brokers_refuse_nothing_and_write_no_log_files(ha_stack: HaStack) -> None:
+    """A client whose permission is missing asks again for ever, and a log file is in the memory of Kafka."""
+    look = "find /tmp -name '*.log*'; cat /tmp/logs/kafka-authorizer.log 2> /dev/null || true"
+    for node in NODES:
+        files = ha_stack.compose(node, "exec", "-T", "kafka", "sh", "-c", look).stdout
+        log = files + ha_stack.compose(node, "logs", "kafka").stdout
+        who = r"Principal = (\S+) is Denied operation = (\S+) .*? on resource = (.{0,60})"
+        assert set(re.findall(who, log)) == set(), node
+        assert files == "", node
+
+
 def test_init_twice_changes_nothing_and_reports_differences(ha_stack: HaStack) -> None:
     assert (
         ha_stack.first_init.count(": created") == 7 and "permissions: added" in ha_stack.first_init
@@ -108,13 +123,19 @@ def test_init_twice_changes_nothing_and_reports_differences(ha_stack: HaStack) -
         lines = (topics + ha_stack.kafka_tool("kafka-acls.sh", "--list")).splitlines()
         return sorted(line.strip() for line in lines)
 
+    extra = ("--force", "--allow-principal", "User:producer", "--operation", "Read")
+    extra += ("--topic", "patternstudio.alerts")
+    ha_stack.kafka_tool("kafka-acls.sh", "--add", *extra)
     before = state()
     done = ha_stack.init()  # the stack was made with 3 partitions, the default is 6
     out, code = done.stdout, done.returncode
     assert "patternstudio.events: partitions: 3, expected 6" in out and code == 0
-    assert "created" not in out and "permissions: exist" in out and "1 differences" in out
+    assert "created" not in out and "permissions: exist" in out and "2 differences" in out
+    assert out.count("permission that") == 1
+    assert "not give: User:producer ALLOW READ TOPIC LITERAL patternstudio.alerts\n" in out
     assert out.count(": exists") == 6
     assert state() == before
+    ha_stack.kafka_tool("kafka-acls.sh", "--remove", *extra)
 
 
 @pytest.mark.parametrize("user, topic, allowed", ACL_CASES)
@@ -177,12 +198,12 @@ def test_the_others_go_on_without_a_node(ha_stack: HaStack) -> None:
     names = [f"{ha_stack.name}-3-{service}-1" for service in ("kafka", "worker", "api")]
     docker("kill", *names)
     try:
-        _alert_arrives(ha_stack, 1, 2, "without-node-3")
+        _alerts_arrive(ha_stack, 1, 2, "without-node-3")
     finally:
         docker("start", *names)
     _is_back(ha_stack, 3)
     wait(ha_stack.all_serve, "its API answers", 180)
-    _alert_arrives(ha_stack, 3, 1, "with-node-3")
+    _alerts_arrive(ha_stack, 3, 1, "with-node-3")
 
 
 def test_an_empty_machine_takes_the_place_of_a_lost_one(ha_stack: HaStack) -> None:
@@ -194,12 +215,12 @@ def test_an_empty_machine_takes_the_place_of_a_lost_one(ha_stack: HaStack) -> No
     _is_back(ha_stack, 2)
     ha_stack.compose(2, "up", "-d", "--no-build", "worker", "api")
     wait(ha_stack.all_serve, "its API answers", 180)
-    _alert_arrives(ha_stack, 2, 3, "with-the-new-node-2")
+    _alerts_arrive(ha_stack, 2, 3, "with-the-new-node-2")
     # it has everything: without another node the cluster goes on with it
     names = [f"{ha_stack.name}-1-{service}-1" for service in ("kafka", "worker", "api")]
     docker("kill", *names)
     try:
-        _alert_arrives(ha_stack, 2, 3, "with-the-new-node-2-and-without-1")
+        _alerts_arrive(ha_stack, 2, 3, "with-the-new-node-2-and-without-1")
     finally:
         docker("start", *names)
     _is_back(ha_stack, 1)

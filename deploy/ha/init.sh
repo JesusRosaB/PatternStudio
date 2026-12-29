@@ -101,31 +101,56 @@ done < <(topics)
 
 # ------------------------------------------------------------ permissions
 # docs/runtime.md, "Permissions". Describe comes with Read and Write, for topics and groups. The user "broker" needs none.
-allow() {  # user, operations with commas, then a resource as kafka-acls.sh takes it
-  local user=$1 operation operations=()
+allow() {  # user, operations with commas, then resources as kafka-acls.sh takes them
+  local user=$1 operation operations=() pattern=LITERAL kind
   for operation in ${2//,/ }; do operations+=(--operation "$operation"); done
   shift 2
   kafka kafka-acls.sh --add --force --allow-principal "User:$user" "${operations[@]}" "$@" > /dev/null
+  case "$*" in *" --resource-pattern-type prefixed") pattern=PREFIXED;; esac
+  while [ $# -gt 0 ] && [ "$1" != --resource-pattern-type ]; do
+    kind=${1#--}
+    for operation in "${operations[@]}"; do
+      [ "$operation" = --operation ] || echo "User:$user ALLOW $operation ${kind//-/_} $pattern $2" >> "$work/given"
+    done
+    shift 2
+  done
 }
-permissions() {  # to compare: in a fixed order, without the spaces that depend on the order of the tool
-  kafka kafka-acls.sh --list | { grep -E 'ResourcePattern|principal=' || true; } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort
+permissions() {  # one line for each: USER ALLOW OPERATION KIND PATTERN NAME, and the host if it is not *
+  kafka kafka-acls.sh --list | awk '
+    function value(name) { match($0, name "=[^,)]*"); return substr($0, RSTART + length(name) + 1, RLENGTH - length(name) - 1) }
+    /ResourcePattern/ { on = value("resourceType") " " value("patternType") " " value("name") }
+    /principal=/ {
+      host = value("host")
+      print value("principal"), value("permissionType"), value("operation"), on (host == "*" ? "" : " from " host)
+    }' | sort
 }
 topic=patternstudio
+: > "$work/given"
 permissions > "$work/before"
+# Describe on the groups of readers that never join them: else each asks again for ever, and every broker logs it
 allow worker Read,Write,DescribeConfigs --topic $topic.events --topic $topic.state
 allow worker Read,DescribeConfigs --topic $topic.rules
 allow worker Write,DescribeConfigs --topic $topic.alerts --topic $topic.dead-letter
 allow worker Read --group patternstudio-worker
-allow worker Describe --group patternstudio-rules- --resource-pattern-type prefixed  # else a harmless error in its log
+allow worker Describe --group patternstudio-rules- --resource-pattern-type prefixed
+allow worker Describe --group patternstudio-worker-state-reader- --resource-pattern-type prefixed
 allow worker Write --transactional-id patternstudio-worker-state- --resource-pattern-type prefixed
 allow api Read,Write,DescribeConfigs --topic $topic.rules --topic $topic.config --topic $topic.webhooks
 allow api Write,DescribeConfigs --topic $topic.events
 allow api Read,DescribeConfigs --topic $topic.alerts
 allow api Read --group patternstudio-api- --resource-pattern-type prefixed  # the one of the webhooks too
+allow api Describe --group patternstudio-config- --resource-pattern-type prefixed
+allow api Describe --group patternstudio-rules- --resource-pattern-type prefixed
 allow api Write --transactional-id $topic.config-writer
 allow producer Write --topic $topic.events
 permissions > "$work/after"
 if cmp -s "$work/before" "$work/after"; then echo "permissions: exist"; else echo "permissions: added"; fi
+# what these users may do besides, from an older version or by hand. DescribeConfigs is DESCRIBE_CONFIGS in the list
+sed -E 's/ DescribeConfigs / DESCRIBE_CONFIGS /' "$work/given" | awk '{ $3 = toupper($3); $4 = toupper($4); print }' | sort > "$work/wanted"
+while read -r line; do
+  echo "permission that this script does not give: $line"
+  differences=$((differences + 1))
+done < <(comm -13 "$work/wanted" "$work/after" | { grep -E '^User:(worker|api|producer|\*) ' || true; })
 
 # ------------------------------------------------------------ until every broker knows the topics
 # They hear of a new topic one after the other, and a worker that joins its group in between can stay without
@@ -146,5 +171,5 @@ if [ "$known" -lt "$total" ]; then
   echo "ERROR: the brokers have only $known of the $total replicas of the topics. Repeat this before you start the workers" >&2
   exit 1
 fi
-[ "$differences" = 0 ] || echo "$differences differences: nothing was changed. See docs/high-availability.md, \"Topics that differ\""
+[ "$differences" = 0 ] || echo "$differences differences: nothing was changed. See docs/high-availability.md, \"Topics and permissions that differ\""
 echo "done: the topics are on every broker"
