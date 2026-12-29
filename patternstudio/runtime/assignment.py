@@ -24,12 +24,18 @@ EMPTY_S = 60.0
 ASK_AGAIN_S = 10.0
 """After an answer that tells nothing, such as one during a rebalance, and after a new consumer."""
 DEADLINE_S = 10.0
-"""The longest that a question to the group may take."""
+"""The longest that :meth:`IdleMember.check` waits for the group. A later answer is taken at the
+next check."""
+HANG_S = 120.0
+"""A question that still runs after so long hangs: a warning says that the check is off."""
 
 GroupAsk = Callable[[], "tuple[int, int] | None"]
 """The partitions of the topics, and how many of them a member of the group owns; ``None`` while
 the group is rebalancing or the brokers do not say. A group without members owns none: so is one
 whose only member waits for the partitions before it joins."""
+
+
+_Answers = queue.SimpleQueue["tuple[int, int] | None"]
 
 
 class EmptyFor:
@@ -62,9 +68,11 @@ class IdleMember:
 
     After a new consumer the group is asked again every ``ASK_AGAIN_S``, so that a wrong answer
     costs little; the new consumer itself is replaced only after ``empty_s``. ``deadline_s``: the
-    question runs in a thread of its own and is no answer after so long (a call of the client can
-    ignore its timeout); while it still runs, no other one is begun. ``None``: on the calling
-    thread, for tests."""
+    question runs in a thread of its own, and the check waits at most so long for it (a call of the
+    client can ignore its timeout). An answer that comes later is taken at the next check; while
+    the question still runs, no other one is begun. One that runs longer than ``hang_s`` is told
+    once with a warning, as nothing is checked until it ends. ``None``: on the calling thread, for
+    tests."""
 
     def __init__(
         self,
@@ -75,11 +83,15 @@ class IdleMember:
         *,
         empty_s: float = EMPTY_S,
         deadline_s: float | None = DEADLINE_S,
+        hang_s: float = HANG_S,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.what = what
         self.deadline_s = deadline_s
-        self._running: threading.Thread | None = None
+        self.hang_s = hang_s
+        # the question that runs: its thread, its answer, when it began, whether it was told
+        self._pending: tuple[threading.Thread, _Answers, float, list[bool]] | None
+        self._pending = None
         self.topics = tuple(topics)
         self.group = group
         self._ask = ask
@@ -130,18 +142,37 @@ class IdleMember:
     def _answer(self) -> tuple[int, int] | None:
         if self.deadline_s is None:
             return self._call()
-        if self._running is not None and self._running.is_alive():
-            return None  # the last question hangs: not one more client
-        got: queue.SimpleQueue[tuple[int, int] | None] = queue.SimpleQueue()
-        self._running = threading.Thread(
+        if self._pending is not None:
+            running, waiting, began, told = self._pending
+            alive = running.is_alive()  # before the queue: else an answer could be missed
+            if not waiting.empty():
+                self._pending = None
+                late: tuple[int, int] | None = waiting.get()
+                return late
+            if not alive:
+                self._pending = None
+            else:  # not one more client while this one hangs
+                if not told[0] and time.monotonic() - began > self.hang_s:
+                    told[0] = True
+                    logger.warning(
+                        "%s: the question to group %r about topic %s has had no answer for %.0f "
+                        "s: an empty assignment is not noticed until it ends",
+                        *(self.what, self.group, ", ".join(map(repr, self.topics)), self.hang_s),
+                    )
+                return None
+        got: _Answers = queue.SimpleQueue()
+        thread = threading.Thread(
             target=lambda: got.put(self._call()), name="group-question", daemon=True
         )
-        self._running.start()
+        self._pending = (thread, got, time.monotonic(), [False])
+        thread.start()
         try:
-            return got.get(timeout=self.deadline_s)
+            answer = got.get(timeout=self.deadline_s)
         except queue.Empty:
-            logger.debug("the group %r gave no answer in %s s", self.group, self.deadline_s)
+            logger.debug("the group %r gave no answer in %s s yet", self.group, self.deadline_s)
             return None
+        self._pending = None
+        return answer
 
     def _call(self) -> tuple[int, int] | None:
         try:

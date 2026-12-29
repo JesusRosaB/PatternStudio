@@ -664,7 +664,14 @@ class KafkaSource:
 
     # -- rebalance callbacks (run inside Consumer.poll) --------------------------------------
 
+    def _replaced(self, consumer: Any) -> bool:
+        """A consumer that was replaced serves its last rebalance events while it closes, on the
+        thread that closes it: they must touch nothing (see :meth:`resubscribe`)."""
+        return consumer is not None and consumer is not self._consumer
+
     def _on_assign(self, consumer: Any, partitions: list[Any]) -> None:
+        if self._replaced(consumer):
+            return
         tps = [(p.topic, p.partition) for p in partitions]
         new = set(tps)
         self._member = self._consumer.consumer_group_metadata()
@@ -691,6 +698,8 @@ class KafkaSource:
                     logger.debug("resume of new assignment failed", exc_info=True)
 
     def _on_revoke(self, consumer: Any, partitions: list[Any]) -> None:
+        if self._replaced(consumer):
+            return
         tps = {(p.topic, p.partition) for p in partitions}
         try:
             if self._revoked_cb is not None:
@@ -700,6 +709,8 @@ class KafkaSource:
             self._member = None
 
     def _on_lost(self, consumer: Any, partitions: list[Any]) -> None:
+        if self._replaced(consumer):
+            return
         tps = {(p.topic, p.partition) for p in partitions}
         self.lost_partitions += len(tps)
         logger.warning("partitions lost (no commit possible): %s", sorted(tps))

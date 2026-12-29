@@ -361,3 +361,88 @@ def test_the_old_consumer_is_closed_off_the_thread_that_polls() -> None:
         assert clock.monotonic() - started < 1.0 and len(made) == 2
     finally:
         release.set()
+
+
+def test_the_old_consumer_touches_nothing_while_it_closes() -> None:
+    """librdkafka serves the rebalance events that are still queued inside close(), on the thread
+    that closes: they must not reach the worker, the state or the new consumer."""
+    import threading
+
+    cluster = FakeCluster()
+    source, made = _source(cluster)
+    seen: list[tuple[str, set[tuple[str, int]]]] = []
+    source.on_rebalance(
+        lambda tps: seen.append(("revoked", tps)), lambda tps: seen.append(("assigned", tps))
+    )
+    source.poll()
+    old = made[0]
+    old.rebalance("assign", [("ev", 0)])  # answered by the group, not served yet
+    old.rebalance("revoke", [("ev", 0)])  # close leaves the group
+    closed = threading.Event()
+
+    def close() -> None:
+        while old.events:
+            old._deliver_event()
+        old.closed = True
+        closed.set()
+
+    old.close = close  # type: ignore[method-assign]
+    source.resubscribe()
+    source.poll()
+    assert closed.wait(5)
+    assert seen == [] and made[1].assign_calls == []
+    assert source.assign() == set() and source.group_metadata() is None
+
+
+def test_an_answer_that_comes_late_is_taken_at_the_next_check() -> None:
+    """A slow cluster: the question takes longer than the wait, but its answer still counts."""
+    import threading
+
+    release = threading.Event()
+    calls: list[int] = []
+
+    def slow() -> tuple[int, int] | None:
+        calls.append(1)
+        if len(calls) > 1:
+            return None  # a new question would not know
+        release.wait(30)
+        return (6, 0)
+
+    idle = IdleMember("events", ("ev",), "workers", slow, empty_s=0.0, deadline_s=0.05)
+    assert not idle.check(0)  # not there yet
+    release.set()
+    idle._next_ask = float("-inf")
+    deadline = clock_now() + 5
+    while not idle.check(0):
+        assert clock_now() < deadline
+        idle._next_ask = float("-inf")
+    assert idle.why is not None and len(calls) == 1
+
+
+def test_a_question_that_hangs_is_told_once(caplog: pytest.LogCaptureFixture) -> None:
+    import threading
+
+    release = threading.Event()
+    idle = IdleMember(
+        "events",
+        ("ev",),
+        "workers",
+        lambda: (release.wait(30), None)[1],
+        empty_s=0.0,
+        deadline_s=0.05,
+        hang_s=0.2,
+    )
+    try:
+        end = clock_now() + 0.6
+        while clock_now() < end:
+            idle._next_ask = float("-inf")
+            assert not idle.check(0)
+            time_module.sleep(0.02)
+        warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warned) == 1 and "'workers'" in warned[0] and "'ev'" in warned[0]
+    finally:
+        release.set()
+
+
+def clock_now() -> float:
+    return time_module.monotonic()
