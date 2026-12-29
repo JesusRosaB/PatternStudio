@@ -466,6 +466,10 @@ same on every instance. Treat them as opaque text.
 - `gap` has a `cursor` in place of `oldest_seq`: alerts are lost, and the stream goes on from there. It comes when retention has
   removed alerts, or when the alerts topic was created again or lost its end. It also comes when the id is not a cursor, for example the number that
   a client of 2.0 still has; then the stream goes on with new alerts only.
+- Two limits of `gap`. If the topic lost its end and new alerts reach the old offsets before the instance notices (it asks the
+  brokers every 10 s), the alerts at the offsets that were used twice can be missing without a `gap`. And with an alerts topic
+  that is written in transactions, a client that leaves right after an alert and returns after retention removed all up to there can get a
+  `gap` although it missed nothing.
 - `seq` and `latest_seq` are absent.
 - After a start the memory is filled from the end of the alerts topic, up to `ALERT_BUFFER` alerts in equal parts for the
   partitions. Until then both routes answer 503 `alerts_unavailable`. Instances can list the alerts of different partitions in a different order.

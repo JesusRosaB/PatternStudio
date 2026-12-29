@@ -12,12 +12,19 @@ twice.
 
 **A gap** is told only if alerts between the cursor and the next alert are gone: retention removed
 them, the topic was created again, or it lost its end. The same goes for a cursor that says
-nothing, such as a number of 2.0, which goes on from the end of the topic.
+nothing, such as a number of 2.0, which goes on from the end of the topic. A cursor with more
+offsets than this instance knows partitions is no gap: another instance saw a new partition first.
+
+A lost end is known only while the topic is shorter than the position. If new alerts reach that
+offset before the brokers were asked, those written at the offsets that were used before are left
+out in silence: an offset does not tell which of two records it means.
 
 **Offsets that hold no alert.** The markers of transactions take up offsets, and no record shows
-them; the client reports only the end of the partition. Positions follow that too. Else the cursor
-of a quiet stream would fall behind the oldest offset when retention removes a marker, and look
-like a gap.
+them; the client reports only the end of the partition. The position of a stream follows that too,
+so that a quiet one does not fall behind the oldest offset when retention removes a marker. Its
+client learns of it with the next frame. One that leaves before that comes back with a cursor in
+front of the marker, and if retention has removed the marker by then it is told a gap although no
+alert is lost.
 
 :class:`AlertLogReader` fills the log. It starts some way before the end of the topic, so there is a
 history after a restart. If the topic is another one than before, or no longer fits the positions,
@@ -69,6 +76,13 @@ from patternstudio.runtime.kafka_probe import View
 log = logging.getLogger("patternstudio.api")
 
 MAX_REPLAYS = 8
+TEMPORARY_CONSUMER: Mapping[str, Any] = {
+    "queued.max.messages.kbytes": 4096,
+    "fetch.max.bytes": 2_000_000,
+    "fetch.message.max.bytes": 262_144,
+}
+"""Options of a consumer that reads old alerts for one client. By default each one fetches up to
+64 MB ahead, also while its client reads nothing. A larger record still arrives."""
 MAX_ALERT_DEPTH = MAX_DEPTH + 16
 """Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
 levels; the alerts route cannot serialise much more than this (it fails near 100)."""
@@ -78,7 +92,7 @@ _READ_S = 0.5
 _OFFSETS_TIMEOUT_S = 5.0
 _GRACE_S = 3.0
 _BATCH_RECORDS = 500
-_BATCH_BYTES = 4_000_000
+_BATCH_BYTES = 1_000_000
 
 
 def parse_alert(value: bytes | None) -> dict[str, Any] | None:
@@ -294,10 +308,11 @@ class AlertLog(AlertBuffer):
             elif wanted.topic_id != self._topic_id:
                 position = [0] * count  # or the oldest that is left, see LogStream
             else:
-                gap = len(wanted.offsets) > count
-                position = list(wanted.offsets[:count])
+                gap = False
+                # offsets of partitions that are not known here yet stay for later
+                position = list(wanted.offsets)
                 position += [0] * (count - len(position))
-            replay = self._behind(position)
+            replay = bool(self._behind(position))
             if replay and self._replays >= self._max_replays:
                 raise TooManyReplays
             self._replays += replay
@@ -309,11 +324,17 @@ class AlertLog(AlertBuffer):
 
     # -- for the streams ----------------------------------------------------------------------
 
-    def _behind(self, position: Sequence[int]) -> bool:
-        """Whether the memory lacks alerts after ``position``. The lock is held."""
-        return any(
-            (position[p] if p < len(position) else 0) < floor for p, floor in enumerate(self._floor)
-        )
+    def _behind(self, position: Sequence[int]) -> set[int]:
+        """The partitions of which the memory lacks alerts after ``position``. The lock is held."""
+        return {
+            p
+            for p, floor in enumerate(self._floor)
+            if (position[p] if p < len(position) else 0) < floor
+        }
+
+    def behind(self, position: Sequence[int]) -> set[int]:
+        with self._lock:
+            return self._behind(position)
 
     def enter(self, stream: LogStream) -> bool:
         """Let ``stream`` go on from memory, if that has all it needs."""
@@ -341,17 +362,20 @@ class AlertLog(AlertBuffer):
         with self._lock:
             self._streams.discard(stream)
 
-    def lost_end(self, position: Sequence[int], since: float) -> list[int] | None:
+    def lost_end(self, position: Sequence[int], since: Mapping[int, float]) -> list[int] | None:
         """``position`` without what lies beyond the end of the topic, or ``None`` if nothing does,
-        as far as is known. Only an answer to a question after ``since`` counts."""
+        as far as is known. ``since``: when each partition had reached its position. Only an answer
+        to a later question counts."""
         with self._lock:
             asked_at, ends = self._ends
-            if asked_at <= since:
-                return None
             out = list(position)
             for p, here in enumerate(self._positions[: len(out)]):
                 # not ahead of this instance: then the position may be newer than the answer
-                if out[p] > here and out[p] > ends.get(p, out[p]):
+                if (
+                    out[p] > here
+                    and out[p] > ends.get(p, out[p])
+                    and asked_at > since.get(p, float("inf"))
+                ):
                     out[p] = ends[p]
             return None if out == list(position) else out
 
@@ -374,7 +398,8 @@ class LogStream:
         self._gap = gap
         self._told = False  # the position after which the first alert comes
         self._settled = not replay  # else the topic may not reach back so far
-        self._opened_at = source.monotonic()
+        # when the topic was at least as long as the position, by partition
+        self._since = dict.fromkeys(range(len(position)), source.monotonic())
         self._waiting: deque[tuple[int, int, dict[str, Any] | None]] = deque()
         self._sub: Subscription | None = None
         self._closed = threading.Event()
@@ -382,11 +407,13 @@ class LogStream:
         self._replaying = replay
         self._using = threading.Lock()  # held while the client is used
         self._client: Any = None
-        self._assigned = 0
+        self._assigned: frozenset[int] = frozenset()  # the partitions that the client reads
+        self._again_at = 0.0  # not before that a new client for other partitions
 
     @property
     def dropped(self) -> bool:
-        return self._sub is not None and self._sub.dropped
+        sub = self._sub
+        return sub is not None and sub.dropped
 
     @property
     def closed(self) -> bool:
@@ -397,15 +424,17 @@ class LogStream:
         return self._replaying
 
     def cursor(self) -> str | None:
-        return self._here() if self._settled else None
+        # a position after a gap is told with the gap, never before it
+        return self._here() if self._settled and not self._gap else None
 
     def _here(self) -> str:
         return Cursor(self.topic_id, tuple(self.position)).encode()
 
     def close(self) -> None:
         self._closed.set()
-        if self._sub is not None:
-            self._sub.close()
+        sub = self._sub  # the thread of the client may take it away at any time
+        if sub is not None:
+            sub.close()
         self._log.forget_stream(self)
         self._end_replay()
 
@@ -451,12 +480,16 @@ class LogStream:
                 if not self._replaying:  # the memory was emptied: the client must come back
                     self.close()
                     return None
+                if self._lost_end():
+                    continue
                 if left <= 0:
                     return None
                 self._read_topic(min(left, _READ_S))
                 continue
             alert = self._next_live(self._sub, left)
             if alert is None:
+                if self._gap:
+                    continue
                 return None
             self._waiting.append((alert.place.partition, alert.place.offset, alert))
         return None
@@ -486,15 +519,19 @@ class LogStream:
         return alert
 
     def _check_end(self, sub: Subscription) -> None:
-        """A topic that lost its end uses the offsets again: this client would miss those alerts."""
-        if sub.dropped or sub.closed:
-            return
-        shorter = self._log.lost_end(self.position, self._opened_at)
+        if not (sub.dropped or sub.closed) and self._lost_end():
+            self._sub = None
+            sub.close()
+
+    def _lost_end(self) -> bool:
+        """A topic that lost its end uses the offsets again: this client would miss those alerts.
+        So it goes back, with a gap."""
+        shorter = self._log.lost_end(self.position, self._since)
         if shorter is None or self._log.topic_id != self.topic_id:
-            return
-        self.position, self._gap, self._sub = shorter, True, None
-        sub.close()
-        self._opened_at = self._log.monotonic()
+            return False
+        self.position, self._gap = shorter, True
+        self._since = dict.fromkeys(range(len(shorter)), self._log.monotonic())
+        return True
 
     # -- from the topic -----------------------------------------------------------------------
 
@@ -503,14 +540,17 @@ class LogStream:
             if self.closed:
                 return
             try:
-                if self._client is not None and self._assigned != len(self._log.positions()):
-                    _drop(self._client)  # there are more partitions now
+                if (
+                    self._client is not None
+                    and time.monotonic() >= self._again_at
+                    and self._log.behind(self.position) - self._assigned
+                ):
+                    _drop(self._client)  # it does not read all that the memory lacks
                     self._client = None
                 if self._client is None:
                     self._client = self._connect()
                 batch = self._log.calls.run(partial(_read_batch, self._client), timeout_s)
-                for msg in batch:
-                    self._receive(msg)
+                self._receive(batch)
                 return
             except Exception as exc:  # noqa: BLE001 - tried again with a new client
                 if not isinstance(exc, ClientHungError):
@@ -524,46 +564,62 @@ class LogStream:
                     )
         self._closed.wait(self._log.retry_s)
 
-    def _receive(self, msg: Any) -> None:
-        err = msg.error()
-        if err is None:
-            self._waiting.append((msg.partition(), msg.offset(), parse_alert(msg.value())))
-        elif _code(err) == ERR_PARTITION_EOF:
-            self._waiting.append((msg.partition(), msg.offset() - 1, None))
-        elif _code(err) not in CONSUMER_TOLERATED:
-            raise _ReplayError(f"code {_code(err)}")
+    def _receive(self, batch: Sequence[Any]) -> None:
+        """Raises for an error only after all that is good was taken."""
+        now = self._log.monotonic()
+        failed: dict[int, int] = {}  # code by partition
+        for msg in batch:
+            p, err = msg.partition(), msg.error()
+            code = None if err is None else _code(err)
+            if code is not None and code != ERR_PARTITION_EOF:
+                if code not in CONSUMER_TOLERATED:
+                    failed.setdefault(p, code)
+            elif p not in failed:  # else alerts could be missing in between
+                self._since[p] = now
+                if err is None:
+                    self._waiting.append((p, msg.offset(), parse_alert(msg.value())))
+                else:
+                    self._waiting.append((p, msg.offset() - 1, None))
+        if failed:
+            raise _ReplayError(f"code {next(iter(failed.values()))}")
 
     def _connect(self) -> Any:
-        """A consumer at the position, which moves to the oldest offsets that are left."""
+        """A consumer at the position, which moves to the oldest offsets that are left.
+
+        A partition that ends before the position is left out, or the consumer would fail again and
+        again. Either the end is lost, which is confirmed elsewhere, or that broker is behind."""
         source = self._log
         client = source.connect()
         count = len(source.positions())
         _advance(self.position, [0] * count)
 
-        def oldest(timeout_s: float) -> list[int]:
+        def limits(timeout_s: float) -> list[tuple[int, int]]:
             until = time.monotonic() + timeout_s
             out = []
             for p in range(count):
                 left = max(0.1, until - time.monotonic())
                 part = source.topic_partition(source.topic, p)
-                out.append(client.get_watermark_offsets(part, timeout=left, cached=False)[0])
+                out.append(client.get_watermark_offsets(part, timeout=left, cached=False))
             return out
 
         try:
-            low = source.calls.run(oldest, _OFFSETS_TIMEOUT_S)
-            if any(offset > here for offset, here in zip(low, self.position, strict=True)):
+            found = source.calls.run(limits, _OFFSETS_TIMEOUT_S)
+            low = [oldest for oldest, _ in found]
+            if any(oldest > self.position[p] for p, oldest in enumerate(low)):
                 self._gap = True
                 _advance(self.position, low)
             parts = [
                 source.topic_partition(source.topic, p, offset)
-                for p, offset in enumerate(self.position)
+                for p, offset in enumerate(self.position[:count])
+                if offset <= found[p][1]
             ]
             source.calls.run(lambda _: client.assign(parts), _OFFSETS_TIMEOUT_S)
         except Exception as exc:
             if not isinstance(exc, ClientHungError):
                 _drop(client)
             raise
-        self._assigned = count
+        self._assigned = frozenset(part.partition for part in parts)
+        self._again_at = time.monotonic() + source.retry_s
         self._settled = True
         return client
 

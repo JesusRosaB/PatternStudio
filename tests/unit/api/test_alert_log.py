@@ -9,15 +9,21 @@ from typing import Any
 
 import pytest
 
-from patternstudio.api.alert_log import MAX_REPLAYS, AlertLog, LogStream
+from patternstudio.api.alert_log import (
+    MAX_REPLAYS,
+    TEMPORARY_CONSUMER,
+    AlertLog,
+    LogStream,
+)
 from patternstudio.api.alerts import TooManySubscribers
 from patternstudio.api.backend import AlertsNotRead, StreamStep, TooManyReplays
 from patternstudio.api.config_records import ConfigState
 from patternstudio.api.cursor import Cursor
 from patternstudio.api.kafka_backend import KafkaBackend
+from patternstudio.api.sse import CursorStream
 
-from .fake_alerts import TOPIC, AlertTopic
-from .fake_kafka import Cluster
+from .fake_alerts import OUT_OF_RANGE, TOPIC, AlertTopic, Msg
+from .fake_kafka import Cluster, Err
 from .serving import wait_until
 
 
@@ -354,12 +360,33 @@ def test_more_partitions_than_the_cursor(start: Instances) -> None:
     assert sorted(alerts_of(got)) == sorted([old[2], old[5], old[8], old[10], old[11]])
 
 
-def test_more_offsets_than_partitions(start: Instances) -> None:
+def test_more_offsets_than_partitions_is_no_gap(start: Instances) -> None:
+    """Another instance knew a partition first. Its offset counts once it is known here too."""
     topic = AlertTopic()
     topic.fill(6)
     log = start(topic)
-    got = steps(log.subscribe_from(at(2, 2, 1, 7)), None)
-    assert got[0] == StreamStep(at(2, 2, 1), gap=True) and alerts_of(got) == ["m6"]
+    stream = log.subscribe_from(at(2, 2, 1, 2))
+    got = steps(stream, None)
+    assert got[0] == StreamStep(at(2, 2, 1, 2)) and alerts_of(got) == ["m6"]
+    assert stream.cursor() == at(2, 2, 2, 2)
+    with topic.lock:
+        topic.add_partition()
+        new = [topic.add(3) for _ in range(3)]
+    got = steps(stream, new[-1])
+    assert alerts_of(got) == new[2:]  # the client has the other two
+    assert got[-1].cursor == at(2, 2, 2, 3) and not any(s.gap for s in got)
+
+
+def test_more_offsets_than_partitions_during_a_replay(start: Instances) -> None:
+    topic = AlertTopic(2)
+    old = topic.fill(40)
+    log = start(topic, alert_buffer=4)
+    stream = log.subscribe_from(at(0, 0, 1))
+    got: list[StreamStep] = []
+    while len(alerts_of(got)) < 40:
+        got += steps(stream, None)
+    assert sorted(alerts_of(got)) == sorted(old) and not any(s.gap for s in got)
+    assert got[-1].cursor == at(20, 20, 1)
 
 
 def test_a_partition_that_is_added_is_read_from_its_start(start: Instances) -> None:
@@ -426,6 +453,98 @@ def test_a_topic_that_lost_its_end(start: Instances) -> None:
     assert found[-1] == StreamStep(at(4), gap=True)
     new = topic.add()
     assert alerts_of(steps(again, new)) == [new]
+
+
+def test_a_lost_end_does_not_hold_up_a_replay(start: Instances) -> None:
+    topic = AlertTopic(2)
+    topic.fill(40)
+    log = start(topic, alert_buffer=4, look_every_s=60)  # nobody confirms that the end is lost
+    stream = log.subscribe_from(at(25, 3))
+    before = len(topic.consumers)
+    got: list[StreamStep] = []
+    while len(alerts_of(got)) < 17:
+        got += steps(stream, None)
+    assert len(alerts_of(got)) == 17 and not any(s.gap for s in got)
+    assert len(topic.consumers) <= before + 1  # one was enough
+    assert stream.cursor() == at(25, 20)
+
+
+def test_a_lost_end_is_noticed_during_a_replay(start: Instances) -> None:
+    topic = AlertTopic(2)
+    topic.fill(40)
+    log = start(topic, alert_buffer=4)
+    topic.hold_replays = True
+    stream = log.subscribe_from(at(25, 3))
+    got: list[StreamStep] = []
+
+    def gap() -> bool:
+        got.extend(steps(stream, None))
+        return any(s.gap for s in got)
+
+    wait_until(gap)
+    assert stream.replaying and got[-1] == StreamStep(at(20, 3), gap=True)
+    topic.hold_replays = False
+    new = topic.add(0)
+    while len(alerts_of(got)) < 18:
+        got += steps(stream, None)
+    assert new in alerts_of(got) and len(set(alerts_of(got))) == 18
+
+
+def test_an_error_does_not_drop_the_rest_of_a_batch(start: Instances) -> None:
+    topic = AlertTopic(2)
+    topic.fill(40)
+    log = start(topic, alert_buffer=4)
+    stream = log.subscribe_from(at(3, 3))
+
+    def bad(part: int, code: int) -> Msg:
+        return Msg(part, 0, err=Err(code))
+
+    good = [Msg(1, n, topic.logs[1][n]) for n in (3, 4)]
+    hole = Msg(0, 9, topic.logs[0][9])  # after an error of its partition: not to be used
+    with pytest.raises(Exception, match="code -140"):
+        stream._receive([good[0], bad(0, OUT_OF_RANGE), good[1], hole])
+    assert [(p, n) for p, n, _ in stream._waiting] == [(1, 3), (1, 4)]
+    stream.close()
+
+
+def test_a_replay_that_is_ahead_of_the_instance_is_no_lost_end(start: Instances) -> None:
+    topic = AlertTopic(1)
+    topic.fill(60)
+    log = start(topic, alert_buffer=6, look_every_s=60)
+    stream = log.subscribe_from(at(0))
+    time.sleep(0.05)  # the clock of Windows moves in steps
+    log.note_ends({0: 60}, time.monotonic())  # and then more come, which only the replay has read
+    topic.hold_reader = True
+    topic.fill(10)
+    got = steps(stream, "m70")
+    got += steps(stream, None)
+    got += steps(stream, None)  # what the first look for more found
+    assert len(alerts_of(got)) == 70 and not any(s.gap for s in got)
+
+
+def test_the_position_after_a_lost_end_is_never_told_before_the_gap(start: Instances) -> None:
+    topic = AlertTopic(1)
+    topic.fill(6)
+    log = start(topic)
+    frames = CursorStream(log.subscribe_from(at(9)), rule_id=None, heartbeat_s=0)
+    text = ""
+    end = time.monotonic() + 10
+    while at(6) not in text:
+        assert time.monotonic() < end
+        text += (frames.next_chunk() or b"").decode()
+    assert text.index("event: gap") < text.index(at(6))
+
+
+def test_replays_have_small_buffers(start: Instances) -> None:
+    """Eight of them with the defaults of the client can take 640 MB."""
+    topic = AlertTopic()
+    topic.fill(60)
+    log = start(topic, alert_buffer=6)
+    steps(log.subscribe_from(at(0, 0, 0)), None)
+    [reader, replay] = topic.consumers
+    assert replay.conf.items() >= TEMPORARY_CONSUMER.items()
+    assert TEMPORARY_CONSUMER["queued.max.messages.kbytes"] <= 4096
+    assert not reader.conf.keys() & TEMPORARY_CONSUMER.keys()
 
 
 def test_retention_during_an_outage_of_the_reader(start: Instances) -> None:

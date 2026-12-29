@@ -89,7 +89,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from patternstudio.api.alert_log import AlertLog, AlertLogReader, parse_alert
+from patternstudio.api.alert_log import TEMPORARY_CONSUMER, AlertLog, AlertLogReader, parse_alert
 from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import (
     BackendError,
@@ -788,7 +788,9 @@ class KafkaBackend:
             self._alerts = AlertLog(
                 alerts_topic,
                 alert_buffer,
-                connect=lambda: self._new_consumer(self._consumer_options()),
+                connect=lambda: self._new_consumer(
+                    {**self._consumer_options(), **TEMPORARY_CONSUMER}
+                ),
                 topic_partition=self._tp,
                 max_bytes=alert_buffer_bytes,
                 retry_s=retry_s,
