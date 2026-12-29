@@ -1055,7 +1055,7 @@ replicas and `min.insync.replicas` of at least 2 and below the number of replica
 less, the loss of one broker can stop a topic or lose what it confirmed; with `min.insync.replicas` as high as the replicas, it stops every
 write. One warning then names the topics and their values, and the gauge `topics_not_durable` says how many there are at least: topics that
 could not be read are not in it, and if no other one is weak there is no sample. Another warning names those. The process starts all the same. With
-one or two brokers nothing is reported.
+one or two brokers no topic is listed, though the second warning can still appear if Kafka does not answer.
 
 - The worker asks with the connection options of its events consumer (`--consumer-config`), so that user needs Describe and DescribeConfigs
   on the other topics too.
