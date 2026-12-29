@@ -298,6 +298,25 @@ def test_certificates(tmp_path: Path) -> None:
 
 
 @needs_bash
+def test_no_certificate_outlives_its_ca(tmp_path: Path) -> None:
+    """Renewing with an old CA: a certificate of 825 days would fail when the CA ends."""
+    script = (
+        "openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
+        '-keyout "$1/ca.key" -out "$1/ca.pem" -days 100 -subj /CN=old 2>&1'
+    )
+    done = subprocess.run(
+        [BASH, "-c", script, "sh", tmp_path.as_posix()],
+        env=os.environ | {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"},
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stdout
+    made = _run("make-certs.sh", "node", tmp_path.as_posix(), "node1", "10.0.0.1")
+    assert made.returncode == 1 and not (tmp_path / "node1").exists()
+    assert "ca.pem ends on " in made.stderr and "before the certificate would" in made.stderr
+    assert "make-certs.sh ca" in made.stderr
+
+
+@needs_bash
 def test_a_failure_says_why_and_leaves_nothing(tmp_path: Path) -> None:
     ca = tmp_path.as_posix()
     assert _run("make-certs.sh", "ca", ca).returncode == 0
@@ -482,6 +501,48 @@ def test_an_expired_ca_besides_others_is_only_a_warning(node: Node) -> None:
     assert (
         "WARNING: a certificate in " in done.stderr and "/certs/ca.pem expired on " in done.stderr
     )
+
+
+def test_an_expired_certificate_points_to_the_way_out(node: Node) -> None:
+    """The steps for valid certificates do not work once they have expired: the cluster is down."""
+    node.ends(node_days=-2.5, ca_days=3000)
+    assert '"Already expired"' in node.check("echo", "started").stderr
+
+
+def test_the_certificates_are_checked_once_the_clock_is_right(node: Node) -> None:
+    """With a wrong clock the days are wrong too, and a good certificate could be refused."""
+    order = (node.path / "order").as_posix()
+    tool = node.path / "bin" / "adjtimex"
+    tool.write_text(
+        f"#!/bin/sh\necho clock >> '{order}'\n"
+        f"[ $(grep -c clock '{order}') -ge 2 ] && echo 'return value: 0' || echo 'return value: 5'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    keytool = node.path / "bin" / "keytool"
+    text = keytool.read_text(encoding="utf-8")
+    keytool.write_text(
+        text.replace("#!/bin/sh\n", f"#!/bin/sh\necho keytool >> '{order}'\n", 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n", done.stderr
+    lines = (node.path / "order").read_text(encoding="utf-8").split()
+    assert lines == ["clock", "clock", "keytool", "keytool"]
+
+
+def test_an_end_date_that_cannot_be_read_is_named(node: Node) -> None:
+    keytool = node.path / "bin" / "keytool"
+    keytool.write_text(
+        "#!/bin/sh\necho 'Valid from: Mon Jan 01 00:00:00 UTC 2024 until: Xyz Abc 99 25:61:00 UTC 2029'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    done = node.check("echo", "started")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert "check-node: ERROR: the end date of a certificate in " in done.stderr
+    assert "/certs/node.crt cannot be read" in done.stderr
 
 
 def test_a_file_without_a_certificate_is_named(node: Node) -> None:

@@ -28,7 +28,9 @@ one of three.
 passwords and the permissions. It checks the start in the order below, alerts from one node to another, the permissions, what the log
 says about a wrong password, a wrong address and a key that cannot be read, a node that is killed, and one that comes back empty.
 `tests/integration/test_certificate_renewal.py` follows [Renewing the certificates](#renewing-the-certificates) on the same three nodes while 20 events a second
-arrive, and compares the events topic and the alerts with what was sent.
+arrive, and compares the events topic and the alerts with what was sent. It then checks that a broker with its old certificate does not
+start, or, with the old CA still in its `ca.pem`, that a client refuses the handshake, and it follows [Already expired](#already-expired)
+with certificates that expire while events arrive.
 Not tested yet: three real machines, arm64, a power cut, and the load that small machines can take. The memory limits are therefore
 estimates. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
 nodes in containers that run Docker.
@@ -479,7 +481,8 @@ The certificates of `make-certs.sh` are valid for 825 days, the CA for ten years
 the CA in the trust file that ends first; the API has the second one too. Alert on `patternstudio_certificate_days_left < 30`. Below 30 days workers
 and APIs also log a warning that names the file, at the start and once a day, and Kafka at its start. A file that cannot be read gives
 `patternstudio_certificate_unreadable{file="..."} 1` and a warning. Once the certificate of a broker has expired, Kafka does not start any more:
-`check-node: ERROR: a certificate in /certs/node.crt expired on ...`. The others would refuse it anyway.
+`check-node: ERROR: a certificate in /certs/node.crt expired on ...`. The others would refuse it anyway. The steps below need valid
+certificates; for those that have expired already, see [Already expired](#already-expired).
 
 Kafka, the workers and the API read the files only when they start. So every step below ends with a restart of each machine **in turn**, while the
 others go on. Wait after each broker until `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing,
@@ -492,7 +495,8 @@ ha restart api        # then wait for healthy, and go on with the next machine
 ```
 
 Copy the files with `sudo cp` over the old ones, never with `mv` or `install`: `cp` keeps the owner and the mode, and the running worker, which
-mounts `node.crt` and `ca.pem` one by one, sees the new content. A new file in their place it sees only after a restart.
+mounts `node.crt` and `ca.pem` one by one, sees the new content. A new file in their place it does not see until it restarts (`scp` straight
+onto the file, `install`, Ansible's `copy` and most editors make one): **if the metric did not change after a step, run `ha restart worker`.**
 
 **0. On your own computer**, make a new CA in a new directory, and a certificate for each machine that it signs, with the same addresses as before:
 
@@ -504,7 +508,8 @@ deploy/ha/make-certs.sh node pki-2029 node3 192.168.1.13
 ```
 
 To renew only the certificates of the machines with the CA that you have, make them with `pki` and new names (`node1-2029`, nothing is
-overwritten), and do only step 2.
+overwritten), and do only step 2. That works only while `/certs/ca.pem` has more than 825 days left: a certificate that ends after its CA
+fails on the day the CA ends, and `make-certs.sh` refuses to make one. Otherwise do all the steps.
 
 **1. The new CA beside the old one**, in the trust file of every machine, also of [the machines with more workers](#adding-workers) and of your
 producers. Copy `pki-2029/ca.pem` to each one as `ca-new.pem`, then:
@@ -534,7 +539,9 @@ none.
 sudo cp ca-new.pem /etc/patternstudio/certs/ca.pem
 ```
 
-From now on an old certificate is refused: Kafka does not even start with one, see the table below. The metric shows about 3650 days for
+From now on an old certificate is refused. A broker that still has one does not start, because its `ca.pem` no longer holds the CA that
+signed it (see the table below). Were the old CA still in its `ca.pem`, it would start, and the clients would refuse it: `certificate verify
+failed`. The metric shows about 3650 days for
 `/certs/ca.pem`. Keep `pki-2029/ca.key` as you kept the old one, which you no longer need.
 
 **The order matters.** A broker that shows a new certificate before every client and every other broker trusts the new CA is refused by them:
@@ -542,6 +549,24 @@ From now on an old certificate is refused: Kafka does not even start with one, s
 CA in its `ca.pem`: so step 4 only after step 2 on every machine.
 
 `ha restart worker` restarts all workers of the machine at once; with `--scale worker=2` restart them one by one with `docker restart`.
+
+### Already expired
+
+Once the certificates of the brokers have expired, a broker that restarts does not start again (`check-node` refuses it), and the others
+refuse new connections to brokers with an expired certificate anyway. The steps above, which restart one broker at a time and wait, do not
+work then. Instead, **on each machine at once**, with the files of step 0:
+
+```bash
+cat /etc/patternstudio/certs/ca.pem ca-new.pem > ca-both.pem
+sudo cp ca-both.pem /etc/patternstudio/certs/ca.pem                 # step 1: both CAs
+sudo cp node1/node.crt node1/node.key /etc/patternstudio/certs/    # step 2: its new certificate
+ha restart kafka
+```
+
+**Kafka is not available until two brokers are back**: events sent meanwhile are refused or wait in the producers. When all three are
+`healthy` and the command for under-replicated partitions prints nothing, restart the workers and the APIs in turn, as above, and the producers.
+Do step 4 later, as usual. If only the certificates of the brokers have expired and the CA has not, the new ones can come from the same CA (see
+step 0): then `ca.pem` stays as it is.
 
 ## All machines lose power
 

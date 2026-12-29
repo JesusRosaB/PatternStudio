@@ -170,7 +170,7 @@ jobs:
       github.event_name == 'schedule' || (github.event_name == 'push' &&
       (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       PATTERNSTUDIO_HA: "1"
       PATTERNSTUDIO_HA_LOGS: ha-logs
@@ -185,7 +185,7 @@ jobs:
       - run: >-
           python -m pytest -m integration tests/integration/test_ha_stack.py
           tests/integration/test_certificate_renewal.py --durations=20
-        timeout-minutes: 55  # less than the job, so that the logs are still written
+        timeout-minutes: 70  # less than the job, so that the logs are still written
       - uses: actions/upload-artifact@v4
         if: failure() || cancelled()
         with:

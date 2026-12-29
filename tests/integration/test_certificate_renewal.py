@@ -1,8 +1,11 @@
 """New certificates for docker-compose.ha.yml while events arrive, by the steps of docs/high-availability.md,
 "Renewing the certificates": a new CA beside the old one everywhere, new certificates broker by broker, the old CA
-out. Nothing confirmed is lost, and at the end a broker with its old certificate does not start.
+out. Nothing confirmed is lost. At the end a broker with its old certificate does not start while its trust file
+holds only the new CA, and when it holds both, so that it starts, a client that trusts only the new CA refuses
+the handshake. Then the way out of "Already expired": certificates that expire while events arrive, and new ones
+on all three machines at once.
 
-Skipped unless ``PATTERNSTUDIO_HA=1``; it takes about 10 minutes::
+Skipped unless ``PATTERNSTUDIO_HA=1``; it takes about 20 minutes::
 
     PATTERNSTUDIO_HA=1 python -m pytest -m integration tests/integration/test_certificate_renewal.py
 
@@ -13,14 +16,13 @@ It uses the stack of ``test_ha_stack.py`` and leaves it with the new CA. The eve
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
-import ssl
 import threading
 import time
 from functools import partial
-from pathlib import Path
 from typing import Any, Self
 
 import pytest
@@ -76,13 +78,32 @@ def _node_certificate(stack: HaStack, node: int, source: str) -> None:
     )
 
 
-def _end_s(stack: HaStack, path: str, tmp_path: Path) -> float:
-    """The end of the certificate as the ssl module reads it, not as the code under test does."""
-    local = tmp_path / "end.crt"
-    text = _pki(stack, f"cat {path}")
-    local.write_text(text[text.index("-----BEGIN") :], encoding="utf-8")
-    decoded: dict[str, Any] = ssl._ssl._test_decode_cert(str(local))  # type: ignore[attr-defined]
-    return float(ssl.cert_time_to_seconds(decoded["notAfter"]))
+def _end_s(stack: HaStack, path: str) -> float:
+    """The end of the certificate as openssl reads it, not as the code under test does."""
+    said = _pki(stack, f"openssl x509 -in {path} -noout -enddate -dateopt iso_8601")
+    end = re.findall(r"notAfter=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)Z", said)[-1]
+    return float(calendar.timegm(time.strptime(end, "%Y-%m-%d %H:%M:%S")))
+
+
+def _short_certificates(stack: HaStack, ca: str, directory: str, end_s: float) -> None:
+    """Node certificates like those of make-certs.sh, signed by /pki/CA, that end at END_S."""
+    end = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(end_s))
+    start = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() - 600))
+    script = f"""
+for n in 1 2 3; do
+  out=/pki/{directory}/node$n && mkdir -p $out && cd $out
+  printf '%s\\n' basicConstraints=critical,CA:false keyUsage=critical,digitalSignature \\
+    extendedKeyUsage=serverAuth,clientAuth subjectKeyIdentifier=hash authorityKeyIdentifier=keyid \\
+    subjectAltName=DNS:node$n.test > node.ext
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out node.key 2>/dev/null
+  openssl req -new -sha256 -key node.key -subj /CN=node$n -out node.csr 2>/dev/null
+  openssl x509 -req -sha256 -in node.csr -CA /pki/{ca}/ca.pem -CAkey /pki/{ca}/ca.key \\
+    -set_serial 0x$(openssl rand -hex 15) -not_before {start} -not_after {end} -extfile node.ext \\
+    -out node.crt 2>/dev/null
+  rm node.csr node.ext
+done
+"""
+    _pki(stack, script)
 
 
 # ------------------------------------------------------------ the services
@@ -97,6 +118,10 @@ def _restart_in_turn(stack: HaStack) -> None:
     for node in NODES:
         stack.compose(node, "restart", "kafka")
         _is_back(stack, node)
+    _restart_clients_in_turn(stack)
+
+
+def _restart_clients_in_turn(stack: HaStack) -> None:
     for node in NODES:
         for service in ("worker", "api"):
             stack.compose(node, "restart", service)
@@ -179,7 +204,7 @@ def _compare(stack: HaStack) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------ the test
-def test_new_certificates_while_events_arrive(ha_stack: HaStack, tmp_path: Path) -> None:
+def test_new_certificates_while_events_arrive(ha_stack: HaStack) -> None:
     stack = ha_stack
     stack.volumes += [f"{stack.name}-pki", f"{stack.name}-expired"]  # removed with the stack
     docker("exec", stack.client, "mkdir", "-p", TOOLS)
@@ -190,7 +215,7 @@ def test_new_certificates_while_events_arrive(ha_stack: HaStack, tmp_path: Path)
         "/ha/make-certs.sh ca /pki/new >&2\nfor n in 1 2 3; do mkdir -p /pki/old$n && cp /certs$n/* /pki/old$n/; done",
     )
     _pki(stack, "mkdir -p /pki/old && cp /certs1/ca.pem /pki/old/ca.pem")
-    old_end_s = _end_s(stack, "/pki/old1/node.crt", tmp_path)
+    old_end_s = _end_s(stack, "/pki/old1/node.crt")
     assert abs(_days_left_of_the_broker(stack, 1) - (old_end_s - time.time()) / DAY_S) < 0.001
 
     with stack.http(1) as http:
@@ -212,7 +237,7 @@ def test_new_certificates_while_events_arrive(ha_stack: HaStack, tmp_path: Path)
         )
         for node in NODES:
             _node_certificate(stack, node, f"new/node{node}")
-            new_end_s = _end_s(stack, f"/pki/new/node{node}/node.crt", tmp_path)
+            new_end_s = _end_s(stack, f"/pki/new/node{node}/node.crt")
             assert new_end_s - old_end_s > 120  # else the metric could not tell them apart
             # the worker reads the file again: its metric changes before any restart
             expected = (new_end_s - time.time()) / DAY_S
@@ -240,30 +265,82 @@ def test_new_certificates_while_events_arrive(ha_stack: HaStack, tmp_path: Path)
     alerts = summary["sources"]["alerts"]
     assert alerts["missing"] == [] and alerts["false"] == [] and alerts["differs"] == [], alerts
 
-    _old_certificate_is_refused(stack)
+    _old_certificate_does_not_start(stack)
+    _old_certificate_is_refused_by_clients(stack)
     _expired_certificate_is_named(stack)
 
 
-def _old_certificate_is_refused(stack: HaStack) -> None:
-    """A broker that kept its old certificate: Kafka itself does not start with a certificate that does not chain
-    to a CA of its trust file, so nobody can reach it with that one."""
+def _since() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1))
+
+
+def _logged(stack: HaStack, node: int, since: str, *texts: str) -> bool:
+    log = stack.compose(node, "logs", "--since", since, "kafka", check=False).stdout
+    return all(text in log for text in texts)
+
+
+def _old_certificate_does_not_start(stack: HaStack) -> None:
+    """A broker that kept its old certificate while its trust file holds only the new CA: Kafka itself does not
+    start, as its certificate does not chain to a CA of that file, so nobody reaches it with that certificate."""
     stack.compose(3, "stop", "kafka")
-    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1))
+    since = _since()
     try:
         _node_certificate(stack, 3, "old3")
         stack.compose(3, "start", "kafka")
-
-        def refused() -> bool:
-            log = stack.compose(3, "logs", "--since", since, "kafka", check=False).stdout
-            return "PKIX path validation failed" in log and "does not chain" in log
-
-        wait(refused, "Kafka of node 3 refuses its old certificate", 180)
+        refused = partial(_logged, stack, 3, since, "PKIX path validation failed", "does not chain")
+        wait(refused, "Kafka of node 3 refuses to start with its old certificate", 180)
         password = stack.env["PATTERNSTUDIO_WORKER_PASSWORD"]
         done = stack.worker_with("node3.test:9094", "worker", password)
         assert done.returncode == 1  # it is not there
     finally:
         stack.compose(3, "stop", "kafka")
         _node_certificate(stack, 3, "new/node3")
+        stack.compose(3, "start", "kafka")
+    _is_back(stack, 3)
+
+
+HANDSHAKE = """
+import socket, ssl, time
+context = ssl.create_default_context(cafile="/certs/ca.pem")
+deadline = time.time() + 180
+while True:
+    try:
+        with socket.create_connection(("node3.test", 9094), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname="node3.test"):
+                print("accepted")
+                break
+    except ssl.SSLCertVerificationError as error:
+        print("refused:", error.verify_message)
+        break
+    except OSError as error:
+        if time.time() > deadline:
+            print("not listening:", error)
+            break
+        time.sleep(2)
+"""
+
+
+def _old_certificate_is_refused_by_clients(stack: HaStack) -> None:
+    """A broker with its old certificate that does start, as its trust file still holds the old CA beside the new
+    one: a client that trusts only the new CA refuses the handshake with it."""
+    stack.compose(3, "stop", "kafka")
+    try:
+        _node_certificate(stack, 3, "old3")
+        _pki(stack, "cat /pki/old/ca.pem /pki/new/ca.pem > /certs3/ca.pem")
+        stack.compose(3, "start", "kafka")
+        said = docker("exec", stack.client, "python", "-c", HANDSHAKE, limit_s=240).stdout
+        assert said.strip().startswith("refused: unable to get local issuer certificate"), said
+        # the same client, with the old CA: the broker is up and it is only the certificate that is refused
+        old = _pki(stack, "cat /pki/old/ca.pem")
+        old = old[old.index("-----BEGIN") :]
+        docker("exec", "-i", stack.client, "sh", "-c", "cat > /tmp/old-ca.pem", stdin=old)
+        both = HANDSHAKE.replace('cafile="/certs/ca.pem"', 'cafile="/tmp/old-ca.pem"')
+        said = docker("exec", stack.client, "python", "-c", both, limit_s=240).stdout
+        assert said.strip() == "accepted", said
+    finally:
+        stack.compose(3, "stop", "kafka")
+        _node_certificate(stack, 3, "new/node3")
+        _pki(stack, "cat /pki/new/ca.pem > /certs3/ca.pem")
         stack.compose(3, "start", "kafka")
     _is_back(stack, 3)
 
@@ -299,3 +376,71 @@ openssl x509 -req -in node.csr -CA /pki/new/ca.pem -CAkey /pki/new/ca.key -set_s
     )  # fmt: skip
     assert done.returncode == 1
     assert "the certificate in /certs/node.crt expired" in done.stdout, done.stdout[-3000:]
+
+
+# ------------------------------------------------------------ already expired
+LIFE_S = 480  # of the short certificates: enough to put them in place broker by broker
+
+
+def test_certificates_that_expired_already(ha_stack: HaStack) -> None:
+    """The way out of docs/high-availability.md, "Already expired", after the test above (it needs /pki/new).
+
+    Certificates that end in a few minutes go in place broker by broker, and events arrive until they have expired.
+    A broker restarted then does not start, and check-node names the way out. That way: a new CA beside the one of
+    the expired certificates in every trust file, and certificates of the new CA on all three machines together,
+    then Kafka restarted on all three at once; then the workers and APIs in turn. Nothing confirmed is lost."""
+    stack = ha_stack
+    end_s = time.time() + LIFE_S
+    _short_certificates(stack, "new", "short", end_s)
+    assert abs(_end_s(stack, "/pki/short/node1/node.crt") - end_s) < 2
+    with Traffic(stack):
+        for node in NODES:
+            _node_certificate(stack, node, f"short/node{node}")
+            stack.compose(node, "restart", "kafka")
+            _is_back(stack, node)
+        assert _days_left_of_the_broker(stack, 1) < LIFE_S / DAY_S
+        time.sleep(max(0.0, end_s - time.time() + 15))
+
+        # a broker restarted now does not start: check-node names the way out
+        since = _since()
+        stack.compose(3, "restart", "kafka")
+        named = partial(
+            _logged,
+            stack,
+            3,
+            since,
+            "ERROR: a certificate in /certs/node.crt expired on",
+            '"Already expired"',
+        )
+        wait(named, "check-node of node 3 names the way out", 180)
+
+        # the way out
+        _pki(stack, "/ha/make-certs.sh ca /pki/third >&2")
+        _pki(
+            stack,
+            "for n in 1 2 3; do /ha/make-certs.sh node /pki/third node$n node$n.test >&2; done",
+        )
+        _trust(stack, "new", "third")
+        for node in NODES:
+            _node_certificate(stack, node, f"third/node{node}")
+        started_s = time.time()
+        for node in NODES:  # all three: a broker with a new certificate and one with an expired one refuse each other
+            stack.compose(node, "restart", "kafka")
+        for node in NODES:
+            _is_back(stack, node)
+        print(
+            f"Kafka was back {time.time() - started_s:.0f} s after the restart of the three brokers"
+        )
+        _restart_clients_in_turn(stack)
+        time.sleep(20)  # traffic after the last restart too
+
+    _arrive(stack, "renewal-probe", "expired")
+    for attempt in range(6):
+        summary = _compare(stack)
+        if not summary["sources"]["alerts"]["missing"]:
+            break
+        time.sleep(20)
+    print(json.dumps(summary, indent=1)[:4000])
+    assert summary["lost_events"] == []
+    alerts = summary["sources"]["alerts"]
+    assert alerts["missing"] == [] and alerts["false"] == [] and alerts["differs"] == [], alerts

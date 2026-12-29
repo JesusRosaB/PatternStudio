@@ -15,11 +15,15 @@ from pathlib import Path
 import pytest
 
 from patternstudio.api.metrics import Metrics as ApiMetrics
+from patternstudio.runtime import certificates
 from patternstudio.runtime.certificates import (
+    MAX_FILE_BYTES,
     WARN_DAYS,
+    CertificateError,
     CertificateWatch,
     certificate_files,
     days_left,
+    not_after_ms,
 )
 from patternstudio.runtime.metrics import certificate_text
 
@@ -185,25 +189,28 @@ def test_no_files_no_metrics() -> None:
 def test_the_check_runs_at_the_start_and_again_after_a_day(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A day of the wall clock: a machine that sleeps does not put the warning off."""
     certs = _certs(tmp_path, "c", 10)
+    clock = [_now_ms()]
     waits: list[float] = []
-    more = threading.Event()
+    done = threading.Event()
 
     def wait(seconds: float) -> bool:
         waits.append(seconds)
-        if len(waits) > 1:
-            more.set()
+        clock[0] += 5 * 3_600_000  # each wait seems to last 5 h
+        if len(waits) == 6:  # 30 h
+            done.set()
             return True  # stopped
         return False
 
-    watch = CertificateWatch([certs.cert], wait=wait)
+    watch = CertificateWatch([certs.cert], wait=wait, now_ms=lambda: clock[0])
     with caplog.at_level(logging.WARNING, LOGGER):
         watch.start()
         assert len(caplog.records) == 1  # at the start, before it returns
-        assert more.wait(10)
+        assert done.wait(10)
         watch.stop()
-    assert waits == [86_400.0, 86_400.0]
-    assert len(caplog.records) == 2
+    assert waits == [3_600.0] * 6  # it looks every hour
+    assert len(caplog.records) == 2  # after 25 h, not before
 
 
 def test_a_watch_without_files_starts_no_thread() -> None:
@@ -300,3 +307,85 @@ def test_the_api_watches_the_certificates_of_its_connection(
         watch.stop()
     embedded = build_parser().parse_args(["serve", "--embedded"])
     assert start_certificate_watch(embedded, ApiMetrics()) is None
+
+
+# ------------------------------------------------------------------------------ review fixes
+def _der(tag: int, content: bytes) -> bytes:
+    assert len(content) < 128
+    return bytes([tag, len(content)]) + content
+
+
+def _with_end(text: bytes, tag: int = 0x17) -> bytes:
+    """Just enough of a certificate for the reader: version, serial, signature, issuer, validity."""
+    validity = _der(0x30, _der(0x17, b"000101000000Z") + _der(tag, text))
+    tbs = _der(0xA0, _der(0x02, b"\x02")) + _der(0x02, b"\x01") + _der(0x30, b"") + _der(0x30, b"")
+    return _der(0x30, _der(0x30, tbs + validity))
+
+
+@pytest.mark.parametrize(
+    ("text", "date"),
+    [
+        (b"500101000000Z", (1950, 1, 1, 0, 0, 0)),
+        (b"991231235959Z", (1999, 12, 31, 23, 59, 59)),
+        (b"000101000000Z", (2000, 1, 1, 0, 0, 0)),
+        (b"491231235959Z", (2049, 12, 31, 23, 59, 59)),
+    ],
+)
+def test_two_digit_years_are_of_the_right_century(text: bytes, date: tuple[int, ...]) -> None:
+    """RFC 5280: 50 to 99 are 19YY, 00 to 49 are 20YY."""
+    assert not_after_ms(_with_end(text)) == timegm((*date, 0, 0, 0)) * 1000
+
+
+def test_unfinished_blocks_take_no_time(tmp_path: Path) -> None:
+    """A broken or hostile file must not stop a scrape or the start."""
+    begin = b"-----BEGIN CERTIFICATE-----\n"
+    path = tmp_path / "broken.pem"
+    path.write_bytes(begin * (MAX_FILE_BYTES // len(begin) - 1))  # just below the limit
+    started = time.monotonic()
+    with pytest.raises(CertificateError, match="no certificate"):
+        days_left(path, _now_ms())
+    assert time.monotonic() - started < 2
+
+
+def test_a_file_above_one_mebibyte_is_not_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    begin = b"-----BEGIN CERTIFICATE-----\n"
+    path = tmp_path / "big.pem"
+    path.write_bytes(begin * (int(1.1 * 1024 * 1024) // len(begin)))
+    assert MAX_FILE_BYTES == 1024 * 1024
+    started = time.monotonic()
+    with pytest.raises(CertificateError, match="too large"):
+        days_left(path, _now_ms())
+    watch = CertificateWatch([path])
+    with caplog.at_level(logging.WARNING, LOGGER):
+        assert watch.gauges() == {}
+    assert time.monotonic() - started < 2
+    assert watch.unreadable() == [str(path)] and "too large" in caplog.text
+
+
+def test_a_place_that_cannot_be_looked_at_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Path.is_dir raises PermissionError when the directory cannot be searched: the file stays in
+    the list, so that the watch names it, instead of a traceback at the start."""
+
+    def refuse(self: Path) -> bool:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(certificates.Path, "is_dir", refuse)
+    assert certificate_files([{"ssl.ca.location": "/certs/ca.pem"}]) == [Path("/certs/ca.pem")]
+
+
+def test_an_unreadable_file_is_named_at_most_twice_a_day(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A scrape names it first; the check of the same hour does not name it again, the next day's does."""
+    clock = [_now_ms()]
+    watch = CertificateWatch([tmp_path / "missing.pem"], now_ms=lambda: clock[0])
+    with caplog.at_level(logging.WARNING, LOGGER):
+        watch.gauges()
+        watch.check()
+        watch.gauges()
+        assert len(caplog.records) == 1
+        clock[0] += 13 * 3_600_000
+        watch.check()
+        assert len(caplog.records) == 2
