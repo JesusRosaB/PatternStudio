@@ -109,6 +109,7 @@ from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams, shortest_withi
 from patternstudio.api.store import UnreadableRule
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.assignment import EMPTY_S, IdleMember
 from patternstudio.runtime.contracts import Headers, TopicPartition
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
@@ -753,6 +754,7 @@ class KafkaBackend:
         rules_from: ConfigState | None = None,
         look: Callable[[Collection[TopicPartition]], View] | None = None,
         look_every_s: float = 10.0,
+        empty_s: float = EMPTY_S,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -775,6 +777,8 @@ class KafkaBackend:
         self._client_config = dict(client_config or {})
         self._alerts_topic = alerts_topic
         self._look_every_s = look_every_s
+        self._empty_s = empty_s
+        self._parts = 0  # of the alerts topic that the consumer has now
         self._alerts: AlertBuffer
         self._log_reader: AlertLogReader | None = None  # with several instances
         if rules_from is None:
@@ -1043,11 +1047,12 @@ class KafkaBackend:
                 if self._log_reader is not None and not self._log_reader.identify():
                     stopping.wait(self._retry_s)
                     continue
+                self._parts = 0
                 consumer = self._new_consumer(conf)
                 consumer.subscribe(
                     [self._alerts_topic], on_assign=partial(self._on_assign, positions, ready)
                 )
-                self._poll_alerts(consumer, positions, stopping)
+                self._poll_alerts(consumer, positions, stopping, self._idle(consumer, conf))
             except Exception as exc:  # noqa: BLE001 - the thread must outlive any client error
                 self._poll_error(type(exc).__name__)
             finally:
@@ -1070,6 +1075,9 @@ class KafkaBackend:
         The end is asked for here rather than left to ``auto.offset.reset``, which resolves it
         only at the first fetch: alerts published after ``start`` returned could be skipped.
         """
+        self._parts = len(partitions)
+        if not partitions:
+            ready.clear()  # it reads nothing: see _idle
         if self._log_reader is not None:
             try:
                 self._log_reader.assigned(consumer, partitions, _WATERMARK_TIMEOUT_S)
@@ -1089,7 +1097,22 @@ class KafkaBackend:
             part.offset = positions.get(part.partition, OFFSET_END)
         consumer.assign(partitions)
         self._find_rules_end(consumer)
-        ready.set()
+        if partitions:
+            ready.set()
+
+    def _idle(self, consumer: Any, conf: Mapping[str, Any]) -> IdleMember:
+        """Notices a consumer that got no partition although the topic has some. It is the only
+        member of its group, so none is without an owner then."""
+
+        def ask() -> tuple[int, int] | None:
+            topic = self._alerts_topic
+            found = consumer.list_topics(topic, timeout=_WATERMARK_TIMEOUT_S).topics.get(topic)
+            if found is None or found.error is not None:
+                return None
+            return len(found.partitions), 0
+
+        group = str(conf["group.id"])
+        return IdleMember("alert consumer", [self._alerts_topic], group, ask, empty_s=self._empty_s)
 
     def _find_rules_end(self, consumer: Any) -> None:
         """After a restart, what the workers should have read although nothing changed since."""
@@ -1106,11 +1129,17 @@ class KafkaBackend:
             self._rules.saw_end(end)
 
     def _poll_alerts(
-        self, consumer: Any, positions: dict[int, int], stopping: threading.Event
+        self,
+        consumer: Any,
+        positions: dict[int, int],
+        stopping: threading.Event,
+        idle: IdleMember | None = None,
     ) -> None:
-        """Read until ``stopping`` is set or the consumer is unusable."""
+        """Read until ``stopping`` is set, the consumer is unusable, or it has no partition."""
         since = time.monotonic()
         while not stopping.is_set():
+            if idle is not None and idle.check(self._parts):
+                return
             if self._refused and time.monotonic() - since > self._refused_retry_s:
                 self._refused = False
                 log.warning("the alerts can be read again")
@@ -1125,7 +1154,8 @@ class KafkaBackend:
             if reader is not None:
                 if reader.again.is_set():
                     return
-                if not self._ready.is_set() and reader.alerts.topic_id is not None:
+                known = reader.alerts.topic_id is not None
+                if not self._ready.is_set() and known and self._parts:
                     self._ready.set()
             if msg is None:
                 continue

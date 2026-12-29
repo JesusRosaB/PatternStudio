@@ -879,3 +879,36 @@ def test_records_of_another_deployment_are_left_alone(
     for name in "ab":
         assert world.topic.records(name, "other-cfg") == [theirs]
     assert "'other-cfg'" in caplog.text and "--webhooks-topic" in caplog.text
+
+
+# ------------------------------------------------------------------------------ empty assignment
+def test_a_member_without_partitions_that_nobody_has_joins_again(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.hook("a")
+    world.topic.blind = 2  # the first two members of this instance get nothing
+    one = world.instance(empty_s=0.3, ask_group=world.topic.group)
+    wait_until(lambda: len(world.topic.consumers) == 2)
+    assert world.topic.consumers[0].closed
+    wait_until(lambda: not one.active())  # webhook_delivery_up 0
+    wait_until(lambda: "a" in one.stats())
+    assert len(world.topic.consumers) == 3 and one.active()
+    name = world.alerts.add()
+    world.settled("a")
+    assert world.receiver.of("a") == [name]
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(f"{TOPIC!r}" in t and f"{GROUP!r}" in t for t in warned)
+
+
+def test_a_member_without_partitions_because_another_has_all_stays(world: World) -> None:
+    world.hook("a")
+    one = world.instance(empty_s=0.05, ask_group=world.topic.group)
+    wait_until(lambda: "a" in one.stats())
+    world.topic.blind = 1
+    two = world.instance(empty_s=0.05, ask_group=world.topic.group)
+    wait_until(lambda: len(world.topic.members) == 2 and world.topic.group() == (4, 4))
+    end = time.monotonic() + 1.0
+    while time.monotonic() < end:
+        assert two.active()
+        time.sleep(0.01)
+    assert len(world.topic.consumers) == 2 and not two.stats()

@@ -614,13 +614,34 @@ class KafkaSource:
         self._closed = False
         self._member: Any | None = None
         self._header_logs = LogLimit()
-        self._consumer = factory(conf)
-        self._consumer.subscribe(
+        self._factory = factory
+        self._again = threading.Event()
+        self._consumer = self._subscribed()
+
+    def _subscribed(self) -> Any:
+        consumer = self._factory(self.config)
+        consumer.subscribe(
             self.topics,
             on_assign=self._on_assign,
             on_revoke=self._on_revoke,
             on_lost=self._on_lost,
         )
+        return consumer
+
+    def resubscribe(self) -> None:
+        """Join the group again with a new consumer, if this one still owns no partition. Any
+        thread may call it; the thread that polls does it."""
+        self._again.set()
+
+    def _renew(self) -> None:
+        if not self._again.is_set():
+            return
+        self._again.clear()
+        if self._owned or self._closed:
+            return
+        old, self._member = self._consumer, None
+        _close_quietly(old)  # it leaves the group, so that no member of it waits for nothing
+        self._consumer = self._subscribed()
 
     @property
     def transient_errors(self) -> int:
@@ -701,6 +722,7 @@ class KafkaSource:
     def poll(self, max_records: int = 500) -> list[Record]:
         if max_records <= 0:
             raise ValueError(f"max_records must be positive, got {max_records}")
+        self._renew()
         self._apply_deferred_seeks()
         out: list[Record] = []
         timeout = self.poll_timeout_s

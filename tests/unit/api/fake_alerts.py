@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from patternstudio.runtime.kafka import _TopicPartition
@@ -56,6 +57,7 @@ class AlertTopic:
         self.hold_replays = False
         self.hold_reader = False
         self.fail_replays = 0  # so many polls of a replay fail
+        self.empty_assignments = 0  # so many new readers of the group get no partition
         self.lock = threading.RLock()
 
     def add(self, p: int = 0, rule_id: str = "r", **extra: Any) -> str:
@@ -117,9 +119,20 @@ class Consumer:
         self.told: dict[int, int] = {}  # the end that was reported
         self.assigned = 0
         self.turn = 0
+        self.empty = False  # the group gives it nothing
 
     def subscribe(self, topics: list[str], on_assign: Any) -> None:
         self.on_assign = on_assign
+        with self.topic.lock:
+            self.empty = self.topic.empty_assignments > 0
+            self.topic.empty_assignments -= self.empty
+
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        with self.topic.lock:
+            found = SimpleNamespace(
+                partitions=dict.fromkeys(range(len(self.topic.logs))), error=None
+            )
+        return SimpleNamespace(topics={topic: found})
 
     def get_watermark_offsets(self, part: Any, timeout: float, cached: bool) -> tuple[int, int]:
         with self.topic.lock:
@@ -141,7 +154,8 @@ class Consumer:
             count = len(self.topic.logs)
             if self.on_assign is not None and self.assigned != count:
                 self.assigned = count
-                self.on_assign(self, [_TopicPartition(TOPIC, p) for p in range(count)])
+                parts = [] if self.empty else [_TopicPartition(TOPIC, p) for p in range(count)]
+                self.on_assign(self, parts)
             if self.on_assign is None:
                 if self.topic.fail_replays:
                     self.topic.fail_replays -= 1

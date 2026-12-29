@@ -478,6 +478,9 @@ same on every instance. Treat them as opaque text.
 - `seq` and `latest_seq` are absent.
 - After a start the memory is filled from the end of the alerts topic, up to `ALERT_BUFFER` alerts in equal parts for the
   partitions. Until then both routes answer 503 `alerts_unavailable`. Instances can list the alerts of different partitions in a different order.
+- A consumer of the alerts topic that gets no partition although the topic has some (it can happen right after the topic was created) makes the
+  instance not ready (`alert_consumer_ready` false in the backend info). After a minute the log has a `WARNING` that names the topic and the
+  group, and the instance joins again with a new consumer. This holds with one instance too.
 - Partitions that are added to the alerts topic are read from their start, and cursors from before stay valid. Keep
   to 48 partitions at most: with more, a cursor can get longer than the 1000 characters that are accepted.
 
@@ -503,6 +506,9 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
 - **An instance that is not fit to deliver gives its webhooks away.** That is so before it has read the alerts topic, and when for more than 45 s it does
   not get what is new there or cannot confirm that it knows all webhooks, for example because a newer release wrote the config topic. It takes part again
   when that is over. The log says why, and `webhook_delivery_up` is 0. If this is true of every instance, no webhook is delivered, and nothing is skipped.
+- **An instance without partitions of the webhooks topic** is fine if the other instances have all of them. If for a minute it has none while some have
+  no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
+  again with a new consumer. To ask the group it needs Describe on it, which Read gives.
 - **Repeats.** After a change of the instance an alert can be sent again. Each request has the header `Idempotency-Key` with the `match_id` of
   the alert: remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
 - **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic

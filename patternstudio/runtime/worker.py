@@ -1417,6 +1417,12 @@ class Worker:
                 out[tp] = (rt.next_offset, end_offset(*tp) if callable(end_offset) else None)
         return out
 
+    def resubscribe(self) -> None:
+        """Join the group again with a new consumer, if the source can. For any thread."""
+        again = getattr(self.source, "resubscribe", None)
+        if callable(again):
+            again()
+
     def _flush_dead_letter(self) -> None:
         """Before the offsets move past the refused records; a failure is only counted."""
         flush = getattr(self.dead_letter, "flush", None)

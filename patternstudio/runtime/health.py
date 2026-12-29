@@ -20,6 +20,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from typing import Protocol
 
+from patternstudio.runtime.assignment import IdleMember
 from patternstudio.runtime.contracts import TopicPartition
 from patternstudio.runtime.kafka_probe import View
 from patternstudio.runtime.process_memory import MemoryUse, read_memory
@@ -86,7 +87,8 @@ class Feed(Protocol):
 
 class Monitor:
     """``stuck()`` says why the main thread hangs, if it does. ``look=None``: no questions to the
-    brokers (tests)."""
+    brokers (tests). ``idle`` notices a worker that joined its group and got no partition, while
+    some have no owner; the worker then makes a new consumer."""
 
     def __init__(
         self,
@@ -98,8 +100,10 @@ class Monitor:
         unhealthy_s: float = UNHEALTHY_S,
         monotonic: Callable[[], float] = time.monotonic,
         memory: Callable[[], MemoryUse | None] = read_memory,
+        idle: IdleMember | None = None,
     ) -> None:
         self._feed = feed
+        self._idle = idle
         self._look = look
         self._stuck = stuck
         self._every_s = every_s
@@ -156,6 +160,7 @@ class Monitor:
                 if self._feed is not None:
                     self._feed.offer(view)
                 self._compare(positions, view)
+        self._check_idle()
         self._last_round = self._monotonic()
         why = self.why()
         if why is not None and why.split(":")[0] != (self._was or "").split(":")[0]:
@@ -163,6 +168,15 @@ class Monitor:
         elif why is None and self._was is not None:
             logger.warning("healthy again (it was: %s)", self._was)
         self._was = why
+
+    def _check_idle(self) -> None:
+        worker = self.worker
+        if self._idle is None or worker is None:
+            return
+        if self._idle.check(len(worker.positions())):
+            again = getattr(worker, "resubscribe", None)
+            if callable(again):
+                again()
 
     def _positions(self) -> Mapping[TopicPartition, tuple[int, int | None]]:
         return {} if self.worker is None else self.worker.positions()
@@ -204,6 +218,9 @@ class Monitor:
         now = self._monotonic()
         if self._look is not None and now - self._last_round > self._unhealthy_s:
             return f"check of the brokers: none ended for {now - self._last_round:.0f} s"
+        idle = None if self._idle is None else self._idle.why
+        if idle is not None:
+            return f"events: {idle}"
         rules = None if self._feed is None else self._feed.trouble()
         if rules is not None:
             return f"rules: {rules}"
