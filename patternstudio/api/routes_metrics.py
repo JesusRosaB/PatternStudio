@@ -31,6 +31,7 @@ def build_metrics_router(ctx: ApiContext) -> APIRouter:
                 stats for w in ctx.webhooks.list() if (stats := w.describe()["stats"]) is not None
             ),
             delivery=ctx.webhooks.delivery(),
+            delivering=ctx.webhooks.delivering(),
             sse=ctx.alert_streams.stats(),
         )
         return PlainTextResponse(text, media_type=CONTENT_TYPE)

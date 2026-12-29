@@ -500,6 +500,9 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
 - **Who sends.** One instance delivers each webhook. If it stops or dies, another one goes on from where it was, also if all
   were stopped for a while. `GET /v2/webhooks` shows `owned: true` and the numbers on that instance only; the others answer `owned: false` and
   `stats: null`.
+- **An instance that is not fit to deliver gives its webhooks away.** That is so before it has read the alerts topic, and when for more than 45 s it does
+  not get what is new there or cannot confirm that it knows all webhooks, for example because a newer release wrote the config topic. It takes part again
+  when that is over. The log says why, and `webhook_delivery_up` is 0. If this is true of every instance, no webhook is delivered, and nothing is skipped.
 - **Repeats.** After a change of the instance an alert can be sent again. Each request has the header `Idempotency-Key` with the `match_id` of
   the alert: remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
 - **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic
@@ -508,13 +511,17 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
   Then the alert is dropped and counted, and the next one follows. Other answers than 2xx drop it at once. A change of the instance begins the hour again.
   Meanwhile the later alerts of that webhook wait in the alerts topic; other webhooks are not delayed.
 - **Lost alerts.** If the alerts topic deletes alerts before their turn, they are counted in `lost`. The number can be too high: it includes
-  alerts of rules that the webhook does not want. So retention must be longer than a receiver may be down.
+  alerts of rules that the webhook does not want. So retention must be longer than a receiver may be down. If the alerts topic is deleted and created
+  again, what was left of the old one counts too, or 1 if no instance was running and nobody knows the number.
 - **Far behind.** What an instance no longer has in memory is read from the topic, for at most 4 webhooks of an instance at the same time. The others wait for
   their turn.
 - **Slow receivers do not disturb the group.** The requests run in threads of their own. An instance that Kafka has not confirmed as the owner in the last 10 s
   sends nothing until it is confirmed again.
 - **Do not change the number of partitions of the webhooks topic.** It decides where the progress of a webhook is, so webhooks would begin again
   at their creation. If the topic is deleted, the same happens.
+- **Each deployment needs its own webhooks topic.** If two of them use one Kafka cluster, start at least one with another `--webhooks-topic`; all instances of one
+  deployment need the same. Two deployments that share the topic leave the records of the other alone, but each delivers only a part of
+  its webhooks. When an instance finds records of another config topic there, the log has an error.
 
 ## Regex safety
 
@@ -668,12 +675,13 @@ many topics at least [do not survive a lost broker](runtime.md#topics-and-a-lost
 Then this instance no longer knows what is new in that topic, for example because the topic was made again: with
 `config` it refuses changes, with `rules` it no longer finds foreign records. The log says why.
 The instance that delivers a webhook also has `webhook_oldest_undelivered_seconds{webhook}`, `webhook_dropped_total{webhook}` and
-`webhook_lost_total{webhook}`, by the id of the webhook.
+`webhook_lost_total{webhook}`, by the id of the webhook. Every instance has `webhook_delivery_up`: 0 means that it does not take part in the delivery, and the log says why.
+For alerts that are no longer in memory, the age is that of the oldest one that still is; the real one is higher.
 
 - Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read there are no `rules`
   samples, and an error is in the log, so alert on `absent(patternstudio_rules)` too.
 - `webhook_events` is a gauge: deleting a webhook lowers it, and with `--config-topic` so does another instance that takes it over.
-- With `--config-topic`, alert on a high `webhook_oldest_undelivered_seconds`, on any increase of the other two, and, if there are webhooks, on
+- With `--config-topic`, alert on `webhook_delivery_up` of 0 for some minutes, on a high `webhook_oldest_undelivered_seconds`, on any increase of the other two, and, if there are webhooks, on
   `absent(patternstudio_webhook_oldest_undelivered_seconds)`: then no instance delivers.
 - An alert stream is counted when it ends, and its duration is that of the connection.
 

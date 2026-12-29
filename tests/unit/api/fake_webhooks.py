@@ -21,6 +21,14 @@ from .fake_kafka import Err
 
 TOPIC = "wh"
 UNKNOWN_MEMBER = 25
+DENIED = 29  # TOPIC_AUTHORIZATION_FAILED
+FATAL = -150
+DEPLOYMENT = "cfg"
+"""The config topic whose name the records have."""
+
+
+def key_of(webhook_id: str, deployment: str = DEPLOYMENT) -> bytes:
+    return f"{deployment}/{webhook_id}".encode()
 
 
 class Record(Msg):
@@ -37,22 +45,25 @@ class WebhookTopic:
         self.members: list[Member] = []  # of the group
         self.consumers: list[Member] = []
         self.producers: list[Producer] = []
+        self.denied = False  # nobody may write
         self.lock = threading.RLock()
 
-    def write(self, webhook_id: str, progress: Progress | None) -> None:
+    def write(
+        self, webhook_id: str, progress: Progress | None, deployment: str = DEPLOYMENT
+    ) -> None:
         """What a test, or an owner that was replaced, writes."""
         value = None if progress is None else progress.encode()
         with self.lock:
             log = self.logs[partition_of(webhook_id, len(self.logs))]
-            log.append((webhook_id.encode(), value))
+            log.append((key_of(webhook_id, deployment), value))
 
-    def records(self, webhook_id: str) -> list[Progress | None]:
+    def records(self, webhook_id: str, deployment: str = DEPLOYMENT) -> list[Progress | None]:
         with self.lock:
             log = list(self.logs[partition_of(webhook_id, len(self.logs))])
         return [
             None if value is None else Progress.decode(value)
             for key, value in log
-            if key == webhook_id.encode()
+            if key == key_of(webhook_id, deployment)
         ]
 
     def consumer(self, conf: dict[str, Any]) -> Member:
@@ -197,11 +208,16 @@ class Producer:
         self.topic = topic
         self.reports: deque[Any] = deque()
         self.failing = 0  # so many messages are not delivered
+        self.broken = False  # as the idempotent producer after such an error
 
     def produce(
         self, topic: str, *, key: bytes, value: bytes | None, partition: int, on_delivery: Any
     ) -> None:
         with self.topic.lock:
+            if self.topic.denied:
+                self.reports.append(lambda: on_delivery(Err(DENIED), None))
+                self.broken = True
+                return
             if self.failing:
                 self.failing -= 1
                 self.reports.append(lambda: on_delivery(Err(-192), None))
@@ -213,6 +229,8 @@ class Producer:
     def poll(self, timeout: float) -> int:
         while self.reports:
             self.reports.popleft()()
+        if self.broken:
+            raise RuntimeError(Err(DENIED if self.topic.denied else FATAL))
         return 0
 
     def flush(self, timeout: float) -> int:

@@ -284,6 +284,9 @@ class StoredWebhooks:
     def delivery(self) -> Mapping[str, WebhookStats] | None:
         return None if self._delivery is None else self._delivery.stats()
 
+    def delivering(self) -> bool | None:
+        return None if self._delivery is None else self._delivery.active()
+
     def get(self, webhook_id: str) -> StoredWebhook:
         return self._of(self._store.get(webhook_id))
 

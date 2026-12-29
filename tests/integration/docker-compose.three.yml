@@ -10,8 +10,9 @@
 # Network "brokers" carries replication and the controllers, "clients" the published ports. Off
 # "brokers", a node is cut off from the others and still answers clients: cluster.py does that. The
 # names broker1 to broker3 exist only on "brokers", so that nothing goes around the cut.
-# A client that starts at the listener PROXIED is sent on to 127.0.0.1:38192 to 38194, where nothing
-# is: a test puts a proxy there to cut off that client alone (test_replicated_webhooks.py).
+# A client that starts at the listener PROXIED is sent on to 127.0.0.1:28192 to 28194, where nothing
+# is: a test puts a proxy there to cut off that client alone (test_replicated_webhooks.py). These
+# ports are below those that Linux takes for outgoing connections (32768 and up): the test binds late.
 # KAFKA_IMAGE names another version.
 
 name: patternstudio-three
@@ -53,36 +54,36 @@ services:
     environment:
       <<: *environment
       KAFKA_NODE_ID: 1
-      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:39092,PROXIED://:38092
-      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker1:9092,CLIENTS://127.0.0.1:39092,PROXIED://127.0.0.1:38192
+      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:39092,PROXIED://:28092
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker1:9092,CLIENTS://127.0.0.1:39092,PROXIED://127.0.0.1:28192
     networks:
       brokers: {aliases: [broker1]}
       clients: {}
-    ports: ["127.0.0.1:39092:39092", "127.0.0.1:38092:38092"]
+    ports: ["127.0.0.1:39092:39092", "127.0.0.1:28092:28092"]
 
   kafka2:
     <<: *broker
     environment:
       <<: *environment
       KAFKA_NODE_ID: 2
-      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:39093,PROXIED://:38093
-      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker2:9092,CLIENTS://127.0.0.1:39093,PROXIED://127.0.0.1:38193
+      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:39093,PROXIED://:28093
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker2:9092,CLIENTS://127.0.0.1:39093,PROXIED://127.0.0.1:28193
     networks:
       brokers: {aliases: [broker2]}
       clients: {}
-    ports: ["127.0.0.1:39093:39093", "127.0.0.1:38093:38093"]
+    ports: ["127.0.0.1:39093:39093", "127.0.0.1:28093:28093"]
 
   kafka3:
     <<: *broker
     environment:
       <<: *environment
       KAFKA_NODE_ID: 3
-      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:39094,PROXIED://:38094
-      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker3:9092,CLIENTS://127.0.0.1:39094,PROXIED://127.0.0.1:38194
+      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:39094,PROXIED://:28094
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker3:9092,CLIENTS://127.0.0.1:39094,PROXIED://127.0.0.1:28194
     networks:
       brokers: {aliases: [broker3]}
       clients: {}
-    ports: ["127.0.0.1:39094:39094", "127.0.0.1:38094:38094"]
+    ports: ["127.0.0.1:39094:39094", "127.0.0.1:28094:28094"]
 
 networks:
   brokers:

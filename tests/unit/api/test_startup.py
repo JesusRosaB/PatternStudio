@@ -276,6 +276,7 @@ class Instances:
             assert isinstance(log, AlertLog)
             delivery = WebhookDelivery(
                 *("broker-7:9092", "wh", log, made.state),
+                config_topic="cfg",
                 confirmed_age_s=made.confirmed_age_s,
                 allow_private=True,
                 consumer_factory=self.webhooks.consumer,
@@ -817,6 +818,7 @@ def test_one_instance_delivers_a_webhook_and_says_so(cluster: Instances) -> None
     assert f"patternstudio_webhook_oldest_undelivered_seconds{label} 0" in text
     assert f"patternstudio_webhook_dropped_total{label} 0" in text
     assert f"patternstudio_webhook_lost_total{label} 0" in text
+    assert "patternstudio_webhook_delivery_up 1\n" in text
     assert 'patternstudio_webhook_events{outcome="sent"} 1' in text
     assert listed["id"] not in other.get("/v2/metrics").text
 

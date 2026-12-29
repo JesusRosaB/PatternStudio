@@ -38,9 +38,12 @@ from cluster import CLUSTER
 from replicated import Api, ThreeApis, Topics, documents, wait
 from test_alert_cursors import Alerts
 
-OF_THE_THREE = ",".join(f"127.0.0.1:3819{n}=127.0.0.1:3809{n}" for n in (2, 3, 4))
+OF_THE_THREE = ",".join(f"127.0.0.1:2819{n}=127.0.0.1:2809{n}" for n in (2, 3, 4))
 PROXIED = os.environ.get("PATTERNSTUDIO_PROXIED") or (OF_THE_THREE if CLUSTER else "")
 GOES_ON_S = 60.0
+EVERY_S = 0.05  # between two alerts
+MOST_REPEATS = 2 / EVERY_S
+ON_THEIR_WAY = 2  # when an owner stops, or was stopped, there can be a request without an answer
 NOTICED_S = 5.0  # the group waits 10 s for an instance: a shorter silence means another one failed
 AWAY_S = 60.0
 
@@ -51,6 +54,7 @@ class Receiver:
     def __init__(self) -> None:
         self.got: list[tuple[float, str, str]] = []
         self.status = 200
+        self.takes_s = 0.0
         self.lock = threading.Lock()
         outer = self
 
@@ -66,6 +70,7 @@ class Receiver:
                     )
                     with outer.lock:
                         outer.got.append(entry)
+                    time.sleep(outer.takes_s)
                 self.send_response(status)
                 self.end_headers()
 
@@ -85,9 +90,16 @@ class Receiver:
             times = [at for at, _, _ in self.got]
         return max((b - a for a, b in itertools.pairwise(times)), default=0.0)
 
-    def check(self, count: int) -> None:
-        """Every alert came, and each request names its alert."""
+    def repeats_after(self, before: int) -> int:
+        """Of the requests after the first ``before``, those for an alert that had come already."""
         names = self.names()
+        return sum(name in names[: before + i] for i, name in enumerate(names[before:]))
+
+    def check(self, count: int) -> None:
+        """Every alert came, and each request names its alert. Repeated are at most those of the
+        last second before a fault, whose progress was not written yet, and what was on its way."""
+        names = self.names()
+        assert len(names) - count <= MOST_REPEATS
         assert set(names) == {f"m{n}" for n in range(1, count + 1)}
         assert all(key == match_id for _, match_id, key in self.got)
         print(f"{count} alerts, {len(names) - count} repeats, ", end="")
@@ -106,7 +118,7 @@ class Traffic:
 
     def _write(self) -> None:
         try:
-            while not self._stop.wait(0.05):
+            while not self._stop.wait(EVERY_S):
                 self.alerts.write(1)
         except Exception as exc:  # noqa: BLE001 - shown by the test
             self._failed.append(exc)
@@ -275,10 +287,12 @@ def test_the_owner_is_paused(three_apis: ThreeApis, receiver: Receiver) -> None:
             assert owner_of(path, others) in others
             wait(lambda: time.monotonic() - began >= AWAY_S, "the pause is over", AWAY_S + 30)
         finally:
+            back = len(receiver.names())
             suspend(owner, resume=True)
         owner_of(path, three_apis)  # one, not two
         before = len(receiver.names())
         wait(lambda: len(receiver.names()) > before + 100, "alerts arrive again")
+        assert receiver.repeats_after(back) <= ON_THEIR_WAY  # the old owner sent nothing more
     finally:
         count = traffic.stop()
     wait(all_there(receiver, count), "every alert arrives")
@@ -286,43 +300,88 @@ def test_the_owner_is_paused(three_apis: ThreeApis, receiver: Receiver) -> None:
     assert NOTICED_S < receiver.longest_silence_s() < GOES_ON_S
 
 
-@pytest.mark.skipif(not PROXIED, reason="PATTERNSTUDIO_PROXIED is not set")
-def test_the_owner_is_cut_off(three_apis: ThreeApis, receiver: Receiver, tmp_path: Path) -> None:
-    cut = threading.Event()
+@pytest.fixture
+def cut() -> threading.Event:
+    """While it is set, nothing passes between ``alone`` and the brokers."""
+    return threading.Event()
+
+
+@pytest.fixture
+def alone(three_apis: ThreeApis, tmp_path: Path, cut: threading.Event) -> Iterator[Api]:
+    """The only instance that runs. It reaches the brokers through proxies."""
     pairs = [pair.split("=") for pair in PROXIED.split(",")]
     proxies = [Proxy(listen, to, cut) for listen, to in pairs]
-    alone = Api("alone", three_apis.topics, tmp_path)
-    alone.bootstrap = ",".join(listen for listen, _ in pairs)
-    traffic = None
+    api = Api("alone", three_apis.topics, tmp_path)
+    api.bootstrap = ",".join(listen for listen, _ in pairs)
     try:
-        for api in three_apis:
-            api.stop()
-        alone.start()
-        alone.wait_started()
-        path = add_webhook(alone, receiver)
-        assert owner_of(path, [alone]) is alone
-        traffic = Traffic(three_apis.topics)
+        for other in three_apis:
+            other.stop()
+        api.start()
+        api.wait_started()
+        yield api
+    finally:
+        kill_all(api)
+        api.http.close()
+        for proxy in proxies:
+            proxy.close()
+
+
+needs_proxy = pytest.mark.skipif(not PROXIED, reason="PATTERNSTUDIO_PROXIED is not set")
+
+
+@needs_proxy
+def test_the_owner_is_cut_off(
+    three_apis: ThreeApis, receiver: Receiver, alone: Api, cut: threading.Event
+) -> None:
+    path = add_webhook(alone, receiver)
+    assert owner_of(path, [alone]) is alone
+    traffic = Traffic(three_apis.topics)
+    try:
         wait(lambda: len(receiver.names()) > 50, "alerts arrive")
         cut.set()
         began = time.monotonic()
         three_apis.start()  # they join while the owner is cut off
         assert owner_of(path, three_apis) in three_apis
         wait(lambda: time.monotonic() - began >= AWAY_S, "the time is over", AWAY_S + 30)
+        back = len(receiver.names())
         cut.clear()
         owner_of(path, [alone, *three_apis])
         before = len(receiver.names())
         wait(lambda: len(receiver.names()) > before + 100, "alerts arrive again")
-        count = traffic.stop()
-        wait(all_there(receiver, count), "every alert arrives")
-        receiver.check(count)
-        assert NOTICED_S < receiver.longest_silence_s() < GOES_ON_S
+        assert receiver.repeats_after(back) <= ON_THEIR_WAY
     finally:
-        if traffic is not None:
-            traffic.stop()
-        kill_all(alone)
-        alone.http.close()
-        for proxy in proxies:
-            proxy.close()
+        count = traffic.stop()
+    wait(all_there(receiver, count), "every alert arrives")
+    receiver.check(count)
+    assert NOTICED_S < receiver.longest_silence_s() < GOES_ON_S
+
+
+@needs_proxy
+def test_an_owner_that_is_cut_off_with_work_left_stops_sending(
+    three_apis: ThreeApis, receiver: Receiver, alone: Api, cut: threading.Event
+) -> None:
+    """It has all alerts in memory, and the receiver answers it. Two things stop it: it asks for the
+    contact with the group, and the client says that the partitions are lost. (The unit tests show
+    that the first is enough.)"""
+    receiver.takes_s = 0.05
+    path = add_webhook(alone, receiver)
+    assert owner_of(path, [alone]) is alone
+    count = 800
+    Alerts(three_apis.topics).write(count)
+    wait(
+        lambda: documents(alone.http.get(path))["stats"]["queue_depth"] > count - 100,
+        "they are in memory",
+    )
+    cut.set()
+    began = time.monotonic()
+    three_apis.start()
+    wait(all_there(receiver, count), "every alert arrives", 120)
+    wait(lambda: time.monotonic() - began > count * receiver.takes_s + 5, "it had time for all")
+    names = receiver.names()
+    print(f"{count} alerts, {len(names) - count} repeats")
+    assert set(names) == {f"m{n}" for n in range(1, count + 1)}
+    # what it sent in the 10 s in which it could still be the owner, and the last second before
+    assert len(names) - count <= 13 / receiver.takes_s
 
 
 def test_a_receiver_that_is_down_for_longer_than_the_memory_reaches(

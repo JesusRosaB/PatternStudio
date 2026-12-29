@@ -25,7 +25,7 @@ from patternstudio.api.webhook_progress import Progress, partition_of
 from patternstudio.runtime.kafka import SourceError
 
 from .fake_alerts import AlertTopic
-from .fake_webhooks import TOPIC, WebhookTopic
+from .fake_webhooks import DEPLOYMENT, TOPIC, WebhookTopic, key_of
 from .serving import wait_until
 from .test_alert_log import backend
 
@@ -80,6 +80,7 @@ class World:
             "producer_factory": self.topic.producer,
             "sender": self.receiver,
             "allow_private": True,
+            "config_topic": DEPLOYMENT,
             "resolver": lambda *_a, **_kw: [(2, 1, 6, "", ("127.0.0.1", 80))],
             "poll_s": 0.01,
             "retry_s": 0.02,
@@ -117,6 +118,12 @@ class World:
     def ends(self) -> tuple[int, ...]:
         return tuple(len(log) for log in self.alerts.logs)
 
+    def close(self) -> None:
+        for delivery in self.running:
+            delivery.stop(1)
+        for b in self.backends:
+            b.stop()
+
     def settled(self, *names: str) -> None:
         for name in names:
             wait_until(lambda name=name: self.progress(name) == self.ends())
@@ -126,10 +133,7 @@ class World:
 def world() -> Iterator[World]:
     made = World()
     yield made
-    for delivery in made.running:
-        delivery.stop(1)
-    for b in made.backends:
-        b.stop()
+    made.close()
 
 
 def hold(event: threading.Event, status: int = 200) -> Callable[[str], int]:
@@ -275,7 +279,7 @@ def test_progress_that_was_not_stored_is_written_again(world: World) -> None:
 def test_an_unreadable_progress_record_is_none(world: World) -> None:
     world.hook("a")
     names = world.alerts.fill(3)
-    world.topic.logs[partition_of("a", 4)].append((b"a", b"{"))
+    world.topic.logs[partition_of("a", 4)].append((key_of("a"), b"{"))
     world.instance()
     wait_until(lambda: len(world.receiver.of("a")) == 3)
     assert sorted(world.receiver.of("a")) == sorted(names)
@@ -542,6 +546,25 @@ def test_a_turn_that_is_too_short_to_begin_still_gets_somewhere(world: World) ->
     assert all(len(world.receiver.of(name)) == 9 for name in "ab")
 
 
+def test_one_that_gets_nowhere_gives_its_place_in_the_end(world: World) -> None:
+    """A partition without a leader: what the others hold is read, then nothing comes any more."""
+    world.alerts.fill(30)
+    for name in "ab":
+        world.hook(name, start=Cursor("topic-A", (0, 0, 0)))
+    world.alerts.hold_replays = True
+    world.instance(world.log(alert_buffer=3), max_replays=1, stuck_turn_s=0.3)
+    wait_until(lambda: len(world.alerts.replays) == 1)
+    seen = {id(world.alerts.replays[0])}
+
+    def another() -> bool:
+        seen.update(id(client) for client in world.alerts.replays)
+        return len(seen) >= 3  # both had a turn, and the first has one again
+
+    wait_until(another, 10)
+    world.alerts.hold_replays = False
+    world.settled("a", "b")
+
+
 def test_what_retention_removed_is_counted(world: World, caplog: pytest.LogCaptureFixture) -> None:
     world.alerts.fill(30)
     world.alerts.forget(4, 5, 0)
@@ -574,9 +597,18 @@ def test_the_alerts_topic_was_created_again(world: World) -> None:
     one = world.instance()
     world.alerts.fill(9)
     world.settled("a")
+    never = threading.Event()
+    world.receiver.answers["a"] = lambda name: 200 if name in ("m13", "m14") else hold(never)("")
+    world.alerts.fill(3)
+    wait_until(lambda: one.stats()["a"].queue_depth == 3)
     world.alerts.create_again("topic-B")
     new = world.alerts.fill(2)
+    wait_until(lambda: one.alerts.topic_id == "topic-B")
+    world.receiver.answers["a"] = lambda _: 200
+    never.set()
     world.settled("a")
+    assert one.stats()["a"].lost == 2  # one was on its way
+    del world.receiver.got[9:10]
     assert sorted(world.receiver.of("a")[9:]) == sorted(new)
     assert world.topic.records("a")[-1] == Progress({0: 1, 1: 1, 2: 0}, "topic-B", 1)
     one.stop(1)
@@ -584,6 +616,23 @@ def test_the_alerts_topic_was_created_again(world: World) -> None:
     world.instance()
     world.settled("a")
     assert sorted(world.receiver.of("a")[11:]) == sorted(more)
+
+
+def test_the_alerts_topic_was_created_again_while_nothing_ran(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.hook("a")
+    world.instance()
+    world.alerts.fill(3)
+    world.settled("a")
+    world.running[0].stop(1)
+    world.alerts.create_again("topic-B")
+    one = world.instance()
+    new = world.alerts.fill(2)
+    world.settled("a")
+    assert sorted(world.receiver.of("a")[3:]) == sorted(new)
+    assert one.stats()["a"].lost == 1  # nobody can say how many, but the metric must move
+    assert "an unknown number of alerts" in caplog.text
 
 
 # ------------------------------------------------------------------------------ deleted
@@ -614,7 +663,7 @@ def test_progress_of_a_webhook_that_is_not_known_yet_is_kept(world: World) -> No
     """The config topic may be read later than the webhooks topic."""
     world.topic.write("a", Progress({0: 5, 1: 5, 2: 5}, "topic-A"))
     world.alerts.fill(15)
-    age = float("inf")
+    age = 40.0  # it is not known what the config topic got since then
     world.instance(confirmed_age_s=lambda: age)
     wait_until(lambda: any(m.owned for m in world.topic.members))
     time.sleep(QUIET_S)
@@ -674,13 +723,159 @@ def test_nothing_secret_is_logged(world: World, caplog: pytest.LogCaptureFixture
     assert not any(word in caplog.text for word in ("s3cret", "hunter2", "hunter3"))
 
 
-def test_an_owner_that_cannot_read_the_alerts_shows_a_growing_age(world: World) -> None:
+# ------------------------------------------------------------------------------ who is not fit
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def test_an_instance_that_has_not_read_the_alerts_does_not_take_part(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
     world.hook("a")
     world.alerts.conclusive = False
     one = world.instance(world.log(start_timeout_s=0.1))
-    wait_until(lambda: "a" in one.stats() and one.stats()["a"].oldest_undelivered_s > 0.2)
+    wait_until(lambda: "was not read yet" in caplog.text)
+    time.sleep(QUIET_S)
+    assert not world.topic.members and not one.active() and one.stats() == {}
     world.alerts.conclusive = True
     name = world.alerts.add()
     world.settled("a")
     assert world.receiver.of("a") == [name]
-    wait_until(lambda: one.stats()["a"].oldest_undelivered_s == 0)
+    wait_until(lambda: one.active() and one.stats()["a"].oldest_undelivered_s == 0)
+
+
+def test_the_metrics_show_what_the_reader_does_not_get(world: World) -> None:
+    world.hook("a")
+    one = world.instance()
+    world.alerts.fill(3)
+    world.settled("a")
+    world.alerts.hold_reader = True
+    world.alerts.fill(5)
+    wait_until(lambda: one.stats()["a"].queue_depth == 5)
+    wait_until(lambda: one.stats()["a"].oldest_undelivered_s > 0.5)
+    assert len(world.receiver.of("a")) == 3
+    world.alerts.hold_reader = False
+    world.settled("a")
+    wait_until(lambda: one.stats()["a"].oldest_undelivered_s == one.stats()["a"].queue_depth == 0)
+
+
+def test_an_instance_whose_reader_stands_still_hands_over(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Such as one with an empty assignment: its membership does not depend on the reader."""
+    for name in "abcd":
+        world.hook(name)
+    one = world.instance(unfit_s=0.5)
+    first = world.alerts.fill(3)
+    world.settled(*"abcd")
+    # the second instance has a reader of its own, which goes on
+    sick = [c for c in world.alerts.consumers if c.on_assign is not None]
+    for consumer in sick:
+        consumer.at = {}
+        consumer.assign = lambda _: None
+    second = world.alerts.fill(3)
+    two = world.instance(unfit_s=5.0)
+    wait_until(lambda: set(two.stats()) == set("abcd"))
+    world.settled(*"abcd")
+    for name in "abcd":
+        assert sorted(world.receiver.of(name)) == sorted(first + second)
+    assert not one.active() and one.stats() == {} and two.active()
+    assert "does not get what is new in alerts topic 'al'" in caplog.text
+
+
+def test_a_quiet_alerts_topic_is_no_reason_to_hand_over(world: World) -> None:
+    world.hook("a")
+    one = world.instance(unfit_s=0.3)
+    world.alerts.fill(3)
+    world.settled("a")
+    time.sleep(1.0)
+    assert one.active() and len(world.topic.consumers) == 1
+
+
+def test_an_instance_that_no_longer_knows_the_webhooks_hands_over(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    stale = World()  # its config reader has stopped
+    stale.topic, stale.alerts, stale.receiver = world.topic, world.alerts, world.receiver
+    age = 0.0
+    try:
+        one = stale.instance(confirmed_age_s=lambda: age, unfit_s=5.0)
+        two = world.instance()
+        wait_until(lambda: sum(bool(m.owned) for m in world.topic.members) == 2)
+        for name in "abcdefgh":
+            world.hook(name)
+        age = 6.0
+        wait_until(lambda: set(two.stats()) == set("abcdefgh"))
+        assert not one.active()
+        assert "knows all webhooks of config topic 'cfg'" in caplog.text
+        age = 0.0  # it was only late
+        wait_until(lambda: one.active() and len(world.topic.members) == 2)
+    finally:
+        stale.close()
+
+
+def test_the_age_of_a_backlog_that_waits_for_its_turn(world: World) -> None:
+    """Right after a change of the owner, when none of its alerts is in hand yet."""
+    never = threading.Event()
+    begin = Cursor("topic-A", (0, 0, 0))
+    hour_ago = now_ms() - 3_600_000
+    for n in range(30):
+        world.alerts.add(n % 3, ts_ms=hour_ago)
+    for name in "ab":
+        world.receiver.answers[name] = hold(never)
+        world.hook(name, start=begin)
+    one = world.instance(world.log(alert_buffer=3), max_replays=1)
+    wait_until(lambda: len(one.stats()) == 2 and len(world.receiver.got) == 1)
+    assert all(3590 < s.oldest_undelivered_s < 3700 for s in one.stats().values())
+    never.set()
+
+
+# ------------------------------------------------------------------------------ no permission
+def test_without_write_the_instance_stays_and_says_what_is_missing(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.hook("a")
+    world.topic.denied = True
+    one = world.instance(client_config={"sasl.username": "api"})
+    world.alerts.fill(3)
+    wait_until(lambda: len(world.receiver.of("a")) == 3)
+    wait_until(lambda: len(world.topic.producers) >= 3)  # it goes on trying
+    assert len(world.topic.producers) < 10  # but not all the time
+    assert len(world.topic.consumers) == 1 and one.active()  # and never left the group
+    assert "'api' needs Write on topic 'wh'" in caplog.text
+    assert "no webhook is delivered" not in caplog.text
+    world.topic.denied = False
+    world.settled("a")
+    assert len(world.receiver.of("a")) == 3
+
+
+def test_what_a_broken_producer_had_is_written_again(world: World) -> None:
+    world.hook("a")
+    world.instance()
+    world.settled("a")
+    producer = world.topic.producers[-1]
+    producer.produce = lambda *_a, **_kw: None  # type: ignore[method-assign]  # it says nothing
+    world.alerts.fill(3)
+    wait_until(lambda: len(world.receiver.of("a")) == 3)
+    time.sleep(QUIET_S)
+    producer.broken = True
+    world.settled("a")
+    assert len(world.topic.consumers) == 1
+
+
+# ------------------------------------------------------------------------------ two deployments
+def test_records_of_another_deployment_are_left_alone(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    theirs = Progress({0: 9, 1: 9, 2: 9}, "topic-A")
+    world.topic.write("a", theirs, "other-cfg")  # the same id, from a copied config topic
+    world.topic.write("b", theirs, "other-cfg")
+    world.hook("a")
+    world.instance()
+    names = world.alerts.fill(3)
+    world.settled("a")
+    assert sorted(world.receiver.of("a")) == sorted(names)
+    time.sleep(QUIET_S)
+    for name in "ab":
+        assert world.topic.records(name, "other-cfg") == [theirs]
+    assert "'other-cfg'" in caplog.text and "--webhooks-topic" in caplog.text

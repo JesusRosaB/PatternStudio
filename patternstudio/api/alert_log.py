@@ -206,6 +206,9 @@ class AlertLog(AlertBuffer):
         self._positions: list[int] = []
         self._floor: list[int] = []
         self._ends: tuple[float, dict[int, int]] = (float("-inf"), {})  # asked at; proven ends
+        self._known_at = float("-inf")  # the last time that the ends were known
+        self._behind_since: dict[int, float] = {}  # partitions with more to read, not moving
+        self._former: tuple[str, tuple[int, ...]] = ("", ())
         self._streams: set[LogStream] = set()
         self._replays = 0
 
@@ -219,6 +222,39 @@ class AlertLog(AlertBuffer):
         """The next offset to read of each partition."""
         with self._lock:
             return tuple(self._positions)
+
+    def ends(self) -> tuple[int, ...]:
+        """How far each partition reaches, as far as is known: what the brokers named can be more
+        than was read."""
+        with self._lock:
+            return self._known_ends()
+
+    def _known_ends(self) -> tuple[int, ...]:
+        named = self._ends[1]
+        return tuple(max(at, named.get(p, 0)) for p, at in enumerate(self._positions))
+
+    @property
+    def former(self) -> tuple[str, tuple[int, ...]]:
+        """The id and the known ends of the topic before the last :meth:`reset`."""
+        return self._former
+
+    def stalled_s(self) -> float:
+        """For how long this instance does not read what is there, or cannot know it; infinite if it
+        has read nothing yet. An open transaction can hide records for some time too."""
+        with self._lock:
+            return self.monotonic() - min([self._known_at, *self._behind_since.values()])
+
+    def oldest_after(self, position: Cursor) -> dict[str, Any] | None:
+        """The first alert in memory that ``position`` does not cover."""
+        at = position.offsets
+        with self._lock:
+            if self._topic_id != position.topic_id:
+                return None
+            for alert in self._ring:
+                p, offset = alert.place.partition, alert.place.offset
+                if offset >= (at[p] if p < len(at) else 0):
+                    return alert
+        return None
 
     def begin(
         self,
@@ -237,6 +273,8 @@ class AlertLog(AlertBuffer):
         with self._lock:
             _advance(self._positions, positions)
             self._topic_id = topic_id
+            self._known_at = self.monotonic()
+            self._behind_since = {}
 
     def add(self, partition: int, offset: int, alert: dict[str, Any] | None) -> None:
         """A record was read; ``alert`` is ``None`` if it holds none."""
@@ -253,7 +291,10 @@ class AlertLog(AlertBuffer):
     def reset(self) -> None:
         """Forget everything and end the streams."""
         with self._lock:
+            if self._topic_id is not None:
+                self._former = (self._topic_id, self._known_ends())
             self._topic_id = None
+            self._behind_since = {}
             self._positions, self._floor = [], []
             self._ends = (float("-inf"), {})
             self._ring.clear()
@@ -267,12 +308,25 @@ class AlertLog(AlertBuffer):
         """More than half of the brokers say that these partitions reached so far."""
         with self._lock:
             self._ends = (asked_at, dict(ends))
+            self._known_at = max(self._known_at, asked_at)
+            self._behind_since = {
+                p: self._behind_since.get(p, asked_at)
+                for p, end in ends.items()
+                if p < len(self._positions) and end > self._positions[p]
+            }
 
     def _reach(self, partition: int, position: int) -> None:
         missing = partition + 1 - len(self._positions)
         self._positions.extend([0] * missing)
         self._floor.extend([0] * missing)
-        self._positions[partition] = max(self._positions[partition], position)
+        if position <= self._positions[partition]:
+            return
+        self._positions[partition] = position
+        if partition in self._behind_since:
+            if position >= self._ends[1].get(partition, 0):
+                del self._behind_since[partition]
+            else:
+                self._behind_since[partition] = self.monotonic()
 
     def _place_of(self, source: Any) -> Place:
         partition, offset = source

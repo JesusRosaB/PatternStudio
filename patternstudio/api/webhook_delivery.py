@@ -15,6 +15,14 @@ nothing is sent unless the group has confirmed the membership within the session
 is an answered commit: the broker refuses it from a member that is no longer in the group. The
 offset that is committed means nothing and is never read.
 
+**An instance that is not fit to deliver** leaves the group, so that another one takes over: its
+memory of the alerts topic stands still, or nobody confirms that it knows all webhooks. It joins
+again when that is over. :meth:`WebhookDelivery.active` tells the metrics.
+
+**One topic for each deployment.** The records have the name of the config topic in their key. Those
+of another deployment are never read nor deleted. But the two share the consumer group, so each
+delivers only a part of its webhooks: an error in the log says so.
+
 **Threads.** One thread serves the group and writes the progress. It never waits for a receiver, so
 the limits of Kafka for the time between two polls do not depend on receivers. Each webhook has a
 thread of its own that reads the alerts from :class:`~patternstudio.api.alert_log.AlertLog`. If they
@@ -84,7 +92,12 @@ MAX_REPLAYS = 4
 """Webhooks of one instance that read old alerts from the topic at the same time."""
 TURN_S = 60.0
 """After so long a webhook gives its temporary consumer to one that waits."""
+STUCK_TURN_S = 300.0
+"""The same for one that gets nowhere, for example because a partition has no leader."""
 SESSION_S = 10.0
+UNFIT_S = 45.0
+"""So long the alerts topic may stand still, or the webhooks be unconfirmed. An open transaction of
+a worker that died hides records for up to 25 s, and the brokers are asked every 10 s."""
 MAX_POLL_S = 30.0
 """A client that hangs keeps its partitions for so long. The thread of the group polls far more
 often."""
@@ -92,6 +105,7 @@ _CALL_S = 5.0
 _FLUSH_S = 2.0
 _GRACE_S = 10.0
 _NO_ANSWER_S = 60.0  # to a commit: then the client is replaced
+_DENIED_FACTOR = 12  # a producer without permission is tried again after a minute
 _READ_S = 0.25
 _BATCH = 500
 _RETRY_4XX = frozenset((408, 425, 429))
@@ -145,9 +159,12 @@ class _Counts:
 class _Turns:
     """Who may read old alerts from the topic: first come, first served."""
 
-    def __init__(self, places: int, turn_s: float, clock: Callable[[], float]) -> None:
+    def __init__(
+        self, places: int, turn_s: float, stuck_turn_s: float, clock: Callable[[], float]
+    ) -> None:
         self._places = places
         self._turn_s = turn_s
+        self._stuck_turn_s = stuck_turn_s
         self._clock = clock
         self._lock = threading.Lock()
         self._since: dict[object, float] = {}
@@ -173,10 +190,13 @@ class _Turns:
             self._since[who] = self._clock()
             return True
 
-    def is_over(self, who: object) -> bool:
+    def is_over(self, who: object, *, moved: bool) -> bool:
+        """``moved``: it got somewhere in this turn. Else it has more time, because opening the
+        consumer can take longer than a turn."""
+        limit = self._turn_s if moved else self._stuck_turn_s
         with self._lock:
             since = self._since.get(who)
-            return bool(self._queue) and since is not None and self._clock() - since >= self._turn_s
+            return bool(self._queue) and since is not None and self._clock() - since >= limit
 
     def leave(self, who: object) -> None:
         with self._lock:
@@ -232,19 +252,25 @@ class _Runner:
         self._thread.join(max(0.0, timeout_s))
 
     def stats(self) -> WebhookStats:
-        progress, head = self.progress, self._head
+        alerts, progress, oldest = self._tools.alerts, self.progress, self._head
         depth = 0
         # else nobody knows what is left: the alerts are not read, or the topic is a new one
-        known = progress is not None and progress.topic_id == self._tools.alerts.topic_id
+        known = progress is not None and progress.topic_id == alerts.topic_id
         if progress is not None and known:
-            ends = enumerate(self._tools.alerts.positions())
+            # not the position of this instance: its reader can stand still
+            ends = enumerate(alerts.ends())
             depth = sum(max(0, end - progress.offsets.get(p, 0)) for p, end in ends)
+            if depth and oldest is None:
+                # one that is no longer in memory is older still
+                oldest = alerts.oldest_after(progress.cursor())
         age = 0.0
-        if head is not None:
-            at = head.get("emitted_at_ms")
-            at = at if type(at) is int else head["ts_ms"]
+        if oldest is not None:
+            at = oldest.get("emitted_at_ms")
+            at = at if type(at) is int else oldest["ts_ms"]
             age = max(0.0, time.time() - at / 1000)
-        elif depth or not known:
+        elif depth:
+            age = max(0.0, alerts.stalled_s())
+        elif not known:
             age = max(0.0, self._tools.clock() - self._level_at)
         return WebhookStats(dict(self._counts.outcomes), self._counts.lost, depth, age)
 
@@ -293,8 +319,8 @@ class _Runner:
         while self._stream is stream and not self._stopped.is_set():
             if not stream.replaying:
                 turns.leave(self)
-            elif self.progress != before and turns.is_over(self):
-                return  # not before it got anywhere: else a slow start would never end
+            elif turns.is_over(self, moved=self.progress != before):
+                return
             step = stream.get(_READ_S)
             place = stream.place()
             if step is not None and place is not None:
@@ -334,7 +360,20 @@ class _Runner:
             self._move(place)
             return
         if before.topic_id != place.topic_id:
-            log.warning("webhook %s: the alerts topic is another one than before", self.id)
+            former, ends = self._tools.alerts.former
+            if former == before.topic_id:
+                left = [end - before.offsets.get(p, 0) for p, end in enumerate(ends)]
+                lost = sum(max(0, n) for n in left) + sum(place.offsets)
+                count = f"at least {lost} alerts"
+            else:  # it happened while this instance was not running
+                lost, count = 1 + sum(place.offsets), "an unknown number of alerts"
+            self._counts.lost += lost
+            log.log(
+                logging.ERROR if lost else logging.WARNING,
+                "webhook %s: the alerts topic is another one than before; of the old one, %s "
+                "were not delivered",
+                *(self.id, count if lost else "no alerts"),
+            )
             self.progress = Progress.at(place, before.resets + 1)
             return
         moved = [offset - before.offsets.get(p, 0) for p, offset in enumerate(place.offsets)]
@@ -415,7 +454,7 @@ class _Entry:
 
     stored: Progress | None = None  # all records merged
     newest: Progress | None = None  # the last record; None: none, or it is not sure
-    exists: bool = False  # the last record is no tombstone
+    exists: bool = False  # the last record is progress, no tombstone
     seen_at: float = 0.0  # when it was read
     written_at: float = float("-inf")
 
@@ -442,11 +481,12 @@ class _GroupError(Exception):
 class WebhookDelivery:
     """See the module doc. For one start.
 
-    ``alerts`` is the log of the alerts topic that the backend of this instance fills, ``state`` the
-    config topic. ``confirmed_age_s``: how long ago it was sure that ``state`` holds everything; the
-    progress of a webhook that is not in it is deleted only after that. ``session_s`` is the session
-    timeout of the group. The factories, ``read_config``, ``resolver``, ``sender``, ``clock`` and
-    ``wait`` (between two attempts) are for tests.
+    ``alerts`` is the log of the alerts topic that the backend of this instance fills, ``state``
+    what ``config_topic`` holds. ``confirmed_age_s``: how long ago it was sure that ``state`` holds
+    everything; the progress of a webhook that is not in it is deleted only after that. For
+    ``unfit_s`` see ``UNFIT_S``; ``session_s`` is the session timeout of the group. The factories,
+    ``read_config``, ``resolver``, ``sender``, ``clock`` and ``wait`` (between two attempts) are for
+    tests.
     """
 
     def __init__(
@@ -456,17 +496,20 @@ class WebhookDelivery:
         alerts: AlertLog,
         state: ConfigState,
         *,
+        config_topic: str,
         confirmed_age_s: Callable[[], float] = lambda: 0.0,
         allow_private: bool = False,
         use_env_proxy: bool = False,
         client_config: Mapping[str, Any] | None = None,
         retry: Retry | None = None,
         session_s: float = SESSION_S,
+        unfit_s: float = UNFIT_S,
         poll_s: float = 0.2,
         progress_every_s: float = 1.0,
         retry_s: float = 5.0,
         max_replays: int = MAX_REPLAYS,
         turn_s: float = TURN_S,
+        stuck_turn_s: float = STUCK_TURN_S,
         consumer_factory: ClientFactory | None = None,
         producer_factory: ClientFactory | None = None,
         topic_partition: TopicPartitionFactory | None = None,
@@ -477,6 +520,7 @@ class WebhookDelivery:
         wait: Callable[[threading.Event, float], object] = threading.Event.wait,
     ) -> None:
         self.topic = webhooks_topic
+        self.config_topic = config_topic
         self.alerts = alerts
         self._state = state
         self._confirmed_age_s = confirmed_age_s
@@ -484,6 +528,7 @@ class WebhookDelivery:
         self._resolve = partial(resolve_webhook_url, allow_private=allow_private, resolver=resolver)
         self._sender = sender
         self._session_s = session_s
+        self._unfit_s = unfit_s
         self._poll_s = poll_s
         self._progress_every_s = progress_every_s
         self._retry_s = retry_s
@@ -518,7 +563,7 @@ class WebhookDelivery:
         self._tools = _Tools(
             alerts,
             state,
-            _Turns(max_replays, turn_s, clock),
+            _Turns(max_replays, turn_s, stuck_turn_s, clock),
             Retry() if retry is None else retry,
             self.in_contact,
             clock,
@@ -531,6 +576,7 @@ class WebhookDelivery:
         self._thread: threading.Thread | None = None
         self._member: _Member | None = None
         self._producer: Any = None
+        self._producer_after = float("-inf")  # no new one before
         self._checked = False
         self._lock = threading.Lock()  # guards the two below
         self._runners: dict[str, _Runner] = {}
@@ -572,16 +618,47 @@ class WebhookDelivery:
         member = self._member
         return member is not None and time.monotonic() - member.contact < self._session_s
 
+    def active(self) -> bool:
+        """Whether this instance takes part. One that has no partition does too."""
+        member = self._member
+        return member is not None and (not member.owned or self.in_contact())
+
+    def _unfit(self) -> str | None:
+        """Why another instance should deliver. The text has no number, so that the log shows it
+        only now and then."""
+        alerts_s = self.alerts.stalled_s()
+        if alerts_s == float("inf"):
+            return f"alerts topic {self.alerts.topic!r} was not read yet"
+        if alerts_s > self._unfit_s:
+            return (
+                f"for more than {self._unfit_s:.0f} s this instance does not get what is new in "
+                f"alerts topic {self.alerts.topic!r}, or the brokers do not say what is there"
+            )
+        if self._confirmed_age_s() > self._unfit_s:
+            return (
+                f"for more than {self._unfit_s:.0f} s it is not sure that this instance knows all "
+                f"webhooks of config topic {self.config_topic!r}"
+            )
+        return None
+
     # -- the thread of the group --------------------------------------------------------------
 
     def _run(self) -> None:
         while not self._stopping.is_set():
+            why = self._unfit()
+            if why is not None:
+                self._failed(_GroupError(why))
+                self._stopping.wait(self._retry_s)
+                continue
             member = _Member()
             hung = False
             try:
                 self._join(member)
                 while not self._stopping.is_set():
                     self._step(member)
+                    why = self._unfit()
+                    if why is not None:
+                        raise _GroupError(why)
             except Exception as exc:  # noqa: BLE001 - tried again with a new consumer
                 hung = isinstance(exc, ClientHungError)
                 self._failed(exc)
@@ -655,8 +732,7 @@ class WebhookDelivery:
             self._read(member, msg)
         self._ask(member)
         self._look_after(member)
-        if self._producer is not None:
-            self._producer.poll(0)
+        self._with_producer(lambda producer: producer.poll(0))
 
     def _poll(self, member: _Member, timeout_s: float) -> list[Any]:
         batch: list[Any] = []
@@ -720,8 +796,7 @@ class WebhookDelivery:
                 entry = member.entries.get(p, {}).get(name)
                 if entry is not None and self._state.has_webhook(name):
                     self._write_progress(p, name, entry, runner, now)
-            if self._producer is not None:
-                self._producer.flush(_FLUSH_S)
+            self._with_producer(lambda producer: producer.flush(_FLUSH_S))
         member.owned, member.entries = {}, {}
 
     def _read(self, member: _Member, msg: Any) -> None:
@@ -740,10 +815,20 @@ class WebhookDelivery:
             raise _GroupError(_error_text(err))
 
     def _apply(self, entries: dict[str, _Entry], key: bytes, value: bytes | None) -> None:
-        name = key.decode("utf-8", "replace")
+        deployment, _, name = key.decode("utf-8", "replace").rpartition("/")
+        if deployment != self.config_topic:
+            more = self._errors.check(("deployment", deployment))
+            if more is not None:
+                log.error(
+                    "webhooks topic %r has records of config topic %r, but this instance uses %r. "
+                    "Two deployments that share it deliver only a part of their webhooks: give "
+                    "each its own with --webhooks-topic%s",
+                    *(self.topic, deployment[:249], self.config_topic, left_out(more)),
+                )
+            return
         entry = entries.setdefault(name, _Entry())
         entry.seen_at = time.monotonic()
-        entry.exists = value is not None
+        entry.exists = False
         entry.newest = None
         if value is None:
             return
@@ -752,6 +837,7 @@ class WebhookDelivery:
         except ValueError:
             log.warning("a progress record of webhook %r cannot be read", name[:64])
             return
+        entry.exists = True
         entry.stored = entry.newest if entry.stored is None else entry.stored.merge(entry.newest)
 
     # -- webhooks -----------------------------------------------------------------------------
@@ -830,55 +916,80 @@ class WebhookDelivery:
             if err is None:
                 return
             entry.newest, entry.exists = None, True  # it is written again
-            more = self._errors.check("progress")
-            if more is not None:
-                log.warning(
-                    "the progress of the webhooks is not stored, trying again: %s%s",
-                    *(_error_text(err), left_out(more)),
-                )
+            self._not_stored(_code(err), _error_text(err))
 
+        if self._producer is None and now < self._producer_after:
+            return False
         entry.written_at = now
         try:
             if self._producer is None:
                 self._producer = self._connect_producer()
             self._producer.produce(
                 self.topic,
-                key=name.encode(),
+                key=f"{self.config_topic}/{name}".encode(),
                 value=None if progress is None else progress.encode(),
                 partition=p,
                 on_delivery=on_delivery,
             )
         except Exception as exc:  # noqa: BLE001 - the queue is full or the client is broken
+            entry.newest, entry.exists = None, True
             if _is_fatal_exception(exc):
-                self._producer = None
-            on_delivery(_Reason(type(exc).__name__), None)
+                self._drop_producer(_exc_code(exc))
+            self._not_stored(_exc_code(exc), type(exc).__name__)
             return False
         entry.newest, entry.exists = progress, progress is not None
         return True
+
+    def _not_stored(self, code: int | None, text: str) -> None:
+        denied = code in AUTHORIZATION_CODES
+        more = self._errors.check(("progress", denied))
+        if more is None:
+            return
+        if denied:
+            log.error(
+                "no permission: %s needs Write on topic %r. The webhooks are delivered, but their "
+                "progress is not stored: the next instance that delivers them sends all alerts "
+                "since the last stored progress again%s",
+                *(self._principal, self.topic, left_out(more)),
+            )
+        else:
+            log.warning(
+                "the progress of the webhooks is not stored, trying again: %s%s",
+                *(text, left_out(more)),
+            )
+
+    def _with_producer(self, call: Callable[[Any], object]) -> None:
+        """An error of the producer is no reason to leave the group: only it is replaced."""
+        if self._producer is None:
+            return
+        try:
+            call(self._producer)
+        except Exception as exc:  # noqa: BLE001 - whatever it is, a new one may work
+            self._drop_producer(_exc_code(exc))
+            self._not_stored(_exc_code(exc), type(exc).__name__)
+
+    def _drop_producer(self, code: int | None) -> None:
+        """It reports nothing any more, so what was given to it may not be stored."""
+        self._producer = None
+        # each one that is refused writes a line of its own into the log
+        wait_s = self._retry_s * (_DENIED_FACTOR if code in AUTHORIZATION_CODES else 1)
+        self._producer_after = time.monotonic() + wait_s
+        member = self._member
+        for entries in ({} if member is None else member.entries).values():
+            for entry in entries.values():
+                if entry.written_at > float("-inf"):
+                    entry.newest, entry.exists = None, True
 
     def _connect_producer(self) -> Any:
         broken: deque[Any] = deque()
 
         def on_error(err: Any) -> None:
             if _is_fatal(err) and broken and self._producer is broken[0]:
-                self._producer = None  # it is of no use any more
+                self._drop_producer(_code(err))
 
         producer = self._new_producer({**self._producer_conf, "error_cb": on_error})
         broken.append(producer)
         return producer
-
-
-@dataclass(frozen=True)
-class _Reason:
-    """Looks like a ``KafkaError`` for a message that never reached the client."""
-
-    text: str
-
-    def name(self) -> str:
-        return self.text
-
-    def str(self) -> str:
-        return ""
 
 
 def _is_fatal_exception(exc: Exception) -> bool:

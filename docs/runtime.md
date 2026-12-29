@@ -1023,7 +1023,7 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | API | alerts topic | Read |
 | API | groups with the prefix `patternstudio-api-` | Read |
 | API with `--config-topic` | config topic, rules topic | Read, Write |
-| API with `--config-topic` | webhooks topic | Read, Write (not tried with ACLs yet) |
+| API with `--config-topic` | webhooks topic | Read, Write |
 | API with `--config-topic` | transactional id `CONFIG_TOPIC-writer` | Write |
 | API with `--config-topic`, better with | config topic, rules topic, webhooks topic | DescribeConfigs, as for the workers |
 
@@ -1043,8 +1043,8 @@ What happens if one is missing, as tried:
 | API: rules Write | rule changes answer 502 `deploy_failed`; reason in the log |
 | API: events Write | 503 `backend_unavailable`; reason in the log |
 | API with `--config-topic`: Read or Write on the config topic or the rules topic | exit code 1 within seconds, and the log names the user, the operation and the topic |
-| API with `--config-topic`: Read on the webhooks topic, or Read on the group `patternstudio-api-webhooks` | no webhook is delivered; the log names the permission (not tried) |
-| API with `--config-topic`: Write on the webhooks topic | webhooks are delivered, but after a change of the instance alerts are repeated; warning in the log (not tried) |
+| API with `--config-topic`: Read on the webhooks topic, or Read on the group `patternstudio-api-webhooks` | no webhook is delivered; the log names the permission |
+| API with `--config-topic`: Write on the webhooks topic | webhooks are delivered, but their progress is not stored, so after each change of the instance all alerts since the last stored progress are sent again; the log names the permission. It is tried again every minute |
 | API with `--config-topic`: transactional id Write | exit code 1 after about a minute, and the log names the user and the id |
 | API: alerts Read, groups Read | `GET /v2/alerts` and its stream answer 503 `alerts_unavailable`; the log names the permission |
 

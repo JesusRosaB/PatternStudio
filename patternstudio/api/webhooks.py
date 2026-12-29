@@ -117,6 +117,10 @@ class Webhooks(Protocol):
         """Of the webhooks that this instance delivers, by id; ``None`` on a single server."""
         ...
 
+    def delivering(self) -> bool | None:
+        """Whether this instance takes part in the delivery; ``None`` on a single server."""
+        ...
+
     def start(self, feed: AlertFeed) -> None: ...
     def stop(self) -> None: ...
 
@@ -224,6 +228,9 @@ class WebhookRegistry:
         return describe(definition, dict.fromkeys((*WEBHOOK_OUTCOMES, "queue_depth"), 0))
 
     def delivery(self) -> None:
+        return None
+
+    def delivering(self) -> None:
         return None
 
     def get(self, webhook_id: str) -> Webhook:

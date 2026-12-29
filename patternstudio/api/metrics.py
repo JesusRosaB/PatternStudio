@@ -112,6 +112,7 @@ class Metrics:
         webhooks: dict[str, int],
         sse: dict[str, int],
         delivery: Mapping[str, WebhookStats] | None = None,
+        delivering: bool | None = None,
     ) -> str:
         with self._lock:
             requests = dict(self._requests)
@@ -213,6 +214,10 @@ class Metrics:
             )
         family("patternstudio_webhook_queue_depth", "gauge", "Alerts waiting to be sent.")
         out.append(f"patternstudio_webhook_queue_depth {webhooks.get('queue_depth', 0)}")
+        if delivering is not None:
+            name = "patternstudio_webhook_delivery_up"
+            family(name, "gauge", "0: this instance delivers no webhooks; the log says why.")
+            out.append(f"{name} {int(delivering)}")
         if delivery is not None:
             name = "patternstudio_webhook_oldest_undelivered_seconds"
             family(name, "gauge", "Age of the oldest alert that a webhook of this instance needs.")

@@ -303,6 +303,7 @@ def build_delivery(
         args.webhooks_topic,
         alerts,
         replica.state,
+        config_topic=args.config_topic,
         confirmed_age_s=replica.confirmed_age_s,
         allow_private=settings.allow_private_webhooks,
         use_env_proxy=settings.webhook_use_env_proxy,
