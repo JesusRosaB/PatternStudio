@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from cluster import CLUSTER, REPLICAS, make_topics
 
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
-CLUSTER = os.environ.get("PATTERNSTUDIO_CLUSTER") == "1"
 REPO = Path(__file__).resolve().parents[2]
 TOKEN = "integration-token-of-three-apis"
 DEADLINE_S = 90.0
@@ -77,11 +77,8 @@ class Topics:
             settings = {"cleanup.policy": "compact"} if compacted else {}
             if CLUSTER:
                 settings["min.insync.replicas"] = "2"
-            new.append(
-                NewTopic(self[name], 1 if compacted else 3, 3 if CLUSTER else 1, config=settings)
-            )
-        for future in self.admin.create_topics(new).values():
-            future.result(timeout=30)
+            new.append(NewTopic(self[name], 1 if compacted else 3, REPLICAS, config=settings))
+        make_topics(self.admin, new)
 
     def exists(self, name: str) -> bool:
         """Asked without the name, which never creates it."""
