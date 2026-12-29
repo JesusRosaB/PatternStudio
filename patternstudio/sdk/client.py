@@ -2,20 +2,28 @@
 
 Safety rules of this module:
 
-* The token goes only in the ``Authorization`` header of requests to ``base_url``. It is never
-  part of ``repr``/``str``, of an exception or of a log record, and redirects are never followed
-  (so the header cannot be sent to another origin).
-* Only idempotent calls (GET/HEAD/PUT/DELETE) are retried, on connection errors and 502/503,
-  with bounded exponential backoff. POSTs (events, ai-generate, create, dry-run, ...) are sent
-  exactly once. A 429 raises :class:`RateLimited` and is never retried.
+* The token goes only in the ``Authorization`` header of requests to the addresses given to the
+  client. It is never part of ``repr``/``str``, of an exception or of a log record, and redirects
+  are never followed (so the header cannot be sent to another origin). An address with
+  credentials in it is refused.
+* With several addresses the client stays on one while it works. A refused connection (nothing
+  was sent) moves any call to the next address. After a timeout, another broken connection, 502
+  or 503 only GET/HEAD/PUT/DELETE go on at the next address, with bounded exponential backoff
+  between rounds. POSTs (ai-generate, create, dry-run, ...) are sent once. Events are sent again
+  only with ``retry_events=True``, and then only those the server did not store or whose fate is
+  unknown. A 429 raises :class:`RateLimited` and is never retried.
+* A client may be shared between threads: the address in use and the config position are
+  guarded by a lock.
 """
 
 from __future__ import annotations
 
 import json
 import random
+import ssl
+import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Self
 from urllib.parse import quote, urlsplit
@@ -37,6 +45,11 @@ Lang = Literal["en", "es"]
 
 IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE"})
 RETRY_STATUSES = frozenset({502, 503})
+# the connection was not made, so nothing of the request was sent
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
+CONFIG_POSITION = "PatternStudio-Config-Position"
+STALE = "PatternStudio-Stale"
+NO_REASON = "not stored; the server answered 503 and gave no reason for this event"
 # used when /v2/health of an older server has no ``limits``: below every default of the server
 FALLBACK_MAX_BATCH = 100
 FALLBACK_MAX_BODY_BYTES = 256_000
@@ -62,6 +75,16 @@ def _rule_payload(rule: Any) -> JsonDict:
     raise TypeError("a rule must be a dict or a pydantic Rule")
 
 
+def _canonical(document: Any) -> str:
+    """A rule as the server compares it: with its defaults, as text (``true`` is not ``1``)."""
+    try:
+        from patternstudio.ir import Rule
+
+        return Rule.model_validate(document).model_dump_json()
+    except Exception:  # noqa: BLE001 - not a rule this release reads: compare it as it is
+        return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
 def _id(value: str) -> str:
     """``value`` as one path segment; dot segments would be resolved to another route."""
     if value in ("", ".", ".."):
@@ -76,39 +99,113 @@ def _no_answer(exc: httpx.DecodingError | httpx.InvalidURL) -> ApiClientError:
     return ApiClientError(0, "invalid_response", "the response body could not be decoded")
 
 
+def _address(url: Any) -> str:
+    """One address, checked; never part of an error (it could hold a password)."""
+    if not isinstance(url, str):
+        raise TypeError("base_url must be an http(s) URL or a list of them")
+    try:
+        parts = urlsplit(url)
+        ok = parts.scheme in ("http", "https") and bool(parts.hostname)
+        credentials = parts.username is not None or parts.password is not None
+    except ValueError:
+        ok = credentials = False
+    if not ok:
+        raise ValueError("base_url must be an http(s) URL")
+    if credentials:
+        raise ValueError("base_url must not contain credentials; pass the token instead")
+    return url.rstrip("/")
+
+
+def _addresses(base_url: str | Sequence[str]) -> tuple[str, ...]:
+    given = [base_url] if isinstance(base_url, str) else base_url
+    if not isinstance(given, Sequence):
+        raise TypeError("base_url must be an http(s) URL or a list of them")
+    out = tuple(_address(url) for url in given)
+    if not out:
+        raise ValueError("base_url must name at least one address")
+    if len({urlsplit(url).scheme for url in out}) > 1:
+        raise ValueError("the addresses must be all http or all https")
+    return out
+
+
+def _verify(verify: bool | str | ssl.SSLContext | None) -> bool | ssl.SSLContext:
+    if verify is None:
+        return True
+    if isinstance(verify, str):
+        return ssl.create_default_context(cafile=verify)
+    return verify
+
+
+def _number(response: httpx.Response, name: str) -> int | None:
+    raw = response.headers.get(name, "").strip()
+    if raw.isascii() and raw.isdigit() and len(raw) <= 19:
+        return int(raw)
+    return None
+
+
+def _last_id(value: int | str | None) -> str | None:
+    """``last_event_id`` as the text of the header: a number, or a cursor sent as it is."""
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, str) and value and value.isascii() and value.isprintable():
+        return value
+    raise ValueError("last_event_id must be a number or an id of the alert stream")
+
+
+def _failed_of(error: ApiClientError, count: int) -> list[int] | None:
+    """``details.failed`` of a 503 for a request of ``count`` events; ``None``: not known."""
+    details = error.details
+    if error.status != 503 or not isinstance(details, dict):
+        return None
+    failed = details.get("failed")
+    if not isinstance(failed, list):
+        return None
+    if not all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i < count for i in failed):
+        return None
+    return sorted(set(failed))
+
+
 class Client:
     """``Client(base_url, token)``; use as a context manager (or call :meth:`close`).
 
+    ``base_url``: one address, or a list of addresses of instances of one deployment (all
+    ``http`` or all ``https``). The client stays on one address while it works, see the module
+    doc for when it goes on to the next one.
+
     ``http``: an ``httpx.Client`` to use instead of an own one; it is never closed here and
-    keeps its own timeouts (``timeout_s`` configures the own client only), except in
-    :meth:`stream_alerts`, which always sets its own: ``read_timeout_s``, else ``timeout_s``.
-    ``max_attempts``: tries of an idempotent call (1 = no retries). ``sleep``: replaces
-    ``time.sleep`` (tests).
+    keeps its own timeouts and TLS settings (``timeout_s`` and ``verify`` configure the own client
+    only), except in :meth:`stream_alerts`, which always sets its own timeouts: ``read_timeout_s``,
+    else ``timeout_s``. ``timeout_s`` must be longer than ``INGEST_TIMEOUT_S`` of the server (10 s
+    by default). ``verify``: ``False``, the path of a CA file (for instance the ``ca.pem`` of a
+    private CA) or an ``ssl.SSLContext``; default: the system's CAs.
+    ``max_attempts``: rounds over the addresses of an idempotent call, and tries of a batch of
+    events with ``retry_events=True`` (1 = no retries). ``sleep``: replaces ``time.sleep``
+    (tests).
     """
 
     def __init__(
         self,
-        base_url: str,
+        base_url: str | Sequence[str],
         token: str,
         *,
-        timeout_s: float = 10.0,
+        timeout_s: float = 15.0,
         http: httpx.Client | None = None,
+        verify: bool | str | ssl.SSLContext | None = None,
         max_attempts: int = 3,
         backoff_s: float = 0.25,
         max_backoff_s: float = 10.0,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        parts = urlsplit(base_url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError("base_url must be an http(s) URL")
-        if parts.username is not None or parts.password is not None:
-            raise ValueError("base_url must not contain credentials; pass the token instead")
+        self._bases = _addresses(base_url)
         printable = isinstance(token, str) and token.isascii() and token.isprintable()
         if not printable or not token:  # httpx would raise an error that contains the header
             raise ValueError("token must be a non-empty string of printable ASCII characters")
         if max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
-        self._base = base_url.rstrip("/")
+        if http is not None and verify is not None:
+            raise ValueError("verify configures the own client only; set it on your httpx.Client")
         self._auth = {"Authorization": f"Bearer {token}"}
         self._token = token
         self._timeout_s = timeout_s
@@ -116,8 +213,14 @@ class Client:
         self._backoff_s = backoff_s
         self._max_backoff_s = max_backoff_s
         self._sleep = sleep
+        self._lock = threading.Lock()
+        self._current = 0  # index in ``_bases`` of the address in use
+        self._position: int | None = None
+        self._local = threading.local()
         self._owns_http = http is None
-        self._http = http if http is not None else httpx.Client(timeout=timeout_s)
+        self._http = (
+            http if http is not None else httpx.Client(timeout=timeout_s, verify=_verify(verify))
+        )
         self._limits: tuple[int, int] | None = None
         self.rules = Rules(self)
         self.streams = Streams(self)
@@ -125,7 +228,8 @@ class Client:
 
     # ------------------------------------------------------------------ lifecycle
     def __repr__(self) -> str:
-        return f"Client(base_url={self._base!r})"
+        shown: str | list[str] = self._bases[0] if len(self._bases) == 1 else list(self._bases)
+        return f"Client(base_url={shown!r})"
 
     __str__ = __repr__
 
@@ -145,19 +249,66 @@ class Client:
         if self._owns_http:
             self._http.close()
 
+    @property
+    def base_url(self) -> str:
+        """The address in use."""
+        with self._lock:
+            return self._bases[self._current]
+
+    @property
+    def config_position(self) -> int | None:
+        """The highest ``PatternStudio-Config-Position`` seen in an answer, sent with every
+        request: an instance answers a read only once it has the changes up to there."""
+        with self._lock:
+            return self._position
+
+    @property
+    def stale_s(self) -> int | None:
+        """``PatternStudio-Stale`` of the last answer in this thread: the instance could not
+        confirm its state for so many seconds. ``None``: it could."""
+        out: int | None = getattr(self._local, "stale_s", None)
+        return out
+
     # ------------------------------------------------------------------ transport
+    def _at(self) -> int:
+        with self._lock:
+            return self._current
+
+    def _leave(self, index: int) -> int:
+        """The address after ``index``, which becomes the one in use unless another thread has
+        moved on already."""
+        following = (index + 1) % len(self._bases)
+        with self._lock:
+            if self._current == index:
+                self._current = following
+        return following
+
+    def _settle(self, index: int) -> None:
+        with self._lock:
+            self._current = index
+
+    def _note(self, response: httpx.Response) -> None:
+        position = _number(response, CONFIG_POSITION)
+        if position is not None:
+            with self._lock:
+                if self._position is None or position > self._position:
+                    self._position = position
+
     def _build(
         self,
+        index: int,
         method: str,
         path: str,
         params: Mapping[str, Any] | None,
         body: Any,
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        position = self.config_position
+        own = {} if position is None else {CONFIG_POSITION: str(position)}
         kwargs: dict[str, Any] = {
             "method": method,
-            "url": self._base + path,
-            "headers": {**self._auth, "Accept": "application/json", **(headers or {})},
+            "url": self._bases[index] + path,
+            "headers": {**self._auth, "Accept": "application/json", **own, **(headers or {})},
             "params": {k: v for k, v in (params or {}).items() if v is not None},
             "follow_redirects": False,
         }
@@ -173,6 +324,79 @@ class Client:
             delay = max(delay, min(retry_after_s, self._max_backoff_s))
         return delay
 
+    def _call(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        body: Any = None,
+        retry: bool | None = None,
+    ) -> tuple[httpx.Response, bool]:
+        """The answer, and whether an earlier try of this call may have been carried out.
+
+        ``retry`` (default: for idempotent methods): go on at the next address after a timeout,
+        a broken connection, 502 or 503, for ``max_attempts`` rounds over the addresses. A
+        refused connection goes on in any case, within one round. A GET answered by a stale
+        instance is asked of the others in the round, and the freshest answer is kept."""
+        method = method.upper()
+        if retry is None:
+            retry = method in IDEMPOTENT
+        count = len(self._bases)
+        rounds = self._max_attempts if retry else 1
+        maybe_done = False
+        failure: httpx.Response | None = None  # the last answer, if it was a 502 or 503
+        broken = "ConnectError"
+        index = self._at()
+        for attempt in range(rounds):
+            retry_after: float | None = None
+            stale: list[tuple[int, int, httpx.Response]] = []
+            for _ in range(count):
+                kwargs = self._build(index, method, path, params, body)
+                try:
+                    response = self._http.request(**kwargs)
+                except NOT_SENT as exc:
+                    failure, broken = None, type(exc).__name__
+                    index = self._leave(index)
+                    continue
+                except httpx.TransportError as exc:
+                    failure, broken, maybe_done = None, type(exc).__name__, True
+                    index = self._leave(index)
+                    if not retry:
+                        raise ApiConnectionError(f"could not reach the API ({broken})") from None
+                    continue
+                except (httpx.DecodingError, httpx.InvalidURL) as exc:
+                    raise _no_answer(exc) from None
+                self._note(response)
+                if response.status_code in RETRY_STATUSES:
+                    index = self._leave(index)
+                    self._local.stale_s = _number(response, STALE)
+                    if not retry:
+                        return response, maybe_done
+                    failure, maybe_done = response, True
+                    after = _retry_after(response)
+                    if after is not None:
+                        retry_after = max(after, retry_after or 0.0)
+                    continue
+                age = _number(response, STALE)
+                if age is not None and method == "GET" and count > 1:
+                    stale.append((age, index, response))
+                    index = self._leave(index)
+                    continue
+                self._settle(index)
+                self._local.stale_s = age
+                return response, maybe_done
+            if stale:
+                age, index, response = min(stale, key=lambda found: found[0])
+                self._settle(index)
+                self._local.stale_s = age
+                return response, maybe_done
+            if attempt < rounds - 1:
+                self._sleep(self._delay(attempt, retry_after))
+        if failure is not None:
+            return failure, maybe_done
+        raise ApiConnectionError(f"could not reach the API ({broken})")
+
     def _request(
         self,
         method: str,
@@ -181,27 +405,8 @@ class Client:
         params: Mapping[str, Any] | None = None,
         body: Any = None,
     ) -> Any:
-        method = method.upper()
-        attempts = self._max_attempts if method in IDEMPOTENT else 1
-        kwargs = self._build(method, path, params, body)
-        for attempt in range(attempts):
-            last = attempt == attempts - 1
-            try:
-                response = self._http.request(**kwargs)
-            except httpx.TransportError as exc:
-                if last:
-                    raise ApiConnectionError(
-                        f"could not reach the API ({type(exc).__name__})"
-                    ) from None
-                self._sleep(self._delay(attempt, None))
-                continue
-            except (httpx.DecodingError, httpx.InvalidURL) as exc:
-                raise _no_answer(exc) from None
-            if response.status_code in RETRY_STATUSES and not last:
-                self._sleep(self._delay(attempt, _retry_after(response)))
-                continue
-            return self._decode(response)
-        raise AssertionError("unreachable")  # pragma: no cover
+        response, _ = self._call(method, path, params=params, body=body)
+        return self._decode(response)
 
     def _decode(self, response: httpx.Response) -> Any:
         if response.status_code >= 300:
@@ -334,34 +539,88 @@ class Client:
             self._limits = (batch, body)
         return self._limits
 
-    def ingest(self, events: Iterable[JsonDict], stream: str = "default") -> JsonDict:
+    def ingest(
+        self, events: Iterable[JsonDict], stream: str = "default", *, retry_events: bool = False
+    ) -> JsonDict:
         """Send events in as many batches as the server limits need (read once from
-        ``/v2/health``). Returns ``{"accepted": n, "rejected": [{"index", "reason"}]}`` with
-        indexes relative to ``events``.
+        ``/v2/health``). Returns ``{"accepted": n, "rejected": [{"index", "reason"}], "failed":
+        [index], "warnings": [text]}`` with indexes relative to ``events``. ``failed`` lists those
+        of ``rejected`` that were valid but not stored: send them again.
 
-        POSTs are never retried. If a batch fails, :class:`IngestError` tells how many events
-        were accepted before and where the failing batch starts; nothing is dropped silently.
+        Without ``retry_events`` each batch is sent once (to the next address only if the
+        connection was refused). If a batch fails, :class:`IngestError` tells how many events were
+        accepted before and where the failing batch starts; nothing is dropped silently.
+
+        With ``retry_events=True`` a batch is tried up to ``max_attempts`` times, at the next
+        address after a timeout, a broken connection, 502 or 503: then the events of ``failed``
+        (of a 202, or of ``details.failed`` of a 503) are sent again, or all of the batch when the
+        answer did not say which. **Events can be stored twice** that way: deduplicate them, or
+        the alerts by ``match_id``.
         """
         max_batch, max_body = self._server_limits()
         budget = max_body - BODY_OVERHEAD_BYTES - len(stream)
         accepted = 0
         rejected: list[JsonDict] = []
+        failed: list[int] = []
+        warnings: list[str] = []
         chunk: list[JsonDict] = []
         size = 0
         start = 0  # index of the first event of ``chunk``
 
         def flush() -> None:
             nonlocal accepted, chunk, size, start
-            try:
-                out = self._request("POST", "/v2/events", body={"stream": stream, "events": chunk})
-            except ApiClientError as exc:
-                raise IngestError(
-                    exc, accepted=accepted, rejected=rejected, failed_from=start
-                ) from exc
-            accepted += int(out.get("accepted", 0))
-            rejected.extend(
-                {**r, "index": start + int(r["index"])} for r in out.get("rejected", [])
-            )
+            tries = self._max_attempts if retry_events else 1
+            pending = list(range(len(chunk)))  # positions in ``chunk`` of the events to send
+            decided: dict[int, JsonDict] = {}  # position in ``chunk`` -> its rejection
+
+            def give_up(exc: ApiClientError, known: list[int]) -> IngestError:
+                gone = sorted(decided.values(), key=lambda r: int(r["index"]))
+                return IngestError(
+                    exc,
+                    accepted=accepted,
+                    rejected=rejected + gone,
+                    failed_from=start,
+                    failed=failed + known,
+                )
+
+            for attempt in range(tries):
+                last = attempt == tries - 1
+                body = {"stream": stream, "events": [chunk[p] for p in pending]}
+                retry_after: float | None = None
+                try:
+                    response, _ = self._call("POST", "/v2/events", body=body, retry=False)
+                    retry_after = _retry_after(response)
+                    out = self._decode(response)
+                except ApiClientError as exc:
+                    again = _failed_of(exc, len(pending))
+                    if again is not None:
+                        for j in sorted(set(range(len(pending))) - set(again)):
+                            p = pending[j]
+                            decided[p] = {"index": start + p, "reason": NO_REASON}
+                        pending = [pending[j] for j in again]
+                    unsure = isinstance(exc, ApiConnectionError) or exc.status in RETRY_STATUSES
+                    if retry_events and unsure and not last and pending:
+                        self._sleep(self._delay(attempt, retry_after))
+                        continue
+                    known = [] if again is None else [start + p for p in pending]
+                    raise give_up(exc, known) from exc
+                accepted += int(out.get("accepted", 0))
+                for text in out.get("warnings") or []:
+                    if text not in warnings:
+                        warnings.append(text)
+                for r in out.get("rejected", []):
+                    p = pending[int(r["index"])]
+                    decided[p] = {**r, "index": start + p}
+                again_ = [pending[int(j)] for j in out.get("failed") or []]
+                if again_ and retry_events and not last:
+                    for p in again_:
+                        decided.pop(p, None)
+                    pending = again_
+                    self._sleep(self._delay(attempt, retry_after))
+                    continue
+                failed.extend(start + p for p in again_)
+                break
+            rejected.extend(sorted(decided.values(), key=lambda r: int(r["index"])))
             start += len(chunk)
             chunk, size = [], 0
 
@@ -371,7 +630,7 @@ class Client:
             except (ValueError, TypeError):
                 bad = ApiClientError(0, "invalid_event", "an event is not JSON serialisable")
                 raise IngestError(
-                    bad, accepted=accepted, rejected=rejected, failed_from=start
+                    bad, accepted=accepted, rejected=rejected, failed_from=start, failed=failed
                 ) from None
             if chunk and (len(chunk) >= max_batch or size + cost > budget):
                 flush()
@@ -379,7 +638,7 @@ class Client:
             size += cost
         if chunk:
             flush()
-        return {"accepted": accepted, "rejected": rejected}
+        return {"accepted": accepted, "rejected": rejected, "failed": failed, "warnings": warnings}
 
     # ------------------------------------------------------------------ SSE
     def stream_alerts(
@@ -394,52 +653,80 @@ class Client:
         """Live alerts as dicts (``GET /v2/alerts/stream``). Close it (``.close()`` or leaving a
         ``contextlib.closing`` block) to end the connection.
 
-        A ``{"event": "gap", "oldest_seq": n}`` dict is yielded when the server no longer has the
-        alerts between ``last_event_id`` and ``n``.
+        ``last_event_id``: where to go on from, a number (single server) or a cursor such as
+        ``"v1.<topic id>.120-88-301"`` (with ``--config-topic``), sent as it is. A gap dict is
+        yielded when alerts were lost: ``{"event": "gap", "cursor": "..."}`` with a config topic,
+        else ``{"event": "gap", "oldest_seq": n}``.
 
         With ``reconnect`` (default) a dropped or ended stream is reopened with ``Last-Event-ID``
-        set to the last id received, up to ``max_reconnects`` times in a row without receiving
-        anything (exponential backoff); then :class:`ApiConnectionError` is raised. Without it,
-        the generator just ends. ``read_timeout_s`` must exceed the server heartbeat (15 s).
-        HTTP errors on connect (401, 429, 503, ...) are raised, 503 only after the retries.
+        set to the last id received (of an alert, or of a frame with only an id), at the next
+        address if the connection failed, up to ``max_reconnects`` times in a row without
+        progress (exponential backoff; a refused address is passed at once); then
+        :class:`ApiConnectionError` is raised. Progress is an alert, a gap, an id that moved, or
+        a second frame on one connection. Without ``reconnect`` the generator ends with the
+        connection; only opening it goes through the addresses once. ``read_timeout_s`` must
+        exceed the server heartbeat (15 s). HTTP errors on connect (401, 429, ...) are raised;
+        502 and 503 count as failures.
         """
-        last = None if last_event_id is None else str(int(last_event_id))
+        last = _last_id(last_event_id)
+        count = len(self._bases)
         failures = 0
+        tries = 0
+        opened = False
+        index = self._at()
         timeout = httpx.Timeout(self._timeout_s, read=read_timeout_s)
         while True:
             headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
             if last is not None:
                 headers["Last-Event-ID"] = last
-            kwargs = self._build("GET", "/v2/alerts/stream", {"rule_id": rule_id}, None, headers)
-            progressed = False
+            kwargs = self._build(
+                index, "GET", "/v2/alerts/stream", {"rule_id": rule_id}, None, headers
+            )
+            progressed = failed = refused = False
             retry_after: float | None = None
+            frames = 0
             try:
                 with self._http.stream(timeout=timeout, **kwargs) as response:
+                    self._note(response)
                     if response.status_code >= 300:
                         response.read()
                         if response.status_code not in RETRY_STATUSES:
                             raise self._error(response)
                         retry_after = _retry_after(response)
+                        failed = True
                     else:
+                        opened = True
+                        self._settle(index)
                         for frame in _frames(response.iter_lines()):
+                            frames += 1
                             if frame.id is not None:
-                                last = frame.id
+                                if frame.id != last or frames > 1:
+                                    progressed = True
+                                last = frame.id or None
                             event = _event_of(frame)
                             if event is not None:
                                 progressed = True
                                 yield event
                             elif frame.name == "dropped":
                                 break
+            except NOT_SENT:
+                failed = refused = True
             except httpx.TransportError:
-                pass
+                failed = True
             except (httpx.DecodingError, httpx.InvalidURL) as exc:
                 raise _no_answer(exc) from None
+            tries += 1
+            if failed:
+                index = self._leave(index)
             if not reconnect:
+                if failed and not opened and tries < count:
+                    continue
                 return
             failures = 0 if progressed else failures + 1
             if failures > max_reconnects:
                 raise ApiConnectionError("the alert stream could not be kept open")
-            self._sleep(self._delay(max(failures - 1, 0), retry_after))
+            if not (refused and failures < count):
+                self._sleep(self._delay(max(failures - 1, 0), retry_after))
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -483,7 +770,7 @@ def _frames(lines: Iterator[str]) -> Iterator[_Frame]:
         elif field == "event":
             frame.name = value
             pending = True
-        elif field == "id" and "\0" not in value:
+        elif field == "id" and (value == "" or (value.isascii() and value.isprintable())):
             frame.id = value
             pending = True
 
@@ -556,12 +843,16 @@ class Rules:
         """Replace a stored rule: ``rule_id``, or the ``id`` of the rule when not given.
 
         With ``expected_version`` or ``expected_updated_at_ms``, as read from the stored rule, a
-        rule that has changed since stays as it is, and the error is ``version_conflict``."""
+        rule that has changed since stays as it is, and the error is ``version_conflict``.
+
+        If a try was retried (its answer was lost) and the next one gets ``version_conflict``,
+        the stored rule is read: when it is this one, the earlier try was carried out, and its
+        answer (``GET /v2/rules/{id}``, without ``rules_position``) is returned."""
         payload = _rule_payload(rule)
         rid = rule_id if rule_id is not None else payload.get("id")
         if not isinstance(rid, str) or not rid:
             raise ValueError("replace needs a rule_id, or a rule with an id")
-        out: JsonDict = self._c._request(
+        response, maybe_done = self._c._call(
             "PUT",
             f"/v2/rules/{_id(rid)}",
             params={
@@ -570,6 +861,15 @@ class Rules:
             },
             body=payload,
         )
+        expected = expected_version is not None or expected_updated_at_ms is not None
+        if response.status_code == 409 and maybe_done and expected:
+            error = self._c._error(response)
+            if error.code == "version_conflict":
+                stored = self.get(rid)
+                if _canonical(stored.get("rule")) == _canonical(payload):
+                    return stored
+            raise error
+        out: JsonDict = self._c._decode(response)
         return out
 
     def delete(self, rule_id: str) -> None:

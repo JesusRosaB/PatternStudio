@@ -372,8 +372,8 @@ rejections**; always check them.
   at that moment, those that give up may have their events stored when it goes on, so sending `failed`
   again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
 - **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
-  answer comes and does not learn which events were stored. That of the Python SDK is 10 s, as long as
-  the default of the server: use `Client(url, token, timeout_s=15)`, or more if the server waits longer.
+  answer comes and does not learn which events were stored. That of the Python SDK is 15 s, longer than
+  the default of the server: with a higher `INGEST_TIMEOUT_S` use `Client(url, token, timeout_s=...)` above it.
 - Requests that wait for the broker take up connections, so at most half of `MAX_CONNECTIONS` may do so.
   The next one gets 503 `ingest_busy` at once, with `Retry-After: 1`, and nothing of it was stored. This
   holds for the embedded mode too.
@@ -719,29 +719,90 @@ with Client("http://127.0.0.1:8000", token) as client:
         ...
 ```
 
-- **Retries.** GET, PUT and DELETE are tried up to 3 times on connection errors, 502 and 503. A POST
-  is never retried: it could ingest, create or pay for something twice. Neither is a 429: catch
-  `RateLimited` and wait `retry_after_s`.
-- **Ingestion.** `ingest` raises `IngestError` if a batch fails. `failed_from` is the first event that
-  is not confirmed; after a connection error, an `invalid_response` or a 5xx the server may still have
-  accepted that batch.
+- **Retries.** GET, PUT and DELETE are tried up to 3 times on connection errors, timeouts, 502 and 503,
+  with a growing pause between tries. A POST is sent once: it could ingest, create or pay for something
+  twice. Only a refused connection, after which nothing was sent, is tried again for a POST, at the next
+  address. Neither is a 429 retried: catch `RateLimited` and wait `retry_after_s`.
+- **Ingestion.** `ingest` returns `{"accepted", "rejected", "failed", "warnings"}`, with the indexes of
+  the events as given, over all batches. Send the events of `failed` again; see [Events](#events). It
+  raises `IngestError` if a batch fails. `failed_from` is the first event of that batch; after a
+  connection error, an `invalid_response` or a 5xx the server may still have accepted it. `IngestError.failed`
+  lists the events that were not stored and are worth sending again, of the batches before and, when a 503
+  names them, of the failing one.
 - **Errors.** `AuthError`, `RateLimited` and `ApiConnectionError` are kinds of `ApiClientError`, which
   has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both. `status` is 0
   when there was no usable answer: `connection_error`, `invalid_response` (cannot be decompressed) or
   `invalid_url`. An id that cannot be part of a path (`""`, `"."`, `".."`) is a `ValueError`.
-- The token is only sent to the base URL, redirects are not followed, and it does not appear in
-  `repr` or in errors: `code`, `message` and `details` have it replaced by `***`.
+- The token is only sent to the addresses given to the client, redirects are not followed, and it does not appear in
+  `repr` or in errors: `code`, `message` and `details` have it replaced by `***`. An address with a user or
+  password in it is refused (`ValueError`); the error does not repeat the address.
+- **Timeout.** `timeout_s` is 15 s, longer than the default `INGEST_TIMEOUT_S` of the server. Raise it above a
+  higher `INGEST_TIMEOUT_S`.
+- **TLS.** `verify=` takes `False`, the path of a CA file or an `ssl.SSLContext`, for an API that serves a
+  certificate of a private CA (`serve --tls-cert`): `Client("https://node1:8000", token, verify="ca.pem")`. With
+  your own `http=httpx.Client(...)` set it there instead; giving both is a `ValueError`.
+
+### The SDK with several instances
+
+Give the client the addresses of all instances of one deployment, all `http` or all `https`:
+
+```python
+addresses = ["https://node1:8000", "https://node2:8000", "https://node3:8000"]
+with Client(addresses, token, verify="ca.pem") as client:
+    ...
+```
+
+- **It stays on one address while that works.** `client.base_url` is the one in use.
+- **A refused connection** means that nothing was sent: every call goes on at the next address at once,
+  POSTs too. Only when every address refused does it raise `ApiConnectionError` (an idempotent call first
+  pauses and goes round again, up to `max_attempts` rounds).
+- **After a timeout, another broken connection, 502 or 503**, the request may have been carried out. Only GET,
+  PUT and DELETE go on at the next address, for `max_attempts` rounds over the addresses (3), with a pause
+  of `backoff_s` (0.25 s) doubled each round, at most `max_backoff_s` (10 s) and at least a `Retry-After` up to
+  that. A POST of a rule, a dry-run or `ai_generate` is not repeated: its error is raised.
+- **Events** are sent again only with `client.ingest(events, retry_events=True)`, and only those that were not
+  stored or whose fate is unknown: the `failed` of a 202 (at the same address), the `details.failed` of a 503,
+  or the whole batch after a timeout or an answer that names none, each at the next address. A batch is tried
+  up to `max_attempts` times. **Events can be stored twice** that way; accept it, or drop repeats by
+  `match_id` of the alerts.
+- **A retried `replace(..., expected_version=n)` that gets 409 `version_conflict`** reads the rule: if it is the
+  rule that was sent, the earlier try had been carried out, and the answer of that read is returned (without
+  `rules_position`). Any other content raises the 409. The rules are compared with their defaults, as the
+  server compares them.
+- **Your own changes are always seen.** Every answer of a change has `PatternStudio-Config-Position`. The client
+  keeps the highest one (`client.config_position`, never lowered) and sends it with every request, so an
+  instance that has not read that far waits up to 2 s, then answers 503 `not_caught_up`, and the client asks the next one.
+- **Stale instances.** A read answered with `PatternStudio-Stale` (the instance could not confirm its state for
+  so many seconds) is asked of the other addresses too, and a fresh answer is preferred; if all are stale, the
+  freshest. `client.stale_s` is that header of the last answer in the calling thread, `None` for a fresh one.
+- **The alert stream** goes on at the next address after a refused or broken connection, a 502 or a 503, with
+  `Last-Event-ID` set to the last id: of an alert, or of a frame with only an id, which the stream sends when it
+  opens and in place of heartbeats. `last_event_id=` takes such a cursor (`"v1.<topic id>.120-88-301"`) or a
+  number, and sends it as text; one with a line break, or that is not printable ASCII, is a `ValueError`. Up to
+  `max_reconnects` (5) reconnections in a row without progress are made, with the same pauses, but a refused
+  address is passed at once; then `ApiConnectionError`. Progress is an alert, a gap, an id that moved, or a second
+  frame on one connection (a heartbeat).
+- A gap is yielded among the alerts: `{"event": "gap", "cursor": "..."}` with `--config-topic`, else
+  `{"event": "gap", "oldest_seq": n}`. Alerts were lost before it; check for it.
+- **Threads.** A client may be shared between threads: the address in use and the position are guarded by
+  a lock. Each thread has its own `stale_s`. There is no async client.
+- With one address everything works as in 2.0, except the longer timeout, the fields `failed` and `warnings`
+  of `ingest`, and cursors as `last_event_id`.
 
 Known limitations:
 
-- `stream_alerts` yields `{"event": "gap", "oldest_seq": n}` among the alerts; check for it.
-- A retried PUT can add a second version, and a retried DELETE can raise `rule_not_found` although
-  the first try worked.
+- A retried DELETE can raise `rule_not_found` although the first try worked. A retried PUT without
+  `expected_version` cannot tell its own earlier try from another change: it just writes the rule again,
+  which adds no version when it is the same.
 - Inside `ingest`, an auth or rate limit error arrives as `IngestError.cause`.
 - One event above the body limit aborts `ingest` instead of being rejected alone.
 - The server's limits are read once per client.
 - With your own `httpx.Client`, `timeout_s` applies only to `stream_alerts`, which overrides the
   timeouts of that client.
+- A 503 that says nothing was done (`not_ready`, `ingest_busy`, `rules_busy`) is not tried again for a POST
+  either: the client does not read the codes.
+- With `retry_events=True` an `IngestError` after an earlier try of the same batch does not say which of its
+  events that try stored: they are counted in `accepted` only.
 
 ## What is NOT verified
 

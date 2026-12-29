@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 pytestmark = pytest.mark.integration
@@ -25,8 +30,11 @@ pytest.importorskip("confluent_kafka")
 pytest.importorskip("fastapi")
 
 import shared_writer as sw
-from replicated import BOOTSTRAP, REPO, Api, ThreeApis, documents, rule, wait
+from replicated import BOOTSTRAP, REPO, TOKEN, Api, ThreeApis, documents, rule, wait
 from test_kafka_worker import _worker
+from test_replicated_webhooks import kill_all
+
+KILLS = 20
 
 
 def _state(api: Api) -> list[Any]:
@@ -360,3 +368,107 @@ def test_a_database_of_2_0_is_imported_once_and_exported(
     conn.close()
     again = _export(three_apis, out)
     assert again.returncode == 1 and "exists" in again.stderr
+
+
+def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
+    three_apis: ThreeApis, tmp_path: Path
+) -> None:
+    """One client of the three addresses: changes with ``expected_version``, events with
+    ``retry_events`` and a stream, while the instance that it uses is killed 20 times."""
+    from patternstudio.sdk import Client
+
+    by_port = {api.port: api for api in three_apis}
+    used: dict[str, int] = {}
+    sends: Counter[str] = Counter()
+
+    def note(request: httpx.Request) -> None:
+        kind = "stream" if request.url.path == "/v2/alerts/stream" else "call"
+        used[kind] = int(request.url.port or 0)
+        sends[f"{request.method} {request.url.path}"] += 1
+
+    http = httpx.Client(timeout=30, event_hooks={"request": [note]})
+    addresses = [f"http://127.0.0.1:{api.port}" for api in three_apis]
+    client = Client(addresses, TOKEN, http=http, max_attempts=8, max_backoff_s=2)
+    worker = _worker("worker", three_apis.topics.names, tmp_path / "state", tmp_path)
+    seen: set[int] = set()
+    problems: list[Any] = []
+    stop = threading.Event()
+
+    def follow() -> None:
+        try:
+            with closing(client.stream_alerts(max_reconnects=1000, read_timeout_s=20)) as stream:
+                for alert in stream:
+                    if alert.get("event") == "gap":
+                        problems.append(alert)
+                    elif alert.get("rule_id") == "ev":
+                        seen.add(next(iter(alert["events"].values()))[0]["n"])
+        except Exception as exc:  # noqa: BLE001 - reported below, unless the test has ended
+            if not stop.is_set():
+                problems.append(exc)
+
+    try:
+        client.rules.create(rule("ev", "E"))
+        version = client.rules.create(rule("a", "A", description="start"))["version"]
+        texts = ["start"]
+        follower = threading.Thread(target=follow, daemon=True)
+        follower.start()
+        probe = 0
+
+        def an_alert_comes() -> bool:  # the worker loads the rule first
+            nonlocal probe
+            probe -= 1
+            client.ingest([{"t": "E", "k": "probe", "n": probe}])
+            time.sleep(0.5)
+            return bool(seen)
+
+        wait(an_alert_comes, "the first alert")
+        sent: list[int] = []
+        n = 0
+        kinds: list[str] = []
+        for i in range(KILLS):
+            kind = "stream" if i % 2 else "call"
+            kinds.append(kind)
+            victim = by_port[used[kind]]
+            timer = threading.Timer(random.uniform(0.05, 0.4), kill_all, [victim])
+            timer.start()
+            for j in range(4):
+                text = f"change {i}.{j}"
+                out = client.rules.replace(
+                    rule("a", "A", description=text), expected_version=version
+                )
+                assert out["version"] == version + 1, out
+                version = out["version"]
+                texts.append(text)
+                batch = [{"t": "E", "k": f"k{m % 5}", "n": m} for m in range(n, n + 10)]
+                n += 10
+                result = client.ingest(batch, retry_events=True)
+                assert result["rejected"] == [] and result["failed"] == [], result
+                sent.extend(e["n"] for e in batch)
+            client.streams.put("s", {"t": "string"}, description=f"round {i}")
+            timer.join()
+            victim.kill()
+            victim.start()
+            victim.wait_started()
+        print(f"killed {kinds.count('call')} for calls, {kinds.count('stream')} for the stream")
+        print(f"requests sent: {dict(sends)}")
+        calls = 9 * KILLS - probe  # 4 replaces, 4 batches and a stream each round; the probes
+        tried = sends["PUT /v2/rules/a"] + sends["POST /v2/events"] + sends["PUT /v2/streams/s"]
+        assert tried - calls >= kinds.count("call")  # each kill made a call go on elsewhere
+        assert sends["GET /v2/alerts/stream"] > kinds.count("stream")
+
+        versions = client.rules.versions("a")
+        assert [v["version"] for v in versions] == list(range(version, version - len(versions), -1))
+        kept = [v["rule"]["description"] for v in reversed(versions)]
+        assert version == len(texts) and kept == texts[-len(kept) :]  # none lost or doubled
+        assert client.streams.get("s")["description"] == f"round {KILLS - 1}"
+        wait(lambda: set(sent) <= seen, "every alert came by the stream", 120)
+        assert problems == []
+    finally:
+        stop.set()
+        client.close()
+        http.close()
+        worker.terminate()
+        try:
+            worker.wait(60)
+        except subprocess.TimeoutExpired:
+            worker.kill()

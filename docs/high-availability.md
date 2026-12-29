@@ -369,6 +369,11 @@ docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.worker
 More workers than partitions of the events topic leave some idle. [Workers on several machines](runtime.md#workers-on-several-machines) has a table of what the log says
 when a worker cannot connect.
 
+## Clients of the API
+
+The Python SDK takes the addresses of the three APIs, stays on one and goes on at another when it fails, without a load
+balancer: [The SDK with several instances](api.md#the-sdk-with-several-instances).
+
 ## Producers that write to Kafka
 
 They log in as `producer`, with `ca.pem` and the three addresses, and may only write to `patternstudio.events`:
