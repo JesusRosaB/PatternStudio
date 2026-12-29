@@ -22,6 +22,7 @@ import multiprocessing
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from multiprocessing.process import BaseProcess
 from typing import Any
 
@@ -75,22 +76,24 @@ def encode_payload(
 
 
 def _reap(proc: BaseProcess, conn: Any) -> None:
+    """Ends the child and frees its handles. Never raises: a good result must survive this."""
     try:
         if getattr(proc, "_popen", None) is not None:  # started (or half-started)
+            proc.join(0.5)  # a child that has sent its result is usually ending by itself
             if proc.is_alive():
-                proc.terminate()
+                # Windows refuses (PermissionError) to end a process that is already ending
+                with suppress(OSError):
+                    proc.terminate()
                 proc.join(2)
                 if proc.is_alive():
-                    proc.kill()
+                    with suppress(OSError):
+                        proc.kill()
                     proc.join(5)
-            else:
-                proc.join(2)
     finally:
-        conn.close()
-        try:
+        with suppress(OSError):
+            conn.close()
+        with suppress(ValueError):  # still running after kill: nothing more we can do
             proc.close()
-        except ValueError:  # still running after kill: nothing more we can do
-            pass
 
 
 class DryRunSandbox:
