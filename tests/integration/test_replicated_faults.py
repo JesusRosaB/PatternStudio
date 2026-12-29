@@ -410,10 +410,13 @@ def test_topic_deleted(three_apis: ThreeApis, which: str) -> None:
     if which == "rules":
         assert sw.committed_values(BOOTSTRAP, three_apis.topics["rules"]) == []
         for api in three_apis:
-            assert api.http.get("/v2/ready").status_code == 503
+            # the rules reader of each instance notices it within seconds (two answers, 5 s apart)
+            ready = api.http.get
+            wait(lambda: ready("/v2/ready").status_code == 503, "not ready", 30)  # noqa: B023
             answer = api.http.post("/v2/rules", json=rule("c", "C"))
             assert (answer.status_code, _code(answer)) == (503, "not_ready"), answer.text
-            assert "needs a restart of all API instances" in api.logged(), api.logged()
+            said = api.logged  # by the thread that looks after the topics, once a second
+            wait(lambda: "needs a restart of all API instances" in said(), "the log", 10)  # noqa: B023
 
 
 # -- workers of 2.0 and 2.1 ------------------------------------------------------------------
