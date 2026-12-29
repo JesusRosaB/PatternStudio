@@ -96,11 +96,11 @@ MAX_ALERT_DEPTH = MAX_DEPTH + 16
 """Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
 levels; the alerts route cannot serialise much more than this (it fails near 100)."""
 ANSWERS_TO_BELIEVE = 2
+"""So many in a row must say that the topic is another one, or shorter: one may be out of date."""
 UNNAMED_ANSWERS = 3
 """A partition that so many answers in a row do not name, such as one without a leader, no longer
 counts as behind: else every instance would be unfit to deliver webhooks until it is back. One
 answer that lacks it keeps since when it is behind."""
-"""So many in a row must say that the topic is another one, or shorter: one may be out of date."""
 _READ_S = 0.5
 _OFFSETS_TIMEOUT_S = 5.0
 _GRACE_S = 3.0

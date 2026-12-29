@@ -511,7 +511,8 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
   row (about 30 s), for example one without a leader, no longer counts as one that the instance does not get: its alerts come when it is back.
 - **An instance without partitions of the webhooks topic** is fine if the other instances have all of them. If for a minute it has none while some have
   no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
-  again with a new consumer. To ask the group it needs Describe on it, which Read gives.
+  again with a new consumer. To ask the group it needs Describe on it, which Read gives. The question holds up the delivery for 5 s at most; each
+  of its calls may take 10 s, for a connection with TLS and SASL, and a later answer counts at the next look.
 - **Repeats.** After a change of the instance an alert can be sent again. Each request has the header `Idempotency-Key` with the `match_id` of
   the alert: remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
 - **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic

@@ -106,7 +106,10 @@ often."""
 _CALL_S = 5.0
 GROUP_ASK_S = _CALL_S
 """The longest that the question to the group may hold up the thread of the group: far less than
-``MAX_POLL_S``, after which the group drops the member."""
+``MAX_POLL_S``, after which the group drops the member. A later answer is taken at the next look."""
+GROUP_CALL_S = 10.0
+"""The timeout of each of its calls, in its own thread. The first one opens a connection, with TLS
+and SASL on a secured cluster."""
 _FLUSH_S = 2.0
 _GRACE_S = 10.0
 _NO_ANSWER_S = 60.0  # to a commit: then the client is replaced
@@ -553,8 +556,7 @@ class WebhookDelivery:
         self._read_config = read_config
         self._principal = principal(config)
         if ask_group is None and consumer_factory is None:
-            # three calls, each with a third of the time
-            ask_group = _ask_group(bootstrap, config, GROUP, [webhooks_topic], GROUP_ASK_S / 3)
+            ask_group = _ask_group(bootstrap, config, GROUP, [webhooks_topic], GROUP_CALL_S)
         self._idle = None
         if ask_group is not None:
             self._idle = IdleMember(

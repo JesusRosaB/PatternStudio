@@ -956,3 +956,10 @@ def test_a_question_to_the_group_that_hangs_does_not_stop_the_polls(
         assert max(gaps) < 1.0
     finally:
         never.set()
+
+
+def test_the_question_to_the_group_has_time_but_never_holds_up_the_group() -> None:
+    from patternstudio.api import webhook_delivery
+
+    assert webhook_delivery.GROUP_CALL_S >= 10.0  # a connection with TLS and SASL
+    assert webhook_delivery.GROUP_ASK_S <= webhook_delivery.MAX_POLL_S / 5
