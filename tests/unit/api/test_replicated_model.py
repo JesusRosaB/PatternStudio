@@ -10,14 +10,24 @@ to a commit. After each step the instances agree with a model of what was answer
 - the rules topic, compacted, holds the enabled rules of the config topic, and nothing else.
 
 A stopped instance only stops its writer: its reader goes on. The writer gets enough time that the
-calls of its client are not taken for hung ones while it waits.
+calls of its client are not taken for hung ones while it waits. Step 1 stops at ``init_transactions``
+when the change needs a new producer (after a fence), else at ``begin_transaction``. Another rule
+holds back the reader of one instance while another instance commits, and then makes a change on the
+one that is behind: it must wait for its reader (step 3), or it decides on an old state.
+
+By default every run tries the same examples (profile ``fixed``). For a lab run that finds new ones::
+
+    HYPOTHESIS_PROFILE=random PATTERNSTUDIO_TEST_MODEL_EXAMPLES=500 python -m pytest \
+        tests/unit/api/test_replicated_model.py -k model
 """
 
 from __future__ import annotations
 
 import itertools
 import json
+import os
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -53,16 +63,22 @@ POSITION = "PatternStudio-Config-Position"
 IDS = ("a", "b")
 CHANGE_S = 30.0  # the time of a change: longer than a stop, so no call is taken for a hung one
 STOPPED_S = 20.0  # the longest wait for a stopped instance
+HELD_S = 0.3  # how long a reader stays behind while a change waits for it
 
 
 class Pausing:
-    """Stops the writer of one instance at the start of a step of its next change: 1 begin, 2 the
-    barrier, 3 wait for the reader, 4 ``work``, 5 the records of the change, 6 the commit."""
+    """Stops the writer of one instance at the start of a step of its next change: 1 begin (with a
+    new producer if needed), 2 the barrier, 3 wait for the reader, 4 ``work``, 5 the records of the
+    change, 6 the commit. While ``held`` is set, the reader of the instance reads nothing."""
 
     def __init__(self, log: FakeLog) -> None:
         self.log = log
         self.phase = 0  # the step that the writer is in
+        self.held = threading.Event()
         self._armed: tuple[int, Stop] | None = None
+
+    def consumer(self, conf: dict[str, Any]) -> Any:
+        return _HeldConsumer(self.log.consumer(conf), self.held)
 
     def arm(self, step: int) -> Stop:
         stop = Stop()
@@ -88,6 +104,21 @@ class Pausing:
         return _Reader(reader, self)
 
 
+class _HeldConsumer:
+    def __init__(self, inner: Any, held: threading.Event) -> None:
+        self._inner = inner
+        self._held = held
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def poll(self, timeout: float = -1) -> Any:
+        if self._held.is_set():
+            time.sleep(0.01)
+            return None
+        return self._inner.poll(timeout)
+
+
 class _Producer:
     def __init__(self, inner: Any, pausing: Pausing) -> None:
         self._inner = inner
@@ -95,6 +126,10 @@ class _Producer:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    def init_transactions(self, timeout: float = -1) -> None:
+        self._pausing.at(1)
+        self._inner.init_transactions(timeout)
 
     def begin_transaction(self) -> None:
         self._pausing.at(1)
@@ -139,7 +174,8 @@ class _Reader:
 
 
 def _client(log: FakeLog, pausing: Pausing) -> TestClient:
-    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **follower_options(log))
+    options = follower_options(log) | {"consumer_factory": pausing.consumer}
+    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **options)
     writer = ConfigWriter(
         BOOTSTRAP, CONFIG, RULES, pausing.reader(reader), producer_factory=pausing.producer
     )
@@ -276,11 +312,11 @@ class ReplicatedModel(RuleBasedStateMachine):
             op.expected_version = now if op.expected == "current" else (2 if now == 1 else now - 1)
         return op
 
-    def _send(self, index: int, op: Op) -> httpx.Response:
+    def _send(self, index: int, op: Op, *, position: bool = True) -> httpx.Response:
         client = self.clients[index]
         path = f"/v2/rules/{op.rule_id}"
         body = threshold(op.rule_id, description=op.text)
-        headers = {POSITION: str(self.position)}
+        headers = {POSITION: str(self.position)} if position else {}
         if op.kind == "create":
             return client.post("/v2/rules", json=body, headers=headers)
         if op.kind == "replace":
@@ -369,6 +405,30 @@ class ReplicatedModel(RuleBasedStateMachine):
         assert not stopped.thread.is_alive(), "the stopped instance never answered"
         self._answered(stopped.op, stopped.answers[0], stopped=True)
 
+    @precondition(lambda self: self.stopped is None)
+    @rule(behind=st.integers(0, 2), other=st.integers(1, 2), first=ops, then=ops)
+    def change_on_an_instance_whose_reader_is_behind(
+        self, behind: int, other: int, first: Op, then: Op
+    ) -> None:
+        """Its reader has not read the change of ``other`` when ``then`` comes. No position header:
+        the request itself does not wait for the reader, only the writer does (step 3)."""
+        pausing = self.pausing[behind]
+        pausing.held.set()
+        answers: list[httpx.Response] = []
+        thread = threading.Thread(
+            target=lambda: answers.append(self._send(behind, then, position=False))
+        )
+        try:
+            self.change((behind + other) % 3, first)
+            then = self._prepare(then)
+            thread.start()
+            thread.join(HELD_S)  # it waits for its reader, or decides on what it has
+        finally:
+            pausing.held.clear()
+        thread.join(CHANGE_S)
+        assert not thread.is_alive(), "the change never answered"
+        self._answered(then, answers[0])
+
     # -- invariants -------------------------------------------------------------------------
 
     @invariant()
@@ -424,7 +484,7 @@ class ReplicatedModel(RuleBasedStateMachine):
 
 
 ReplicatedModel.TestCase.settings = settings(
-    max_examples=20,
+    max_examples=int(os.environ.get("PATTERNSTUDIO_TEST_MODEL_EXAMPLES", "20")),
     stateful_step_count=12,
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
@@ -450,14 +510,34 @@ def machine() -> Iterator[ReplicatedModel]:
 def test_an_instance_stopped_at_a_step_is_fenced_and_answers_the_truth(
     machine: ReplicatedModel, step: int, expected: str | None
 ) -> None:
-    """With ``expected_version`` its replace is a conflict, without it a version of its own."""
+    """With ``expected_version`` its replace is a conflict, without it a version of its own: the
+    true answers. A 503 would say nothing was changed, which is true, but not what was asked."""
     machine.stop_an_instance(1, Op("replace", "a", expected=expected), step)
-    assert machine.stopped is not None, "the step was not reached"
+    stopped = machine.stopped
+    assert stopped is not None, "the step was not reached"
     machine.change(2, Op("replace", "a"))
     machine.instances_agree_with_the_model()
-    machine.let_it_go_on()  # checks the answer
+    machine.let_it_go_on()  # checks the answer against the model
     machine.instances_agree_with_the_model()
+    [answer] = stopped.answers
+    if expected:
+        assert answer.status_code == 409, answer.text
+        assert answer.json()["error"]["code"] == "version_conflict"
+    else:
+        assert answer.status_code == 200, answer.text
     assert machine.model["a"].version == (2 if expected else 3)
+
+
+@pytest.mark.parametrize("then", ["current", "stale"])
+def test_a_change_on_an_instance_whose_reader_is_behind_waits_for_it(
+    machine: ReplicatedModel, then: str
+) -> None:
+    """Instance 1 has not read version 2 when its replace comes: it must decide against version 2."""
+    machine.change_on_an_instance_whose_reader_is_behind(
+        1, 1, Op("replace", "a"), Op("replace", "a", expected=then)
+    )
+    machine.instances_agree_with_the_model()
+    assert machine.model["a"].version == (3 if then == "current" else 2)
 
 
 @pytest.mark.parametrize(

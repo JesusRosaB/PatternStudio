@@ -1,6 +1,7 @@
 """``python -m patternstudio.api``, with a stop point for the tests, as ``python stopping_api.py serve ...``.
 
-``PATTERNSTUDIO_TEST_STOP_AT=<step>`` names a step of a change (``config_writer``): 1 begin, 2 the
+``PATTERNSTUDIO_TEST_STOP_AT=<step>`` names a step of a change (``config_writer``): 1 begin (at
+``init_transactions`` if the change needs a new producer, else at ``begin_transaction``), 2 the
 barrier, 3 wait for the reader, 4 ``work``, 5 the records of the change, 6 the commit. The writer
 stops at the start of that step of the first change that begins after the file ``armed`` appears in
 the directory ``PATTERNSTUDIO_TEST_STOP_DIR``. It removes ``armed``, writes ``reached`` and waits
@@ -52,6 +53,10 @@ class _Producer:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    def init_transactions(self, *args: Any) -> None:
+        self._stops.at(1)  # step 1 of a change that needs a new producer
+        self._inner.init_transactions(*args)
 
     def begin_transaction(self) -> None:
         self._stops.at(1)
