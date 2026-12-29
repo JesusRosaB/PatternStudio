@@ -103,13 +103,25 @@ def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) 
 
 def test_the_brokers_refuse_nothing_and_write_no_log_files(ha_stack: HaStack) -> None:
     """A client whose permission is missing asks again for ever, and a log file is in the memory of Kafka."""
-    look = "find /tmp -name '*.log*'; cat /tmp/logs/kafka-authorizer.log 2> /dev/null || true"
+    look = "find /tmp -name '*.log*'"
     for node in NODES:
-        files = ha_stack.compose(node, "exec", "-T", "kafka", "sh", "-c", look).stdout
-        log = files + ha_stack.compose(node, "logs", "kafka").stdout
-        who = r"Principal = (\S+) is Denied operation = (\S+) .*? on resource = (.{0,60})"
-        assert set(re.findall(who, log)) == set(), node
-        assert files == "", node
+        assert ha_stack.compose(node, "exec", "-T", "kafka", "sh", "-c", look).stdout == "", node
+
+    def refused() -> set[tuple[str, ...]]:
+        line = r"Principal = (\S+) is Denied operation = (\S+) from host = (\S+) on resource = (.{0,60})"
+        return set(re.findall(line, ha_stack.logs("kafka")))
+
+    # the container from which other tests ask for what is not allowed. One refusal shows that the log has them
+    [network] = json.loads(docker("inspect", ha_stack.client).stdout)[0]["NetworkSettings"][
+        "Networks"
+    ].values()
+    client = network["IPAddress"]
+    ha_stack.run(WRITE, "patternstudio.rules", "acl", "", user="producer")
+    wait(
+        lambda: any(who == "User:producer" and host == client for who, _, host, _ in refused()),
+        "the refusal of the producer is in the log",
+    )
+    assert {entry for entry in refused() if entry[2] != client} == set()
 
 
 def test_init_twice_changes_nothing_and_reports_differences(ha_stack: HaStack) -> None:

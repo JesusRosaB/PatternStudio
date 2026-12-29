@@ -66,8 +66,6 @@ for machine in 192.168.1.11 192.168.1.12 192.168.1.13; do   # each -I goes befor
 done
 ```
 
-These rules are gone after a restart of the machine, unless you save them (for example with `iptables-persistent`).
-
 **2. Connections from the containers to their own machine** do go through `INPUT`. Kafka, the workers and the API call the broker of their own machine by
 its address, like the other two. If `ufw` is on, or the `INPUT` chain drops what it does not know, allow it. The Docker network of `docker-compose.ha.yml` has the name
 `patternstudio` for this:
@@ -77,6 +75,28 @@ sudo ufw allow in on patternstudio to any port 9093,9094 proto tcp
 # without ufw:
 sudo iptables -I INPUT -i patternstudio -p tcp -m multiport --dports 9093,9094 -j ACCEPT
 ```
+
+**Keep the rules.** `ufw` keeps its own rules, but everything made with `iptables` above is gone after a restart of the machine.
+
+- **With `ufw`,** put the rules of number 1 in its file instead. Then they are there before Docker starts:
+
+  ```bash
+  sudo tee -a /etc/ufw/after.rules <<'RULES'
+  *filter
+  :DOCKER-USER - [0:0]
+  -A DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -s 192.168.1.11 -j RETURN
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -s 192.168.1.12 -j RETURN
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -s 192.168.1.13 -j RETURN
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -j DROP
+  COMMIT
+  RULES
+  sudo ufw reload
+  ```
+
+  Each start or reload of `ufw` replaces the whole `DOCKER-USER` chain with these lines, so add other rules for that chain here too. Do **not** install
+  `iptables-persistent`: on Debian 12 and Ubuntu 24.04 that removes `ufw`.
+- **Without `ufw`,** install `iptables-persistent` and run `sudo netfilter-persistent save` after you have made the rules.
 
 ## The address after a power cut
 
@@ -405,6 +425,7 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | `no permission`, `AUTHORIZATION_FAILED` | step 2 of the [first start](#first-start) was not done |
 | `rules topic 'patternstudio.rules' unavailable` | the same, or fewer than two machines run Kafka |
 | `cannot assign requested address`, from `ha up` or `docker inspect` | [The address after a power cut](#the-address-after-a-power-cut). `ha up -d` starts it once the address is there |
+| timeouts or `No route to host` for the address of one machine, from the other two and from itself, though its Kafka runs | `PATTERNSTUDIO_BIND_ADDRESS` is not an address of that machine. With `ip_nonlocal_bind` Docker does not complain: compare it with `ip -4 addr` |
 | timeouts to the address of the machine itself, while the other two answer | [The firewall](#the-firewall), rule 2 |
 | `is Denied` in the log of Kafka | a client asked for something that its user may not do; the line names the user |
 | `init` says `only 2 of 3 brokers answer` | Kafka does not run on one machine, or a firewall closes 9094 or 9093 |
