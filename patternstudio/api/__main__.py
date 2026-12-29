@@ -41,6 +41,16 @@ the request. Every line therefore goes through :class:`SafeFormatter`, which wri
 the error only. uvicorn's access log is off, because it would show query strings; the API's own
 access log (logger ``patternstudio.api.access``, one JSON object per line, no prefix) has none.
 
+**Import and export.** ``serve --config-topic ... --import-db FILE`` imports the rules, versions and
+streams of a SQLite database of 2.0 at the start, once (:mod:`patternstudio.api.config_transfer`);
+the file is only read. Live rules of the rules topic that the file does not hold refuse the import,
+unless ``--import-allow-removals`` takes them away. ``export-db --bootstrap ... --config-topic TOPIC
+FILE`` writes the config topic into a new database that the API of 2.0 opens, and never over an
+existing file::
+
+    python -m patternstudio.api export-db --bootstrap k1:9092 --config-topic patternstudio.config \\
+        backup.db
+
 Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
 the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
 """
@@ -56,6 +66,7 @@ import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 # Keep this module light, and free of fastapi and uvicorn: a dry-run child process is spawned and
@@ -196,6 +207,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="key=value lines with the options to connect to Kafka (TLS, SASL); also from "
         "PATTERNSTUDIO_KAFKA_* variables, e.g. PATTERNSTUDIO_KAFKA_SASL_PASSWORD",
     )
+    s.add_argument(
+        "--import-db",
+        type=Path,
+        metavar="FILE",
+        help="with --config-topic: import the rules and streams of this SQLite database of 2.0 at "
+        "the start, once; the file is only read. Once imported, the file is not needed",
+    )
+    s.add_argument(
+        "--import-allow-removals",
+        action="store_true",
+        help="with --import-db: take away the live rules of the rules topic that the file does not "
+        "hold, instead of refusing the import",
+    )
+    e = sub.add_parser("export-db", help="write the config topic into a new SQLite database")
+    e.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
+    e.add_argument("--config-topic", type=_topic, required=True, metavar="TOPIC")
+    e.add_argument(
+        "--kafka-config-file",
+        metavar="FILE",
+        help="key=value lines with the options to connect to Kafka (TLS, SASL)",
+    )
+    e.add_argument("file", type=Path, metavar="FILE", help="a file that does not exist yet")
     return parser
 
 
@@ -213,6 +246,11 @@ def events_source(args: argparse.Namespace) -> tuple[str, str, bool]:
 
 def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
     """Why ``--config-topic`` does not fit the other arguments."""
+    if args.import_db is not None:
+        if args.config_topic is None:
+            return "--import-db needs --config-topic: it imports into the config topic"
+    elif args.import_allow_removals:
+        return "--import-allow-removals needs --import-db"
     if args.config_topic is None:
         return None
     if args.embedded:
@@ -258,6 +296,8 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
         max_versions=settings.max_rule_versions,
         timeout_s=settings.rule_lock_timeout_s,
         client_config=connection_config(args.kafka_config_file),
+        import_from=args.import_db,
+        import_allow_removals=args.import_allow_removals,
     )
 
 
@@ -447,9 +487,40 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK if server.started else EXIT_FAILURE
 
 
+def export(args: argparse.Namespace) -> int:
+    """``export-db``; returns the exit code."""
+    import sqlite3
+
+    from patternstudio.api import config_transfer
+    from patternstudio.runtime.contracts import SourceError
+    from patternstudio.runtime.kafka import KafkaUnavailableError
+    from patternstudio.runtime.kafka_config import connection_config
+
+    _configure_logging()
+    path: Path = args.file
+    if path.exists():
+        print(f"error: {path} exists; the export writes a new file only", file=sys.stderr)
+        return EXIT_FAILURE
+    try:
+        config = connection_config(args.kafka_config_file)
+        config_transfer.export_topic(args.bootstrap, args.config_topic, path, config=config)
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    except ValueError as exc:  # of the Kafka options; names no value
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (config_transfer.ExportRefused, SourceError, OSError, sqlite3.Error) as exc:
+        log.error("the export failed: %s", exc)
+        return EXIT_FAILURE
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)  # exits with 2 on invalid arguments
+    if args.command == "export-db":
+        return export(args)
     try:
         settings = Settings.from_env()
     except ValueError as exc:  # names the variable, not its value

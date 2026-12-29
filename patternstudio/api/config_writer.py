@@ -84,6 +84,7 @@ TRANSACTION_TIMEOUT_MS = 10_000
 RETRY_WAIT_S = (0.05, 0.5)
 MIN_CALL_S = 1.0
 BATCH_BYTES = 16_384
+CLIENT_MAX_RECORD_BYTES = 1_000_000  # the default of the client
 
 FENCED: frozenset[int] = frozenset(
     {
@@ -236,6 +237,11 @@ class ConfigWriter:
     @property
     def closed(self) -> bool:
         return self._closed.is_set()
+
+    @property
+    def max_record_bytes(self) -> int:
+        """The largest record that the client sends (``message.max.bytes``)."""
+        return int(self._conf.get("message.max.bytes", CLIENT_MAX_RECORD_BYTES))
 
     def run[T](
         self,

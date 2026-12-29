@@ -262,6 +262,75 @@ The list must hold one alert. Before you rely on the cluster, switch off one mac
 
 After a restart of a machine Docker starts the containers by itself, in any order. The order above matters only while the topics are new.
 
+## Rules from a database of 2.0
+
+The API of 2.0 kept rules, their versions and streams in a SQLite file (`--db`). The three APIs keep them in the topic
+`patternstudio.config`. To bring them over, after step 2 of the [first start](#first-start) and before step 3, or with the APIs
+stopped (`ha stop api` on the three machines):
+
+1. Stop the API of 2.0, so that the file does not change any more, and keep a copy of it. Its workers may go on.
+2. Put the file into a directory of its own on one machine, for instance `/srv/patternstudio/import/rules.db`, which user 10001
+   can read. The file is only read.
+3. On that machine, start one API that imports it:
+
+   ```bash
+   ha run --rm --no-deps -v /srv/patternstudio/import:/import:ro api serve --host=0.0.0.0 --port=8000 \
+     --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
+     --config-topic=patternstudio.config --shared-events-topic=patternstudio.events=default \
+     --rules-topic=patternstudio.rules --alerts-topic=patternstudio.alerts --import-db=/import/rules.db
+   ```
+
+   with the options of the `api` service in `docker-compose.ha.yml`, and the three addresses of your env file. When the log
+   says `rules.db was imported into config topic 'patternstudio.config' (content sha256:...): ...`, end it with Ctrl+C.
+4. Start the APIs as usual: `ha up -d api` on the three machines. Start no other API before step 3 is complete: an API that
+   finds an import that has begun waits for its end, but one that is the first to write into the config topic leaves no room
+   for the import.
+
+What comes over: every rule with all versions that the file kept, their numbers, times and notes; rules that are switched off;
+streams; and deleted rules that the workers may still hold, which get a tombstone in the rules topic. A rule that did not change
+is written to the workers with the same content, so they keep its open sequences and windows. Webhooks were only in the memory
+of 2.0: register them again.
+
+- **A rule that this release refuses** (it was stored by an older one with fewer checks) is imported as it is. The log names it,
+  and the API lists it as `invalid`, as 2.0 did.
+- **Rules that the workers run, and the file does not have.** Before anything is written, the file is compared with the rules
+  topic. If it holds rules that are live there, and that the file neither holds nor has deleted, the import is refused, and the
+  log names up to 10 of them: the import would take them away from the workers. The same goes for a file without any rule. Is
+  it the right file, or an old copy? With the right file, start again. If those rules are to go, add
+  `--import-allow-removals`: they get a tombstone in the rules topic, and the log names them.
+- **A rule too large for one record** of the topics (`max.message.bytes`, 1 MB by default) stops the import before anything is
+  written; the log names the rule.
+- **Once only.** When the import is complete, `patternstudio.config` holds a mark with the content hash of the file
+  (`sha256:` and 16 hex digits, the same for every copy of the file) and an id of the import. An API that is started with
+  `--import-db` again imports nothing and logs `was already imported (content sha256:...)`, also when the file is not there
+  any more. Leave the option out afterwards.
+- **Cut short.** A large file is imported in several transactions. If the API stops in between, start it again with the same
+  command and the same file: it imports everything again from the beginning and gives the same result. Until then the other
+  APIs answer `GET /v2/ready` with 503, compare and repair nothing, and change nothing, also when they were started during the
+  import.
+- **Another file after an import that was cut short** is refused, and the log names the content hashes of both: the rules of
+  the two would be mixed. Import the first file again, or start over with a new config topic: a new name for
+  `--config-topic` on every API, and the import into it.
+- **Only into an empty topic.** If `patternstudio.config` holds rules or streams already, the import is refused.
+- **More versions than `PATTERNSTUDIO_API_MAX_RULE_VERSIONS`.** Every version of the file comes over. A rule with more versions
+  than the limit keeps them as they are, until its next change trims them.
+- **The file must not change during the import.** It is read once, at the start, and a change made after that does not come
+  over. If its `-wal` file holds changes, the log asks whether the API of 2.0 still runs: stop it and import again. In a
+  directory that SQLite cannot write (a `:ro` volume), such a file is refused.
+- **Going back** to 2.0 means starting its API with the file, which the import did not change. Changes made since are not in it;
+  for those, export first (below).
+
+**Export.** `export-db` writes the config topic into a new SQLite file, which the API of 2.0 opens with `--db`. It is a backup,
+and the way back from three APIs to one. It never writes over a file. Webhooks are not in it:
+
+```bash
+ha run --rm --no-deps -v /srv/patternstudio/backup:/backup api export-db \
+  --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
+  --config-topic=patternstudio.config /backup/rules-$(date +%F).db
+```
+
+User 10001 must be able to write `/srv/patternstudio/backup`.
+
 ## Everyday commands
 
 The service `init` also runs any tool of Kafka, as the user `broker`:
@@ -381,6 +450,10 @@ ha --profile init run --rm init kafka-acls.sh --remove --force --allow-principal
 Nothing has to be done. The partitions that it led get another leader, and its workers' partitions move with their state to the other workers after about
 10 s. Requests that send events wait up to 30 s for that; a client that gets no answer or a 503 sends the events again, and some can then be stored twice.
 Clients that used the API of the lost machine must change to another one.
+
+A load balancer in front of the three APIs checks `/v2/ready` on each, with `GET`, `HEAD` or `OPTIONS` and no token: 200 means
+the API may get requests, 503 `not_ready` that it is starting, stopping, cannot confirm its state with Kafka, or waits for an
+import. `/v2/health` only says that the process lives; do not use it for this.
 
 Until the machine is back, the loss of a second one stops everything, so repair it soon. When it returns, Kafka copies what it missed.
 `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing once that is done.
