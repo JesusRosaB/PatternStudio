@@ -176,6 +176,7 @@ class ApiServer(uvicorn.Server):
             config.timeout_graceful_shutdown = GRACEFUL_SHUTDOWN_S
         state = getattr(config.app, "state", None)
         self._replica: Replica | None = getattr(state, "replica", None)
+        self._readiness = getattr(state, "readiness", None)
         streams = getattr(state, "alert_streams", None)
         self._streams = streams if isinstance(streams, AlertStreams) else None
         if self._streams is None:
@@ -186,6 +187,8 @@ class ApiServer(uvicorn.Server):
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         super().handle_exit(sig, frame)
+        if self._readiness is not None:  # the load balancers take this instance out at once
+            self._readiness.stopping = True
         if self._replica is not None:
             self._replica.cancel()
 

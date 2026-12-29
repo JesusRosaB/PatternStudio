@@ -15,10 +15,15 @@ has made the events topic a shared one: this instance goes on, but cannot start 
 option. If the reader stops for good, because
 the topic was made again or holds a newer format, the instance goes on answering from what it knows
 and refuses every change.
+
+**Unconfirmed.** While nobody has confirmed for ``CONFIRMED_S`` that the state holds everything
+(a broker that is cut off, say), the instance is not ready, refuses every change with 503
+``not_ready``, and marks its answers to reads as stale (design 6.4).
 """
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import threading
@@ -26,6 +31,7 @@ from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from patternstudio.api.backend import AlertFeed
+from patternstudio.api.changes import Change, Changes, Done
 from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import FORMAT, ConfigState, Meta, WebhookDefinition
 from patternstudio.api.config_repair import (
@@ -51,9 +57,10 @@ from patternstudio.api.config_writer import (
     RulesBusy,
     WriterUnavailable,
 )
+from patternstudio.api.errors import ApiError
 from patternstudio.api.webhooks import DRAIN_S, WebhookOut, WebhookRegistry, describe
 from patternstudio.runtime.contracts import SourceError
-from patternstudio.runtime.kafka import _confluent
+from patternstudio.runtime.kafka import UNCONFIRMED_S, _confluent
 from patternstudio.runtime.kafka_config import connection_options, principal
 from patternstudio.runtime.kafka_logs import client_logger
 
@@ -62,13 +69,16 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("patternstudio.api")
 
-__all__ = ["Replica", "StartStopped", "StoredWebhooks", "connect"]
+__all__ = ["ConfirmedChanges", "Replica", "StartStopped", "StoredWebhooks", "connect"]
 
 LOAD_TIMEOUT_S = 60.0
 TEND_EVERY_S = 1.0
 CHECK_EVERY = 5  # rounds of the thread between two looks for foreign records
 STOP_TIMEOUT_S = 5.0
 LOOKS = 5  # at both topics, while other instances change rules
+CONFIRMED_S = UNCONFIRMED_S
+"""An instance whose state was not confirmed for longer is not ready, and makes no changes."""
+CATCH_UP_POLL_S = 0.01
 
 Allowed = Callable[[str], Collection[str] | None]
 """Topic to the operations that this user may do with it; ``None`` if that is not known."""
@@ -100,7 +110,10 @@ class Replica:
         tend_every_s: float = TEND_EVERY_S,
     ) -> None:
         self.state: ConfigState = reader.state
-        self.changes = KafkaChanges(writer, reader, max_versions=max_versions, timeout_s=timeout_s)
+        self.changes = ConfirmedChanges(
+            KafkaChanges(writer, reader, max_versions=max_versions, timeout_s=timeout_s),
+            self.confirmed_age_s,
+        )
         self.rules = KafkaRuleStore(reader)
         self.streams = KafkaStreamRegistry(reader)
         self.webhooks = KafkaWebhookStore(reader)
@@ -116,6 +129,7 @@ class Replica:
         self._stopping = threading.Event()
         self._cancelled = threading.Event()
         self._thread: threading.Thread | None = None
+        self._positions = _Positions(lambda: self.state.position)
 
     def start(self) -> None:
         done = threading.Event()
@@ -242,6 +256,19 @@ class Replica:
         """For how long nobody has confirmed that :attr:`state` holds everything."""
         return self._reader.confirmed_age_s()
 
+    def confirmed(self) -> bool:
+        """Whether :attr:`state` held everything within the last ``CONFIRMED_S``."""
+        return self.confirmed_age_s() <= CONFIRMED_S
+
+    @property
+    def position(self) -> int:
+        """How far the config topic has been read: the position that answers of changes name."""
+        return self.state.position
+
+    async def caught_up(self, position: int, timeout_s: float) -> bool:
+        """Whether the config topic has been read up to ``position`` within ``timeout_s``."""
+        return await self._positions.reached(position, timeout_s)
+
     def info(self) -> dict[str, Any]:
         """For the metrics, in addition to those of the backend."""
         return {
@@ -251,6 +278,63 @@ class Replica:
                 f.kind: f.problem() is None for f in (self._reader, self._rules_reader)
             },
         }
+
+
+class _Positions:
+    """Requests that wait for a position, on the event loop and without a thread: one task looks
+    at the position every ``CATCH_UP_POLL_S`` for all of them, so that many can wait at once."""
+
+    def __init__(self, current: Callable[[], int]) -> None:
+        self._current = current
+        self._waiting: list[tuple[int, asyncio.Future[None]]] = []
+        self._task: asyncio.Task[None] | None = None
+
+    async def reached(self, position: int, timeout_s: float) -> bool:
+        if self._current() >= position:
+            return True
+        loop = asyncio.get_running_loop()
+        entry = (position, loop.create_future())
+        self._waiting.append(entry)
+        if self._task is None or self._task.done() or self._task.get_loop() is not loop:
+            self._task = loop.create_task(self._watch())
+        try:
+            await asyncio.wait_for(entry[1], timeout_s)
+        except TimeoutError:
+            return False
+        finally:
+            self._waiting.remove(entry)
+        return True
+
+    async def _watch(self) -> None:
+        while self._waiting:
+            await asyncio.sleep(CATCH_UP_POLL_S)
+            now = self._current()
+            for position, reached in self._waiting:
+                if now >= position and not reached.done():
+                    reached.set_result(None)
+
+
+class ConfirmedChanges:
+    """:class:`~patternstudio.api.changes.Changes` that refuse every change while nobody has
+    confirmed for ``CONFIRMED_S`` that the state holds everything: it may be one that a cut-off
+    broker shows, so a change would be decided on old rules (design 6.4)."""
+
+    def __init__(self, changes: Changes, confirmed_age_s: Callable[[], float]) -> None:
+        self._changes = changes
+        self._confirmed_age_s = confirmed_age_s
+
+    def run[T](
+        self, work: Callable[[Change], T], *, wait_forever: bool = False, rules: bool = True
+    ) -> Done[T]:
+        if self._confirmed_age_s() > CONFIRMED_S:
+            raise ApiError(
+                503,
+                "not_ready",
+                "this instance cannot confirm that it knows the newest changes; nothing was "
+                "changed",
+                headers={"Retry-After": "5"},
+            )
+        return self._changes.run(work, wait_forever=wait_forever, rules=rules)
 
 
 class StoredWebhooks:

@@ -6,7 +6,9 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any
+
+from fastapi import Depends, Header, Response
 
 from patternstudio.api.backend import (
     Backend,
@@ -34,10 +36,21 @@ from patternstudio.ir.models import Rule
 from patternstudio.nl.provider import NLProvider
 
 if TYPE_CHECKING:
-    from patternstudio.api.changes import Changes
+    from patternstudio.api.changes import Changes, Done
     from patternstudio.api.replica import Replica
 
 log = logging.getLogger("patternstudio.api")
+
+CONFIG_POSITION = "PatternStudio-Config-Position"
+"""In the answer of a change: how far an instance must have read the config topic to know it. Sent
+by a client with a read: the position to wait for."""
+RULES_POSITION = "PatternStudio-Rules-Position"
+"""In the answer of ``DELETE /v2/rules/{rule_id}``, which has no body for ``rules_position``."""
+STALE = "PatternStudio-Stale"
+"""In the answer of a read: for how many seconds nobody has confirmed that the state is complete."""
+POSITION_HEADERS = (CONFIG_POSITION, RULES_POSITION, STALE)
+CATCH_UP_S = 2.0
+MAX_POSITION = 2**63 - 1
 
 
 @dataclass
@@ -150,3 +163,46 @@ def problem_details(problems: list[str]) -> list[dict[str, str]]:
         path, _, message = p.partition(": ")
         out.append({"path": path, "message": message})
     return cap_details(out)
+
+
+def position_headers(done: Done[Any]) -> dict[str, str]:
+    """The headers of the answer of a change; none on a single server."""
+    found = {CONFIG_POSITION: done.config_position, RULES_POSITION: done.rules_position}
+    return {name: str(value) for name, value in found.items() if value is not None}
+
+
+def config_read(ctx: ApiContext) -> Any:
+    """The dependency of a read of rules, streams or webhooks (design 6.4). With a config topic it
+    waits, without a thread, up to ``CATCH_UP_S`` for the position that the client sent, then
+    answers 503 ``not_caught_up``; and it marks the answer of an instance that cannot confirm its
+    state with :data:`STALE`. On a single server a position is checked, and not waited for."""
+    from patternstudio.api.replica import CONFIRMED_S  # it imports this module
+
+    async def wait(
+        response: Response,
+        position: Annotated[
+            int | None,
+            Header(
+                alias=CONFIG_POSITION,
+                ge=0,
+                le=MAX_POSITION,
+                description="The highest position that the client got in an answer of a change: "
+                "the answer includes that change.",
+            ),
+        ] = None,
+    ) -> None:
+        replica = ctx.replica
+        if replica is None:
+            return
+        if position is not None and not await replica.caught_up(position, CATCH_UP_S):
+            raise ApiError(
+                503,
+                "not_caught_up",
+                "this instance has not read the newest changes yet: ask again, or ask another one",
+                headers={"Retry-After": "1"},
+            )
+        age = replica.confirmed_age_s()
+        if age > CONFIRMED_S:
+            response.headers[STALE] = str(int(min(age, MAX_POSITION)))
+
+    return Depends(wait)

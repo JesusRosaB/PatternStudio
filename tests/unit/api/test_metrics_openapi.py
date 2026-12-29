@@ -362,7 +362,7 @@ def test_every_route_has_summary_and_error_responses_documented() -> None:
             assert op.get("summary"), where
             responses = op["responses"]
             assert "500" in responses, where
-            if path != "/v2/health":
+            if path not in ("/v2/health", "/v2/ready"):
                 assert "401" in responses, where
                 assert responses["401"]["headers"]["WWW-Authenticate"], where
             for code, resp in responses.items():
@@ -421,7 +421,9 @@ def test_every_status_the_code_raises_is_documented_for_its_route_group() -> Non
         missing = _raised(*files) - documented
         assert not missing, f"{group}: statuses raised but not documented: {sorted(missing)}"
     grouped = {p for p in paths if any(b(p) for b, _ in GROUPS.values())}
-    assert grouped >= set(paths) - {"/v2/health", "/v2/metrics"}, "a route belongs to no group"
+    assert grouped >= set(paths) - {"/v2/health", "/v2/ready", "/v2/metrics"}, (
+        "a route belongs to no group"
+    )
 
 
 @pytest.mark.parametrize(
@@ -502,3 +504,40 @@ def test_served_access_log_line_is_bare_json_and_other_records_stay_prefixed() -
     assert len(errors) == 2
     assert errors[0].endswith("something failed [ValueError]")
     assert all("secret" not in ln and "Traceback" not in ln for ln in errors)
+
+
+def test_ready_is_open_and_documented() -> None:
+    op = _spec()["paths"]["/v2/ready"]["get"]
+    assert op["security"] == []
+    assert "401" not in op["responses"]
+    assert "503" in op["responses"]
+
+
+def test_reads_of_the_config_document_the_position_they_wait_for() -> None:
+    paths = _spec()["paths"]
+    reads = [
+        "/v2/rules",
+        "/v2/rules/{rule_id}",
+        "/v2/rules/{rule_id}/versions",
+        "/v2/streams",
+        "/v2/streams/{name}",
+        "/v2/webhooks",
+        "/v2/webhooks/{webhook_id}",
+    ]
+    for path in reads:
+        op = paths[path]["get"]
+        names = [p["name"] for p in op.get("parameters", []) if p["in"] == "header"]
+        assert "PatternStudio-Config-Position" in names, path
+        assert {"422", "503"} <= set(op["responses"]), path
+    for path, method in [
+        ("/v2/rules", "post"),
+        ("/v2/rules/{rule_id}", "put"),
+        ("/v2/rules/{rule_id}/enable", "post"),
+    ]:
+        out = paths[path][method]["responses"][
+            "200" if method == "put" or "enable" in path else "201"
+        ]
+        ref = out["content"]["application/json"]["schema"]["$ref"].rsplit("/", 1)[1]
+        assert "rules_position" in _spec()["components"]["schemas"][ref]["properties"], path
+    for path, method in [("/v2/streams/{name}", "put"), ("/v2/streams/{name}", "delete")]:
+        assert "503" in paths[path][method]["responses"], (method, path)

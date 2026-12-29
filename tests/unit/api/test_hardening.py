@@ -312,3 +312,25 @@ def test_a_longer_text_limit_makes_the_regex_check_stricter() -> None:
         assert (c.post("/v2/dry-run", json={"rule": doc, "events": []}).status_code == 200) is (
             status == 201
         )
+
+
+def test_the_position_headers_pass_cors() -> None:
+    origin = "https://ui.example.com"
+    c = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
+    asked = c.options(
+        "/v2/rules",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization, patternstudio-config-position",
+        },
+    )
+    assert asked.status_code == 200
+    assert "patternstudio-config-position" in asked.headers["access-control-allow-headers"].lower()
+    r = c.get("/v2/rules", headers={**H, "Origin": origin})
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert exposed >= {
+        "patternstudio-config-position",
+        "patternstudio-rules-position",
+        "patternstudio-stale",
+    }

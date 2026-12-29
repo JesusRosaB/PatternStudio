@@ -294,7 +294,7 @@ def _routes(routes: Iterable[Any]) -> Iterator[tuple[str, str]]:
 
 
 # the health check, and the static files of the console with the redirects to them
-OPEN_ROUTES = {("get", "/v2/health")} | {
+OPEN_ROUTES = {("get", "/v2/health"), ("get", "/v2/ready")} | {
     (method, path) for method in ("get", "head") for path in ("/", "/ui", "/ui/")
 }
 

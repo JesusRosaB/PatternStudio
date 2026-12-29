@@ -43,34 +43,39 @@ DESCRIPTIONS = {
     "429": "Rate limited or too busy; see Retry-After.",
     "500": "Internal server error.",
     "502": "The AI provider or the runtime failed.",
-    "503": "Backend unavailable, busy for too long, or shutting down.",
+    "503": "Backend unavailable, busy for too long, shutting down, not caught up with the given "
+    "position (not_caught_up), or unable to confirm its state (not_ready).",
 }
 # Statuses beyond the generic ones (401, 422 for inputs, 400 and 413 for bodies, 500), by route.
 EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
     ("post", "/v2/rules"): ("409", "502", "503"),
     ("put", "/v2/rules/{rule_id}"): ("404", "409", "502", "503"),
-    ("get", "/v2/rules/{rule_id}"): ("404",),
+    ("get", "/v2/rules"): ("503",),
+    ("get", "/v2/rules/{rule_id}"): ("404", "503"),
     ("delete", "/v2/rules/{rule_id}"): ("404", "502", "503"),
     ("post", "/v2/rules/{rule_id}/enable"): ("404", "409", "502", "503"),
     ("post", "/v2/rules/{rule_id}/disable"): ("404", "502", "503"),
-    ("get", "/v2/rules/{rule_id}/explain"): ("404",),
-    ("get", "/v2/rules/{rule_id}/versions"): ("404",),
-    ("get", "/v2/rules/{rule_id}/versions/{version}"): ("404",),
+    ("get", "/v2/rules/{rule_id}/explain"): ("404", "503"),
+    ("get", "/v2/rules/{rule_id}/versions"): ("404", "503"),
+    ("get", "/v2/rules/{rule_id}/versions/{version}"): ("404", "503"),
     ("post", "/v2/rules/{rule_id}/versions/{version}/restore"): ("404", "409", "502", "503"),
     ("post", "/v2/dry-run"): ("404", "429", "502"),
-    ("put", "/v2/streams/{name}"): ("409",),
-    ("get", "/v2/streams/{name}"): ("404",),
-    ("delete", "/v2/streams/{name}"): ("404",),
+    ("get", "/v2/streams"): ("503",),
+    ("put", "/v2/streams/{name}"): ("409", "503"),
+    ("get", "/v2/streams/{name}"): ("404", "503"),
+    ("delete", "/v2/streams/{name}"): ("404", "503"),
     ("post", "/v2/events"): ("503",),
     ("post", "/v2/events/{stream}"): ("503",),
     ("get", "/v2/alerts"): ("503",),
     ("get", "/v2/alerts/stream"): ("503",),
     ("post", "/v2/webhooks"): ("409", "429", "503"),
-    ("get", "/v2/webhooks/{webhook_id}"): ("404",),
+    ("get", "/v2/webhooks"): ("503",),
+    ("get", "/v2/webhooks/{webhook_id}"): ("404", "503"),
     ("delete", "/v2/webhooks/{webhook_id}"): ("404", "503"),
     ("post", "/v2/ai-generate"): ("429", "502", "503"),
+    ("get", "/v2/ready"): ("503",),
 }
-OPEN = {("get", "/v2/health")}
+OPEN = {("get", "/v2/health"), ("get", "/v2/ready")}
 BODY_METHODS = {"post", "put", "patch"}
 
 
@@ -101,7 +106,7 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
             if (method, path) not in OPEN:
                 codes.append("401")
             else:
-                op["security"] = []  # the only open route
+                op["security"] = []  # an open route
             if op.get("parameters") or op.get("requestBody"):
                 codes.append("422")
             if method in BODY_METHODS and op.get("requestBody"):

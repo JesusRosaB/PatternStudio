@@ -460,3 +460,7 @@ def test_an_sd_card_gives_a_warning_and_an_emmc_does_not(
     done = node.check("echo", "started")
     assert done.stdout == "started\n"
     assert ("on an SD card (mmcblk0)" in done.stderr) is warned
+
+
+def test_the_api_is_healthy_when_it_is_ready() -> None:
+    assert "/v2/ready" in _service("api")

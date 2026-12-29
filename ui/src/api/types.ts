@@ -195,6 +195,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/ready": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ready
+         * @description Open (no token), for load balancers. 200 once the instance has started, unless it is
+         *     stopping; with a config topic also only while its state was confirmed within the last
+         *     30 s. Otherwise 503 ``not_ready``, without details.
+         */
+        get: operations["ready_v2_ready_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/rules": {
         parameters: {
             query?: never;
@@ -618,12 +640,43 @@ export interface components {
             /** Max Ingest Batch */
             max_ingest_batch: number;
         };
+        /** ReadyOut */
+        ReadyOut: {
+            /** Ready */
+            ready: boolean;
+        };
         /** Rejection */
         Rejection: {
             /** Index */
             index: number;
             /** Reason */
             reason: string;
+        };
+        /**
+         * RuleChangeOut
+         * @description The answer of a rule change: ``rules_position`` is the offset after the change in the rules
+         *     topic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing
+         *     was written there, or there is no rules topic.
+         */
+        RuleChangeOut: {
+            /** Created At Ms */
+            created_at_ms: number;
+            /** Deploy Error */
+            deploy_error: string | null;
+            /** Deploy Status */
+            deploy_status: string;
+            /** Invalid */
+            invalid: string | null;
+            /** Rule */
+            rule: {
+                [key: string]: unknown;
+            };
+            /** Rules Position */
+            rules_position: number | null;
+            /** Updated At Ms */
+            updated_at_ms: number;
+            /** Version */
+            version: number;
         };
         /** RuleListOut */
         RuleListOut: {
@@ -857,7 +910,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -919,7 +972,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -982,7 +1035,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1162,7 +1215,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1244,7 +1297,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1395,6 +1448,44 @@ export interface operations {
             };
         };
     };
+    ready_v2_ready_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadyOut"];
+                };
+            };
+            /** @description Internal server error. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_rules_v2_rules_get: {
         parameters: {
             query?: {
@@ -1403,7 +1494,10 @@ export interface operations {
                 limit?: number;
                 after?: string | null;
             };
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -1447,6 +1541,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     create_rule_v2_rules_post: {
@@ -1468,7 +1571,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StoredRuleOut"];
+                    "application/json": components["schemas"]["RuleChangeOut"];
                 };
             };
             /** @description The body cannot be parsed (extreme nesting, huge integers, not UTF-8). */
@@ -1536,7 +1639,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1621,7 +1724,10 @@ export interface operations {
     get_rule_v2_rules__rule_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path: {
                 rule_id: string;
             };
@@ -1676,6 +1782,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     replace_rule_v2_rules__rule_id__put: {
@@ -1702,7 +1817,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StoredRuleOut"];
+                    "application/json": components["schemas"]["RuleChangeOut"];
                 };
             };
             /** @description The body cannot be parsed (extreme nesting, huge integers, not UTF-8). */
@@ -1779,7 +1894,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1855,7 +1970,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1883,7 +1998,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StoredRuleOut"];
+                    "application/json": components["schemas"]["RuleChangeOut"];
                 };
             };
             /** @description Missing or invalid bearer token. */
@@ -1933,7 +2048,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1961,7 +2076,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StoredRuleOut"];
+                    "application/json": components["schemas"]["RuleChangeOut"];
                 };
             };
             /** @description Missing or invalid bearer token. */
@@ -2020,7 +2135,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2036,7 +2151,10 @@ export interface operations {
             query?: {
                 lang?: "en" | "es";
             };
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path: {
                 rule_id: string;
             };
@@ -2091,6 +2209,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     list_versions_v2_rules__rule_id__versions_get: {
@@ -2099,7 +2226,10 @@ export interface operations {
                 limit?: number;
                 before?: number | null;
             };
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path: {
                 rule_id: string;
             };
@@ -2154,12 +2284,24 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     get_version_v2_rules__rule_id__versions__version__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path: {
                 rule_id: string;
                 version: number;
@@ -2215,6 +2357,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     restore_version_v2_rules__rule_id__versions__version__restore_post: {
@@ -2235,7 +2386,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StoredRuleOut"];
+                    "application/json": components["schemas"]["RuleChangeOut"];
                 };
             };
             /** @description Missing or invalid bearer token. */
@@ -2294,7 +2445,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2308,7 +2459,10 @@ export interface operations {
     list_streams_v2_streams_get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2334,8 +2488,26 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Validation error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Internal server error. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2348,7 +2520,10 @@ export interface operations {
     get_stream_v2_streams__name__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path: {
                 name: string;
             };
@@ -2396,6 +2571,15 @@ export interface operations {
             };
             /** @description Internal server error. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2494,6 +2678,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     delete_stream_v2_streams__name__delete: {
@@ -2552,6 +2745,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     templates_v2_templates_get: {
@@ -2601,7 +2803,10 @@ export interface operations {
     list_webhooks_v2_webhooks_get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2627,8 +2832,26 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Validation error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Internal server error. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2725,7 +2948,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2739,7 +2962,10 @@ export interface operations {
     get_webhook_v2_webhooks__webhook_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The highest position that the client got in an answer of a change: the answer includes that change. */
+                "PatternStudio-Config-Position"?: number | null;
+            };
             path: {
                 webhook_id: string;
             };
@@ -2787,6 +3013,15 @@ export interface operations {
             };
             /** @description Internal server error. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2852,7 +3087,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Backend unavailable, busy for too long, or shutting down. */
+            /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
                     [name: string]: unknown;
