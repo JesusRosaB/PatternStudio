@@ -96,6 +96,10 @@
             "title": "Alerts",
             "type": "array"
           },
+          "latest_cursor": {
+            "title": "Latest Cursor",
+            "type": "string"
+          },
           "latest_seq": {
             "title": "Latest Seq",
             "type": "integer"
@@ -103,7 +107,7 @@
         },
         "required": [
           "alerts",
-          "latest_seq"
+          "latest_cursor"
         ],
         "title": "AlertsOut",
         "type": "object"
@@ -905,7 +909,7 @@
     },
     "/v2/alerts": {
       "get": {
-        "description": "The newest ``limit`` matching alerts still in memory, oldest first.",
+        "description": "The newest ``limit`` matching alerts still in memory, oldest first.\n\n``cursor`` of an alert, or ``latest_cursor``, is the id from which\n``GET /v2/alerts/stream`` goes on after it. ``seq`` and ``latest_seq`` are missing with a\nconfig topic, because each instance would count differently.",
         "operationId": "query_alerts_v2_alerts_get",
         "parameters": [
           {
@@ -1024,7 +1028,7 @@
     },
     "/v2/alerts/stream": {
       "get": {
-        "description": "New alerts as they happen; ``id`` is the alert's ``seq``.\n\nWith a last event id (the ``Last-Event-ID`` header wins over the parameter) the later\nalerts still in memory come first, after a ``gap`` event when some were forgotten or\nthe server restarted. A ``dropped`` event ends the stream of a client that reads too\nslowly: reconnect with the last id. The token goes in the ``Authorization`` header.",
+        "description": "New alerts as they happen. Send the last ``id`` back unread to go on after it.\n\nWith a last event id (the ``Last-Event-ID`` header wins over the parameter) the later\nalerts still in memory come first, after a ``gap`` event when some were forgotten or\nthe server restarted. A ``dropped`` event ends the stream of a client that reads too\nslowly: reconnect with the last id. The token goes in the ``Authorization`` header.\n\nWith a config topic an id is valid on every instance, and alerts that are no longer in\nmemory are read from Kafka. ``gap`` then has a ``cursor`` in place of ``oldest_seq``: the\nid from which the stream goes on. A frame with only an ``id`` moves the position.",
         "operationId": "stream_alerts_v2_alerts_stream_get",
         "parameters": [
           {
@@ -1051,9 +1055,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "maximum": 9223372036854775807,
-                  "minimum": 0,
-                  "type": "integer"
+                  "maxLength": 1000,
+                  "type": "string"
                 },
                 {
                   "type": "null"

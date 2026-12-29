@@ -103,8 +103,8 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
 - **A change can answer 503 `outcome_unknown`**: Kafka did not confirm it in time, and it may have been made or
   not. This can also happen without a fault, when several instances make changes at the same time. Read the
   object before you repeat the request. After `rules_busy` and `backend_unavailable` nothing was changed.
-- **Not shared yet:** the alerts in memory and their `seq` numbers, the limits of the assistant and of
-  dry-runs, connections and metrics are those of one instance. **Webhooks are stored but not delivered** in
+- **Alerts can be followed on any instance**, see [Following alerts on any instance](#following-alerts-on-any-instance).
+- **Per instance** are the limits of the assistant and of dry-runs, connections and metrics. **Webhooks are stored but not delivered** in
   this mode; the log says so at the start. `--webhooks-topic` is reserved for that.
 
 #### From one stream to a shared topic
@@ -442,18 +442,41 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
 
 ## Alerts
 
-- `GET /v2/alerts` returns the newest matching alerts still in memory.
+- `GET /v2/alerts` returns the newest matching alerts still in memory. `cursor` of an alert, or `latest_cursor`, is the
+  id to go on from in the stream.
 - `GET /v2/alerts/stream` sends them live as server-sent events. Reconnect with `Last-Event-ID` to
   receive what was missed. A `gap` event says that older alerts were forgotten or that the server
   restarted; a `dropped` event ends the stream of a client that reads too slowly. Browsers'
   `EventSource` cannot send the token; use `fetch` or another client.
 - `POST /v2/webhooks` registers a URL that gets every alert, or those of `rule_ids`.
 
-**The alert buffer and the webhook registry belong to one API process and are lost when it stops.** (With
-`--config-topic` the webhooks are kept, but not delivered yet.)
-Behind a load balancer each instance has its own `seq` numbers and its own webhooks, so a client can
-miss alerts or webhooks when its requests reach another instance. In Kafka mode the durable record is
-the alerts topic; in embedded mode there is none.
+**Without `--config-topic` the alert buffer and the webhook registry belong to one API process and are lost when it
+stops.** The `seq` numbers are its own too, so a client that reaches another process can miss alerts. In Kafka mode the
+durable record is the alerts topic; in embedded mode there is none. (With `--config-topic` the webhooks are kept, but not
+delivered yet.)
+
+### Following alerts on any instance
+
+With `--config-topic` the ids of the stream are cursors, for example `v1.cQ9H6A9px00.120-88-301`. They mean the
+same on every instance. Treat them as opaque text.
+
+- After a reconnection with `Last-Event-ID` (or `?last_event_id=`) the stream goes on after that position, on any instance.
+  What is no longer in memory is read from the alerts topic. At most 8 streams per instance do that at the same
+  time; others get 503 `too_many_replays` with `Retry-After`.
+- When it opens, and in place of each heartbeat, the stream sends a frame with only an `id`. Keep that id as well: it is the
+  position of a client that got no alert, or whose `rule_id` filter left them out.
+- `gap` has a `cursor` in place of `oldest_seq`: alerts are lost, and the stream goes on from there. It comes when retention has
+  removed alerts, or when the alerts topic was created again or lost its end. It also comes when the id is not a cursor, for example the number that
+  a client of 2.0 still has; then the stream goes on with new alerts only.
+- Two limits of `gap`. If the topic lost its end and new alerts reach the old offsets before the instance notices (it asks the
+  brokers every 10 s), the alerts at the offsets that were used twice can be missing without a `gap`. And with an alerts topic
+  that is written in transactions, a client that leaves right after an alert and returns after retention removed all up to there can get a
+  `gap` although it missed nothing.
+- `seq` and `latest_seq` are absent.
+- After a start the memory is filled from the end of the alerts topic, up to `ALERT_BUFFER` alerts in equal parts for the
+  partitions. Until then both routes answer 503 `alerts_unavailable`. Instances can list the alerts of different partitions in a different order.
+- Partitions that are added to the alerts topic are read from their start, and cursors from before stay valid. Keep
+  to 48 partitions at most: with more, a cursor can get longer than the 1000 characters that are accepted.
 
 Alerts can repeat, for example after a worker restart. Deduplicate by `match_id`.
 

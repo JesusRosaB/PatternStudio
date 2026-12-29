@@ -62,7 +62,9 @@ the others. Until the number of partitions is known the cooldown covers the whol
 :class:`AlertBuffer`; older ones stay in the topic only. ``start`` waits for the consumer to have
 its position, up to ``start_timeout_s``; if the broker is not there yet the API starts anyway and
 the alerts published before the consumer connects are not shown. Delivery is at-least-once: after
-a worker restart the same alert may appear twice, with the same ``match_id``.
+a worker restart the same alert may appear twice, with the same ``match_id``. With ``rules_from``
+the buffer is an :class:`patternstudio.api.alert_log.AlertLog`, which also has older alerts, and
+``start`` waits until it is filled.
 
 ``client_config`` holds the options every client needs to connect (TLS, SASL), see
 :mod:`patternstudio.runtime.kafka_config`. What this module sets itself wins.
@@ -82,11 +84,12 @@ import threading
 import time
 import uuid
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
+from patternstudio.api.alert_log import TEMPORARY_CONSUMER, AlertLog, AlertLogReader, parse_alert
 from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import (
     BackendError,
@@ -99,7 +102,6 @@ from patternstudio.api.backend import (
 from patternstudio.api.config_records import ConfigState, readable_rule
 from patternstudio.api.limits import (
     MAX_STRING_LEN,
-    exceeds_depth,
     regex_field_too_long,
     regex_fields_of,
 )
@@ -107,10 +109,10 @@ from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams, shortest_withi
 from patternstudio.api.store import UnreadableRule
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
-from patternstudio.runtime.contracts import Headers
-from patternstudio.runtime.decode import MAX_DEPTH
+from patternstudio.runtime.contracts import Headers, TopicPartition
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
+    CONSUMER_TOLERATED,
     ERR_FATAL,
     ERR_MSG_SIZE_TOO_LARGE,
     ERR_PARTITION_EOF,
@@ -122,6 +124,7 @@ from patternstudio.runtime.kafka import (
     _is_fatal,
 )
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
+from patternstudio.runtime.kafka_probe import KafkaProbe, View, ask_broker
 from patternstudio.runtime.streams import STREAM_HEADER
 from patternstudio.runtime.topics import split_streams, unnamable_streams
 
@@ -131,13 +134,14 @@ THREAD_NAME = "patternstudio-alerts"
 STOP_TIMEOUT_S = 10.0
 CONSTANT_KEY = b"all"
 OFFSET_END = -1
-MAX_ALERT_DEPTH = MAX_DEPTH + 16
-"""Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
-levels; the alerts route cannot serialise much more than this (it fails near 100)."""
 _POLL_S = 0.05
 _ALERT_POLL_S = 0.25
 _WATERMARK_TIMEOUT_S = 5.0
 _GROUP_PREFIX = "patternstudio-api-"
+_LOOK_TIMEOUT_S = 3.0
+_NEW_PARTITIONS_MS = 10_000
+"""With several instances: how soon the consumer of the alerts notices partitions that were added.
+Until then its cursors do not have them."""
 _REFUSED_RETRY_S = 5.0
 """Pause before the alerts are asked for again after a refusal, and how long nothing may be refused
 until the permission counts as granted. The client reports a refusal only once per connection."""
@@ -717,7 +721,8 @@ class KafkaBackend:
     ``stream`` is the engine stream the workers assign to ``events_topic``, or with ``shared`` to
     those of its records that name none. ``rules_from``: see "Several instances"; :meth:`apply_rule`
     and :meth:`remove_rule` do not work then. The factories (``conf -> client``) replace
-    ``confluent_kafka.Producer`` and ``Consumer`` in tests. Raises
+    ``confluent_kafka.Producer`` and ``Consumer`` in tests, and ``look`` the
+    :class:`patternstudio.runtime.kafka_probe.KafkaProbe` that ``rules_from`` needs. Raises
     :class:`patternstudio.runtime.kafka.KafkaUnavailableError` without ``confluent_kafka``.
     """
 
@@ -746,6 +751,8 @@ class KafkaBackend:
         consumer_factory: ClientFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         rules_from: ConfigState | None = None,
+        look: Callable[[Collection[TopicPartition]], View] | None = None,
+        look_every_s: float = 10.0,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -767,7 +774,28 @@ class KafkaBackend:
         self._bootstrap = bootstrap
         self._client_config = dict(client_config or {})
         self._alerts_topic = alerts_topic
-        self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
+        self._look_every_s = look_every_s
+        self._alerts: AlertBuffer
+        self._log_reader: AlertLogReader | None = None  # with several instances
+        if rules_from is None:
+            self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
+        else:
+            if look is None:
+                if consumer_factory is not None:
+                    raise ValueError("consumer_factory needs look")
+                ask = ask_broker(self._client_config, alerts_topic, _LOOK_TIMEOUT_S)
+                look = KafkaProbe(bootstrap, ask).look
+            self._alerts = AlertLog(
+                alerts_topic,
+                alert_buffer,
+                connect=lambda: self._new_consumer(
+                    {**self._consumer_options(), **TEMPORARY_CONSUMER}
+                ),
+                topic_partition=self._tp,
+                max_bytes=alert_buffer_bytes,
+                retry_s=retry_s,
+            )
+            self._log_reader = AlertLogReader(self._alerts, look)
 
         def publisher(topic: str, timeout_s: float, of_events: bool) -> _Publisher:
             return _Publisher(
@@ -826,6 +854,13 @@ class KafkaBackend:
             )
             self._reader = (thread, stopping)
             thread.start()
+            if self._log_reader is not None:
+                threading.Thread(
+                    target=self._log_reader.watch,
+                    args=(stopping, self._look_every_s),
+                    name="patternstudio-alerts-watch",
+                    daemon=True,
+                ).start()
             if not self._ready.wait(self._start_timeout_s):
                 log.warning(
                     "the alert consumer is not ready after %s s: alerts published before it "
@@ -983,8 +1018,7 @@ class KafkaBackend:
         self._count("rejected", count)
 
     # ----------------------------------------------------------------- alerts
-    def _read_alerts(self, stopping: threading.Event, ready: threading.Event) -> None:
-        """Thread body: one consumer after another until ``stopping`` is set."""
+    def _consumer_options(self) -> dict[str, Any]:
         conf = {
             **self._client_config,
             "bootstrap.servers": self._bootstrap,
@@ -994,10 +1028,23 @@ class KafkaBackend:
             # after a broker outage the group waits for the session of the consumer's old member id
             "session.timeout.ms": 10_000,
         }
+        if self._log_reader is not None:
+            # never go on somewhere else in silence
+            conf |= {"auto.offset.reset": "error", "enable.partition.eof": True}
+        return conf
+
+    def _read_alerts(self, stopping: threading.Event, ready: threading.Event) -> None:
+        """Thread body: one consumer after another until ``stopping`` is set."""
+        conf = self._consumer_options()
+        if self._log_reader is not None:
+            conf["topic.metadata.refresh.interval.ms"] = _NEW_PARTITIONS_MS
         positions: dict[int, int] = {}  # next offset by partition; survives a reconnection
         while not stopping.is_set():
             consumer: Any = None
             try:
+                if self._log_reader is not None and not self._log_reader.identify():
+                    stopping.wait(self._retry_s)
+                    continue
                 consumer = self._new_consumer(conf)
                 consumer.subscribe(
                     [self._alerts_topic], on_assign=partial(self._on_assign, positions, ready)
@@ -1025,6 +1072,13 @@ class KafkaBackend:
         The end is asked for here rather than left to ``auto.offset.reset``, which resolves it
         only at the first fetch: alerts published after ``start`` returned could be skipped.
         """
+        if self._log_reader is not None:
+            try:
+                self._log_reader.assigned(consumer, partitions, _WATERMARK_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001 - tried again with a new consumer
+                self._poll_error(type(exc).__name__)
+                self._log_reader.again.set()
+            return
         for part in partitions:
             if part.partition not in positions:
                 try:
@@ -1069,18 +1123,29 @@ class KafkaBackend:
                 self._poll_error(type(exc).__name__)
                 stopping.wait(self._retry_s)
                 continue
+            reader = self._log_reader
+            if reader is not None:
+                if reader.again.is_set():
+                    return
+                if not self._ready.is_set() and reader.alerts.topic_id is not None:
+                    self._ready.set()
             if msg is None:
                 continue
             err = msg.error()
-            if err is None:
+            if err is None and reader is not None:
+                self._count_alert(reader.take(msg))
+            elif err is None:
                 self._receive(msg.value())
                 positions[msg.partition()] = msg.offset() + 1
-            elif _code(err) != ERR_PARTITION_EOF:
+            elif _code(err) == ERR_PARTITION_EOF:
+                if reader is not None:
+                    reader.reached_end(msg)
+            else:
                 self._poll_error(_error_name(err))
                 if _code(err) in AUTHORIZATION_CODES:
                     self._alerts_refused(err)
                     return
-                if _is_fatal(err):
+                if _is_fatal(err) or (reader is not None and _code(err) not in CONSUMER_TOLERATED):
                     return
 
     def _alerts_refused(self, err: Any) -> None:
@@ -1109,25 +1174,17 @@ class KafkaBackend:
             log.warning("alert consumer error (%d so far): %s", total, what)
 
     def _receive(self, value: bytes | None) -> None:
-        try:
-            alert = json.loads(value or b"")
-            if exceeds_depth(alert, MAX_ALERT_DEPTH):
-                raise ValueError("nested too deeply")
-            # what cannot be written back as JSON would break every response that holds it
-            json.dumps(alert, allow_nan=False, ensure_ascii=False).encode()
-            valid = (
-                isinstance(alert, dict)
-                and isinstance(alert.get("match_id"), str)
-                and isinstance(alert.get("rule_id"), str)
-                and type(alert.get("ts_ms")) is int
-            )
-        except (ValueError, RecursionError):
-            valid = False
-        if not valid:
+        alert = parse_alert(value)
+        if alert is not None:
+            self._alerts.publish(alert)
+        self._count_alert(None if alert is None else True)
+
+    def _count_alert(self, new: bool | None) -> None:
+        """``None``: it was no alert; false: one from before the start."""
+        if new is None:
             self._count("alerts_invalid")
-            return
-        self._alerts.publish(alert)
-        self._count("alerts")
+        elif new:
+            self._count("alerts")
 
     def alerts(self) -> AlertBuffer:
         return self._alerts

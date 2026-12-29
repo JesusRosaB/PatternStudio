@@ -144,7 +144,7 @@ def test_explain_dry_run_ai_and_alerts(api: Client) -> None:
     assert len(split["matches"]) == 1
     gen = api.ai_generate("alert when t > 80")
     assert gen["valid"] is True and gen["rule"]["id"] == GOOD_RULE["id"]
-    assert api.alerts(limit=5) == {"alerts": [], "latest_seq": 0}
+    assert api.alerts(limit=5) == {"alerts": [], "latest_seq": 0, "latest_cursor": "0"}
 
 
 def test_ai_generate_sends_the_rule_to_change_only_when_given(sleeps: Sleeps) -> None:

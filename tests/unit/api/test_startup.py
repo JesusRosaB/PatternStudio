@@ -30,6 +30,7 @@ from patternstudio.runtime.streams import STREAM_HEADER
 
 from . import fake_kafka
 from .conftest import TOKEN
+from .fake_alerts import AlertTopic
 from .fake_log import FakeLog, kafka_error
 from .kafka_changes import CONFIG, META, RULES, replica
 from .live_rules import cmp, rule, threshold
@@ -242,6 +243,7 @@ class Instances:
         self.log.create(CONFIG)
         self.log.create(RULES)
         self.events = fake_kafka.Cluster()
+        self.alerts = AlertTopic()
         self.running: list[TestClient] = []
 
     def app(self, made: Replica) -> TestClient:
@@ -253,7 +255,8 @@ class Instances:
             event_key_fields=("k",),
             start_timeout_s=2.0,
             producer_factory=self.events.producer,
-            consumer_factory=self.events.consumer,
+            consumer_factory=self.alerts.consumer,
+            look=self.alerts.look,
             rules_from=made.state,
             shared=made.expected.shared,
         )

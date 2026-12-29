@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import threading
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Body, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from patternstudio.api.backend import BackendError, Rejection
-from patternstudio.api.context import ApiContext, ensure_alerts_readable, log
+from patternstudio.api.backend import AlertsNotRead, BackendError, CursorFeed, Rejection
+from patternstudio.api.context import ApiContext, alerts_not_read, ensure_alerts_readable, log
 from patternstudio.api.errors import ApiError
 from patternstudio.api.ingest import ingest_events
 from patternstudio.api.messages import lang_of, translate, translate_details
@@ -34,7 +34,8 @@ class IngestOut(TypedDict):
 
 class AlertsOut(TypedDict):
     alerts: list[dict[str, Any]]
-    latest_seq: int
+    latest_seq: NotRequired[int]
+    latest_cursor: str
 
 
 def _stream_warnings(ctx: ApiContext, stream: str) -> list[str]:
@@ -125,15 +126,29 @@ def build_events_router(ctx: ApiContext) -> APIRouter:
         since_ms: Annotated[int | None, Query(ge=-_INT64 - 1, le=_INT64)] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     ) -> AlertsOut:
-        """The newest ``limit`` matching alerts still in memory, oldest first."""
+        """The newest ``limit`` matching alerts still in memory, oldest first.
+
+        ``cursor`` of an alert, or ``latest_cursor``, is the id from which
+        ``GET /v2/alerts/stream`` goes on after it. ``seq`` and ``latest_seq`` are missing with a
+        config topic, because each instance would count differently.
+        """
         ensure_alerts_readable(ctx)
         feed = ctx.backend.alerts()
+        if isinstance(feed, CursorFeed):
+            try:
+                cursor = feed.latest_cursor()  # first, see below
+                found = feed.query(rule_id=rule_id, since_ms=since_ms, limit=limit)
+            except AlertsNotRead:
+                raise alerts_not_read() from None
+            return {"alerts": found, "latest_cursor": cursor}
         # read first: an alert published in between is then repeated to a client that resumes
         # from latest_seq, never skipped
         latest = feed.latest_seq
+        found = feed.query(rule_id=rule_id, since_ms=since_ms, limit=limit)
         return {
-            "alerts": feed.query(rule_id=rule_id, since_ms=since_ms, limit=limit),
+            "alerts": [{**alert, "cursor": str(alert["seq"])} for alert in found],
             "latest_seq": latest,
+            "latest_cursor": str(latest),
         }
 
     return router

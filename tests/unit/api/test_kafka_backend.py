@@ -15,11 +15,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api import kafka_backend
+from patternstudio.api.alert_log import MAX_ALERT_DEPTH
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import BackendError, PartitionKeyMismatch, SplitStreams
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.kafka_backend import (
-    MAX_ALERT_DEPTH,
     BackendStopped,
     KafkaBackend,
     event_key,

@@ -31,6 +31,10 @@ export interface paths {
         /**
          * Query Alerts
          * @description The newest ``limit`` matching alerts still in memory, oldest first.
+         *
+         *     ``cursor`` of an alert, or ``latest_cursor``, is the id from which
+         *     ``GET /v2/alerts/stream`` goes on after it. ``seq`` and ``latest_seq`` are missing with a
+         *     config topic, because each instance would count differently.
          */
         get: operations["query_alerts_v2_alerts_get"];
         put?: never;
@@ -50,12 +54,16 @@ export interface paths {
         };
         /**
          * Stream Alerts
-         * @description New alerts as they happen; ``id`` is the alert's ``seq``.
+         * @description New alerts as they happen. Send the last ``id`` back unread to go on after it.
          *
          *     With a last event id (the ``Last-Event-ID`` header wins over the parameter) the later
          *     alerts still in memory come first, after a ``gap`` event when some were forgotten or
          *     the server restarted. A ``dropped`` event ends the stream of a client that reads too
          *     slowly: reconnect with the last id. The token goes in the ``Authorization`` header.
+         *
+         *     With a config topic an id is valid on every instance, and alerts that are no longer in
+         *     memory are read from Kafka. ``gap`` then has a ``cursor`` in place of ``oldest_seq``: the
+         *     id from which the stream goes on. A frame with only an ``id`` moves the position.
          */
         get: operations["stream_alerts_v2_alerts_stream_get"];
         put?: never;
@@ -500,8 +508,10 @@ export interface components {
             alerts: {
                 [key: string]: unknown;
             }[];
+            /** Latest Cursor */
+            latest_cursor: string;
             /** Latest Seq */
-            latest_seq: number;
+            latest_seq?: number;
         };
         /** DryRunBody */
         DryRunBody: {
@@ -917,7 +927,7 @@ export interface operations {
         parameters: {
             query?: {
                 rule_id?: string | null;
-                last_event_id?: number | null;
+                last_event_id?: string | null;
             };
             header?: {
                 "Last-Event-ID"?: string | null;

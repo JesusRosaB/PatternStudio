@@ -250,7 +250,8 @@ def test_webhook_receives_alert_from_ingest() -> None:
             put_rule(c, threshold())
             send(c, 50, 60)
             wait_until(lambda: len(endpoint.bodies) == 2)
-            assert endpoint.bodies == c.get("/v2/alerts").json()["alerts"]
+            sent = [alert | {"cursor": str(alert["seq"])} for alert in endpoint.bodies]
+            assert sent == c.get("/v2/alerts").json()["alerts"]
     finally:
         endpoint.close()
 

@@ -134,6 +134,16 @@ def ensure_alerts_readable(ctx: ApiContext) -> None:
         )
 
 
+def alerts_not_read() -> ApiError:
+    """For the same reason: a list of alerts would be empty although there are some."""
+    return ApiError(
+        503,
+        "alerts_unavailable",
+        "the server has not read the alerts in Kafka yet",
+        headers={"Retry-After": "5"},
+    )
+
+
 def problem_details(problems: list[str]) -> list[dict[str, str]]:
     out = []
     for p in problems:
