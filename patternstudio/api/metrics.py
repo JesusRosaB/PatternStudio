@@ -72,6 +72,8 @@ class Metrics:
         self._buckets: dict[str, list[int]] = {}
         self._sums: dict[str, float] = {}
         self._ai_attempts = 0
+        # what the start check of a Kafka API found, None while it is not known
+        self.topics_not_durable: int | None = None
         self._ai_failures = dict.fromkeys(AI_FAILURE_REASONS, 0)
 
     def observe_request(self, route: str, method: str, status: int, seconds: float) -> None:
@@ -179,6 +181,13 @@ class Metrics:
             name = "patternstudio_config_foreign_rule_records_total"
             family(name, "counter", "Rule records that did not come through the config topic.")
             out.append(f"{name} {_number(foreign)}")
+        if self.topics_not_durable is not None:
+            family(
+                "patternstudio_topics_not_durable",
+                "gauge",
+                "Topics that can stop or lose records if a broker is lost (at least).",
+            )
+            out.append(f"patternstudio_topics_not_durable {self.topics_not_durable}")
         readers = backend.get("config_readers")
         if readers is not None:
             family(
