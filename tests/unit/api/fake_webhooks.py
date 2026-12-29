@@ -46,6 +46,7 @@ class WebhookTopic:
         self.consumers: list[Member] = []
         self.producers: list[Producer] = []
         self.denied = False  # nobody may write
+        self.blind = 0  # so many new members are never given a partition
         self.lock = threading.RLock()
 
     def write(
@@ -90,11 +91,23 @@ class WebhookTopic:
                 self.rebalance()
 
     def share_out(self) -> None:
-        """Once every member is ready."""
+        """Once every member is ready. A blind member gets nothing, and what it would get has no
+        owner if no other member can take it."""
         with self.lock:
             if self.members and all(m.ready for m in self.members):
-                for i, member in enumerate(self.members):
-                    member.offered = list(range(i, len(self.logs), len(self.members)))
+                seeing = [m for m in self.members if not m.blind]
+                for member in self.members:
+                    member.offered = []
+                for i, member in enumerate(seeing):
+                    member.offered = list(range(i, len(self.logs), len(seeing)))
+
+    def group(self) -> tuple[int, int] | None:
+        """What the brokers say about the group: partitions, and how many have an owner."""
+        with self.lock:
+            if any(not m.ready or m.offered is not None for m in self.members):
+                return None  # a rebalance
+            owned = {p for m in self.members for p in m.owned or ()}
+            return len(self.logs), len(owned)
 
 
 class Member:
@@ -111,6 +124,8 @@ class Member:
         self.answers: deque[tuple[Any, list[Any]]] = deque()
         self.unanswered: list[list[Any]] = []
         self.closed = False
+        self.blind = topic.blind > 0
+        topic.blind -= self.blind
 
     def list_topics(self, topic: str, timeout: float) -> Any:
         found = SimpleNamespace(partitions=dict.fromkeys(range(len(self.topic.logs))), error=None)

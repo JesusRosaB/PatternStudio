@@ -59,6 +59,8 @@ from patternstudio.api.cursor import Cursor
 from patternstudio.api.metrics import WEBHOOK_OUTCOMES
 from patternstudio.api.ssrf import Resolver, resolve_webhook_url
 from patternstudio.api.webhook_progress import Progress, partition_of
+from patternstudio.runtime.assignment import EMPTY_S, GroupAsk, IdleMember
+from patternstudio.runtime.assignment import ask_group as _ask_group
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
@@ -102,6 +104,12 @@ MAX_POLL_S = 30.0
 """A client that hangs keeps its partitions for so long. The thread of the group polls far more
 often."""
 _CALL_S = 5.0
+GROUP_ASK_S = _CALL_S
+"""The longest that the question to the group may hold up the thread of the group: far less than
+``MAX_POLL_S``, after which the group drops the member. A later answer is taken at the next look."""
+GROUP_CALL_S = 10.0
+"""The timeout of each of its calls, in its own thread. The first one opens a connection, with TLS
+and SASL on a secured cluster."""
 _FLUSH_S = 2.0
 _GRACE_S = 10.0
 _NO_ANSWER_S = 60.0  # to a commit: then the client is replaced
@@ -478,15 +486,21 @@ class _GroupError(Exception):
     """The consumer must be replaced. The text is safe to show."""
 
 
+class _NoPartition(Exception):
+    """The consumer must be replaced; :class:`IdleMember` has said why."""
+
+
 class WebhookDelivery:
     """See the module doc. For one start.
 
     ``alerts`` is the log of the alerts topic that the backend of this instance fills, ``state``
     what ``config_topic`` holds. ``confirmed_age_s``: how long ago it was sure that ``state`` holds
     everything; the progress of a webhook that is not in it is deleted only after that. For
-    ``unfit_s`` see ``UNFIT_S``; ``session_s`` is the session timeout of the group. The factories,
-    ``read_config``, ``resolver``, ``sender``, ``clock`` and ``wait`` (between two attempts) are for
-    tests.
+    ``unfit_s`` see ``UNFIT_S``; ``session_s`` is the session timeout of the group. A member that
+    has had no partition for ``empty_s`` while some have no owner joins again
+    (:mod:`patternstudio.runtime.assignment`). The factories, ``ask_group``, ``read_config``,
+    ``resolver``, ``sender``, ``clock`` and ``wait`` (between two attempts) are for tests; with
+    ``consumer_factory`` and without ``ask_group`` the group is not asked.
     """
 
     def __init__(
@@ -510,7 +524,9 @@ class WebhookDelivery:
         max_replays: int = MAX_REPLAYS,
         turn_s: float = TURN_S,
         stuck_turn_s: float = STUCK_TURN_S,
+        empty_s: float = EMPTY_S,
         consumer_factory: ClientFactory | None = None,
+        ask_group: GroupAsk | None = None,
         producer_factory: ClientFactory | None = None,
         topic_partition: TopicPartitionFactory | None = None,
         read_config: ConfigReader | None = None,
@@ -539,6 +555,18 @@ class WebhookDelivery:
             read_config = _config_reader(bootstrap, config, _CALL_S)
         self._read_config = read_config
         self._principal = principal(config)
+        if ask_group is None and consumer_factory is None:
+            ask_group = _ask_group(bootstrap, config, GROUP, [webhooks_topic], GROUP_CALL_S)
+        self._idle = None
+        if ask_group is not None:
+            self._idle = IdleMember(
+                "webhooks",
+                [webhooks_topic],
+                GROUP,
+                ask_group,
+                empty_s=empty_s,
+                deadline_s=GROUP_ASK_S,
+            )
         self._consumer_conf: dict[str, Any] = {
             "topic.metadata.refresh.interval.ms": 10_000,
             **bounded(config),
@@ -619,8 +647,11 @@ class WebhookDelivery:
         return member is not None and time.monotonic() - member.contact < self._session_s
 
     def active(self) -> bool:
-        """Whether this instance takes part. One that has no partition does too."""
+        """Whether this instance takes part. One that has no partition does too, unless some have
+        no owner."""
         member = self._member
+        if self._idle is not None and self._idle.why is not None:
+            return False
         return member is not None and (not member.owned or self.in_contact())
 
     def _unfit(self) -> str | None:
@@ -659,6 +690,8 @@ class WebhookDelivery:
                     why = self._unfit()
                     if why is not None:
                         raise _GroupError(why)
+            except _NoPartition:
+                pass
             except Exception as exc:  # noqa: BLE001 - tried again with a new consumer
                 hung = isinstance(exc, ClientHungError)
                 self._failed(exc)
@@ -697,6 +730,8 @@ class WebhookDelivery:
             check_topic_keeps_everything("webhooks", self.topic, self._read_config)
             self._checked = True
         self._member = member
+        if self._idle is not None:
+            self._idle.joined()
         member.consumer.subscribe(
             [self.topic],
             on_assign=partial(self._assigned, member),
@@ -731,6 +766,8 @@ class WebhookDelivery:
         for msg in self._calls.run(partial(self._poll, member), self._poll_s):
             self._read(member, msg)
         self._ask(member)
+        if self._idle is not None and self._idle.check(len(member.owned)):
+            raise _NoPartition
         self._look_after(member)
         self._with_producer(lambda producer: producer.poll(0))
 

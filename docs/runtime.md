@@ -995,7 +995,15 @@ do nothing. It answers 503
   never got closer. One that is catching up is healthy;
 - when a partition makes no progress for a minute: it cannot be taken over, its alerts cannot be written, its state or its offset
   cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get. A failed save
-  is repeated after `--snapshot-every-ms`, or after `checkpoint_pause_ms` if that is longer: if it is more than a minute, the worker is unhealthy from the second failure on.
+  is repeated after `--snapshot-every-ms`, or after `checkpoint_pause_ms` if that is longer: if it is more than a minute, the worker is unhealthy from the second failure on;
+- when for a minute it has had no partition while some partitions of the events topics have no owner in the group. Right after the topics are
+  created a consumer can join its group before the brokers know the partitions, and then gets none for ever. The log has a `WARNING` that names the
+  topics and the group, and the worker joins again with a new consumer; it is healthy again once it has a partition. A worker that has none because
+  the others have all of them is healthy. To ask, the user of `--consumer-config` needs Describe on the group, which Read gives.
+  After it joined again it asks every 10 s, so it is healthy again soon if the group says that every partition has an owner; the new consumer
+  itself gets another minute. The health check waits at most 10 s for the group; a later answer is taken at its next look. A question that has had no
+  answer for two minutes is a `WARNING` that names the group and the topics: until it ends, an empty assignment is not noticed. Not noticed: with several events topics, a member that
+  got the partitions of some of them but not of the others, because it has a partition.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
