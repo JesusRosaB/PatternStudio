@@ -1110,6 +1110,9 @@ most, and closes any further one.
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,
   `state_save_failures`, `state_saved_bytes`, `state_loads`, `state_hung_calls`.
+- Of the certificates: `certificate_days_left` (label `file`: each file of `ssl.ca.location`, `ssl.certificate.location` and
+  `--certificate`, the days until its first certificate ends, below 0 once expired; read at each scrape) and `certificate_unreadable`
+  (1 for a file that cannot be read). Below 30 days the log has a warning at the start and once a day: [Renewing the certificates](high-availability.md#renewing-the-certificates).
 - Of the rule feed: `rule_feed_position` (how far it has read), `rule_feed_end` (how far the topic reaches, as far as the worker knows),
   `rule_feed_unconfirmed_seconds` (since when no majority of the brokers confirmed that there is nothing newer; some
   seconds are normal) and `rule_feed_reconnects`.

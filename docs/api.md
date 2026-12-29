@@ -688,7 +688,7 @@ Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 `alerts_emitted_total`, `ai_generate_attempts_total`, `ai_generate_failures_total`,
 `rules{deploy_status}`, `webhook_events{outcome}`, `webhook_queue_depth`, `sse_subscribers`,
 `sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change, and `topics_not_durable`, how
-many topics at least [do not survive a lost broker](runtime.md#topics-and-a-lost-broker) (absent if none is known to be weak and some could not be read). With `--config-topic` also
+many topics at least [do not survive a lost broker](runtime.md#topics-and-a-lost-broker) (absent if none is known to be weak and some could not be read). In Kafka mode also `certificate_days_left{file}` for the certificate files of the connection, below 0 once expired, and `certificate_unreadable{file}`; below 30 days the log warns at the start and once a day. With `--config-topic` also
 `config_foreign_rule_records_total`: alert on any increase, and `config_reader_up{topic="config"|"rules"}`: alert on 0.
 Then this instance no longer knows what is new in that topic, for example because the topic was made again: with
 `config` it refuses changes, with `rules` it no longer finds foreign records. The log says why.

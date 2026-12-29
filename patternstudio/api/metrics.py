@@ -10,7 +10,9 @@ server gave it; there are at most 20.
 ``method``, ``route``, ``status``, ``duration_ms``. No query strings, headers or bodies.
 
 Gauges and backend counters (ingest, alerts, SSE, webhooks, rules by deploy status) are read at
-scrape time from the objects that already own them, so the request path stays untouched.
+scrape time from the objects that already own them, so the request path stays untouched. So are
+``certificate_days_left{file=...}`` and ``certificate_unreadable{file=...}`` of the certificate
+files of the connection to Kafka (:mod:`patternstudio.runtime.certificates`).
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from patternstudio.api.errors import error_body
 
 if TYPE_CHECKING:
     from patternstudio.api.webhook_delivery import WebhookStats
+    from patternstudio.runtime.certificates import CertificateWatch
 
 log = logging.getLogger("patternstudio.api")
 access_log = logging.getLogger("patternstudio.api.access")  # JSON lines only
@@ -78,6 +81,8 @@ class Metrics:
         self._ai_attempts = 0
         # what the start check of a Kafka API found, None while it is not known
         self.topics_not_durable: int | None = None
+        # the certificate files of the connection to Kafka, read at each scrape
+        self.certificates: CertificateWatch | None = None
         self._ai_failures = dict.fromkeys(AI_FAILURE_REASONS, 0)
 
     def observe_request(self, route: str, method: str, status: int, seconds: float) -> None:
@@ -194,6 +199,18 @@ class Metrics:
                 "Topics that can stop or lose records if a broker is lost (at least).",
             )
             out.append(f"patternstudio_topics_not_durable {self.topics_not_durable}")
+        if self.certificates is not None and self.certificates.paths:
+            days, unreadable = self.certificates.gauges(), self.certificates.unreadable()
+            name = "patternstudio_certificate_days_left"
+            family(
+                name, "gauge", "Days until the first certificate in the file ends (<0: expired)."
+            )
+            for path, left in days.items():
+                out.append(f"{name}{_labels(file=path)} {left!r}")
+            name = "patternstudio_certificate_unreadable"
+            family(name, "gauge", "1: the certificate file cannot be read; the log says why.")
+            for path in unreadable:
+                out.append(f"{name}{_labels(file=path)} 1")
         readers = backend.get("config_readers")
         if readers is not None:
             family(

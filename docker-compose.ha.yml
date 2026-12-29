@@ -194,8 +194,13 @@ services:
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --consumer-config=session.timeout.ms=10000
+      - --certificate=/certs/node.crt  # of the broker of this machine: its days left in the metrics
     volumes:
       - *ca
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.crt
+        target: /certs/node.crt
+        read_only: true
     ports:
       - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics
 

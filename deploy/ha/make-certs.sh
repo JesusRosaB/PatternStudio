@@ -6,7 +6,7 @@
 #
 # ADDRESS is each IP address or host name by which others reach that machine: clients refuse any other. Whoever
 # has ca.key can pretend to be any machine: keep DIR off the three machines, and copy only DIR/NAME there.
-# Nothing is overwritten. Certificates are valid for 825 days, the CA for ten years.
+# Nothing is overwritten. Certificates are valid for 825 days, the CA for ten years; none is made that would end after its CA.
 set -euo pipefail
 umask 077
 
@@ -62,6 +62,9 @@ make_node() {
   done
   [ -n "$names" ] || usage
   [ ! -e "$out" ] || fail "$out exists already"
+  # a certificate that ends after its CA fails on the day the CA ends
+  openssl x509 -in "$dir/ca.pem" -noout -checkend $((DAYS * 86400)) >/dev/null 2>&1 || fail \
+    "$dir/ca.pem ends on $(openssl x509 -in "$dir/ca.pem" -noout -enddate | cut -d= -f2), before the certificate would ($DAYS days): make a new CA with make-certs.sh ca, see docs/high-availability.md, \"Renewing the certificates\""
   mkdir "$out"
   unfinished=("$out")
   cat > "$out/node.cnf" <<CONFIG
