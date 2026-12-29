@@ -20,12 +20,15 @@ one of three.
 - [Topics and permissions that differ](#topics-and-permissions-that-differ)
 - [When a machine is lost](#when-a-machine-is-lost)
 - [Replacing a machine](#replacing-a-machine)
+- [Renewing the certificates](#renewing-the-certificates)
 - [All machines lose power](#all-machines-lose-power)
 - [When something does not start](#when-something-does-not-start)
 
 **What was tested.** `tests/integration/test_ha_stack.py` starts three nodes of this file on one computer (amd64), with TLS, the
 passwords and the permissions. It checks the start in the order below, alerts from one node to another, the permissions, what the log
 says about a wrong password, a wrong address and a key that cannot be read, a node that is killed, and one that comes back empty.
+`tests/integration/test_certificate_renewal.py` follows [Renewing the certificates](#renewing-the-certificates) on the same three nodes while 20 events a second
+arrive, and compares the events topic and the alerts with what was sent.
 Not tested yet: three real machines, arm64, a power cut, and the load that small machines can take. The memory limits are therefore
 estimates. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
 nodes in containers that run Docker.
@@ -162,7 +165,8 @@ deploy/ha/make-certs.sh node pki node3 192.168.1.13
 deploy/ha/new-cluster.sh env 192.168.1.11,192.168.1.12,192.168.1.13
 ```
 
-- A certificate is valid only for the addresses that it names, for 825 days. If clients reach a machine by several, give all of them, with commas:
+- A certificate is valid only for the addresses that it names, for 825 days; the CA for ten years. [Renewing the certificates](#renewing-the-certificates) says
+  how to replace them without stopping. If clients reach a machine by several, give all of them, with commas:
   `192.168.1.11,node1.example.org`.
 - **`pki/ca.key` stays here**, or better on a medium that you lock away, with a copy. Whoever has it can pretend to be any broker. You need it
   again to renew a certificate or to replace a machine.
@@ -395,6 +399,77 @@ A machine whose disk is lost, or a new one in its place. **The two others must b
 **With another address**, change `PATTERNSTUDIO_HOST_1`, `_2` or `_3` in the env files of all three machines, make a certificate for the new address, and run
 `ha up -d` on the two old machines, one after the other, before step 3. Change `worker.env` and the producers too.
 
+## Renewing the certificates
+
+The certificates of `make-certs.sh` are valid for 825 days, the CA for ten years. **Watch the days that are left**: every worker has the metric
+`patternstudio_certificate_days_left` with the label `file`. `/certs/node.crt` is the certificate of the broker on its machine, `/certs/ca.pem`
+the CA in the trust file that ends first; the API has the second one too. Alert on `patternstudio_certificate_days_left < 30`. Below 30 days workers
+and APIs also log a warning that names the file, at the start and once a day, and Kafka at its start. A file that cannot be read gives
+`patternstudio_certificate_unreadable{file="..."} 1` and a warning. Once the certificate of a broker has expired, Kafka does not start any more:
+`check-node: ERROR: a certificate in /certs/node.crt expired on ...`. The others would refuse it anyway.
+
+Kafka, the workers and the API read the files only when they start. So every step below ends with a restart of each machine **in turn**, while the
+others go on. Wait after each broker until `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing,
+and after each worker and API until `ha ps` says `healthy`:
+
+```bash
+ha restart kafka      # then wait as above, and go on with the next machine; once all three are done:
+ha restart worker     # then wait for healthy
+ha restart api        # then wait for healthy, and go on with the next machine
+```
+
+Copy the files with `sudo cp` over the old ones, never with `mv` or `install`: `cp` keeps the owner and the mode, and the running worker, which
+mounts `node.crt` and `ca.pem` one by one, sees the new content. A new file in their place it sees only after a restart.
+
+**0. On your own computer**, make a new CA in a new directory, and a certificate for each machine that it signs, with the same addresses as before:
+
+```bash
+deploy/ha/make-certs.sh ca pki-2029
+deploy/ha/make-certs.sh node pki-2029 node1 192.168.1.11
+deploy/ha/make-certs.sh node pki-2029 node2 192.168.1.12
+deploy/ha/make-certs.sh node pki-2029 node3 192.168.1.13
+```
+
+To renew only the certificates of the machines with the CA that you have, make them with `pki` and new names (`node1-2029`, nothing is
+overwritten), and do only step 2.
+
+**1. The new CA beside the old one**, in the trust file of every machine, also of [the machines with more workers](#adding-workers) and of your
+producers. Copy `pki-2029/ca.pem` to each one as `ca-new.pem`, then:
+
+```bash
+cat /etc/patternstudio/certs/ca.pem ca-new.pem > ca-both.pem
+sudo cp ca-both.pem /etc/patternstudio/certs/ca.pem
+```
+
+Restart everything in turn, as above, and the producers. Nothing changes yet: every broker still has its old certificate.
+
+**2. New certificates, broker by broker.** On one machine, with `pki-2029/node1` copied there:
+
+```bash
+sudo cp node1/node.crt node1/node.key /etc/patternstudio/certs/
+ha restart kafka      # then wait as above
+```
+
+Its worker shows about 825 days for `/certs/node.crt` at once. Then the next machine. Workers and APIs need no restart in this step.
+
+**3. Clients with a certificate of their own** (`ssl.certificate.location`) get theirs now. Those of this setup log in with a password and have
+none.
+
+**4. The old CA out.** Put `ca-new.pem` alone in every trust file, and restart everything in turn once more, as in step 1:
+
+```bash
+sudo cp ca-new.pem /etc/patternstudio/certs/ca.pem
+```
+
+From now on an old certificate is refused: Kafka does not even start with one, see the table below. The metric shows about 3650 days for
+`/certs/ca.pem`. Keep `pki-2029/ca.key` as you kept the old one, which you no longer need.
+
+**The order matters.** A broker that shows a new certificate before every client and every other broker trusts the new CA is refused by them:
+`certificate verify failed`. Go back to step 1 for those that do not trust it yet. And Kafka does not start if its own `node.crt` is not signed by a
+CA in its `ca.pem`: so step 4 only after step 2 on every machine.
+
+`ha restart worker` restarts all workers of the machine at once; with `--scale worker=2` restart them one by one with `docker restart`.
+
 ## All machines lose power
 
 Kafka confirms an event when two brokers have it in memory; the operating system writes it to the disk some time later. If one machine loses power, the others
@@ -420,8 +495,10 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | `check-node: ERROR: ... is this the env file of another machine?` | `PATTERNSTUDIO_NODE` and `PATTERNSTUDIO_HOST` do not fit together |
 | `check-node: ERROR: /var/lib/kafka/data cannot be written by user 10001` | the same for the directory in `PATTERNSTUDIO_KAFKA_DATA` |
 | `check-node: waiting: the clock of this machine is not synchronised` | [Clocks](#clocks) |
+| `PKIX path validation failed` ... `Path does not chain with any of the trust anchors`, and Kafka ends | `node.crt` is not signed by a CA in `ca.pem` of the same machine: [Renewing the certificates](#renewing-the-certificates), step 4 came too early, or the files are of another node |
+| `check-node: ERROR: a certificate in /certs/node.crt expired on ...` | [Renewing the certificates](#renewing-the-certificates); a warning names the file 30 days before |
 | `Authentication failed` | the password of the user is not the one that the brokers know. The line `connecting to Kafka at ... as the user ...` above it names the user. All env files must come from the same run of `new-cluster.sh` |
-| `certificate verify failed` | `ca.pem` is of another CA, or the address is not one of those in the certificate: `openssl x509 -in node.crt -noout -ext subjectAltName` |
+| `certificate verify failed` | `ca.pem` is of another CA, or the address is not one of those in the certificate: `openssl x509 -in node.crt -noout -ext subjectAltName`. During a renewal: [the order](#renewing-the-certificates) |
 | `no permission`, `AUTHORIZATION_FAILED` | step 2 of the [first start](#first-start) was not done |
 | `rules topic 'patternstudio.rules' unavailable` | the same, or fewer than two machines run Kafka |
 | `cannot assign requested address`, from `ha up` or `docker inspect` | [The address after a power cut](#the-address-after-a-power-cut). `ha up -d` starts it once the address is there |

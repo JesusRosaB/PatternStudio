@@ -31,7 +31,10 @@ others get 503. A connection that is silent or sends its request too slowly is c
 
 With Kafka, a thread asks once at the start whether the topics survive a lost broker
 (:func:`patternstudio.runtime.topic_checks.check_durability`): a warning and the metric
-``topics_not_durable`` tell if not. The server does not wait for it.
+``topics_not_durable`` tell if not. The server does not wait for it. The certificate files of the
+connection (``ssl.ca.location``, ``ssl.certificate.location``) are in the metric
+``certificate_days_left``, read at each scrape; below 30 days the log warns at the start and once a
+day (:mod:`patternstudio.runtime.certificates`).
 
 **Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
 the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
@@ -65,6 +68,7 @@ if TYPE_CHECKING:
     from patternstudio.api.metrics import Metrics
     from patternstudio.api.replica import Replica
     from patternstudio.api.webhook_delivery import WebhookDelivery
+    from patternstudio.runtime.certificates import CertificateWatch
 
 log = logging.getLogger("patternstudio.api")
 
@@ -335,6 +339,20 @@ def start_durability_check(
     threading.Thread(target=check, name="durability", daemon=True).start()
 
 
+def start_certificate_watch(args: argparse.Namespace, metrics: Metrics) -> CertificateWatch | None:
+    """With Kafka: the certificate files of the connection in the metrics, and a warning now and
+    once a day for one that ends within 30 days."""
+    if args.embedded:
+        return None
+    from patternstudio.runtime.certificates import CertificateWatch, certificate_files
+    from patternstudio.runtime.kafka_config import connection_config
+
+    watch = CertificateWatch(certificate_files([connection_config(args.kafka_config_file)]))
+    metrics.certificates = watch
+    watch.start()
+    return watch
+
+
 def serve(args: argparse.Namespace, settings: Settings) -> int:
     """Run the server until a signal; returns the exit code (see the module doc)."""
     from patternstudio.runtime.kafka import KafkaUnavailableError
@@ -416,6 +434,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     stopped = threading.Event()
     if not args.embedded:
         start_durability_check(args, app.state.metrics, stopped)
+    certificates = start_certificate_watch(args, app.state.metrics)
     try:
         server.run()
     except SystemExit:  # uvicorn's own codes for a failed bind or startup; its 3 is not ours
@@ -423,6 +442,8 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         return EXIT_OK if cancelled else EXIT_FAILURE
     finally:
         stopped.set()
+        if certificates is not None:
+            certificates.stop()
     return EXIT_OK if server.started else EXIT_FAILURE
 
 

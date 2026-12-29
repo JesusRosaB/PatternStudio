@@ -3,7 +3,8 @@
 # is given. It ends with code 1 if Kafka could not work, and says why:
 #   * the env file is not the one of this machine;
 #   * a certificate file is missing, or this user cannot read it;
-#   * the data directory cannot be written.
+#   * the data directory cannot be written;
+#   * node.crt has expired (a certificate that ends within 30 days, or an expired one in ca.pem, gives a warning).
 # While the clock is not synchronised it waits, because the brokers' clocks decide when an event happened. With
 # PATTERNSTUDIO_CLOCK_CHECK=warn it only warns. A data directory on an SD card gives a warning too.
 set -u
@@ -33,6 +34,36 @@ for file in node.key node.crt ca.pem; do
   [ -s "$path" ] || fail "$path is empty"
 done
 [ -w "$DATA" ] || fail "$DATA cannot be written by user $(id -u). For a directory of the machine: sudo chown $(id -u) DIRECTORY"
+
+# ------------------------------------------------------------ the end dates of the certificates
+# "YEAR-MM-DD HH:MM:SS" of each certificate in the file, from keytool of the image
+ends() {
+  keytool -J-Duser.language=en -J-Duser.timezone=UTC -printcert -file "$1" 2>/dev/null | awk '
+    / until: / { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", names, " ")
+      for (i in names) number[names[i]] = i
+      n = split($0, w, " "); printf "%s-%02d-%02d %s\n", w[n], number[w[n - 4]], w[n - 3], w[n - 2] }'
+}
+RENEW='renew it: docs/high-availability.md, "Renewing the certificates"'
+if command -v keytool >/dev/null 2>&1; then
+  now=$(date -u +%s)
+  for file in node.crt ca.pem; do
+    path=$CERTS/$file
+    found=$(ends "$path")
+    [ -n "$found" ] || fail "$path holds no certificate that keytool can read"
+    echo "$found" | while read -r end; do
+      left=$(( ($(date -u -d "$end" +%s) - now) / 86400 ))
+      if [ "$(date -u -d "$end" +%s)" -le "$now" ]; then
+        # the others refuse a broker whose own certificate has expired; an old CA beside a new one does no harm
+        [ "$file" = ca.pem ] || { say "ERROR: a certificate in $path expired on $end UTC: the others refuse this broker; $RENEW"; exit 1; }
+        say "WARNING: a certificate in $path expired on $end UTC: take it out of the file"
+      elif [ "$left" -lt 30 ]; then
+        say "WARNING: a certificate in $path ends in $left days, on $end UTC: $RENEW"
+      fi
+    done || exit 1
+  done
+else
+  say "WARNING: keytool is missing: the end dates of the certificates are not checked"
+fi
 
 # ------------------------------------------------------------ the disk
 # MAJOR:MINOR of the mount that holds the data, and its device: mmcblk0p2 is a partition of mmcblk0. An eMMC
