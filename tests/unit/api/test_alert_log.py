@@ -611,3 +611,18 @@ def test_an_alert_larger_than_the_memory_moves_the_cursor_too() -> None:
     log.add(0, 0, {"match_id": "a", "rule_id": "r", "ts_ms": 1, "blob": "x" * 500})
     [alert] = log.query()
     assert alert["truncated"] is True and alert["cursor"] == at(1)
+
+
+def test_an_answer_without_a_partition_does_not_forget_since_when_it_is_behind() -> None:
+    now = [100.0]
+    log = AlertLog(TOPIC, 10, connect=lambda: None, monotonic=lambda: now[0])
+    log.begin("topic-A", [0, 0], [], [5, 5])
+    log.note_ends({0: 9, 1: 5}, now[0])  # partition 0 has more than was read
+    now[0] += 50
+    log.note_ends({1: 5}, now[0])  # its leader did not answer this time
+    assert log.stalled_s() == 50
+    now[0] += 10
+    log.note_ends({0: 9, 1: 5}, now[0])
+    assert log.stalled_s() == 60
+    log.move(0, 9)  # it got there
+    assert log.stalled_s() == 0

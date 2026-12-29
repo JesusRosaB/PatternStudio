@@ -305,15 +305,16 @@ class AlertLog(AlertBuffer):
             stream.close()
 
     def note_ends(self, ends: Mapping[int, int], asked_at: float) -> None:
-        """More than half of the brokers say that these partitions reached so far."""
+        """More than half of the brokers say that these partitions reached so far. Of a partition
+        that the answer does not name, it is still known since when it is behind."""
         with self._lock:
             self._ends = (asked_at, dict(ends))
             self._known_at = max(self._known_at, asked_at)
-            self._behind_since = {
-                p: self._behind_since.get(p, asked_at)
-                for p, end in ends.items()
-                if p < len(self._positions) and end > self._positions[p]
-            }
+            behind = {p: at for p, at in self._behind_since.items() if p not in ends}
+            for p, end in ends.items():
+                if p < len(self._positions) and end > self._positions[p]:
+                    behind[p] = self._behind_since.get(p, asked_at)
+            self._behind_since = behind
 
     def _reach(self, partition: int, position: int) -> None:
         missing = partition + 1 - len(self._positions)
