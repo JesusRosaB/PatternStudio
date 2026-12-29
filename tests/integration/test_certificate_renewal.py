@@ -20,6 +20,7 @@ import calendar
 import json
 import os
 import re
+import ssl
 import threading
 import time
 from functools import partial
@@ -104,6 +105,19 @@ for n in 1 2 3; do
 done
 """
     _pki(stack, script)
+
+
+def _served(stack: HaStack, node: int) -> bytes:
+    """The certificate that the API of the node shows, as DER."""
+    port = stack.compose(node, "port", "api", "8000").stdout.strip().rpartition(":")[2]
+    return ssl.PEM_cert_to_DER_cert(
+        ssl.get_server_certificate(("127.0.0.1", int(port)), timeout=10)
+    )
+
+
+def _file(stack: HaStack, path: str) -> bytes:
+    text = _pki(stack, f"cat {path}")
+    return ssl.PEM_cert_to_DER_cert(text[text.index("-----BEGIN") :])
 
 
 # ------------------------------------------------------------ the services
@@ -244,6 +258,11 @@ def test_new_certificates_while_events_arrive(ha_stack: HaStack) -> None:
             assert abs(_days_left_of_the_broker(stack, node) - expected) < 0.0005
             stack.compose(node, "restart", "kafka")
             _is_back(stack, node)
+            # the API reads its certificate at the start: the old one until "ha restart api"
+            assert _served(stack, node) == _file(stack, f"/pki/old{node}/node.crt")
+            stack.compose(node, "restart", "api")
+            wait(partial(_healthy, stack, node, "api"), f"api of node {node} is healthy", 240)
+            assert _served(stack, node) == _file(stack, f"/pki/new/node{node}/node.crt")
         # 3. clients with a certificate of their own would get theirs now; those here have only passwords
         # 4. the old CA out of every trust file
         _trust(stack, "new")

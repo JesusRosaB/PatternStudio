@@ -441,7 +441,7 @@ The server is configured with environment variables. The most used ones:
 | `PATTERNSTUDIO_API_CORS` | none | web origins that may call the API |
 | `PATTERNSTUDIO_KAFKA_*` | none | how to connect to Kafka: TLS, user, password |
 
-`serve` also takes `--host` (`127.0.0.1`) and `--port` (`8000`). Every option is in `--help`:
+`serve` also takes `--host` (`127.0.0.1`), `--port` (`8000`), and `--tls-cert FILE --tls-key FILE` to serve HTTPS. Every option is in `--help`:
 
 ```
 python -m patternstudio.api serve --help
@@ -456,8 +456,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ## Limits and safety
 
-- **Access.** Every token can do everything; there are no roles. The server has no TLS and listens on
-  `127.0.0.1`. Put a reverse proxy with TLS in front of it before others can reach it. The Kafka broker of the
+- **Access.** Every token can do everything; there are no roles. The server listens on `127.0.0.1`, and
+  without `--tls-cert` it has no TLS: give it a certificate, or put a reverse proxy with TLS in front of it, before others can reach it. The Kafka broker of the
   compose file has no password.
 - **Memory only.** Recent alerts and webhooks are lost when the API stops. With one server, so are open windows and
   sequences. With Kafka, alerts stay in their topic and workers save their state.

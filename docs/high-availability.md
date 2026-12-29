@@ -18,6 +18,7 @@ one of three.
 - [Producers that write to Kafka](#producers-that-write-to-kafka)
 - [Kafka that you have already](#kafka-that-you-have-already)
 - [Topics and permissions that differ](#topics-and-permissions-that-differ)
+- [Load balancers](#load-balancers)
 - [When a machine is lost](#when-a-machine-is-lost)
 - [Replacing a machine](#replacing-a-machine)
 - [Renewing the certificates](#renewing-the-certificates)
@@ -31,6 +32,8 @@ says about a wrong password, a wrong address and a key that cannot be read, a no
 arrive, and compares the events topic and the alerts with what was sent. It then checks that a broker with its old certificate does not
 start, or, with the old CA still in its `ca.pem`, that a client refuses the handshake, and it follows [Already expired](#already-expired)
 with certificates that expire while events arrive.
+`tests/integration/test_load_balancers.py` runs the two [load balancers](#load-balancers) of `deploy/ha` in Docker, in front of APIs with
+TLS on one computer and one broker.
 Not tested yet: three real machines, arm64, a power cut, and the load that small machines can take. The memory limits are therefore
 estimates. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
 nodes in containers that run Docker.
@@ -51,10 +54,11 @@ These ports must be open between the machines, and only for them and for your cl
 |---|---|---|
 | 9094 | Kafka: brokers, workers, APIs, producers | the three machines, machines with more workers, producers |
 | 9093 | the controllers of Kafka | the three machines |
-| 8000 | the API, on `127.0.0.1` unless you change it | your clients, through something that adds TLS |
+| 8000 | the API, HTTPS only | your clients, or your [load balancers](#load-balancers) |
 
-**The API has no TLS of its own yet.** Tokens and events would cross the network in clear text. So it listens on `127.0.0.1`: put a reverse
-proxy with TLS on each machine, or set `PATTERNSTUDIO_API_BIND_ADDRESS` if the network is private and you trust everyone in it.
+**The API serves HTTPS** with the certificate and key of its machine (`node.crt`, `node.key`), TLS 1.2 at least, on
+`PATTERNSTUDIO_BIND_ADDRESS`, or on `PATTERNSTUDIO_API_BIND_ADDRESS` if you set that (`127.0.0.1` keeps it to this machine). Clients
+trust `ca.pem` and use an address that the certificate names.
 
 ## The firewall
 
@@ -69,6 +73,7 @@ sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9093 -j DROP
 for machine in 192.168.1.11 192.168.1.12 192.168.1.13; do   # each -I goes before the rules above it
   sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9093 -s $machine -j RETURN
 done
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 8000 ! -s 192.168.1.0/24 -j DROP   # the API: your clients' network
 ```
 
 **2. Connections from the containers to their own machine** do go through `INPUT`. Kafka, the workers and the API call the broker of their own machine by
@@ -167,6 +172,9 @@ deploy/ha/make-certs.sh node pki node3 192.168.1.13
 deploy/ha/new-cluster.sh env 192.168.1.11,192.168.1.12,192.168.1.13
 ```
 
+- **Names for a load balancer.** nginx checks the name in the certificate of each API, and it does not accept an IP address for that;
+  the examples in [Load balancers](#load-balancers) use a name for HAProxy too. If you will use one, give each machine a name that resolves
+  to it as well: `deploy/ha/make-certs.sh node pki node1 192.168.1.11,node1.example.org`.
 - A certificate is valid only for the addresses that it names, for 825 days; the CA for ten years. [Renewing the certificates](#renewing-the-certificates) says
   how to replace them without stopping. If clients reach a machine by several, give all of them, with commas:
   `192.168.1.11,node1.example.org`.
@@ -245,7 +253,8 @@ ha ps            # kafka, worker and api healthy
 
 ```bash
 token=$(sed -n 's/^PATTERNSTUDIO_API_TOKENS=//p' /etc/patternstudio/node.env)
-api=http://127.0.0.1:8000/v2
+api=https://$(sed -n 's/^PATTERNSTUDIO_HOST=//p' /etc/patternstudio/node.env):8000/v2
+alias curl='curl --cacert /etc/patternstudio/certs/ca.pem'
 curl -X POST $api/rules -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
   -d '{"ir_version": 2, "id": "first-test", "name": "First test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
 sleep 5
@@ -253,7 +262,7 @@ curl -X POST $api/events -H "Authorization: Bearer $token" -H "Content-Type: app
   -d '{"events": [{"sensor_id": "a", "temp": 95}]}'
 ```
 
-On **another** machine, with the first two lines again:
+On **another** machine, with the first three lines again:
 
 ```bash
 curl "$api/alerts?rule_id=first-test" -H "Authorization: Bearer $token"
@@ -452,11 +461,104 @@ added by hand. `init` does not remove it. If nobody needs it, do that yourself, 
 ha --profile init run --rm init kafka-acls.sh --remove --force --allow-principal User:producer --operation Read --topic patternstudio.alerts
 ```
 
+## Load balancers
+
+One address for the three APIs. A load balancer checks `/v2/ready` on each, with `GET`, `HEAD` or `OPTIONS` and no token: 200 means
+the API may get requests, 503 `not_ready` that it is starting, stopping, cannot confirm its state with Kafka, or waits for an
+import. `/v2/health` only says that the process lives; do not use it for this.
+
+Two examples, each a complete file for the official image of Docker, on a machine of its own or on one of the three (it listens on 8443):
+
+- [`deploy/ha/haproxy.cfg`](../deploy/ha/haproxy.cfg), HAProxy 3.0.
+- [`deploy/ha/nginx.conf`](../deploy/ha/nginx.conf) with [`deploy/ha/nginx-ready.js`](../deploy/ha/nginx-ready.js), nginx 1.27. Open-source nginx
+  looks at an upstream only when a request to it fails, so the script asks `/v2/ready` with the module njs of the official image.
+
+Both ask `/v2/ready` every 2 s, send requests only to the APIs that answered 200, pass the frames of an alert stream at once (no buffering),
+and wait 60 s for an answer: a request that sends events can wait 30 s for Kafka, and an alert stream sends something every 15 s. They speak
+HTTPS to the APIs, check their certificates against `ca.pem` and their names (see [Names for a load
+balancer](#certificates-and-passwords)), and serve clients with a certificate of their own, TLS 1.2 at least. The comment at the top of each
+file says which files go where, and names the image by its digest. Change `node1.example.org` and the others to your names.
+
+They also take some of the limits of the API in front of it. These numbers are starting points; change them to your clients:
+
+- at most 64 connections at once from one client address (clients behind one NAT share them);
+- 10 s for the head of a request, as the API; the body is not buffered, so the API's own 30 s for it hold;
+- 2 s to connect to an API;
+- HAProxy: at most 200 connections to one API (it has 256); more wait up to 10 s in HAProxy's queue.
+
+They pass `X-Forwarded-For` and `X-Forwarded-Proto`, and nginx the client's `Host`. The API does not use them yet.
+
+**The certificate of the load balancer.** Make it with the CA of the machines, or use one from a public CA if clients outside your network
+reach it. With the CA, for the address or name by which clients reach the load balancer:
+
+```bash
+deploy/ha/make-certs.sh node pki lb 192.168.1.20,api.example.org
+sudo install -d -m 755 /etc/patternstudio/lb
+sudo install -m 644 pki/lb/node.crt /etc/patternstudio/lb/lb.crt                  # nginx
+sudo install -m 600 pki/lb/node.key /etc/patternstudio/lb/lb.key                  # nginx reads it as root
+cat pki/lb/node.crt pki/lb/node.key > lb.pem
+sudo install -m 600 -o 99 lb.pem /etc/patternstudio/lb/lb.pem && rm lb.pem         # HAProxy runs as user 99
+sudo install -m 644 pki/ca.pem /etc/patternstudio/lb/ca.pem
+```
+
+HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the file.
+
+**Clients** trust `ca.pem`, or the CA of the load balancer's certificate. With the SDK:
+
+```python
+from patternstudio.sdk import Client
+
+with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem") as client:
+    print(client.health())
+```
+
+Its timeout is 15 s, longer than the API's `INGEST_TIMEOUT_S` (10 s); with your own `http=httpx.Client(...)` keep its timeout above
+that too, or the client gives up before it learns which events were stored. Without a load balancer, give the SDK the three addresses
+instead: [The SDK with several instances](api.md#the-sdk-with-several-instances).
+
+**When an API goes away.** A process that is stopped or killed refuses connections at once:
+
+- HAProxy sends the requests that cannot reach it to another API at once, and takes it out at the next check, within 2 s.
+- nginx gives 502 for it until its next check, at most 2 s.
+
+A machine that is off, or cut from the network, refuses nothing: connections to it wait. HAProxy takes it out at the next check (the check
+waits 2 s), and a request already sent to it waits the connect timeout, 2 s, before it goes to another API. nginx gives 502 after those 2 s,
+until its check has taken the machine out, 2 to 4 s. So with a machine that is off, expect up to about 4 s of slow or failed requests.
+
+The SDK tries a `GET`, `PUT` or `DELETE` again after a connection error, a timeout, a 502 or a 503. A `POST` is tried again only when
+the connection was refused, so that nothing was sent, and events only with `ingest(..., retry_events=True)`; otherwise send it again yourself.
+
+**When no API is ready**, the two differ. HAProxy answers its own 503, an HTML page without the API's error format. nginx sends the
+requests to all three, so the clients get the APIs' own 503 `not_ready`, or an answer from one that is ready again before the next check.
+
+**What was tested** (`tests/integration/test_load_balancers.py`, with the images above), on Windows with Docker Desktop, and in Linux with
+the network of the host: the frames of an alert stream arrive within a second of the alert; an API killed while the SDK sends requests:
+calls succeed again within 5 s; an API that answers `/v2/ready` with 503 gets no request. The APIs ran on one computer, with one broker.
+Not tested: a machine that is off (only a killed process); the change of an API that was ready and becomes not ready (the API that is not
+ready in the test never was); the limits above.
+
+**Connections in the TLS handshake** have the time of a request head (`PATTERNSTUDIO_API_REQUEST_HEAD_TIMEOUT_S`, 10 s) and are not counted
+in `PATTERNSTUDIO_API_MAX_CONNECTIONS`, which has no limit for them. A load balancer in front, which keeps its own connections to the APIs,
+also keeps those of the clients away from them.
+
+**The load balancer is one machine.** To have no single point of failure there either, either of these is common. They are described here,
+**not tested**:
+
+- **keepalived** with one address that moves (VRRP): two load balancers, for instance on two of the three machines, share a virtual IP
+  address. The one that is master holds it; when it stops or its check fails (`pidof haproxy`, or a request to its own port 8443), the
+  other takes the address within a few seconds. Clients use that address, and its name must be in the certificate of the load balancers.
+- **DNS with three addresses**: one name with an A record for each machine, each running its own load balancer or the API directly. Clients
+  that try the next address when one does not answer (most HTTP clients do on connection errors, the SDK through its retries) go on when a
+  machine is lost; others wait until DNS no longer gives that address, which depends on the time to live of the records. The certificates
+  of the three must name it.
+
 ## When a machine is lost
 
 Nothing has to be done. The partitions that it led get another leader, and its workers' partitions move with their state to the other workers after about
 10 s. Requests that send events wait up to 30 s for that; a client that gets no answer or a 503 sends the events again, and some can then be stored twice.
 Clients that used the API of the lost machine must change to another one.
+
+With a [load balancer](#load-balancers) in front of the three APIs, clients need not change anything.
 
 A load balancer in front of the three APIs checks `/v2/ready` on each, with `GET`, `HEAD` or `OPTIONS` and no token: 200 means
 the API may get requests, 503 `not_ready` that it is starting, stopping, cannot confirm its state with Kafka, waits for an
@@ -485,7 +587,7 @@ A machine whose disk is lost, or a new one in its place. **The two others must b
 
 The certificates of `make-certs.sh` are valid for 825 days, the CA for ten years. **Watch the days that are left**: every worker has the metric
 `patternstudio_certificate_days_left` with the label `file`. `/certs/node.crt` is the certificate of the broker on its machine, `/certs/ca.pem`
-the CA in the trust file that ends first; the API has the second one too. Alert on `patternstudio_certificate_days_left < 30`. Below 30 days workers
+the CA in the trust file that ends first; the API has both too, `/certs/node.crt` being also the certificate that it serves. Alert on `patternstudio_certificate_days_left < 30`. Below 30 days workers
 and APIs also log a warning that names the file, at the start and once a day, and Kafka at its start. A file that cannot be read gives
 `patternstudio_certificate_unreadable{file="..."} 1` and a warning. Once the certificate of a broker has expired, Kafka does not start any more:
 `check-node: ERROR: a certificate in /certs/node.crt expired on ...`. The others would refuse it anyway. The steps below need valid
@@ -518,24 +620,26 @@ To renew only the certificates of the machines with the CA that you have, make t
 overwritten), and do only step 2. That works only while `/certs/ca.pem` has more than 825 days left: a certificate that ends after its CA
 fails on the day the CA ends, and `make-certs.sh` refuses to make one. Otherwise do all the steps.
 
-**1. The new CA beside the old one**, in the trust file of every machine, also of [the machines with more workers](#adding-workers) and of your
-producers. Copy `pki-2029/ca.pem` to each one as `ca-new.pem`, then:
+**1. The new CA beside the old one**, in the trust file of every machine, also of [the machines with more workers](#adding-workers), of your
+producers, of your [load balancers](#load-balancers) and of the clients that reach the APIs directly. Copy `pki-2029/ca.pem` to each one as `ca-new.pem`, then:
 
 ```bash
 cat /etc/patternstudio/certs/ca.pem ca-new.pem > ca-both.pem
 sudo cp ca-both.pem /etc/patternstudio/certs/ca.pem
 ```
 
-Restart everything in turn, as above, and the producers. Nothing changes yet: every broker still has its old certificate.
+Restart everything in turn, as above, and the producers and load balancers. Nothing changes yet: every broker still has its old certificate.
 
 **2. New certificates, broker by broker.** On one machine, with `pki-2029/node1` copied there:
 
 ```bash
 sudo cp node1/node.crt node1/node.key /etc/patternstudio/certs/
 ha restart kafka      # then wait as above
+ha restart api        # it serves the new certificate; wait for healthy
 ```
 
-Its worker shows about 825 days for `/certs/node.crt` at once. Then the next machine. Workers and APIs need no restart in this step.
+Its worker and API show about 825 days for `/certs/node.crt` at once. Then the next machine. Workers need no restart in this step; the API
+reads its certificate only when it starts.
 
 **3. Clients with a certificate of their own** (`ssl.certificate.location`) get theirs now. Those of this setup log in with a password and have
 none.
@@ -610,4 +714,5 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | timeouts or `No route to host` for the address of one machine, from the other two and from itself, though its Kafka runs | `PATTERNSTUDIO_BIND_ADDRESS` is not an address of that machine. With `ip_nonlocal_bind` Docker does not complain: compare it with `ip -4 addr` |
 | timeouts to the address of the machine itself, while the other two answer | [The firewall](#the-firewall), rule 2 |
 | `is Denied` in the log of Kafka | a client asked for something that its user may not do; the line names the user |
+| `error: /certs/node.key ...` or `error: the key in /certs/node.key does not match the certificate in /certs/node.crt`, and the API ends with code 1 | the API cannot serve TLS with these files; the message names the file. The key and the certificate of one machine belong together: copy both |
 | `init` says `only 2 of 3 brokers answer` | Kafka does not run on one machine, or a firewall closes 9094 or 9093 |

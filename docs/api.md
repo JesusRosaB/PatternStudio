@@ -34,7 +34,10 @@ resolve to `::1` first, where the broker does not listen.
 `serve` options: `--host` (127.0.0.1), `--port` (8000), `--db`, and for Kafka `--events-topic
 TOPIC[=STREAM]` (`patternstudio.events=default`) or, in its place, `--shared-events-topic TOPIC[=DEFAULT_STREAM]`
 ([several streams in one topic](#kafka-mode-which-rules-can-run)), `--rules-topic` (`patternstudio.rules`),
-`--alerts-topic` (`patternstudio.alerts`). Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
+`--alerts-topic` (`patternstudio.alerts`), and `--tls-cert FILE --tls-key FILE`, which serve HTTPS only, TLS 1.2 at
+least: the certificate in PEM form followed by its chain, and its key without a password. A file that cannot be read,
+or a key that does not match the certificate, ends the start with code 1 and names the file. The files are read at
+the start: restart after a renewal. Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
 memory and lost on exit. `--config-topic` takes the place of the database: see
 [Several instances](#several-instances).
 
@@ -158,7 +161,8 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
 - Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of
   an error code would alter `code`.
 - To change tokens, change the variable and restart.
-- The API does not do TLS. Put a reverse proxy in front of it, or keep it on a private network.
+- Without `--tls-cert` the API speaks plain HTTP: put a reverse proxy with TLS in front of it, or keep it on a
+  private network.
 - **Do not expose the server directly to the internet**, also because of connections: they count
   towards `MAX_CONNECTIONS` before any token is checked. Those that are silent, slow to send or do not
   read the answers are closed after the times under [Limits](#limits). But a client that keeps opening
@@ -203,6 +207,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Registered streams | 200, of 500 fields | fixed | 409 `stream_limit`, 422 |
 | Connections at once (`serve`) | 256 | `MAX_CONNECTIONS` | 503 from the server, not in the API's error format |
 | Time to send the head of a request (`serve`) | 10 s | `REQUEST_HEAD_TIMEOUT_S` | connection closed |
+| Time for the TLS handshake (`serve --tls-cert`); these connections do not count in `MAX_CONNECTIONS` | the same | `REQUEST_HEAD_TIMEOUT_S` | connection closed |
 | Time to send the body of a request (`serve`) | 30 s | `REQUEST_BODY_TIMEOUT_S` | connection closed |
 | Time without reading, once the send buffer (64 KiB) is full or the connection is being closed (`serve`) | 30 s | `RESPONSE_READ_TIMEOUT_S` | connection closed |
 | Idle time between two requests (`serve`) | 5 s | `KEEP_ALIVE_S` (whole seconds) | connection closed |
@@ -832,7 +837,8 @@ leave out other directories: v1 code and some tests have older errors (92 with `
   risks of the workers in [runtime.md](runtime.md).
 - Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
   over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
-- Several API instances behind a load balancer, or any reverse proxy.
+- Several API instances behind a load balancer on real machines: HAProxy and nginx ran in Docker in front of
+  instances on one computer ([high-availability.md](high-availability.md#load-balancers)).
 - `ai-generate` beyond a handful of sentences: the service was tried by hand with seven, and how often the
   generated rule is the intended one has not been measured.
 - Webhooks over TLS with a real certificate, or to a public host.
