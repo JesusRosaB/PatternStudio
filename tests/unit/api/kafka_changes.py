@@ -28,6 +28,7 @@ def follower_options(log: FakeLog) -> dict[str, Any]:
     return {
         "look": log.probe(),
         "read_config": log.read_config,
+        "describe": log.describe,
         "consumer_factory": log.consumer,
         "timeout_s": 2.0,
         "grace_s": 0.2,

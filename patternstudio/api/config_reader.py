@@ -72,6 +72,7 @@ from patternstudio.runtime.kafka import (
     _error_text,
     _exc_code,
     _knows_end,
+    admin_client,
     check_topic_keeps_everything,
 )
 from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
@@ -160,6 +161,7 @@ class TopicFollower[S: Followed]:
         check_every_s: float = 5.0,
         replace_after_s: float = REPLACE_AFTER_S,
         monotonic: Callable[[], float] = time.monotonic,
+        describe: Describe | None = None,
     ) -> None:
         self.topic = topic
         self.state = state
@@ -192,9 +194,12 @@ class TopicFollower[S: Followed]:
                 look = KafkaProbe(bootstrap, ask, monotonic=monotonic).look
             if read_config is None:
                 read_config = _config_reader(bootstrap, self._conf, timeout_s)
+            if describe is None:
+                describe = _topic_id_asker(bootstrap, self._conf)
         if look is None:
             raise ValueError("consumer_factory needs look")
         self._look = look
+        self._describe = self._described_by_look if describe is None else describe
         self._read_config = read_config
         self._principal = principal(self._conf)
 
@@ -319,6 +324,33 @@ class TopicFollower[S: Followed]:
             f"{late[0]})"
         )
         return f"{self.kind} topic {self.topic!r}: {why}{f'; last error: {error}' if error else ''}"
+
+    def same_topic(self, timeout_s: float) -> tuple[str, bool] | None:
+        """Whether the topic is still the one that was read, as one broker says now: ``None`` if it
+        is, or if the broker gives no id. Otherwise why not, and whether another try may end
+        differently. A topic that was deleted and created again has another id; the offsets cannot
+        tell, as other writers can have made the new one longer already. A broker that has not
+        heard of the new topic yet gives the old id: then the offsets are the guard that is left.
+        No answer is kept: one costs about a millisecond, and a kept one would widen the window in
+        which a topic made again goes unnoticed."""
+        what = f"{self.kind} topic {self.topic!r}"
+        try:
+            found = self._calls.run(lambda left: self._describe(self.topic, left), timeout_s)
+        except LookupError:
+            return f"{what} does not exist", False
+        except Exception as exc:  # noqa: BLE001 - any client error: not known, for now
+            return f"{what}: its id was not asked ({type(exc).__name__}: {exc})", True
+        known = self._topic_id
+        if found is not None and known is not None and found != known:
+            return f"{what} was deleted and created again: it has another id than before", False
+        return None
+
+    def _described_by_look(self, topic: str, timeout_s: float) -> str | None:
+        """``describe`` for test doubles that give only ``look``."""
+        view = self._look([(topic, 0)])
+        if view.topic_id is None and (topic, 0) not in view.ends:
+            raise LookupError(topic)
+        return view.topic_id
 
     # -- the start ----------------------------------------------------------------------------
 
@@ -671,3 +703,36 @@ def _read_one(client: Any, part: Any, timeout_s: float) -> Any | None:
         return None
     finally:
         client.unassign()
+
+
+Describe = Callable[[str, float], str | None]
+"""The id of a topic as one broker gives it, ``None`` if it gives none; ``LookupError`` if the
+topic does not exist."""
+
+
+def _topic_id_asker(bootstrap: str, config: Mapping[str, Any]) -> Describe:
+    """One admin client for the life of the process: a new one for each question would connect,
+    and with TLS shake hands, each time."""
+    admin: Any = None
+    lock = threading.Lock()
+
+    def describe(topic: str, timeout_s: float) -> str | None:
+        nonlocal admin
+        from confluent_kafka import TopicCollection
+
+        with lock:
+            if admin is None:
+                admin = admin_client(bootstrap, config)
+            client = admin
+        [answer] = client.describe_topics(
+            TopicCollection([topic]), request_timeout=max(timeout_s, 0.1)
+        ).values()
+        try:
+            found = answer.result(timeout_s + 1)
+        except Exception as exc:
+            if _exc_code(exc) == KAFKA_ERROR_CODES["UNKNOWN_TOPIC_OR_PART"]:
+                raise LookupError(topic) from exc
+            raise
+        return None if found.topic_id is None else str(found.topic_id)
+
+    return describe
