@@ -788,7 +788,9 @@ class KafkaBackend:
                 if consumer_factory is not None:
                     raise ValueError("consumer_factory needs look")
                 # the ends as the alert consumers read: they never get an open transaction
-                isolation = str(self._client_config.get("isolation.level", "read_committed"))
+                isolation = str(
+                    self._client_config.get("isolation.level", "read_committed")
+                ).lower()
                 committed = isolation != "read_uncommitted"
                 ask = ask_broker(
                     self._client_config, alerts_topic, _LOOK_TIMEOUT_S, committed=committed

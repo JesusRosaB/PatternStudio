@@ -626,3 +626,24 @@ def test_an_answer_without_a_partition_does_not_forget_since_when_it_is_behind()
     assert log.stalled_s() == 60
     log.move(0, 9)  # it got there
     assert log.stalled_s() == 0
+
+
+def test_a_partition_that_no_answer_names_for_long_is_no_longer_behind() -> None:
+    """Such as one without a leader: else every instance would stay unfit until it is back."""
+    from patternstudio.api.alert_log import UNNAMED_ANSWERS
+
+    now = [100.0]
+    log = AlertLog(TOPIC, 10, connect=lambda: None, monotonic=lambda: now[0])
+    log.begin("topic-A", [0, 0], [], [5, 5])
+    log.note_ends({0: 9, 1: 5}, now[0])
+    for _ in range(UNNAMED_ANSWERS - 1):
+        now[0] += 10
+        log.note_ends({1: 5}, now[0])
+    assert log.stalled_s() == 10 * (UNNAMED_ANSWERS - 1)  # still behind
+    now[0] += 10
+    log.note_ends({1: 5}, now[0])
+    assert log.stalled_s() == 0
+    now[0] += 10
+    log.note_ends({0: 9, 1: 5}, now[0])  # back, and still behind: counted from now
+    now[0] += 5
+    assert log.stalled_s() == 5

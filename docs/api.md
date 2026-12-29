@@ -507,7 +507,8 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
   not get what is new there or cannot confirm that it knows all webhooks, for example because a newer release wrote the config topic. It takes part again
   when that is over. The log says why, and `webhook_delivery_up` is 0. If this is true of every instance, no webhook is delivered, and nothing is skipped.
   A transaction in the alerts topic that stays open does not count: no reader gets its records before it ends, so the brokers are asked for the ends as
-  a reader with `read_committed` sees them. The other partitions go on being delivered.
+  a reader with `read_committed` sees them. The other partitions go on being delivered. A partition that the brokers do not name in three looks in a
+  row (about 30 s), for example one without a leader, no longer counts as one that the instance does not get: its alerts come when it is back.
 - **An instance without partitions of the webhooks topic** is fine if the other instances have all of them. If for a minute it has none while some have
   no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
   again with a new consumer. To ask the group it needs Describe on it, which Read gives.

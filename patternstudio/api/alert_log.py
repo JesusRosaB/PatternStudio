@@ -96,6 +96,10 @@ MAX_ALERT_DEPTH = MAX_DEPTH + 16
 """Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
 levels; the alerts route cannot serialise much more than this (it fails near 100)."""
 ANSWERS_TO_BELIEVE = 2
+UNNAMED_ANSWERS = 3
+"""A partition that so many answers in a row do not name, such as one without a leader, no longer
+counts as behind: else every instance would be unfit to deliver webhooks until it is back. One
+answer that lacks it keeps since when it is behind."""
 """So many in a row must say that the topic is another one, or shorter: one may be out of date."""
 _READ_S = 0.5
 _OFFSETS_TIMEOUT_S = 5.0
@@ -208,6 +212,7 @@ class AlertLog(AlertBuffer):
         self._ends: tuple[float, dict[int, int]] = (float("-inf"), {})  # asked at; proven ends
         self._known_at = float("-inf")  # the last time that the ends were known
         self._behind_since: dict[int, float] = {}  # partitions with more to read, not moving
+        self._unnamed: dict[int, int] = {}  # answers in a row without the partition
         self._former: tuple[str, tuple[int, ...]] = ("", ())
         self._streams: set[LogStream] = set()
         self._replays = 0
@@ -240,7 +245,7 @@ class AlertLog(AlertBuffer):
 
     def stalled_s(self) -> float:
         """For how long this instance does not read what is there, or cannot know it; infinite if it
-        has read nothing yet. An open transaction can hide records for some time too."""
+        has read nothing yet."""
         with self._lock:
             return self.monotonic() - min([self._known_at, *self._behind_since.values()])
 
@@ -274,7 +279,7 @@ class AlertLog(AlertBuffer):
             _advance(self._positions, positions)
             self._topic_id = topic_id
             self._known_at = self.monotonic()
-            self._behind_since = {}
+            self._behind_since, self._unnamed = {}, {}
 
     def add(self, partition: int, offset: int, alert: dict[str, Any] | None) -> None:
         """A record was read; ``alert`` is ``None`` if it holds none."""
@@ -294,7 +299,7 @@ class AlertLog(AlertBuffer):
             if self._topic_id is not None:
                 self._former = (self._topic_id, self._known_ends())
             self._topic_id = None
-            self._behind_since = {}
+            self._behind_since, self._unnamed = {}, {}
             self._positions, self._floor = [], []
             self._ends = (float("-inf"), {})
             self._ring.clear()
@@ -306,11 +311,19 @@ class AlertLog(AlertBuffer):
 
     def note_ends(self, ends: Mapping[int, int], asked_at: float) -> None:
         """More than half of the brokers say that these partitions reached so far. Of a partition
-        that the answer does not name, it is still known since when it is behind."""
+        that the answer does not name, it is still known since when it is behind, for up to
+        ``UNNAMED_ANSWERS`` answers."""
         with self._lock:
             self._ends = (asked_at, dict(ends))
             self._known_at = max(self._known_at, asked_at)
-            behind = {p: at for p, at in self._behind_since.items() if p not in ends}
+            behind = {}
+            for p, at in self._behind_since.items():
+                if p not in ends:
+                    self._unnamed[p] = self._unnamed.get(p, 0) + 1
+                    if self._unnamed[p] < UNNAMED_ANSWERS:
+                        behind[p] = at
+            for p in ends:
+                self._unnamed.pop(p, None)
             for p, end in ends.items():
                 if p < len(self._positions) and end > self._positions[p]:
                     behind[p] = self._behind_since.get(p, asked_at)

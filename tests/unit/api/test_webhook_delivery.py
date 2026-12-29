@@ -905,10 +905,54 @@ def test_a_member_without_partitions_because_another_has_all_stays(world: World)
     one = world.instance(empty_s=0.05, ask_group=world.topic.group)
     wait_until(lambda: "a" in one.stats())
     world.topic.blind = 1
-    two = world.instance(empty_s=0.05, ask_group=world.topic.group)
+    answers: list[tuple[int, int] | None] = []
+
+    def group() -> tuple[int, int] | None:
+        answers.append(world.topic.group())
+        return answers[-1]
+
+    two = world.instance(empty_s=0.05, ask_group=group)
     wait_until(lambda: len(world.topic.members) == 2 and world.topic.group() == (4, 4))
     end = time.monotonic() + 1.0
     while time.monotonic() < end:
         assert two.active()
         time.sleep(0.01)
     assert len(world.topic.consumers) == 2 and not two.stats()
+    assert (4, 4) in answers  # it was asked, and told that all have an owner
+
+
+def test_a_question_to_the_group_that_hangs_does_not_stop_the_polls(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The member must poll well within max.poll.interval.ms, or the group drops it."""
+    from patternstudio.api import webhook_delivery
+
+    monkeypatch.setattr(webhook_delivery, "GROUP_ASK_S", 0.2)
+    never = threading.Event()
+    world.topic.blind = 1
+    polls: list[float] = []
+    real = world.topic.consumer
+
+    def consumer(conf: dict[str, Any]) -> Any:
+        made = real(conf)
+        inner = made.poll
+
+        def poll(timeout: float) -> Any:
+            polls.append(time.monotonic())
+            return inner(timeout)
+
+        made.poll = poll  # type: ignore[method-assign]
+        return made
+
+    world.instance(
+        empty_s=0.05,
+        ask_group=lambda: (never.wait(30), None)[1],
+        consumer_factory=consumer,
+    )
+    try:
+        wait_until(lambda: bool(polls))
+        time.sleep(2.0)
+        gaps = [b - a for a, b in itertools.pairwise([*polls, time.monotonic()])]
+        assert max(gaps) < 1.0
+    finally:
+        never.set()

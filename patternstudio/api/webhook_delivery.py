@@ -104,6 +104,9 @@ MAX_POLL_S = 30.0
 """A client that hangs keeps its partitions for so long. The thread of the group polls far more
 often."""
 _CALL_S = 5.0
+GROUP_ASK_S = _CALL_S
+"""The longest that the question to the group may hold up the thread of the group: far less than
+``MAX_POLL_S``, after which the group drops the member."""
 _FLUSH_S = 2.0
 _GRACE_S = 10.0
 _NO_ANSWER_S = 60.0  # to a commit: then the client is replaced
@@ -550,16 +553,17 @@ class WebhookDelivery:
         self._read_config = read_config
         self._principal = principal(config)
         if ask_group is None and consumer_factory is None:
-            ask_group = _ask_group(bootstrap, config, GROUP, [webhooks_topic], _CALL_S)
+            # three calls, each with a third of the time
+            ask_group = _ask_group(bootstrap, config, GROUP, [webhooks_topic], GROUP_ASK_S / 3)
         self._idle = None
         if ask_group is not None:
-            asked = ask_group
             self._idle = IdleMember(
                 "webhooks",
                 [webhooks_topic],
                 GROUP,
-                lambda: self._calls.run(lambda _: asked(), 3 * _CALL_S),
+                ask_group,
                 empty_s=empty_s,
+                deadline_s=GROUP_ASK_S,
             )
         self._consumer_conf: dict[str, Any] = {
             "topic.metadata.refresh.interval.ms": 10_000,
