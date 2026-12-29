@@ -29,6 +29,14 @@ backend and the webhooks: give a container a longer grace period (45 s). At most
 ``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
 others get 503. A connection that is silent or sends its request too slowly is closed.
 
+**TLS.** ``--tls-cert FILE --tls-key FILE`` serve HTTPS only, TLS 1.2 at least: the certificate,
+with the chain up to the CA after it, and its key, in PEM form, the key without a password. A file
+that cannot be read, or a key that does not match, ends the start with code 1 and a message that
+names the file (:func:`patternstudio.api.server.tls_context`). The files are read once, at the
+start: a renewed certificate is served after a restart. Its days left are in
+``certificate_days_left`` too. The handshake has the time of a request head
+(``PATTERNSTUDIO_API_REQUEST_HEAD_TIMEOUT_S``).
+
 With Kafka, a thread asks once at the start whether the topics survive a lost broker
 (:func:`patternstudio.runtime.topic_checks.check_durability`): a warning and the metric
 ``topics_not_durable`` tell if not. The server does not wait for it. The certificate files of the
@@ -75,9 +83,14 @@ from patternstudio.api.settings import Settings
 from patternstudio.api.streams import STREAM_NAME_RE
 
 if TYPE_CHECKING:
+    import ssl
+
+    from fastapi import FastAPI
+
     from patternstudio.api.backend import Backend
     from patternstudio.api.metrics import Metrics
     from patternstudio.api.replica import Replica
+    from patternstudio.api.server import ApiServer
     from patternstudio.api.webhook_delivery import WebhookDelivery
     from patternstudio.runtime.certificates import CertificateWatch
 
@@ -219,6 +232,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --import-db: take away the live rules of the rules topic that the file does not "
         "hold, instead of refusing the import",
+    )
+    s.add_argument(
+        "--tls-cert",
+        type=Path,
+        metavar="FILE",
+        help="serve HTTPS with this certificate, in PEM form, followed by the chain up to the CA; "
+        "needs --tls-key",
+    )
+    s.add_argument(
+        "--tls-key",
+        type=Path,
+        metavar="FILE",
+        help="the private key of --tls-cert, in PEM form and without a password; mode 600",
     )
     e = sub.add_parser("export-db", help="write the config topic into a new SQLite database")
     e.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
@@ -380,17 +406,51 @@ def start_durability_check(
 
 
 def start_certificate_watch(args: argparse.Namespace, metrics: Metrics) -> CertificateWatch | None:
-    """With Kafka: the certificate files of the connection in the metrics, and a warning now and
-    once a day for one that ends within 30 days."""
-    if args.embedded:
+    """The certificate files of the connection to Kafka and of ``--tls-cert`` in the metrics, and a
+    warning now and once a day for one that ends within 30 days. ``None`` if there are none."""
+    tls = [] if args.tls_cert is None else [args.tls_cert]
+    if args.embedded and not tls:
         return None
     from patternstudio.runtime.certificates import CertificateWatch, certificate_files
-    from patternstudio.runtime.kafka_config import connection_config
 
-    watch = CertificateWatch(certificate_files([connection_config(args.kafka_config_file)]))
+    configs = []
+    if not args.embedded:
+        from patternstudio.runtime.kafka_config import connection_config
+
+        configs.append(connection_config(args.kafka_config_file))
+    watch = CertificateWatch(certificate_files(configs, extra=tls))
     metrics.certificates = watch
     watch.start()
     return watch
+
+
+def build_server(
+    app: FastAPI, settings: Settings, *, host: str, port: int, tls: ssl.SSLContext | None
+) -> ApiServer:
+    """The server of ``serve``, with its limits."""
+    import uvicorn
+
+    from patternstudio.api.server import ApiServer
+
+    return ApiServer(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_config=None,  # ours, see SafeFormatter
+            access_log=False,
+            lifespan="on",
+            http="h11",  # the protocol whose slow connections ApiServer closes
+            loop="asyncio",  # whose TLS handshake ApiServer limits, also where uvloop is installed
+            limit_concurrency=settings.max_connections,
+            timeout_keep_alive=settings.keep_alive_s,
+            timeout_graceful_shutdown=graceful_timeout_s(settings),
+        ),
+        head_timeout_s=settings.request_head_timeout_s,
+        body_timeout_s=settings.request_body_timeout_s,
+        read_timeout_s=settings.response_read_timeout_s,
+        tls=tls,
+    )
 
 
 def serve(args: argparse.Namespace, settings: Settings) -> int:
@@ -399,10 +459,8 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     from patternstudio.runtime.kafka_config import connection_config, principal, refused_config
 
     try:
-        import uvicorn
-
         from patternstudio.api.app import create_app
-        from patternstudio.api.server import ApiServer
+        from patternstudio.api.server import TlsFileError, tls_context
     except ImportError:
         print("error: the API needs pip install patternstudio[api]", file=sys.stderr)
         return EXIT_NO_EXTRA
@@ -411,6 +469,13 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     from patternstudio.api.store import StoreError
 
     _configure_logging()
+    tls = None
+    if args.tls_cert is not None:
+        try:
+            tls = tls_context(args.tls_cert, args.tls_key)
+        except TlsFileError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
     if not settings.tokens and not settings.auth_disabled:
         log.warning("PATTERNSTUDIO_API_TOKENS is not set: every request but health gets 401")
     if settings.auth_disabled:
@@ -443,23 +508,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     except (sqlite3.Error, StoreError) as exc:
         log.error("the rule database could not be opened: %s", type(exc).__name__)
         return EXIT_FAILURE
-    server = ApiServer(
-        uvicorn.Config(
-            app,
-            host=args.host,
-            port=args.port,
-            log_config=None,  # ours, see SafeFormatter
-            access_log=False,
-            lifespan="on",
-            http="h11",  # the protocol whose slow connections ApiServer closes
-            limit_concurrency=settings.max_connections,
-            timeout_keep_alive=settings.keep_alive_s,
-            timeout_graceful_shutdown=graceful_timeout_s(settings),
-        ),
-        head_timeout_s=settings.request_head_timeout_s,
-        body_timeout_s=settings.request_body_timeout_s,
-        read_timeout_s=settings.response_read_timeout_s,
-    )
+    server = build_server(app, settings, host=args.host, port=args.port, tls=tls)
 
     def on_signal(signum: int, frame: object) -> None:
         server.should_exit = True
@@ -530,6 +579,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     problem = topic_problem(args, settings)
     if problem is not None:
         parser.error(problem)
+    if (args.tls_cert is None) != (args.tls_key is None):
+        parser.error("--tls-cert and --tls-key go together")
     return serve(args, settings)
 
 

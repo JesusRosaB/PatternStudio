@@ -309,6 +309,27 @@ def test_the_api_watches_the_certificates_of_its_connection(
     assert start_certificate_watch(embedded, ApiMetrics()) is None
 
 
+@pytest.mark.parametrize("where", [["--embedded"], ["--bootstrap", "b:1"]])
+def test_the_api_watches_the_certificate_that_it_serves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: list[str]
+) -> None:
+    """With or without Kafka; the file holds the chain up to the CA if it is not the CA itself."""
+    from patternstudio.api.__main__ import build_parser, start_certificate_watch
+
+    certs = _certs(tmp_path, "c", 50)
+    chain = tmp_path / "chain.pem"
+    chain.write_bytes(certs.cert.read_bytes() + certs.ca.read_bytes())
+    monkeypatch.delenv("PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION", raising=False)
+    metrics = ApiMetrics()
+    tls = ["--tls-cert", str(chain), "--tls-key", str(certs.key)]
+    watch = start_certificate_watch(build_parser().parse_args(["serve", *where, *tls]), metrics)
+    try:
+        assert watch is not None and watch.paths == [chain]
+        assert f'_days_left{{file="{_label(chain)}"}} ' in _render_api(metrics)
+    finally:
+        watch.stop()
+
+
 # ------------------------------------------------------------------------------ review fixes
 def _der(tag: int, content: bytes) -> bytes:
     assert len(content) < 128

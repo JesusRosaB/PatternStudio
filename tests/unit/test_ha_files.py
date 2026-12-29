@@ -102,16 +102,21 @@ def test_the_image_is_pinned() -> None:
     ]  # fmt: skip
 
 
-def test_only_kafka_is_published_on_the_network() -> None:
+def test_only_kafka_and_the_api_with_tls_are_published_on_the_network() -> None:
     ports = re.findall(r'^      - "([^"]+:\d+)"', COMPOSE, re.MULTILINE)
     bind = "PATTERNSTUDIO_BIND_ADDRESS:?"
-    assert [p.partition("}:")[2] for p in ports if bind in p] == ["9094:9094", "9093:9093"]
-    others = [p for p in ports if bind not in p]
-    # the API too while it has no TLS
-    assert others == [
-        "127.0.0.1:9111-9120:9100",
-        "${PATTERNSTUDIO_API_BIND_ADDRESS:-127.0.0.1}:8000:8000",
-    ]
+    published = [p.rpartition("}:")[2] for p in ports if bind in p]
+    assert published == ["9094:9094", "9093:9093", "8000:8000"]
+    assert [p for p in ports if bind not in p] == ["127.0.0.1:9111-9120:9100"]
+    # the address of the machine unless another is given
+    assert "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000" in ports
+    api = _service("api")
+    assert (
+        "      - --tls-cert=/certs/node.crt" in api and "      - --tls-key=/certs/node.key\n" in api
+    )
+    for name in ("node.crt", "node.key"):
+        mount = f"certs}}/{name}\n        target: /certs/{name}\n        read_only: true\n"
+        assert mount in api, name
 
 
 def test_every_client_knows_the_three_machines() -> None:
@@ -609,7 +614,36 @@ def test_an_sd_card_gives_a_warning_and_an_emmc_does_not(
 def test_the_api_is_healthy_when_it_is_ready() -> None:
     check = re.search(r"^    healthcheck:\n      test: (\[.*\])\n", _service("api"), re.MULTILINE)
     assert check, "the api has no healthcheck"
-    assert json.loads(check[1])[-1].endswith(
-        "u.urlopen('http://127.0.0.1:8000/v2/ready', timeout=4)"
-    )
+    code = json.loads(check[1])[-1]
+    assert "c = ssl.create_default_context(cafile='/certs/ca.pem')" in code
+    assert code.endswith("u.urlopen('https://127.0.0.1:8000/v2/ready', timeout=4, context=c)")
     assert "      - --port=8000\n" in _service("api")
+
+
+# ------------------------------------------------------------ load balancers
+def test_the_load_balancers_check_readiness_every_2_s_and_do_not_buffer() -> None:
+    """What tests/integration/test_load_balancers.py cannot see: nginx passes small frames at once
+    even when it buffers, and a longer read timeout looks the same in a short test."""
+    haproxy = (HA / "haproxy.cfg").read_text(encoding="utf-8")
+    assert "http-check send meth GET uri /v2/ready " in haproxy
+    assert "    default-server check inter 2s " in haproxy
+    assert "    timeout server 60s\n" in haproxy
+    assert not re.search(r"^\s*(option http-buffer-request|compression)", haproxy, re.MULTILINE)
+    assert re.findall(r"^    server api\d (\S+):8000 verifyhost (\S+)$", haproxy, re.MULTILINE) == [
+        (f"node{n}.example.org", f"node{n}.example.org") for n in (1, 2, 3)
+    ]
+    assert "ssl-default-bind-options ssl-min-ver TLSv1.2" in haproxy
+    nginx = (HA / "nginx.conf").read_text(encoding="utf-8")
+    ready = (HA / "nginx-ready.js").read_text(encoding="utf-8")
+    assert (
+        "js_periodic ready.check interval=2s;" in nginx
+        and "proxy_pass https://$target/v2/ready;" in nginx
+    )
+    assert "ngx.fetch(`http://127.0.0.1:8081/ready/${api}`)" in ready
+    assert "proxy_buffering off;" in nginx and "proxy_request_buffering off;" in nginx
+    assert "proxy_read_timeout 60s;" in nginx and "proxy_ssl_verify on;" in nginx
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in nginx
+    # the images that the test uses are those that the files name
+    test = (ROOT / "tests" / "integration" / "test_load_balancers.py").read_text(encoding="utf-8")
+    for image in re.findall(r'"(haproxy:[\d.]+-alpine|nginx:[\d.]+-alpine)"', test):
+        assert image in (haproxy if image.startswith("haproxy") else nginx)
