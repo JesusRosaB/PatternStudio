@@ -294,9 +294,11 @@ def _routes(routes: Iterable[Any]) -> Iterator[tuple[str, str]]:
 
 
 # the health check, and the static files of the console with the redirects to them
-OPEN_ROUTES = {("get", "/v2/health"), ("get", "/v2/ready")} | {
-    (method, path) for method in ("get", "head") for path in ("/", "/ui", "/ui/")
-}
+OPEN_ROUTES = (
+    {("get", "/v2/health")}
+    | {(m, "/v2/ready") for m in ("get", "head", "options")}
+    | {(method, path) for method in ("get", "head") for path in ("/", "/ui", "/ui/")}
+)
 
 
 def test_every_route_but_the_open_ones_refuses_requests_without_a_valid_token() -> None:

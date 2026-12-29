@@ -27,7 +27,12 @@ from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorize
 from patternstudio.api.backend import Backend, BackendDeployer
 from patternstudio.api.changes import Changes, LocalChanges
 from patternstudio.api.console import console_routes, is_console_request
-from patternstudio.api.context import CONFIG_POSITION, POSITION_HEADERS, ApiContext
+from patternstudio.api.context import (
+    CONFIG_POSITION,
+    POSITION_HEADERS,
+    ApiContext,
+    stale_headers,
+)
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
@@ -57,7 +62,9 @@ from patternstudio.nl.provider import NLProvider
 log = logging.getLogger("patternstudio.api")
 
 MAX_LOC_PARTS = 10  # of the location of one validation error
-OPEN_PATHS = frozenset({"/v2/health", "/v2/ready"})  # for GET, without a token
+OPEN = frozenset(
+    {("GET", "/v2/health"), *((method, "/v2/ready") for method in ("GET", "HEAD", "OPTIONS"))}
+)  # without a token; load balancers check /v2/ready with HEAD or OPTIONS as well
 
 _HTTP_CODES = {
     400: "bad_request",
@@ -177,8 +184,8 @@ class Readiness:
 class AuthMiddleware:
     """Default-deny auth for every http/websocket request.
 
-    Open are ``GET /v2/health``, ``GET /v2/ready`` and, unless it is off, the static files of the
-    console.
+    Open are ``GET /v2/health``, ``GET``, ``HEAD`` and ``OPTIONS /v2/ready`` and, unless it is
+    off, the static files of the console.
     """
 
     def __init__(self, app: ASGIApp, settings: Settings, cors: bool) -> None:
@@ -200,7 +207,7 @@ class AuthMiddleware:
         headers = Headers(scope=scope)
         if kind == "http":
             method = scope["method"]
-            if method == "GET" and scope["path"] in OPEN_PATHS:
+            if (method, scope["path"]) in OPEN:
                 await self.app(scope, receive, send)
                 return
             if self.console and is_console_request(scope):
@@ -348,7 +355,8 @@ def create_app(
         lang = lang_of(request)
         message = translate(exc.message, lang)
         details = translate_details(exc.details, lang)
-        return error_response(exc.status, exc.code, message, details, exc.headers)
+        headers = {**stale_headers(request), **(exc.headers or {})}
+        return error_response(exc.status, exc.code, message, details, headers or None)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -402,6 +410,11 @@ def create_app(
         if not readiness.ready():
             raise ApiError(503, "not_ready", "this instance is not ready")
         return {"ready": True}
+
+    @app.api_route("/v2/ready", methods=["HEAD", "OPTIONS"], include_in_schema=False)
+    async def ready_check() -> ReadyOut:
+        """The same, for the checks of load balancers that do not send ``GET``."""
+        return await ready()
 
     app.include_router(build_rules_router(ctx))
     app.include_router(build_validate_router(ctx))

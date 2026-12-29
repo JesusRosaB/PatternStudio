@@ -3,6 +3,7 @@ state (design 6.4)."""
 
 from __future__ import annotations
 
+import asyncio
 import signal
 import threading
 import time
@@ -17,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
 from patternstudio.api.embedded import EmbeddedBackend
-from patternstudio.api.replica import Replica
+from patternstudio.api.replica import Replica, _Positions
 from patternstudio.api.server import ApiServer
 from patternstudio.api.settings import Settings
 from patternstudio.api.streams import StreamSchema
@@ -274,7 +275,44 @@ def test_a_position_that_does_not_arrive_gives_503_after_2_s(cluster: Cluster) -
     r = client.get("/v2/rules", headers={POSITION: str(position(client) + 1000)})
     took = time.monotonic() - began
     assert (r.status_code, r.json()["error"]["code"]) == (503, "not_caught_up")
-    assert 2.0 <= took < 4.0
+    assert r.headers["Retry-After"] == "1"
+    # never early, although the timers of the loop may fire a tick (16 ms on Windows) before
+    assert took >= 2.0
+    assert within(took, 4.0)
+
+
+def test_the_wait_for_a_position_is_never_shorter_than_asked() -> None:
+    """The loop may run a timer up to its clock resolution early; the wait goes on until then."""
+
+    async def main() -> tuple[bool, float]:
+        loop = asyncio.get_running_loop()
+        loop._clock_resolution = 0.2  # type: ignore[attr-defined]  # timers fire up to 0.2 s early
+        positions = _Positions(lambda: 0)
+        began = time.monotonic()
+        reached = await positions.reached(1, 0.5)
+        return reached, time.monotonic() - began
+
+    reached, took = asyncio.run(main())
+    assert reached is False
+    assert took >= 0.5
+
+
+def test_a_failing_look_at_the_position_does_not_end_the_wait_of_others(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    looks = iter([0, RuntimeError("broken"), 5])
+
+    def current() -> int:
+        found = next(looks, 5)
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    async def main() -> bool:
+        return await _Positions(current).reached(5, 2.0)
+
+    assert asyncio.run(main()) is True
+    assert "RuntimeError" in caplog.text
 
 
 @pytest.mark.parametrize("sent", ["abc", "-1", "1.5", ""])
@@ -314,18 +352,69 @@ def test_an_unconfirmed_instance_answers_reads_as_stale_and_refuses_changes(
 ) -> None:
     clock = Clock()
     client = cluster.start(clock)
+    assert client.post("/v2/rules", json=threshold("a")).status_code == 201
+    assert client.put("/v2/streams/s", json={"fields": {}}).status_code == 201
+    hook = client.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"}).json()["id"]
     assert "PatternStudio-Stale" not in client.get("/v2/rules").headers
+    assert "PatternStudio-Stale" not in client.get("/v2/rules/zzz").headers
     cluster.log.silent = True
     time.sleep(0.2)
     clock.ahead = 31
-    for path in ("/v2/rules", "/v2/streams", "/v2/webhooks"):
+    assert client.get("/v2/ready").status_code == 503
+    reads = [
+        "/v2/rules",
+        "/v2/rules/a",
+        "/v2/rules/a/explain",
+        "/v2/rules/a/versions",
+        "/v2/rules/a/versions/1",
+        "/v2/streams",
+        "/v2/streams/s",
+        "/v2/webhooks",
+        f"/v2/webhooks/{hook}",
+    ]
+    for path in reads:
         r = client.get(path)
-        assert r.status_code == 200
-        assert int(r.headers["PatternStudio-Stale"]) >= 31
-    for r in (
-        client.post("/v2/rules", json=threshold("a")),
-        client.put("/v2/streams/s", json={"fields": {}}),
-        client.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"}),
-    ):
-        assert (r.status_code, r.json()["error"]["code"]) == (503, "not_ready"), r.text
-    assert client.get("/v2/rules").json()["rules"] == []
+        assert r.status_code == 200, path
+        assert int(r.headers["PatternStudio-Stale"]) >= 31, path
+    for path in ("/v2/rules/zzz", "/v2/streams/none", "/v2/webhooks/none"):  # errors are stale too
+        r = client.get(path)
+        assert r.status_code == 404, path
+        assert int(r.headers["PatternStudio-Stale"]) >= 31, path
+    changes = [
+        ("post", "/v2/rules", threshold("b")),
+        ("put", "/v2/rules/a", threshold("a", 31)),
+        ("delete", "/v2/rules/a", None),
+        ("post", "/v2/rules/a/disable", None),
+        ("post", "/v2/rules/a/enable", None),
+        ("post", "/v2/rules/a/versions/1/restore", None),
+        ("put", "/v2/streams/t", {"fields": {}}),
+        ("delete", "/v2/streams/s", None),
+        ("post", "/v2/webhooks", {"url": "http://127.0.0.1:9/y"}),
+        ("delete", f"/v2/webhooks/{hook}", None),
+    ]
+    for method, path, body in changes:
+        r = client.request(method, path, json=body)
+        assert (r.status_code, r.json()["error"]["code"]) == (503, "not_ready"), (method, path)
+        assert r.headers["Retry-After"] == "5", (method, path)
+    assert [r["rule"]["id"] for r in client.get("/v2/rules").json()["rules"]] == ["a"]
+    assert client.get("/v2/ready").status_code == 503
+
+
+@pytest.mark.parametrize("method", ["HEAD", "OPTIONS"])
+def test_ready_answers_head_and_options_without_a_token(cluster: Cluster, method: str) -> None:
+    """The checks of some load balancers (HAProxy's default is OPTIONS)."""
+    clock = Clock()
+    client = cluster.start(clock)
+    r = client.request(method, "/v2/ready", headers={"Authorization": ""})
+    assert r.status_code == 200
+    cluster.log.silent = True
+    time.sleep(0.2)
+    clock.ahead = 31
+    r = client.request(method, "/v2/ready", headers={"Authorization": ""})
+    assert r.status_code == 503
+    if method == "HEAD":
+        assert r.content == b""
+    else:
+        assert r.json() == {
+            "error": {"code": "not_ready", "message": "this instance is not ready", "details": None}
+        }

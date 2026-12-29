@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import Depends, Header, Response
+from fastapi import Depends, Header, Request, Response
 
 from patternstudio.api.backend import (
     Backend,
@@ -179,6 +179,7 @@ def config_read(ctx: ApiContext) -> Any:
     from patternstudio.api.replica import CONFIRMED_S  # it imports this module
 
     async def wait(
+        request: Request,
         response: Response,
         position: Annotated[
             int | None,
@@ -194,6 +195,11 @@ def config_read(ctx: ApiContext) -> Any:
         replica = ctx.replica
         if replica is None:
             return
+        age = replica.confirmed_age_s()
+        if age > CONFIRMED_S:
+            stale = str(int(min(age, MAX_POSITION)))
+            response.headers[STALE] = stale
+            request.state.stale = stale  # for an error answer, see stale_headers
         if position is not None and not await replica.caught_up(position, CATCH_UP_S):
             raise ApiError(
                 503,
@@ -201,8 +207,12 @@ def config_read(ctx: ApiContext) -> Any:
                 "this instance has not read the newest changes yet: ask again, or ask another one",
                 headers={"Retry-After": "1"},
             )
-        age = replica.confirmed_age_s()
-        if age > CONFIRMED_S:
-            response.headers[STALE] = str(int(min(age, MAX_POSITION)))
 
     return Depends(wait)
+
+
+def stale_headers(request: Request) -> dict[str, str]:
+    """:data:`STALE` for an error answer of a read that :func:`config_read` found stale: a 404 of
+    such an instance may be wrong as well."""
+    stale = getattr(request.state, "stale", None)
+    return {} if stale is None else {STALE: stale}

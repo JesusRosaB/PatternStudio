@@ -541,3 +541,37 @@ def test_reads_of_the_config_document_the_position_they_wait_for() -> None:
         assert "rules_position" in _spec()["components"]["schemas"][ref]["properties"], path
     for path, method in [("/v2/streams/{name}", "put"), ("/v2/streams/{name}", "delete")]:
         assert "503" in paths[path][method]["responses"], (method, path)
+
+
+def test_the_position_headers_of_answers_are_documented() -> None:
+    paths = _spec()["paths"]
+    changes = [
+        ("post", "/v2/rules", "201"),
+        ("put", "/v2/rules/{rule_id}", "200"),
+        ("delete", "/v2/rules/{rule_id}", "204"),
+        ("post", "/v2/rules/{rule_id}/enable", "200"),
+        ("post", "/v2/rules/{rule_id}/disable", "200"),
+        ("post", "/v2/rules/{rule_id}/versions/{version}/restore", "200"),
+        ("put", "/v2/streams/{name}", "200"),
+        ("put", "/v2/streams/{name}", "201"),
+        ("delete", "/v2/streams/{name}", "204"),
+        ("post", "/v2/webhooks", "201"),
+        ("delete", "/v2/webhooks/{webhook_id}", "204"),
+    ]
+    for method, path, code in changes:
+        headers = paths[path][method]["responses"][code].get("headers", {})
+        assert "PatternStudio-Config-Position" in headers, (method, path)
+        assert headers["PatternStudio-Config-Position"]["schema"] == {"type": "integer"}
+        assert ("PatternStudio-Rules-Position" in headers) == (
+            (method, path) == ("delete", "/v2/rules/{rule_id}")
+        ), (method, path)
+    for path, item in paths.items():
+        op = item.get("get")
+        if op and any(
+            p["name"] == "PatternStudio-Config-Position" for p in op.get("parameters", [])
+        ):
+            headers = op["responses"]["200"].get("headers", {})
+            assert "PatternStudio-Stale" in headers, path
+            for code in ("404", "503"):
+                if code in op["responses"]:
+                    assert "PatternStudio-Stale" in op["responses"][code]["headers"], (path, code)

@@ -14,6 +14,8 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
+from patternstudio.api.context import CONFIG_POSITION, RULES_POSITION, STALE
+
 ERROR_REF = {"$ref": "#/components/schemas/ErrorResponse"}
 ERROR_SCHEMAS: dict[str, Any] = {
     "ErrorBody": {
@@ -76,6 +78,40 @@ EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
     ("get", "/v2/ready"): ("503",),
 }
 OPEN = {("get", "/v2/health"), ("get", "/v2/ready")}
+CHANGES = {
+    ("post", "/v2/rules"),
+    ("put", "/v2/rules/{rule_id}"),
+    ("delete", "/v2/rules/{rule_id}"),
+    ("post", "/v2/rules/{rule_id}/enable"),
+    ("post", "/v2/rules/{rule_id}/disable"),
+    ("post", "/v2/rules/{rule_id}/versions/{version}/restore"),
+    ("put", "/v2/streams/{name}"),
+    ("delete", "/v2/streams/{name}"),
+    ("post", "/v2/webhooks"),
+    ("delete", "/v2/webhooks/{webhook_id}"),
+}
+_INTEGER = {"type": "integer"}
+CHANGE_HEADERS = {
+    CONFIG_POSITION: {
+        "schema": _INTEGER,
+        "description": "With a config topic: send it with later reads, on any instance, and the "
+        "answer includes this change. Absent on a single server.",
+    }
+}
+RULES_HEADERS = {
+    RULES_POSITION: {
+        "schema": _INTEGER,
+        "description": "With a config topic, when the rules topic was written: the offset after "
+        "the change, as rules_position in the other answers of rule changes.",
+    }
+}
+STALE_HEADERS = {
+    STALE: {
+        "schema": _INTEGER,
+        "description": "With a config topic: for how many seconds nobody has confirmed that this "
+        "instance knows every change. Absent while it is confirmed.",
+    }
+}
 BODY_METHODS = {"post", "put", "patch"}
 
 
@@ -124,8 +160,26 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
                     if code == "401"
                     else None,
                 )
+            _document_headers(method, path, op)
             op["summary"] = op.get("summary") or op["operationId"]
     return schema
+
+
+def _document_headers(method: str, path: str, op: dict[str, Any]) -> None:
+    """The headers of design 6.4 in the answers of changes and of reads of the config."""
+    found: dict[str, Any] = {}
+    if (method, path) in CHANGES:
+        found = CHANGE_HEADERS
+        if (method, path) == ("delete", "/v2/rules/{rule_id}"):
+            found = found | RULES_HEADERS
+        codes = [code for code in op["responses"] if code.startswith("2")]
+    elif any(p.get("name") == CONFIG_POSITION for p in op.get("parameters", [])):
+        found = STALE_HEADERS
+        codes = [code for code in op["responses"] if code[0] == "2" or code in ("404", "503")]
+    else:
+        return
+    for code in codes:
+        op["responses"][code]["headers"] = op["responses"][code].get("headers", {}) | found
 
 
 def render_openapi(app: FastAPI) -> str:

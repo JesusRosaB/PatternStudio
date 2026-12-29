@@ -27,6 +27,7 @@ import asyncio
 import dataclasses
 import logging
 import threading
+import time
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -297,18 +298,34 @@ class _Positions:
         self._waiting.append(entry)
         if self._task is None or self._task.done() or self._task.get_loop() is not loop:
             self._task = loop.create_task(self._watch())
+        deadline = time.monotonic() + timeout_s
         try:
-            await asyncio.wait_for(entry[1], timeout_s)
-        except TimeoutError:
-            return False
+            while True:
+                try:
+                    left = max(0.0, deadline - time.monotonic())
+                    await asyncio.wait_for(asyncio.shield(entry[1]), left)
+                    return True
+                except TimeoutError:
+                    # the loop runs a timer up to its clock resolution early (16 ms on Windows)
+                    if time.monotonic() >= deadline:
+                        return False
         finally:
             self._waiting.remove(entry)
-        return True
 
     async def _watch(self) -> None:
+        failing = False  # said once, not every tick
         while self._waiting:
             await asyncio.sleep(CATCH_UP_POLL_S)
-            now = self._current()
+            try:
+                now = self._current()
+            except Exception as exc:  # noqa: BLE001 - the task serves every waiting request
+                if not failing:
+                    log.error(
+                        "the position of the config topic was not read: %s", type(exc).__name__
+                    )
+                failing = True
+                continue
+            failing = False
             for position, reached in self._waiting:
                 if now >= position and not reached.done():
                     reached.set_result(None)

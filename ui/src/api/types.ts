@@ -1506,6 +1506,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1544,6 +1546,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1568,6 +1572,8 @@ export interface operations {
             /** @description Successful Response */
             201: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1738,6 +1744,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1758,6 +1766,8 @@ export interface operations {
             /** @description Not found. */
             404: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1785,6 +1795,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1814,6 +1826,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1919,6 +1933,10 @@ export interface operations {
             /** @description Successful Response */
             204: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
+                    /** @description With a config topic, when the rules topic was written: the offset after the change, as rules_position in the other answers of rule changes. */
+                    "PatternStudio-Rules-Position"?: number;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -1995,6 +2013,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2073,6 +2093,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2165,6 +2187,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2185,6 +2209,8 @@ export interface operations {
             /** @description Not found. */
             404: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2212,6 +2238,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2240,6 +2268,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2260,6 +2290,8 @@ export interface operations {
             /** @description Not found. */
             404: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2287,6 +2319,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2313,6 +2347,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2333,6 +2369,8 @@ export interface operations {
             /** @description Not found. */
             404: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2360,6 +2398,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2383,6 +2423,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2471,6 +2513,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2509,6 +2553,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2534,6 +2580,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2554,6 +2602,8 @@ export interface operations {
             /** @description Not found. */
             404: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2581,6 +2631,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2607,6 +2659,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2616,6 +2670,8 @@ export interface operations {
             /** @description The stream was created. */
             201: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2703,6 +2759,8 @@ export interface operations {
             /** @description Successful Response */
             204: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -2815,6 +2873,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2853,6 +2913,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2877,6 +2939,8 @@ export interface operations {
             /** @description Successful Response */
             201: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2976,6 +3040,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2996,6 +3062,8 @@ export interface operations {
             /** @description Not found. */
             404: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3023,6 +3091,8 @@ export interface operations {
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
                 headers: {
+                    /** @description With a config topic: for how many seconds nobody has confirmed that this instance knows every change. Absent while it is confirmed. */
+                    "PatternStudio-Stale"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3045,6 +3115,8 @@ export interface operations {
             /** @description Successful Response */
             204: {
                 headers: {
+                    /** @description With a config topic: send it with later reads, on any instance, and the answer includes this change. Absent on a single server. */
+                    "PatternStudio-Config-Position"?: number;
                     [name: string]: unknown;
                 };
                 content?: never;
