@@ -114,6 +114,7 @@ def test_every_client_of_the_worker_gets_the_options(
 ) -> None:
     monkeypatch.setenv("PATTERNSTUDIO_KAFKA_SASL_PASSWORD", SECRET)
     monkeypatch.setenv("PATTERNSTUDIO_KAFKA_CLIENT_ID", "shared")
+    monkeypatch.setenv("PATTERNSTUDIO_KAFKA_SASL_USERNAME", "reader")
     confs: list[dict[str, Any]] = []
 
     class Client:
@@ -136,6 +137,7 @@ def test_every_client_of_the_worker_gets_the_options(
     assert code == 0
     assert [c["sasl.password"] for c in confs] == [SECRET] * 3  # rules, alerts, dead letters
     assert [c["client.id"] for c in confs] == ["shared", "mine", "mine"]
+    assert "connecting to Kafka at b:1 as the user 'reader'" in caplog.text
     assert SECRET not in caplog.text
 
 

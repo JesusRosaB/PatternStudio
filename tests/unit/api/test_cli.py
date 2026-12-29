@@ -467,6 +467,22 @@ def test_weak_authentication_is_logged(
         assert len(messages) == 1 and warning in messages[0]
 
 
+def test_the_log_names_the_user_of_kafka_and_not_its_password(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def refuse(*_: Any) -> None:
+        raise ValueError("enough")
+
+    monkeypatch.setenv("PATTERNSTUDIO_KAFKA_SASL_USERNAME", "api")
+    monkeypatch.setenv("PATTERNSTUDIO_KAFKA_SASL_PASSWORD", "hunter2")
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+    monkeypatch.setattr("patternstudio.api.__main__.build_replica", refuse)
+    with caplog.at_level("INFO"):
+        assert main(["serve", *REPLICATED]) == 2
+    assert "connecting to Kafka at k:9092 as the user 'api'" in caplog.text
+    assert "hunter2" not in caplog.text
+
+
 def test_graceful_timeout_outlasts_a_dry_run_and_an_ingestion() -> None:
     assert graceful_timeout_s(Settings()) == 15
     assert graceful_timeout_s(Settings(dryrun_timeout_s=30.5)) == 36
