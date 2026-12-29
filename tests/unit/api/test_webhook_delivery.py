@@ -256,7 +256,7 @@ def test_progress_is_written_once_per_second_and_on_handover(world: World) -> No
     wait_until(lambda: len(world.receiver.of("a")) == world.alerts.count)
     times = [at for at, _ in world.topic.written_at]
     assert 2 <= len(times) <= 4
-    assert all(b - a >= 0.99 for a, b in itertools.pairwise(times))
+    assert all(b - a > 0.5 for a, b in itertools.pairwise(times))  # the first can be recorded late
     world.alerts.add()
     wait_until(lambda: len(world.receiver.of("a")) == world.alerts.count)
     one.stop(1)
@@ -333,9 +333,17 @@ def test_what_counts_as_a_contact(world: World) -> None:
     with world.topic.lock:
         world.topic.members.append(member)
     wait_until(one.in_contact)
+
+    def cut_off() -> bool:
+        with world.topic.lock:  # an answer that is on its way still arrives
+            member.cut_off = not member.answers
+        return member.cut_off
+
     # an answer that took too long says how it was when the question was sent
-    member.cut_off = True
-    wait_until(lambda: not one.in_contact() and bool(member.unanswered))
+    wait_until(cut_off)
+    wait_until(lambda: bool(member.unanswered))
+    time.sleep(0.35)  # now the question itself is older than the session timeout
+    assert not one.in_contact()
     member.commit = lambda **_: None  # type: ignore[method-assign]
     member.reconnect()
     wait_until(lambda: not member.answers)
@@ -517,11 +525,21 @@ def test_a_long_replay_gives_its_place_to_one_that_waits(world: World) -> None:
     for name in "ab":
         world.receiver.answers[name] = slowly
         world.hook(name, start=begin)
-    world.instance(world.log(alert_buffer=3), max_replays=1, turn_s=0.1)
+    world.instance(world.log(alert_buffer=3), max_replays=1, turn_s=0.5)
     wait_until(lambda: {name for name, _ in world.receiver.got} == {"a", "b"})
     assert max(len(world.receiver.of(name)) for name in "ab") < 57  # the first is not done
     world.settled("a", "b")
     assert all(len(world.receiver.of(name)) == 60 for name in "ab")
+
+
+def test_a_turn_that_is_too_short_to_begin_still_gets_somewhere(world: World) -> None:
+    """Else two that wait for each other would give up their places forever."""
+    world.alerts.fill(9)
+    for name in "ab":
+        world.hook(name, start=Cursor("topic-A", (0, 0, 0)))
+    world.instance(world.log(alert_buffer=3), max_replays=1, turn_s=0.0)
+    world.settled("a", "b")
+    assert all(len(world.receiver.of(name)) == 9 for name in "ab")
 
 
 def test_what_retention_removed_is_counted(world: World, caplog: pytest.LogCaptureFixture) -> None:

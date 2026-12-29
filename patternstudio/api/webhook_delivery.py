@@ -283,7 +283,8 @@ class _Runner:
         if turns.must_wait(self):
             self._stopped.wait(_READ_S)
             return
-        begin = None if self.progress is None else self.progress.cursor()
+        before = self.progress
+        begin = None if before is None else before.cursor()
         stream = self._stream = self._tools.alerts.subscribe_from(begin, counted=False)
         if stream.replaying and not turns.take(self):
             stream.close()  # first, or it would leave the queue
@@ -292,8 +293,8 @@ class _Runner:
         while self._stream is stream and not self._stopped.is_set():
             if not stream.replaying:
                 turns.leave(self)
-            elif turns.is_over(self):
-                return
+            elif self.progress != before and turns.is_over(self):
+                return  # not before it got anywhere: else a slow start would never end
             step = stream.get(_READ_S)
             place = stream.place()
             if step is not None and place is not None:
