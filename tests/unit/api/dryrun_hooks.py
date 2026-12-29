@@ -19,3 +19,10 @@ def sleep_then_empty(conn: Any, payload: bytes) -> None:
     time.sleep(2)
     conn.send({"matches": [], "event_errors": [], "stats": {}})
     conn.close()
+
+
+def send_then_linger(conn: Any, payload: bytes) -> None:
+    """A good result from a child that is still ending when the parent cleans up."""
+    conn.send({"matches": [], "event_errors": [], "stats": {}})
+    conn.close()
+    time.sleep(0.2)
