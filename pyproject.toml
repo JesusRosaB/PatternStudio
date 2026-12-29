@@ -60,6 +60,7 @@ include = [
     "/examples",
     "/docs/api.md",
     "/docs/api/openapi.json",
+    "/docs/high-availability.md",
     "/docs/load-test.md",
     "/docs/runtime.md",
     "/docs/v1-compat-notes.md",

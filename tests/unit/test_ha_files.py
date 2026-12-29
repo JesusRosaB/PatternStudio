@@ -1,0 +1,437 @@
+"""docker-compose.ha.yml and the scripts of deploy/ha: what must hold for three machines to survive the
+loss of one, without Docker. ``tests/integration/test_ha_stack.py`` starts them."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+HA = ROOT / "deploy" / "ha"
+COMPOSE = (ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8")
+WORKER = (ROOT / "docker-compose.worker.yml").read_text(encoding="utf-8")
+INIT = (HA / "init.sh").read_text(encoding="utf-8")
+IMAGE = "apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069"
+THREE = ",".join(f"${{PATTERNSTUDIO_HOST_{n}:?}}:9094" for n in (1, 2, 3))
+MIB = {"m": 1, "g": 1024}
+
+
+def _service(name: str) -> str:
+    body = COMPOSE.partition("\nservices:\n")[2].partition("\nvolumes:\n")[0] + "\n"
+    found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)+)", body, re.MULTILINE)
+    assert found, name
+    return found[1]
+
+
+def _settings(service: str) -> dict[str, str]:
+    """The environment of a service; comments are cut off."""
+    block = _service(service).partition("    environment:\n")[2]
+    block = re.split(r"^    \w", block, maxsplit=1, flags=re.MULTILINE)[0]
+    pairs = re.findall(r"^      (\w+): *(.*?)(?: +#.*)?$", block, re.MULTILINE)
+    return {name: value.strip('"') for name, value in pairs}
+
+
+def _limit(service: str) -> int:
+    found = re.search(
+        r"^    mem_limit: (?:\$\{\w+:-)?(\d+)([mg])\b", _service(service), re.MULTILINE
+    )
+    assert found, service
+    return int(found[1]) * MIB[found[2]]
+
+
+KAFKA = _settings("kafka")
+
+
+# ------------------------------------------------------------ the Compose file
+def test_every_listener_has_tls_and_a_password() -> None:
+    protocols = dict(p.split(":") for p in KAFKA["KAFKA_LISTENER_SECURITY_PROTOCOL_MAP"].split(","))
+    listeners = {item.partition("://")[0] for item in KAFKA["KAFKA_LISTENERS"].split(",")}
+    assert protocols == dict.fromkeys(listeners, "SASL_SSL") and len(listeners) == 2
+    assert "PLAINTEXT" not in COMPOSE
+    assert KAFKA["KAFKA_INTER_BROKER_LISTENER_NAME"] in listeners
+    assert KAFKA["KAFKA_CONTROLLER_LISTENER_NAMES"] in listeners
+    assert KAFKA["KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM"] == "https"
+
+
+def test_only_the_broker_logs_in_at_the_controllers() -> None:
+    controllers = _service("kafka").partition("CONTROLLER_PLAIN_SASL_JAAS_CONFIG:")[2]
+    controllers = controllers.partition(";")[0]
+    assert re.findall(r"user_(\w+)=", controllers) == ["broker"]
+    clients = _service("kafka").partition("CLIENTS_PLAIN_SASL_JAAS_CONFIG:")[2].partition(";")[0]
+    assert re.findall(r"user_(\w+)=", clients) == ["broker", "worker", "api", "producer"]
+
+
+def test_what_is_confirmed_is_on_two_machines() -> None:
+    expected = {
+        "KAFKA_DEFAULT_REPLICATION_FACTOR": "3",
+        "KAFKA_MIN_INSYNC_REPLICAS": "2",
+        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "3",
+        "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "3",
+        "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR": "2",
+        "KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE": "false",
+        "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false",
+    }
+    assert {name: KAFKA.get(name) for name in expected} == expected
+
+
+def test_what_no_permission_allows_is_refused() -> None:
+    authorizer = "org.apache.kafka.metadata.authorizer.StandardAuthorizer"
+    assert KAFKA["KAFKA_AUTHORIZER_CLASS_NAME"] == authorizer
+    assert KAFKA["KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND"] == "false"
+    assert KAFKA["KAFKA_SUPER_USERS"] == "User:broker"
+
+
+def test_a_node_fits_in_two_gigabytes() -> None:
+    assert _limit("kafka") + _limit("worker") + _limit("api") <= 2048
+    heap = re.fullmatch(r"-Xms(\d+)m -Xmx(\d+)m", KAFKA["KAFKA_HEAP_OPTS"])
+    assert heap and int(heap[2]) <= _limit("kafka") * 0.6  # Java needs more than its heap
+
+
+def test_the_image_is_pinned() -> None:
+    assert f"x-kafka-image: &kafka-image {IMAGE}\n" in COMPOSE
+    assert re.findall(r"^    image: (.*)$", COMPOSE, re.MULTILINE) == [
+        "*kafka-image", "*kafka-image", "patternstudio-runtime:dev", "patternstudio-api:dev",
+    ]  # fmt: skip
+
+
+def test_only_kafka_is_published_on_the_network() -> None:
+    ports = re.findall(r'^      - "([^"]+:\d+)"', COMPOSE, re.MULTILINE)
+    bind = "PATTERNSTUDIO_BIND_ADDRESS:?"
+    assert [p.partition("}:")[2] for p in ports if bind in p] == ["9094:9094", "9093:9093"]
+    others = [p for p in ports if bind not in p]
+    # the API too while it has no TLS
+    assert others == [
+        "127.0.0.1:9111-9120:9100",
+        "${PATTERNSTUDIO_API_BIND_ADDRESS:-127.0.0.1}:8000:8000",
+    ]
+
+
+def test_every_client_knows_the_three_machines() -> None:
+    assert COMPOSE.count(f"--bootstrap={THREE}\n") == 2
+    assert f"x-bootstrap: &bootstrap {THREE}\n" in COMPOSE
+    assert _settings("init")["BOOTSTRAP"] == "*bootstrap"
+    voters = ",".join(f"{n}@${{PATTERNSTUDIO_HOST_{n}:?}}:9093" for n in (1, 2, 3))
+    assert KAFKA["KAFKA_CONTROLLER_QUORUM_VOTERS"] == voters
+
+
+def test_workers_have_the_same_options_as_those_of_other_machines() -> None:
+    """A partition can move to any of them."""
+
+    def options(text: str) -> list[str]:
+        [command] = re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE)
+        lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
+        return [line for line in lines if not line.startswith("bootstrap=")]
+
+    assert options(COMPOSE) == options(WORKER)
+    assert "${PATTERNSTUDIO_CLUSTER_USER:-patternstudio}" in WORKER
+    assert "      - --config-topic=patternstudio.config\n" in COMPOSE and "--db" not in COMPOSE
+
+
+def test_the_api_outlasts_a_change_of_leader_and_has_time_to_stop() -> None:
+    settings = _settings("api")
+    assert settings["PATTERNSTUDIO_API_INGEST_TIMEOUT_S"] == "30"
+    assert "    stop_grace_period: 80s\n" in _service("api")  # docs/api.md
+
+
+def test_the_check_runs_at_every_start_of_kafka() -> None:
+    """Not as a service of its own: after a power cut Docker starts the containers without Compose."""
+    service = _service("kafka")
+    assert '    entrypoint: ["/bin/sh", "/ha/check-node.sh"]\n' in service
+    assert ' && exec /etc/kafka/docker/run"]\n' in service
+
+
+@pytest.mark.parametrize("name", ["kafka", "worker", "api"])
+def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
+    service = _service(name)
+    assert "restart: unless-stopped" in service and "logging: *logging" in service
+    assert "read_only: true" in service and "cap_drop: [ALL]" in service
+
+
+def test_passwords_have_no_default() -> None:
+    secrets = re.findall(r"\$\{(PATTERNSTUDIO_\w*(?:PASSWORD|TOKENS|CLUSTER_ID))(.*?)\}", COMPOSE)
+    assert len(secrets) > 8 and all(rest.startswith(":?") for _, rest in secrets)
+
+
+def test_the_example_names_every_variable() -> None:
+    names = set(re.findall(r"\$\{(PATTERNSTUDIO_\w+)", COMPOSE))
+    example = (HA / "node.env.example").read_text(encoding="utf-8")
+    assert names == set(re.findall(r"^#?(PATTERNSTUDIO_\w+)=", example, re.MULTILINE))
+
+
+# ------------------------------------------------------------ topics and permissions
+def test_init_makes_the_topics() -> None:
+    lines = re.findall(r'^  echo "(patternstudio\.\S+) (\S+) (.*)"$', INIT, re.MULTILINE)
+    topics = {name: (partitions, settings.split()) for name, partitions, settings in lines}
+    compacted = {t: p for t, (p, s) in topics.items() if "cleanup.policy=compact" in s}
+    assert compacted == {
+        "patternstudio.rules": "1", "patternstudio.state": "6",
+        "patternstudio.config": "1", "patternstudio.webhooks": "12",
+    }  # fmt: skip
+    assert set(topics) - set(compacted) == {
+        "patternstudio.events", "patternstudio.alerts", "patternstudio.dead-letter",
+    }  # fmt: skip
+    assert "message.timestamp.type=LogAppendTime" in topics["patternstudio.events"][1]
+    assert "REPLICAS=3\n" in INIT and INIT.count("min.insync.replicas=2 $settings") == 2
+
+
+def test_the_rows_of_the_guide_are_what_init_allows() -> None:
+    """docs/high-availability.md has the topics and permissions for another cluster."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    for name in re.findall(r'^  echo "(patternstudio\.\S+) ', INIT, re.MULTILINE):
+        assert f"| `{name}` |" in guide, name
+    kinds = {"topic": "topic", "group": "group", "transactional-id": "transactional id"}
+    allowed = set()
+    for user, operations, resource in re.findall(
+        r"^allow (\w+) (\S+) (--.*?)(?:  #.*)?$",
+        INIT.replace("$topic", "patternstudio"),
+        re.MULTILINE,
+    ):
+        prefix = " with the prefix" if resource.endswith("-type prefixed") else ""
+        for kind, name in re.findall(r"--(topic|group|transactional-id) (\S+)", resource):
+            allowed.add((user, kinds[kind] + prefix, name, operations.replace(",", ", ")))
+    said = set()
+    for user, resource, operations in re.findall(
+        r"^\| `(worker|api|producer)` \| ((?:topic|group|transactional).*?) \| (.*?) \|$",
+        guide,
+        re.MULTILINE,
+    ):
+        kind = re.sub(r"^(topic|group|transactional id)s", r"\1", resource.partition(" `")[0])
+        said |= {(user, kind, name, operations) for name in re.findall(r"`(.+?)`", resource)}
+    assert said == allowed and len(allowed) == 16
+
+
+# ------------------------------------------------------------ the scripts
+def _bash() -> str | None:
+    if sys.platform != "win32":
+        return shutil.which("bash")
+    git = shutil.which("git")  # the bash of Windows itself starts a Linux machine
+    found = [p / "usr/bin/bash.exe" for p in Path(git).parents] if git else []
+    return next((str(p) for p in found if p.exists()), None)
+
+
+BASH = _bash()
+needs_bash = pytest.mark.skipif(BASH is None, reason="bash is not installed")
+
+
+def _run(script: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    assert BASH
+    return subprocess.run(
+        [BASH, (HA / script).as_posix(), *args],
+        env=os.environ | env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+
+
+def _openssl(*args: str) -> str:
+    assert BASH
+    done = subprocess.run(
+        [BASH, "-c", 'openssl "$@"', "openssl", *args],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+    )  # fmt: skip
+    return done.stdout + done.stderr
+
+
+@needs_bash
+def test_certificates(tmp_path: Path) -> None:
+    ca, node = tmp_path / "ca", tmp_path / "ca" / "node1"
+    assert _run("make-certs.sh", "ca", ca.as_posix()).returncode == 0
+    made = _run("make-certs.sh", "node", ca.as_posix(), "node1", "192.168.1.11,node1.lan")
+    assert made.returncode == 0, made.stderr
+    assert {p.name for p in node.iterdir()} == {"node.key", "node.crt", "ca.pem"}
+    assert {p.name for p in ca.iterdir()} == {"ca.key", "ca.pem", "node1"}
+    crt = (node / "node.crt").as_posix()
+    dates = _openssl("x509", "-in", crt, "-noout", "-startdate", "-enddate")
+    start, end = (
+        datetime.strptime(" ".join(d.split()), "%b %d %H:%M:%S %Y GMT")
+        for d in re.findall(r"=(.*)", dates)
+    )
+    assert (end - start).days == 825
+    verify = ("verify", "-x509_strict", "-CAfile", (ca / "ca.pem").as_posix())
+    for name in (("-verify_ip", "192.168.1.11"), ("-verify_hostname", "node1.lan")):
+        assert "node.crt: OK" in _openssl(*verify, *name, crt)
+    assert "mismatch" in _openssl(*verify, "-verify_ip", "192.168.1.12", crt)
+    if sys.platform != "win32":
+        assert {(p.stat().st_mode & 0o777) for p in (ca / "ca.key", node / "node.key")} == {0o600}
+
+    key = (ca / "ca.key").read_bytes()
+    assert _run("make-certs.sh", "ca", ca.as_posix()).returncode == 1  # nothing is overwritten
+    assert _run("make-certs.sh", "node", ca.as_posix(), "node1", "10.0.0.1").returncode == 1
+    assert (ca / "ca.key").read_bytes() == key
+
+
+@needs_bash
+def test_a_wrong_address_or_name_makes_no_certificate(tmp_path: Path) -> None:
+    ca = tmp_path.as_posix()
+    assert _run("make-certs.sh", "ca", ca).returncode == 0
+    for name, address in (("n", "a b;c"), ("../n", "10.0.0.1"), ("n", "10.0.0.1,$x"), ("n", ",")):
+        assert _run("make-certs.sh", "node", ca, name, address).returncode != 0, (name, address)
+    assert {p.name for p in tmp_path.iterdir()} == {"ca.key", "ca.pem"}
+
+
+def _env(text: str) -> dict[str, str]:
+    pairs = (line.split("=", 1) for line in text.splitlines() if line and line[0] != "#")
+    return {name: value for name, value in pairs}
+
+
+@needs_bash
+def test_a_new_cluster_has_an_id_and_four_passwords() -> None:
+    values = _env(_run("new-cluster.sh").stdout)
+    assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{21}", values["PATTERNSTUDIO_CLUSTER_ID"])
+    users = {n for n in values if n.endswith("_PASSWORD")}
+    assert users == {f"PATTERNSTUDIO_{u}_PASSWORD" for u in ("BROKER", "WORKER", "API", "PRODUCER")}
+    assert len({values[n] for n in users}) == 4
+    assert all(re.fullmatch(r"[0-9a-f]{48}", values[n]) for n in users)
+    assert _env(_run("new-cluster.sh").stdout) != values
+
+
+@needs_bash
+def test_the_env_files_of_a_new_cluster(tmp_path: Path) -> None:
+    out = tmp_path / "env"
+    hosts = "10.0.0.1,10.0.0.2,node3.lan"
+    done = _run("new-cluster.sh", out.as_posix(), hosts)
+    assert done.returncode == 0, done.stderr
+    nodes = [_env((out / f"node{n}.env").read_text(encoding="utf-8")) for n in (1, 2, 3)]
+    own = ("PATTERNSTUDIO_NODE", "PATTERNSTUDIO_HOST", "PATTERNSTUDIO_BIND_ADDRESS")
+    assert [[node.pop(name) for name in own] for node in nodes] == [
+        ["1", "10.0.0.1", "10.0.0.1"], ["2", "10.0.0.2", "10.0.0.2"], ["3", "node3.lan", ""],
+    ]  # fmt: skip
+    assert nodes[0] == nodes[1] == nodes[2]
+    worker = _env((out / "worker.env").read_text(encoding="utf-8"))
+    assert worker["PATTERNSTUDIO_BOOTSTRAP"] == "10.0.0.1:9094,10.0.0.2:9094,node3.lan:9094"
+    password = nodes[0]["PATTERNSTUDIO_WORKER_PASSWORD"]
+    assert worker["PATTERNSTUDIO_CLUSTER_PASSWORD"] == password and len(password) == 48
+    assert set(worker) == set(re.findall(r"\$\{(PATTERNSTUDIO_(?!WORKER_MEMORY)\w+)", WORKER))
+    assert not any(value in done.stdout for value in nodes[0].values() if len(value) > 20)
+    if sys.platform != "win32":
+        assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o600}
+    assert _run("new-cluster.sh", out.as_posix(), hosts).returncode == 1  # not overwritten
+    for wrong in ("10.0.0.1,10.0.0.2", "10.0.0.1,10.0.0.1,10.0.0.2", "a,b,c d"):
+        assert _run("new-cluster.sh", (tmp_path / "x").as_posix(), wrong).returncode == 1
+    assert not (tmp_path / "x").exists()
+
+
+# ------------------------------------------------------------ check-node.sh
+class Node:
+    """What the check looks at; ``clock`` is what ``adjtimex`` says."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        for name in ("certs", "data", "bin", "sys"):
+            (path / name).mkdir()
+        for name in ("node.key", "node.crt", "ca.pem"):
+            (path / "certs" / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
+        self.mountinfo = "1 0 0:1 / / rw - overlay overlay rw\n"
+        self.clock("0 (clock synchronized)")
+
+    def clock(self, value: str) -> None:
+        tool = self.path / "bin" / "adjtimex"
+        tool.write_text(
+            f"#!/bin/sh\necho '    return value: {value}'\n", encoding="utf-8", newline="\n"
+        )
+        tool.chmod(0o755)
+
+    def check(self, *command: str, **env: str) -> subprocess.CompletedProcess[str]:
+        (self.path / "mountinfo").write_text(self.mountinfo, encoding="utf-8", newline="\n")
+        return _run(
+            "check-node.sh",
+            *command,
+            **{
+                "PATH": f"{self.path / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                "PATTERNSTUDIO_NODE": "2",
+                "PATTERNSTUDIO_HOST": "b",
+                "PATTERNSTUDIO_HOSTS": "a b c",
+                "CERTS": (self.path / "certs").as_posix(),
+                "SYS": (self.path / "sys").as_posix(),
+                "MOUNTINFO": (self.path / "mountinfo").as_posix(),
+                "KAFKA_LOG_DIRS": (self.path / "data").as_posix(),
+                "KAFKA_SSL_KEYSTORE_LOCATION": (self.path / "node.pem").as_posix(),
+                **env,
+            },
+        )
+
+
+@pytest.fixture
+def node(tmp_path: Path) -> Node:
+    if BASH is None:
+        pytest.skip("bash is not installed")
+    return Node(tmp_path)
+
+
+def test_a_node_in_order_starts_the_command(node: Node) -> None:
+    done = node.check("echo", "kafka starts")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "kafka starts\n", "check-node: ok\n")
+    assert (node.path / "node.pem").read_text(encoding="utf-8") == "node.key\nnode.crt\n"
+
+
+def test_the_env_file_of_another_machine_is_noticed(node: Node) -> None:
+    done = node.check("echo", "kafka starts", PATTERNSTUDIO_NODE="3")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert "PATTERNSTUDIO_HOST_3 is 'c'" in done.stderr
+    assert "must be 1, 2 or 3" in node.check(PATTERNSTUDIO_NODE="4").stderr
+
+
+@pytest.mark.parametrize("name", ["node.key", "node.crt", "ca.pem"])
+def test_a_missing_certificate_file_is_named(node: Node, name: str) -> None:
+    (node.path / "certs" / name).unlink()
+    done = node.check("echo", "kafka starts")
+    assert (done.returncode, done.stdout) == (1, "")
+    assert f"/certs/{name} does not exist" in done.stderr
+
+
+def test_kafka_waits_for_the_clock(node: Node) -> None:
+    node.clock("5 (clock not synchronized)")
+    done = node.check("echo", "started", PATTERNSTUDIO_CLOCK_CHECK="warn")
+    assert done.stdout == "started\n" and "WARNING: the clock of this machine is not" in done.stderr
+    # adjtimex sets it right when it is asked for the third time
+    tool = node.path / "bin" / "adjtimex"
+    count = (node.path / "count").as_posix()
+    tool.write_text(
+        f"#!/bin/sh\necho x >> '{count}'\n"
+        f"[ $(wc -l < '{count}') -ge 3 ] && echo 'return value: 0' || echo 'return value: 5'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n"
+    assert done.stderr.count("waiting: the clock") == 1
+    assert (node.path / "count").read_text(encoding="utf-8").count("x") == 3
+
+
+def test_a_clock_that_cannot_be_read_is_only_a_warning(node: Node) -> None:
+    (node.path / "bin" / "adjtimex").write_text(
+        "#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n"
+    )
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n" and "cannot be read" in done.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symbolic links and names with a colon")
+@pytest.mark.parametrize("kind, warned", [("SD", True), ("MMC", False)])
+def test_an_sd_card_gives_a_warning_and_an_emmc_does_not(
+    node: Node, kind: str, warned: bool
+) -> None:
+    disk = node.path / "sys" / "devices" / "mmcblk0"
+    (disk / "mmcblk0p2").mkdir(parents=True)
+    (disk / "device").mkdir()
+    (disk / "device" / "type").write_text(f"{kind}\n", encoding="utf-8")
+    links = node.path / "sys" / "dev" / "block"
+    links.mkdir(parents=True)
+    (links / "179:2").symlink_to(disk / "mmcblk0p2")
+    data = (node.path / "data").as_posix()
+    node.mountinfo += (
+        f"2 1 179:2 /vol {data} rw - ext4 /dev/mmcblk0p2 rw\n3 1 8:1 / /other rw - ext4 x rw\n"
+    )
+    done = node.check("echo", "started")
+    assert done.stdout == "started\n"
+    assert ("on an SD card (mmcblk0)" in done.stderr) is warned
