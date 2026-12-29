@@ -7,13 +7,16 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
-from typing import Any
+from multiprocessing.process import BaseProcess
+from typing import Any, cast
+from unittest.mock import MagicMock
 
 import psutil
 import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.errors import ApiError
+from patternstudio.api.sandbox import DryRunSandbox, _reap
 from patternstudio.api.settings import Settings
 
 from ..timing import join_all, within
@@ -129,8 +132,6 @@ def test_deep_events_reported_by_index_and_no_children_leak() -> None:
 
 @pytest.mark.usefixtures("no_new_child")
 def test_start_failure_releases_everything(monkeypatch: pytest.MonkeyPatch) -> None:
-    from patternstudio.api.sandbox import DryRunSandbox
-
     sb = DryRunSandbox(5.0, 1)
 
     class Boom(sb._ctx.Process):  # type: ignore[name-defined,misc]
@@ -150,3 +151,86 @@ def test_start_failure_releases_everything(monkeypatch: pytest.MonkeyPatch) -> N
     assert ei.value.status == 502
     assert sb._sem.acquire(blocking=False)
     sb._sem.release()
+
+
+def _refuse(self: Any) -> None:
+    """What Windows answers when asked to end a process that is already ending."""
+    raise PermissionError(5, "Access is denied")
+
+
+def _sandbox_refusing_terminate(
+    monkeypatch: pytest.MonkeyPatch, timeout_s: float, target: Any
+) -> DryRunSandbox:
+    sb = DryRunSandbox(timeout_s, 1, target)
+
+    # on the class: the process object is pickled for spawn, so a local subclass will not start
+    monkeypatch.setattr(sb._ctx.Process, "terminate", _refuse)
+    return sb
+
+
+def _run_empty(sb: DryRunSandbox) -> dict[str, Any]:
+    return sb.run(
+        rule={},
+        events=[],
+        final_watermark_ms=None,
+        stream="default",
+        max_event_bytes=10,
+        max_string_len=10,
+    )
+
+
+@pytest.mark.usefixtures("no_new_child")
+def test_refused_terminate_does_not_lose_a_good_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    sb = _sandbox_refusing_terminate(monkeypatch, 30.0, dryrun_hooks.send_then_linger)
+    assert _run_empty(sb)["matches"] == []
+
+
+@pytest.mark.usefixtures("no_new_child")
+def test_refused_terminate_still_kills_a_hung_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    sb = _sandbox_refusing_terminate(monkeypatch, 1.0, dryrun_hooks.sleep_forever)
+    with pytest.raises(ApiError) as ei:
+        _run_empty(sb)
+    assert ei.value.code == "dryrun_timeout"
+
+
+class _FakeChild:
+    """A started process that ends on the first ``join``, or never (``ends=False``)."""
+
+    _popen = object()
+
+    def __init__(self, *, ends: bool) -> None:
+        self.ends = ends
+        self.alive = True
+        self.calls: list[str] = []
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def join(self, timeout: float | None = None) -> None:
+        self.alive = not self.ends
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        _refuse(self)
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        _refuse(self)
+
+    def close(self) -> None:
+        if self.alive:
+            raise ValueError("still running")
+
+
+def test_child_that_is_ending_is_joined_not_terminated() -> None:
+    child = _FakeChild(ends=True)
+    _reap(cast(BaseProcess, child), MagicMock())
+    assert child.calls == []
+
+
+def test_clean_up_does_not_raise_when_everything_is_refused() -> None:
+    child = _FakeChild(ends=False)
+    conn = MagicMock()
+    conn.close.side_effect = OSError("handle is closed")
+    _reap(cast(BaseProcess, child), conn)
+    assert child.calls == ["terminate", "kill"]
