@@ -215,6 +215,14 @@ services:
     tmpfs: [/tmp]
     mem_limit: 640m  # dry-runs, in processes of their own, count too
     logging: *logging
+    # /v2/ready, not /v2/health: "docker compose ps" names an instance that load balancers leave out, for
+    # instance one that cannot confirm its state for 30 s. Docker does not restart it for that
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/v2/ready', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
     environment:
       <<: *client
       PATTERNSTUDIO_KAFKA_SASL_USERNAME: api

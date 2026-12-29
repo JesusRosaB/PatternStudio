@@ -14,6 +14,8 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
+from patternstudio.api.context import CONFIG_POSITION, RULES_POSITION, STALE
+
 ERROR_REF = {"$ref": "#/components/schemas/ErrorResponse"}
 ERROR_SCHEMAS: dict[str, Any] = {
     "ErrorBody": {
@@ -43,34 +45,73 @@ DESCRIPTIONS = {
     "429": "Rate limited or too busy; see Retry-After.",
     "500": "Internal server error.",
     "502": "The AI provider or the runtime failed.",
-    "503": "Backend unavailable, busy for too long, or shutting down.",
+    "503": "Backend unavailable, busy for too long, shutting down, not caught up with the given "
+    "position (not_caught_up), or unable to confirm its state (not_ready).",
 }
 # Statuses beyond the generic ones (401, 422 for inputs, 400 and 413 for bodies, 500), by route.
 EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
     ("post", "/v2/rules"): ("409", "502", "503"),
     ("put", "/v2/rules/{rule_id}"): ("404", "409", "502", "503"),
-    ("get", "/v2/rules/{rule_id}"): ("404",),
+    ("get", "/v2/rules"): ("503",),
+    ("get", "/v2/rules/{rule_id}"): ("404", "503"),
     ("delete", "/v2/rules/{rule_id}"): ("404", "502", "503"),
     ("post", "/v2/rules/{rule_id}/enable"): ("404", "409", "502", "503"),
     ("post", "/v2/rules/{rule_id}/disable"): ("404", "502", "503"),
-    ("get", "/v2/rules/{rule_id}/explain"): ("404",),
-    ("get", "/v2/rules/{rule_id}/versions"): ("404",),
-    ("get", "/v2/rules/{rule_id}/versions/{version}"): ("404",),
+    ("get", "/v2/rules/{rule_id}/explain"): ("404", "503"),
+    ("get", "/v2/rules/{rule_id}/versions"): ("404", "503"),
+    ("get", "/v2/rules/{rule_id}/versions/{version}"): ("404", "503"),
     ("post", "/v2/rules/{rule_id}/versions/{version}/restore"): ("404", "409", "502", "503"),
     ("post", "/v2/dry-run"): ("404", "429", "502"),
-    ("put", "/v2/streams/{name}"): ("409",),
-    ("get", "/v2/streams/{name}"): ("404",),
-    ("delete", "/v2/streams/{name}"): ("404",),
+    ("get", "/v2/streams"): ("503",),
+    ("put", "/v2/streams/{name}"): ("409", "503"),
+    ("get", "/v2/streams/{name}"): ("404", "503"),
+    ("delete", "/v2/streams/{name}"): ("404", "503"),
     ("post", "/v2/events"): ("503",),
     ("post", "/v2/events/{stream}"): ("503",),
     ("get", "/v2/alerts"): ("503",),
     ("get", "/v2/alerts/stream"): ("503",),
     ("post", "/v2/webhooks"): ("409", "429", "503"),
-    ("get", "/v2/webhooks/{webhook_id}"): ("404",),
+    ("get", "/v2/webhooks"): ("503",),
+    ("get", "/v2/webhooks/{webhook_id}"): ("404", "503"),
     ("delete", "/v2/webhooks/{webhook_id}"): ("404", "503"),
     ("post", "/v2/ai-generate"): ("429", "502", "503"),
+    ("get", "/v2/ready"): ("503",),
 }
-OPEN = {("get", "/v2/health")}
+OPEN = {("get", "/v2/health"), ("get", "/v2/ready")}
+CHANGES = {
+    ("post", "/v2/rules"),
+    ("put", "/v2/rules/{rule_id}"),
+    ("delete", "/v2/rules/{rule_id}"),
+    ("post", "/v2/rules/{rule_id}/enable"),
+    ("post", "/v2/rules/{rule_id}/disable"),
+    ("post", "/v2/rules/{rule_id}/versions/{version}/restore"),
+    ("put", "/v2/streams/{name}"),
+    ("delete", "/v2/streams/{name}"),
+    ("post", "/v2/webhooks"),
+    ("delete", "/v2/webhooks/{webhook_id}"),
+}
+_INTEGER = {"type": "integer"}
+CHANGE_HEADERS = {
+    CONFIG_POSITION: {
+        "schema": _INTEGER,
+        "description": "With a config topic: send it with later reads, on any instance, and the "
+        "answer includes this change. Absent on a single server.",
+    }
+}
+RULES_HEADERS = {
+    RULES_POSITION: {
+        "schema": _INTEGER,
+        "description": "With a config topic, when the rules topic was written: the offset after "
+        "the change, as rules_position in the other answers of rule changes.",
+    }
+}
+STALE_HEADERS = {
+    STALE: {
+        "schema": _INTEGER,
+        "description": "With a config topic: for how many seconds nobody has confirmed that this "
+        "instance knows every change. Absent while it is confirmed.",
+    }
+}
 BODY_METHODS = {"post", "put", "patch"}
 
 
@@ -101,7 +142,7 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
             if (method, path) not in OPEN:
                 codes.append("401")
             else:
-                op["security"] = []  # the only open route
+                op["security"] = []  # an open route
             if op.get("parameters") or op.get("requestBody"):
                 codes.append("422")
             if method in BODY_METHODS and op.get("requestBody"):
@@ -119,8 +160,26 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
                     if code == "401"
                     else None,
                 )
+            _document_headers(method, path, op)
             op["summary"] = op.get("summary") or op["operationId"]
     return schema
+
+
+def _document_headers(method: str, path: str, op: dict[str, Any]) -> None:
+    """The headers of design 6.4 in the answers of changes and of reads of the config."""
+    found: dict[str, Any] = {}
+    if (method, path) in CHANGES:
+        found = CHANGE_HEADERS
+        if (method, path) == ("delete", "/v2/rules/{rule_id}"):
+            found = found | RULES_HEADERS
+        codes = [code for code in op["responses"] if code.startswith("2")]
+    elif any(p.get("name") == CONFIG_POSITION for p in op.get("parameters", [])):
+        found = STALE_HEADERS
+        codes = [code for code in op["responses"] if code[0] == "2" or code in ("404", "503")]
+    else:
+        return
+    for code in codes:
+        op["responses"][code]["headers"] = op["responses"][code].get("headers", {}) | found
 
 
 def render_openapi(app: FastAPI) -> str:

@@ -37,6 +37,14 @@ class StoredRuleOut(TypedDict):
     invalid: str | None
 
 
+class RuleChangeOut(StoredRuleOut):
+    """The answer of a rule change: ``rules_position`` is the offset after the change in the rules
+    topic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing
+    was written there, or there is no rules topic."""
+
+    rules_position: int | None
+
+
 class VersionOut(TypedDict):
     version: int
     created_at_ms: int

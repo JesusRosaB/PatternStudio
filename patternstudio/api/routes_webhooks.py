@@ -8,7 +8,7 @@ from fastapi import APIRouter, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.backend import AlertsNotRead
-from patternstudio.api.context import ApiContext, alerts_not_read
+from patternstudio.api.context import ApiContext, alerts_not_read, config_read, position_headers
 from patternstudio.api.errors import ApiError
 from patternstudio.api.schemas import RULE_ID_PATTERN
 from patternstudio.api.webhooks import (
@@ -39,6 +39,7 @@ class WebhooksOut(TypedDict):
 
 def build_webhooks_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2/webhooks", tags=["webhooks"])
+    reads = [config_read(ctx)]
 
     def _find(webhook_id: str) -> Described:
         try:
@@ -60,7 +61,7 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
                 rule_ids=body.rule_ids,
                 description=body.description,
             )
-            ctx.changes.run(lambda change: change.webhooks.add(definition), rules=False)
+            done = ctx.changes.run(lambda change: change.webhooks.add(definition), rules=False)
         except ValueError as exc:  # messages are written for the client, without its values
             raise ApiError(422, "invalid_webhook", str(exc)) from None
         except AlertsNotRead:
@@ -72,24 +73,26 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
                 429, "busy", "too many registrations at once", headers={"Retry-After": "1"}
             ) from None
         response.headers["Location"] = f"/v2/webhooks/{definition.id}"
+        response.headers.update(position_headers(done))
         return ctx.webhooks.created(definition)
 
-    @router.get("", response_model=WebhooksOut)
+    @router.get("", response_model=WebhooksOut, dependencies=reads)
     def list_webhooks() -> WebhooksOut:
         """With a config topic one instance delivers each webhook. The others answer
         ``owned: false`` and ``stats: null``."""
         return {"webhooks": [w.describe() for w in ctx.webhooks.list()]}
 
-    @router.get("/{webhook_id}", response_model=WebhookOut)
+    @router.get("/{webhook_id}", response_model=WebhookOut, dependencies=reads)
     def get_webhook(webhook_id: str) -> WebhookOut:
         return _find(webhook_id).describe()
 
     @router.delete("/{webhook_id}", status_code=204)
-    def delete_webhook(webhook_id: str) -> None:
+    def delete_webhook(webhook_id: str, response: Response) -> None:
         """Alerts still queued for the webhook are not sent."""
         try:
-            ctx.changes.run(lambda change: change.webhooks.remove(webhook_id), rules=False)
+            done = ctx.changes.run(lambda change: change.webhooks.remove(webhook_id), rules=False)
         except WebhookNotFound:
             raise ApiError(404, "webhook_not_found", "webhook not found") from None
+        response.headers.update(position_headers(done))
 
     return router
