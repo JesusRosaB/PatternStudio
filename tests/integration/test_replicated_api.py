@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,7 @@ pytest.importorskip("confluent_kafka")
 pytest.importorskip("fastapi")
 
 import shared_writer as sw
-from replicated import BOOTSTRAP, Api, ThreeApis, documents, rule, wait
+from replicated import BOOTSTRAP, REPO, Api, ThreeApis, documents, rule, wait
 from test_kafka_worker import _worker
 
 
@@ -250,3 +252,101 @@ def test_the_events_topic_becomes_shared_one_instance_after_the_other(
     old.wait_started()
     assert old.http.get("/v2/rules/j").status_code == 200
     assert sum("is now a shared one" in api.logged() for api in three_apis) >= 1
+
+
+def _database(path: Path) -> Path:
+    """As the API of 2.0 leaves it, with rule ``a`` in three versions, ``off`` switched off, ``gone``
+    deleted and one stream."""
+    from patternstudio.api.store import SqliteRuleStore
+    from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
+    from patternstudio.ir.models import Rule
+
+    store = SqliteRuleStore(str(path))
+    for text in ("first", "second", "third"):
+        document = rule("a", "A", description=text)
+        if text == "first":
+            store.create(Rule.model_validate(document), note="made")
+        else:
+            store.replace(Rule.model_validate(document), note=text)
+    store.create(Rule.model_validate(rule("off", "B")))
+    store.set_enabled("off", False)
+    store.create(Rule.model_validate(rule("gone", "C")))
+    store.delete("gone")
+    store.close()
+    streams = SqliteStreamRegistry(str(path))
+    streams.put("sensors", StreamSchema({"t": "string"}, "of the hall"))
+    streams.close()
+    return path
+
+
+def _export(three: ThreeApis, path: Path) -> subprocess.CompletedProcess[str]:
+    command = [
+        sys.executable, "-m", "patternstudio.api", "export-db", "--bootstrap", BOOTSTRAP,
+        "--config-topic", three.topics["config"], str(path),
+    ]  # fmt: skip
+    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    return subprocess.run(
+        command, check=False, capture_output=True, text=True, env=env, timeout=120
+    )
+
+
+def test_a_database_of_2_0_is_imported_once_and_exported(
+    three_apis: ThreeApis, tmp_path: Path
+) -> None:
+    """The upgrade: the rules topic holds what the API of 2.0 published."""
+    from patternstudio.api.store import SqliteRuleStore
+    from patternstudio.ir.models import Rule
+
+    one, two, _ = three_apis
+    db = _database(tmp_path / "rules.db")
+    before = db.read_bytes()
+    old = Rule.model_validate(rule("a", "A", description="third")).model_dump_json().encode()
+    three_apis.stop()
+    three_apis.topics.write("rules", "a", old)
+    one.extra = ["--import-db", str(db)]
+    one.start()
+    one.wait_started()
+    assert "rules.db was imported into config topic" in one.logged(), one.logged()
+    for api in (two, three_apis[2]):
+        api.start()
+    for api in three_apis:
+        api.wait_started()
+    wait(lambda: two.http.get("/v2/rules/a").status_code == 200, "the rule is on instance 2")
+    versions = documents(two.http.get("/v2/rules/a/versions"))["versions"]
+    assert [(v["version"], v["note"]) for v in versions] == [
+        (3, "third"),
+        (2, "second"),
+        (1, "made"),
+    ]
+    assert documents(two.http.get("/v2/rules/off"))["rule"]["enabled"] is False
+    assert two.http.get("/v2/rules/gone").status_code == 404
+    assert [s["name"] for s in documents(two.http.get("/v2/streams"))["streams"]] == ["sensors"]
+    records = _records(three_apis)
+    assert [v for k, v in records if k == b"a"][-2:] == [old, old]  # equal content
+    assert [v for k, v in records if k == b"gone"] == [None]
+    assert db.read_bytes() == before
+
+    one.stop()
+    one.start()  # still with --import-db
+    one.wait_started()
+    wait(lambda: "was already imported on" in one.logged(), "the second start imports nothing")
+    assert _records(three_apis) == records
+
+    out = tmp_path / "out.db"
+    done = _export(three_apis, out)
+    assert done.returncode == 0, done.stdout + done.stderr
+    store = SqliteRuleStore(str(out))
+    try:
+        assert [r.rule_id for r in store.list()] == ["a", "off"]
+        assert [(v.version, v.note) for v in store.versions("a")] == [
+            (1, "made"),
+            (2, "second"),
+            (3, "third"),
+        ]
+    finally:
+        store.close()
+    with sqlite3.connect(out) as conn:
+        assert conn.execute("SELECT name FROM streams").fetchall() == [("sensors",)]
+    conn.close()
+    again = _export(three_apis, out)
+    assert again.returncode == 1 and "exists" in again.stderr

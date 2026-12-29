@@ -15,6 +15,11 @@ has made the events topic a shared one: this instance goes on, but cannot start 
 option. If the reader stops for good, because
 the topic was made again or holds a newer format, the instance goes on answering from what it knows
 and refuses every change.
+
+**Import.** With ``import_from`` the start imports that database first
+(:mod:`patternstudio.api.config_transfer`). An instance that finds an import of another one that has
+begun and not ended is not ready (:meth:`Replica.confirmed_age_s` is infinite) and repairs nothing,
+until the mark of the end is there; it compares and repairs then.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import dataclasses
 import logging
 import threading
 from collections.abc import Callable, Collection, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from patternstudio.api.backend import AlertFeed
@@ -44,6 +50,7 @@ from patternstudio.api.config_store import (
     KafkaStreamRegistry,
     KafkaWebhookStore,
 )
+from patternstudio.api.config_transfer import import_db
 from patternstudio.api.config_writer import (
     ConfigWriter,
     OutcomeUnknown,
@@ -98,9 +105,13 @@ class Replica:
         principal: str = "the user of the API",
         load_timeout_s: float = LOAD_TIMEOUT_S,
         tend_every_s: float = TEND_EVERY_S,
+        import_from: Path | None = None,
     ) -> None:
         self.state: ConfigState = reader.state
-        self.changes = KafkaChanges(writer, reader, max_versions=max_versions, timeout_s=timeout_s)
+        self.kafka_changes = KafkaChanges(
+            writer, reader, max_versions=max_versions, timeout_s=timeout_s
+        )
+        self.changes = self.kafka_changes
         self.rules = KafkaRuleStore(reader)
         self.streams = KafkaStreamRegistry(reader)
         self.webhooks = KafkaWebhookStore(reader)
@@ -113,6 +124,9 @@ class Replica:
         self._principal = principal
         self._load_timeout_s = load_timeout_s
         self._tend_every_s = tend_every_s
+        self._import_from = import_from
+        self._settle_later = False  # an import of another instance had not ended at the start
+        self._gave_up = False  # on that, after the import
         self._stopping = threading.Event()
         self._cancelled = threading.Event()
         self._thread: threading.Thread | None = None
@@ -157,6 +171,36 @@ class Replica:
         # before others are disturbed by a transaction, or it writes into a topic of others
         check_settings(self._reader.topic, self.state, self.expected)
         self._load(self._rules_reader)
+        if self._import_from is not None:
+            import_db(
+                self._import_from, self.kafka_changes, expected=self.expected, timeout_s=limit
+            )
+        if self.importing:
+            log.warning(
+                "the import into config topic %r that began on %s is not complete. This instance "
+                "is not ready, and compares nothing, until it is. If no instance with --import-db "
+                "runs, start one",
+                *(self._reader.topic, self._import_mark()),
+            )
+            self._settle_later = True
+        else:
+            self._settle()
+        self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
+        self._thread.start()
+
+    @property
+    def importing(self) -> bool:
+        """Whether an import has begun and not ended."""
+        meta = self.state.meta
+        return meta is not None and meta.importing is not None
+
+    def _import_mark(self) -> str:
+        meta = self.state.meta
+        return "?" if meta is None or meta.importing is None else meta.importing
+
+    def _settle(self) -> None:
+        """Compare ``["meta"]`` and the rules topic with this instance, and repair."""
+        limit = self._load_timeout_s
         for look in range(1, LOOKS + 1):
             # in this order: see "What is compared" in config_repair
             changed, known = self.state.rules_changed, self.state.rule_stamps()
@@ -176,8 +220,20 @@ class Replica:
                 break
         report = repair(self._writer, self._reader, newest, known=known, end=end, timeout_s=limit)
         self._foreign.add(len(report.foreign))
-        self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
-        self._thread.start()
+
+    def _settle_after_import(self) -> None:
+        if not self._settle_later or self._gave_up or self.importing:
+            return
+        try:
+            self._settle()
+        except Exception as exc:
+            if not isinstance(exc, _SAFE_TO_SHOW):
+                raise
+            log.error("after the import, this instance cannot serve: %s. Restart it", exc)
+            self._gave_up = True  # and it stays not ready
+            return
+        self._settle_later = False
+        log.info("the import into config topic %r is complete", self._reader.topic)
 
     def _load(self, follower: ConfigFollower | RulesFollower) -> None:
         follower.start()
@@ -224,6 +280,7 @@ class Replica:
             rounds += 1
             try:
                 self._writer.serve()
+                self._settle_after_import()
                 said = said or self._check_shared()
                 if rounds % CHECK_EVERY == 0:
                     self._foreign.check()
@@ -239,7 +296,10 @@ class Replica:
         self._reader.stop()
 
     def confirmed_age_s(self) -> float:
-        """For how long nobody has confirmed that :attr:`state` holds everything."""
+        """For how long nobody has confirmed that :attr:`state` holds everything; infinite while an
+        import has not ended."""
+        if self._settle_later or self.importing:
+            return float("inf")
         return self._reader.confirmed_age_s()
 
     def info(self) -> dict[str, Any]:
@@ -327,6 +387,7 @@ def connect(
     max_versions: int,
     timeout_s: float,
     client_config: Mapping[str, Any] | None = None,
+    import_from: Path | None = None,
 ) -> Replica:
     """An instance that is ready to start. ``client_config`` holds connection options."""
     config = dict(client_config or {})
@@ -342,6 +403,7 @@ def connect(
         timeout_s=timeout_s,
         allowed=_ask_allowed(bootstrap, config),
         principal=principal(config),
+        import_from=import_from,
     )
 
 
