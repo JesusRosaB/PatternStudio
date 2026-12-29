@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# a newer run of the same branch ends the older one; a push does not end the nightly run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     if: github.event_name != 'schedule'
@@ -148,11 +153,12 @@ jobs:
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
       - run: python -m pytest -m integration tests/integration --durations=20
+        timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
-        if: failure()
+        if: failure() || cancelled()
         run: docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > kafka.log
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() || cancelled()
         with:
           name: kafka-log
           path: kafka.log
@@ -164,7 +170,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      KAFKA_IMAGE: apache/kafka:4.1.0
+      KAFKA_IMAGE: apache/kafka:4.1.0@sha256:bff074a5d0051dbc0bbbcd25b045bb1fe84833ec0d3c7c965d1797dd289ec88f
       PATTERNSTUDIO_CLUSTER: "1"
       PATTERNSTUDIO_KAFKA: 127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
       PATTERNSTUDIO_NO_SKIPS: "1"
@@ -178,11 +184,12 @@ jobs:
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
       - run: python -m pytest -m integration tests/integration --durations=20
+        timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
-        if: failure()
+        if: failure() || cancelled()
         run: docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > kafka.log
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() || cancelled()
         with:
           name: kafka4-log
           path: kafka.log

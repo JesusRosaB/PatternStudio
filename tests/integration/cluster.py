@@ -30,7 +30,8 @@ BROKERS = (1, 2, 3)
 ANSWER_S = 5.0  # limit of one answer of a broker
 AGREE_S = 20.0  # limit for brokers to know the same
 DOCKER_S = 60.0  # limit of one docker command
-METADATA, LIST_OFFSETS = 3, 2  # numbers of requests in the protocol
+METADATA, LIST_OFFSETS, CREATE_TOPICS = (3, 1), (2, 1), (19, 2)  # requests and their versions
+LABEL = "patternstudio-lab"
 TOOLS = "/opt/kafka/bin"
 
 
@@ -151,16 +152,16 @@ class Cluster:
             _docker("network", "connect", "--alias", alias, NETWORK, self._name(broker))
 
     def pause(self, broker: int) -> None:
-        _docker("pause", self._name(broker))
+        self._command("pause", broker)
 
     def unpause(self, broker: int) -> None:
-        _docker("unpause", self._name(broker))
+        self._command("unpause", broker)
 
     def kill(self, broker: int) -> None:
-        _docker("kill", self._name(broker))
+        self._command("kill", broker)
 
     def start(self, broker: int) -> None:
-        _docker("start", self._name(broker))
+        self._command("start", broker)
 
     def move_leader(self, topic: str, partition: int, broker: int) -> None:
         """Make this broker the preferred leader, and elect it."""
@@ -193,22 +194,63 @@ class Cluster:
         self._until(lambda: self.leader(topic, partition) == broker, said)
 
     def heal_all(self) -> None:
-        """Undo every fault, whoever made it, and wait until the brokers are in sync."""
+        """Undo every fault, whoever made it, and wait until the brokers are in sync and take
+        requests for the controller again. If one cannot be healed, the others still are."""
+        errors = []
         for broker in BROKERS:
-            if self._inspect(broker)["State"]["Paused"]:
-                self.unpause(broker)
-            self.heal(broker)
-            if not self._inspect(broker)["State"]["Running"]:
-                self.start(broker)
+            try:
+                if self._inspect(broker)["State"]["Paused"]:
+                    self.unpause(broker)
+                self.heal(broker)
+                if not self._inspect(broker)["State"]["Running"]:
+                    self.start(broker)
+            except (RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(exc)
+        if errors:
+            raise ExceptionGroup("brokers could not be healed", errors)
         self.wait_in_sync(120)
+        self.wait_forwarding()
+
+    def wait_forwarding(self, timeout_s: float = 90) -> None:
+        """Until every broker passes a request on to the controller and brings the answer back.
+
+        After a cut a broker can wait 30 s for an answer over the old connection, although all
+        are in sync. An admin call that goes through it fails if it has no more time than that."""
+        # one topic, 1 partition, 3 replicas, no assignments, no settings; 5 s; only validated
+        body = struct.pack(">i", 1) + _text("ps-forwarding-check")
+        body += struct.pack(">ihiii?", 1, 3, 0, 0, 5000, True)
+        deadline = time.monotonic() + timeout_s
+        for broker in BROKERS:
+            while problem := self._forwarding_problem(broker, body):
+                assert time.monotonic() < deadline, f"broker {broker} passes nothing on: {problem}"
+                time.sleep(0.2)
 
     # inside
+
+    def _command(self, command: str, broker: int) -> None:
+        self._inspect(broker)  # refuses any other container
+        _docker(command, self._name(broker))
 
     def _name(self, broker: int) -> str:
         return f"{PROJECT}-kafka{broker}-1"
 
     def _inspect(self, broker: int) -> Any:
-        return json.loads(_docker("container", "inspect", self._name(broker)))[0]
+        container = json.loads(_docker("container", "inspect", self._name(broker)))[0]
+        if (container["Config"]["Labels"] or {}).get(LABEL) != "1":
+            raise RuntimeError(
+                f"{self._name(broker)} has no label {LABEL}=1: not a broker for tests"
+            )
+        return container
+
+    def _forwarding_problem(self, broker: int, body: bytes) -> str:
+        try:
+            answer = self._ask(broker, CREATE_TOPICS, body)
+        except OSError as exc:
+            return repr(exc)
+        answer.at += 4 + 4  # throttled for, one topic
+        answer.text()
+        error = answer.number("h")
+        return f"error {error}: {answer.text()}" if error else ""
 
     def _connected(self, container: Any) -> bool:
         return NETWORK in container["NetworkSettings"]["Networks"]
@@ -270,10 +312,10 @@ class Cluster:
         answer.array(topic)
         return View(brokers, partitions)
 
-    def _ask(self, broker: int, request: int, body: bytes) -> _Reader:
-        """Version 1 of the request, over a connection of its own. ``OSError``: no answer."""
+    def _ask(self, broker: int, request: tuple[int, int], body: bytes) -> _Reader:
+        """The answer to a request, over a connection of its own. ``OSError``: no answer."""
         host, port = self.address(broker).split(":")
-        message = struct.pack(">hhi", request, 1, 0) + _text("cluster.py") + body
+        message = struct.pack(">hhi", *request, 0) + _text("cluster.py") + body
         with socket.create_connection((host, int(port)), timeout=ANSWER_S) as connection:
             connection.sendall(struct.pack(">i", len(message)) + message)
             with connection.makefile("rb") as stream:
@@ -317,8 +359,25 @@ class Cluster:
             time.sleep(0.2)
 
 
+def make_topics(admin: Any, new: list[Any]) -> None:
+    """Make the topics (``NewTopic``) and wait until every broker knows them, or leave none."""
+    names = [topic.topic for topic in new]
+    try:
+        for future in admin.create_topics(new).values():
+            future.result(timeout=30)
+        if new[0].replication_factor > 1:
+            wait_known({topic.topic: topic.num_partitions for topic in new})
+    except BaseException:
+        for name, future in admin.delete_topics(names).items():
+            try:
+                future.result(timeout=30)
+            except Exception as exc:  # noqa: BLE001 - the first error is the one that counts
+                print(f"cleanup of {name} failed: {exc}")
+        raise
+
+
 def wait_known(topics: Mapping[str, int]) -> None:
-    """Call it after making topics or adding partitions, with the number of partitions of each.
+    """Call it after adding partitions, with the number of each topic; :func:`make_topics` does it.
 
     The brokers hear of them one after the other, and a consumer that joins a group in between can
     get no partition, for more than a minute (librdkafka 2.15.1)."""

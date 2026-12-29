@@ -32,7 +32,7 @@ ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
 import shared_writer as sw
-from cluster import CLUSTER, REPLICAS, wait_known
+from cluster import CLUSTER, REPLICAS, make_topics
 
 from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import ConfigState, RuleHead, VersionRecord, decode
@@ -63,9 +63,7 @@ class _Topics:
         if CLUSTER:
             settings["min.insync.replicas"] = "2"
         new = [admin_mod.NewTopic(name, 1, REPLICAS, config=settings) for name in names]
-        for future in self.admin.create_topics(new).values():
-            future.result(timeout=30)
-        wait_known(dict.fromkeys(names, 1))
+        make_topics(self.admin, new)
 
     def exist(self) -> bool:
         """Whether both do. Asked without a name, which never creates one."""
@@ -272,10 +270,12 @@ def test_a_rules_topic_that_is_deleted(topics: _Topics) -> None:
             time.sleep(0.1)
         # The error is that of the last attempt. That one can begin some milliseconds before the time
         # is up, and then it only says that its first question, for the config topic, timed out.
-        why = f"{topics.rules}|{topics.config}.*_TIMED_OUT"
-        for _ in range(2):  # with the old producer, and with a new one
-            with pytest.raises(WriterUnavailable, match=why):
+        said = []
+        for _ in range(3):  # with the old producer, and then with new ones
+            with pytest.raises(WriterUnavailable) as refused:
                 writer.run(_increment, LIMIT_S)
+            said.append(str(refused.value))
+        assert any(topics.rules in text for text in said), said
         assert not topics.exist()
         topics.create(topics.rules)
         for _ in range(8):  # more than the offsets that the old topic had

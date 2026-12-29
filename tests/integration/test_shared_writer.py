@@ -91,7 +91,7 @@ ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
 import shared_writer as sw
-from cluster import REPLICAS, wait_known
+from cluster import REPLICAS, make_topics
 from shared_writer import BARRIER, CALL_S, Call, attempt, must_write, open_writer, write
 
 E = ck.KafkaError
@@ -122,10 +122,7 @@ class _Topics:
             admin_mod.NewTopic(self.config, 1, replicas, config=compacted),
             admin_mod.NewTopic(self.rules, 1, replicas),
         ]
-        for future in self.admin.create_topics(new).values():
-            future.result(timeout=30)
-        if replicas > 1:
-            wait_known({self.config: 1, self.rules: 1})
+        make_topics(self.admin, new)
 
     def delete(self) -> None:
         for future in self.admin.delete_topics([self.config, self.rules]).values():

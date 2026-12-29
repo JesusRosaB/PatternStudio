@@ -96,7 +96,12 @@ class _Run:
 
     def topic(self, name: str, partitions: int = 1, **config: str) -> str:
         full = f"ps-time-{name}-{self.id}"
-        _create_topics({full: (partitions, config)})
+        try:
+            _create_topics({full: (partitions, config)})
+        except BaseException:  # in a constructor nobody else can remove those made before
+            _delete_topics(self.made)
+            self.made.clear()
+            raise
         self.made.append(full)
         return full
 

@@ -6,6 +6,8 @@ on this machine.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -18,8 +20,9 @@ pytestmark = pytest.mark.integration
 ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
+import cluster as cluster_module
 import shared_writer as sw
-from cluster import BROKERS, Cluster
+from cluster import BROKERS, Cluster, make_topics
 
 UNCONFIRMED = (
     ck.KafkaError.NOT_ENOUGH_REPLICAS,
@@ -68,12 +71,15 @@ def topic(cluster: Cluster) -> Iterator[str]:
     """A topic with the settings of the cluster, and one confirmed record."""
     name = f"ps-cf-{uuid.uuid4().hex[:8]}"
     admin = admin_mod.AdminClient({"bootstrap.servers": cluster.bootstrap, "log_level": 0})
-    admin.create_topics([admin_mod.NewTopic(name, 1, 3)])[name].result(timeout=30)
-    cluster.wait_in_sync(topics={name: 1})
-    _write(cluster, name, "before")
-    yield name
-    cluster.heal_all()  # a broker that is cut off cannot delete it
-    admin.delete_topics([name])[name].result(timeout=30)
+    make_topics(admin, [admin_mod.NewTopic(name, 1, 3)])
+    try:
+        _write(cluster, name, "before")
+        yield name
+    finally:
+        try:
+            cluster.heal_all()  # a broker that is cut off cannot delete it
+        finally:
+            admin.delete_topics([name])[name].result(timeout=30)
 
 
 def test_cut_leader_answers_but_confirms_nothing(cluster: Cluster, topic: str) -> None:
@@ -139,3 +145,40 @@ def test_everything_is_healed_after_a_test(cluster: Cluster, topic: str) -> None
     cluster.heal_all()  # what the fixture does
     assert cluster.leader(topic) in BROKERS
     assert _values(cluster, topic) == ["before"]
+
+
+def _fake_docker(monkeypatch: pytest.MonkeyPatch, label: dict[str, str], broken: str = "") -> Any:
+    """Three paused containers instead of docker; the commands that change something."""
+    done: list[tuple[str, ...]] = []
+
+    def docker(*args: str, stdin: str | None = None) -> str:
+        if args[:2] == ("container", "inspect"):
+            state = {"Paused": True, "Running": True}
+            networks = {"Networks": {cluster_module.NETWORK: {}}}
+            config = {"Labels": label}
+            return json.dumps([{"State": state, "NetworkSettings": networks, "Config": config}])
+        done.append(args)
+        if broken and args[-1].endswith(broken):
+            raise subprocess.TimeoutExpired("docker", 60)
+        return ""
+
+    monkeypatch.setattr(cluster_module, "_docker", docker)
+    return done
+
+
+@pytest.mark.parametrize("fault", ["cut", "heal", "pause", "unpause", "kill", "start"])
+def test_only_labelled_containers_are_touched(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    done = _fake_docker(monkeypatch, {})
+    with pytest.raises(RuntimeError, match="patternstudio-lab=1"):
+        getattr(Cluster(), fault)(1)
+    assert done == []
+
+
+def test_one_broker_that_cannot_be_healed_does_not_stop_the_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    done = _fake_docker(monkeypatch, {"patternstudio-lab": "1"}, broken="kafka1-1")
+    with pytest.raises(ExceptionGroup, match="could not be healed") as raised:
+        Cluster().heal_all()
+    assert len(raised.value.exceptions) == 1
+    assert [args[0] for args in done] == ["unpause"] * 3

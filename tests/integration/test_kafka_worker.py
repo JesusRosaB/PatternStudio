@@ -40,7 +40,7 @@ if not BOOTSTRAP:
 ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
-from cluster import REPLICAS, wait_known
+from cluster import REPLICAS, make_topics
 
 REPO = Path(__file__).resolve().parents[2]
 KEYS = [f"k{i}" for i in range(12)]
@@ -71,16 +71,16 @@ def _rule(rule_id: str, t: str) -> bytes:
 
 def _create_topics(names: dict[str, tuple[int, dict[str, str]]]) -> None:
     admin = admin_mod.AdminClient({"bootstrap.servers": BOOTSTRAP})
-    futures = admin.create_topics(
+    make_topics(
+        admin,
         [admin_mod.NewTopic(n, num_partitions=p, replication_factor=REPLICAS, config=c)
-         for n, (p, c) in names.items()]
+         for n, (p, c) in names.items()],
     )  # fmt: skip
-    for future in futures.values():
-        future.result(timeout=30)
-    wait_known({name: count for name, (count, _) in names.items()})
 
 
 def _delete_topics(names: list[str]) -> None:
+    if not names:
+        return
     admin = admin_mod.AdminClient({"bootstrap.servers": BOOTSTRAP})
     for future in admin.delete_topics(names).values():
         try:
