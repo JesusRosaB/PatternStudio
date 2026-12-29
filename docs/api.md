@@ -102,11 +102,15 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   `backend_unavailable`), go on answering reads and taking events, and never fill the new topic. The same holds
   when a newer release has written a format that this one does not know. Stop all of them before you start one
   with a new topic.
-- **If the rules topic is deleted, or deleted and made again, while instances run**, they are not ready
-  (`/v2/ready` 503), refuse every change (503 `not_ready`; the first refused one can also be `backend_unavailable`),
-  and go on answering reads. A topic that was made again has another id, and the instances never commit a rule
-  into it: it does not hold the rules that the config topic names. The log says what to do: restore the topic, or,
-  if it was made again, restart all the instances, which write the missing rules into it at their start.
+- **If the rules topic is deleted, or deleted and made again, while instances run**, they refuse every change (503
+  `backend_unavailable`, then `not_ready`), are not ready within seconds (`/v2/ready` 503), and go on answering reads.
+  Before each change an instance asks a broker for the id of the rules topic: a topic that was made again has
+  another one, and no rule is written into it, as it does not hold the rules that the config topic names. The log
+  says what to do: if the topic is missing, create it again; a rules topic that was made again needs a restart of
+  all the API instances, which write the missing rules into it at their start. A topic that is made again in the
+  few milliseconds between that question and the commit of a change is not noticed by that change; the restart
+  repairs it too. Reads go on only for clients that reach the instances directly: a load balancer that checks
+  `/v2/ready` decides where reads go, and it finds all instances not ready at once, since they share the topic.
 - **A change can answer 503 `outcome_unknown`**: Kafka did not confirm it in time, and it may have been made or
   not. This can also happen without a fault, when several instances make changes at the same time. Read the
   object before you repeat the request. After `rules_busy` and `backend_unavailable` nothing was changed.

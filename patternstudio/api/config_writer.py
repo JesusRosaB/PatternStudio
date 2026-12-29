@@ -33,11 +33,13 @@ before, or a rule that is not behind every rule that the state knows. No change 
 until the process is started again. If the new topic has already grown past that offset, the offsets
 cannot tell. For the config topic the reader notices when it asks the brokers the next time, and a
 change made in the seconds before is decided against the old state. For the rules topic the
-offsets are not enough: the refused records of one instance make the new topic longer for the
-others. So before a commit that writes rules, the brokers are asked for the id of the rules topic
-(:meth:`check_rules_topic_with`): another id than the one that was read refuses the change, and
-every later one. A missing topic is never created by this client, whatever the brokers allow: it
-would get their default settings.
+offsets are not enough: the refused records of one instance would make the new topic longer for
+the others. So before each change, and before its transaction begins, a broker is asked for the id
+of the rules topic (:meth:`check_rules_topic_with`): another id than the one that was read, or no
+topic, refuses the change. Nothing is written then, so the offsets of a new topic stay low for
+the others. A topic that is created again between that question and the commit is not noticed by
+the change (the rules reader notices it a few seconds later). A missing topic is never created by
+this client, whatever the brokers allow: it would get their default settings.
 """
 
 from __future__ import annotations
@@ -244,8 +246,8 @@ class ConfigWriter:
         return self._other_topic
 
     def check_rules_topic_with(self, check: Callable[[float], tuple[str, bool] | None]) -> None:
-        """Before a commit that writes rules: ``check(timeout_s)`` says why the rules topic is not
-        the one that was read, and whether for good (``RulesFollower.same_topic``)."""
+        """Before each change: ``check(timeout_s)`` says why the rules topic is not the one that was
+        read, and whether another try may end differently (``RulesFollower.same_topic``)."""
         self._rules_check = check
 
     @property
@@ -275,6 +277,7 @@ class ConfigWriter:
         :class:`RecordTooLarge`."""
         deadline = self._monotonic() + timeout_s
         change = _Change(work, deadline, self._monotonic, rules_topic_may_be_new)
+        self._check_rules_topic(change)  # outside the lock and the transaction: it may wait
         if not self._lock.acquire(timeout=max(0.0, timeout_s)):
             raise RulesBusy("another change of this instance is not finished")
         try:
@@ -387,8 +390,6 @@ class ConfigWriter:
         last = self._store(change, self.config_topic, records)[-1] if records else barrier
         written = Written(value, last + 1, max(offsets) + 1 if offsets else None)
 
-        if offsets and self._rules_check is not None:
-            self._check_rules_topic(change)
         if not change.left():
             raise _Failed("the time was up before the commit")
         change.unknown, change.written, self._open = True, written, False
@@ -398,18 +399,19 @@ class ConfigWriter:
         return written
 
     def _check_rules_topic(self, change: _Change[Any]) -> None:
-        assert self._rules_check is not None
-        found = self._rules_check(change.share())
-        if found is None:
-            return
-        why, for_good = found
-        if not for_good:
-            raise _Failed(why)
-        self._other_topic = (
-            f"{why}. It does not hold the rules that the config topic names. Stop every instance "
-            "before you start one with the new topic, or restore the topic"
-        )
-        raise _Failed(self._other_topic, final=True)
+        """Raises :class:`WriterUnavailable` if the rules topic must not take the change."""
+        while self._rules_check is not None:
+            found = self._rules_check(change.share())
+            if found is None:
+                return
+            why, again = found
+            wait = random.uniform(*RETRY_WAIT_S)
+            if not again or change.left() <= wait:
+                raise WriterUnavailable(
+                    f"{why}. It does not hold the rules that the config topic names: no change is "
+                    "made"
+                )
+            self._closed.wait(wait)
 
     def _created_again(self, topic: str, offset: int, known: str) -> _Failed:
         """No change is made any more by this process: the record that was refused took an offset

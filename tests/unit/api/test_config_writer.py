@@ -880,3 +880,41 @@ def test_a_lost_record_is_written_again(s: _Setup) -> None:
     s.before("config", lambda: s.log.refuse(lost))
     s.run()
     assert s.runs == 2 and s.visible() == ["ours"] and len(s.log.committed(R)) == 1
+
+
+def test_a_rules_topic_created_again_takes_nothing_from_any_instance() -> None:
+    """Asked before the transaction: nothing is written, not even a record that is aborted, which
+    would make the new topic longer than the old one for the others. Here no ``Replica`` makes the
+    instances not ready: only the writers refuse."""
+    from patternstudio.api.errors import ApiError
+    from patternstudio.ir.models import Rule
+
+    from .kafka_changes import RULES, Cluster, rules_follower
+    from .live_rules import threshold
+
+    cluster = Cluster()
+    readers = []
+    try:
+        instances = [cluster.instance(timeout_s=2.0) for _ in range(2)]
+        for instance in instances:
+            reader = rules_follower(cluster.log, check_every_s=60.0)
+            reader.start()
+            assert reader.wait_loaded(10)
+            instance.writer.check_rules_topic_with(reader.same_topic)
+            readers.append(reader)
+        one, two = instances
+        one.do(lambda change: change.rules.create(Rule.model_validate(threshold("a"))))
+        cluster.log.delete(RULES)
+        cluster.log.create(RULES)
+        for n, instance in enumerate((one, two, one, two)):
+            rule = Rule.model_validate(threshold(f"b{n}"))
+            began = time.monotonic()
+            with pytest.raises(ApiError) as refused:
+                instance.do(lambda change, rule=rule: change.rules.create(rule))
+            assert refused.value.code == "backend_unavailable"
+            assert time.monotonic() - began < 1.0  # at once: another try cannot help
+        assert cluster.log.end_of(RULES) == 0
+    finally:
+        for reader in readers:
+            reader.stop()
+        cluster.close()

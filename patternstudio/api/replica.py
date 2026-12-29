@@ -21,7 +21,7 @@ and refuses every change.
 ``not_ready``, and marks its answers to reads as stale (design 6.4). The same holds while the reader
 of the rules topic has a problem, or the writer found that the rules topic is another one: a rules
 topic that was deleted, or deleted and created again, does not hold the rules that the config topic
-names, and a change must not add to it. The log says what to do once.
+names, and a change must not add to it. The log says what to do, at most once a minute.
 
 **Import.** With ``import_from`` the start imports that database first
 (:mod:`patternstudio.api.config_transfer`). An instance that finds an import of another one that has
@@ -90,6 +90,7 @@ LOAD_TIMEOUT_S = 60.0
 TEND_EVERY_S = 1.0
 CHECK_EVERY = 5  # rounds of the thread between two looks for foreign records
 STOP_TIMEOUT_S = 5.0
+SAY_EVERY_S = 60.0  # the longest silence about the same cause of not being ready
 LOOKS = 5  # at both topics, while other instances change rules
 CONFIRMED_S = UNCONFIRMED_S
 """An instance whose state was not confirmed for longer is not ready, and makes no changes."""
@@ -152,6 +153,7 @@ class Replica:
         self._thread: threading.Thread | None = None
         self._positions = _Positions(lambda: self.state.position)
         self._said_unusable: tuple[bool, bool] = (False, False)
+        self._said_at: dict[str, float] = {}
         writer.check_rules_topic_with(rules_reader.same_topic)
 
     def start(self) -> None:
@@ -341,18 +343,26 @@ class Replica:
         return self._writer.refusing or self._rules_reader.problem()
 
     def _say_unusable(self) -> None:
-        now = (self._writer.refusing is not None, self._rules_reader.problem() is not None)
+        """Logs when the rules topic stops or starts taking changes; each cause at most once per
+        ``SAY_EVERY_S``, as a slow broker can make it come and go."""
+        refusing, problem = self._writer.refusing, self._rules_reader.problem()
+        now = (refusing is not None, problem is not None)
         if now == self._said_unusable:
             return
         self._said_unusable = now
-        why = self._unusable()
-        if why is None:
+        cause = "writer" if refusing is not None else "reader" if problem is not None else "well"
+        at = time.monotonic()
+        if at < self._said_at.get(cause, float("-inf")) + SAY_EVERY_S:
+            return
+        self._said_at[cause] = at
+        if cause == "well":
             log.info("rules topic %r can be used again", self._rules_reader.topic)
             return
         log.error(
-            "%s. This instance is not ready and makes no change: restore the rules topic, or, if "
-            "it was deleted and created again, restart the API instances (all of them)",
-            why,
+            "%s. This instance is not ready and makes no change. If the rules topic is missing, "
+            "create it again. A rules topic that was deleted and created again needs a restart of "
+            "all API instances, which write the missing rules into it",
+            refusing or problem,
         )
 
     def confirmed_age_s(self) -> float:

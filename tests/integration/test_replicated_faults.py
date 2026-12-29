@@ -45,7 +45,8 @@ POSITION = "PatternStudio-Config-Position"
 ROUNDS = int(os.environ.get("PATTERNSTUDIO_TEST_ROUNDS", "3"))
 NEXT_WRITER_S = 10.0
 UNREADY_S = 35.0
-"""Not ready 30 s after the last confirmation (design 6.4), which is asked for every 5 s."""
+"""A deliberate change from the brief's 30 s: the product is not ready 30 s after the last
+confirmation (design 6.4), and confirmations are asked for every 5 s, so up to 35 s after a cut."""
 OLD_TAG = "v2.0.0"
 needs_cluster = pytest.mark.skipif(not CLUSTER, reason="PATTERNSTUDIO_CLUSTER is not 1")
 
@@ -279,16 +280,15 @@ def test_instance_stopped_at_each_step(
     texts = _texts(others[0], "a", position)
     print(f"took {took:.1f} s; the stopped one got {answers}; versions {texts}")
     if how == "paused":
+        # The other change was committed while this one was suspended, so version 1 is not the
+        # newest any more: the true answer is 409, or a 503 after which nothing was changed.
         [got] = answers
         assert isinstance(got, httpx.Response), got
-        if got.status_code == 200:  # true: then it is in the history
-            assert list(texts.values()).count("of the stopped one") == 1, texts
+        if got.status_code == 409:
+            assert _code(got) == "version_conflict", got.text
         else:
-            assert got.status_code in (409, 503), got.text
-            assert _code(got) in ("version_conflict", "rules_busy", "outcome_unknown",
-                                  "backend_unavailable", "not_ready"), got.text  # fmt: skip
-            if _code(got) != "outcome_unknown":
-                assert "of the stopped one" not in texts.values(), texts
+            assert got.status_code == 503, got.text
+        assert "of the stopped one" not in texts.values(), texts
         # awake, it says what the others say
         now = api.http.get("/v2/rules/a", headers={POSITION: str(position)})
         assert now.json()["version"] == max(texts), now.text
@@ -413,7 +413,7 @@ def test_topic_deleted(three_apis: ThreeApis, which: str) -> None:
             assert api.http.get("/v2/ready").status_code == 503
             answer = api.http.post("/v2/rules", json=rule("c", "C"))
             assert (answer.status_code, _code(answer)) == (503, "not_ready"), answer.text
-            assert "restart the API instances" in api.logged(), api.logged()
+            assert "needs a restart of all API instances" in api.logged(), api.logged()
 
 
 # -- workers of 2.0 and 2.1 ------------------------------------------------------------------

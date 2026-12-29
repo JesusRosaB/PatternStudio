@@ -87,6 +87,7 @@ class _Setup:
         options = {
             "look": look,
             "read_config": self.log.read_config,
+            "describe": self.log.describe,
             "consumer_factory": self.log.consumer,
             "timeout_s": 2.0,
             "grace_s": 0.2,

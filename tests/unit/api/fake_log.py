@@ -231,6 +231,14 @@ class FakeLog:
         parts = dict.fromkeys(range(len(found.logs)))
         return SimpleNamespace(topics={topic: SimpleNamespace(error=None, partitions=parts)})
 
+    def describe(self, topic: str, timeout_s: float = -1) -> str:
+        """The id of the topic, as ``ConfigFollower`` asks for it (``describe``)."""
+        with self.changed:
+            found = self.topics.get(topic)
+            if found is None:
+                raise LookupError(topic)
+            return found.id
+
     def end_of(self, topic: str, partition: int = 0) -> int:
         with self.changed:
             return len(self.topics[topic].logs[partition])
