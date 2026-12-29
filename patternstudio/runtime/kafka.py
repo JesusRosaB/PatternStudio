@@ -639,9 +639,18 @@ class KafkaSource:
         self._again.clear()
         if self._owned or self._closed:
             return
-        old, self._member = self._consumer, None
-        _close_quietly(old)  # it leaves the group, so that no member of it waits for nothing
-        self._consumer = self._subscribed()
+        try:
+            new = self._subscribed()
+        except Exception as exc:  # noqa: BLE001 - the old one goes on; asked again later
+            why = type(exc).__name__  # the text of the library can quote a secret option
+            logger.warning("no new consumer of group %r: %s", self.config["group.id"], why)
+            return
+        old, self._consumer, self._member = self._consumer, new, None
+        # it leaves the group, so that no member of it waits for nothing; a close that hangs
+        # must not hold up the worker
+        threading.Thread(
+            target=_close_quietly, args=(old,), name="consumer-close", daemon=True
+        ).start()
 
     @property
     def transient_errors(self) -> int:

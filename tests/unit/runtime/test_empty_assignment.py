@@ -4,12 +4,13 @@ again. One that owns nothing because the others own all partitions is healthy.""
 from __future__ import annotations
 
 import logging
+import time as time_module
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from patternstudio.runtime.assignment import EmptyFor, IdleMember, ask_group
+from patternstudio.runtime.assignment import DEADLINE_S, EmptyFor, IdleMember, ask_group
 from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka import KafkaSource
 from patternstudio.runtime.kafka_probe import View
@@ -135,7 +136,11 @@ def test_the_source_joins_again_with_a_new_consumer() -> None:
     source.resubscribe()
     assert len(made) == 1  # only in the thread that polls
     source.poll()
-    assert len(made) == 2 and made[0].closed and made[1].subscribed == ["ev"]
+    assert len(made) == 2 and made[1].subscribed == ["ev"]
+    deadline = time_module.monotonic() + 5
+    while not made[0].closed:  # in a thread of its own
+        assert time_module.monotonic() < deadline
+        time_module.sleep(0.01)
     made[1].rebalance("assign", [("ev", 0)])
     source.poll()
     assert source.assign() == {("ev", 0)}
@@ -155,6 +160,10 @@ class _Reading:
     def __init__(self) -> None:
         self.at: dict[tuple[str, int], tuple[int, int | None]] = {}
         self.again = 0
+        self.owned: int | None = None  # None: as many as positions
+
+    def owned_partitions(self) -> int:
+        return len(self.at) if self.owned is None else self.owned
 
     def positions(self) -> dict[tuple[str, int], tuple[int, int | None]]:
         return dict(self.at)
@@ -198,11 +207,12 @@ def test_a_worker_without_partitions_while_some_have_no_owner_is_unhealthy() -> 
 def test_a_worker_without_partitions_because_the_others_own_all_stays_healthy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monitor, reading, time = _monitor(_Group(6, 6))
+    group = _Group(6, 6)
+    monitor, reading, time = _monitor(group)
     for _ in range(100):  # never unhealthy, not even for one look
         _rounds(monitor, time, 10)
         assert monitor.why() is None
-    assert reading.again == 0
+    assert reading.again == 0 and group.asked >= 1  # asked, and told that all have owners
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
@@ -251,3 +261,103 @@ def test_the_group_is_asked_which_partitions_have_an_owner() -> None:
     # a member that waits for the partitions before it joins: the group has nobody
     admin.state, admin.members = ConsumerGroupState.EMPTY, []
     assert ask() == (3, 0)
+
+
+# ------------------------------------------------------------------------------ review fixes
+def test_a_question_that_hangs_is_no_answer_and_is_not_asked_twice() -> None:
+    """I1: the thread that checks never waits longer than the deadline for the group."""
+    import threading
+    import time as clock
+
+    release = threading.Event()
+    calls: list[float] = []
+
+    def hangs() -> tuple[int, int] | None:
+        calls.append(clock.monotonic())
+        release.wait(30)
+        return (6, 0)
+
+    assert IdleMember("events", ("ev",), "workers", hangs).deadline_s == DEADLINE_S
+    idle = IdleMember("events", ("ev",), "workers", hangs, empty_s=0.0, deadline_s=0.2)
+    try:
+        started = clock.monotonic()
+        assert not idle.check(0) and idle.why is None
+        assert clock.monotonic() - started < 1.0
+        idle._next_ask = float("-inf")  # ask now, while the first question still hangs
+        assert not idle.check(0)
+        assert len(calls) == 1  # no second thread on a client that hangs
+    finally:
+        release.set()
+
+
+def test_after_a_wrong_rejoin_the_group_is_asked_again_soon() -> None:
+    """M4: a member that rejoined for nothing is healthy again after ASK_AGAIN_S."""
+    time, group = _Time(), _Group(6, 0)
+    idle = _idle(group, time)
+    assert not idle.check(0)
+    time.now += 60
+    assert idle.check(0)
+    group.answer = (6, 6)  # the answer before was wrong, or others took them
+    time.now += 10
+    assert not idle.check(0) and idle.why is None
+
+
+def test_after_a_rejoin_the_new_member_is_not_rebuilt_before_its_time() -> None:
+    time, group = _Time(), _Group(6, 0)
+    idle = _idle(group, time)
+    assert not idle.check(0)
+    time.now += 60
+    assert idle.check(0)
+    for _ in range(11):  # asked every 10 s meanwhile, still unowned: wait for the new member
+        time.now += 5
+        assert not idle.check(0) and idle.why is not None
+    time.now += 5
+    assert idle.check(0)
+
+
+def test_the_worker_counts_the_partitions_that_it_owns() -> None:
+    """M1: partitions that wait for the rules have no runtime, but they are owned."""
+    monitor, reading, time = _monitor(_Group(6, 0))
+    reading.owned = 2
+    _rounds(monitor, time, 120)
+    assert monitor.why() is None and reading.again == 0
+
+
+def test_the_source_keeps_its_consumer_if_no_new_one_can_be_made(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """M3: build the new consumer first."""
+    cluster = FakeCluster()
+    source, made = _source(cluster)
+    real = source._factory
+
+    def refused(conf: dict[str, Any]) -> Any:
+        raise RuntimeError("broker-7 hunter2")
+
+    source._factory = refused
+    source.resubscribe()
+    source.poll()
+    assert not made[0].closed and source._consumer is made[0]
+    assert "no new consumer of group 'workers'" in caplog.text and "hunter2" not in caplog.text
+    source._factory = real
+    source.resubscribe()
+    source.poll()
+    assert len(made) == 2 and source._consumer is made[1]
+
+
+def test_the_old_consumer_is_closed_off_the_thread_that_polls() -> None:
+    """M3: a close that hangs does not hold up the worker."""
+    import threading
+    import time as clock
+
+    cluster = FakeCluster()
+    source, made = _source(cluster)
+    release = threading.Event()
+    made[0].close = lambda: release.wait(30)  # type: ignore[method-assign]
+    try:
+        started = clock.monotonic()
+        source.resubscribe()
+        source.poll()
+        assert clock.monotonic() - started < 1.0 and len(made) == 2
+    finally:
+        release.set()

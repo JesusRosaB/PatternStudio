@@ -1417,6 +1417,11 @@ class Worker:
                 out[tp] = (rt.next_offset, end_offset(*tp) if callable(end_offset) else None)
         return out
 
+    def owned_partitions(self) -> int:
+        """How many partitions the source owns, also those without a runtime. For any thread."""
+        assign = getattr(self.source, "assign", None)
+        return len(assign()) if callable(assign) else len(self.positions())
+
     def resubscribe(self) -> None:
         """Join the group again with a new consumer, if the source can. For any thread."""
         again = getattr(self.source, "resubscribe", None)

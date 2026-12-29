@@ -11,6 +11,8 @@ partition is fine, and stays so.
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 import time
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
@@ -20,7 +22,9 @@ logger = logging.getLogger(__name__)
 EMPTY_S = 60.0
 """So long a member may own no partition before the group is asked about it."""
 ASK_AGAIN_S = 10.0
-"""After an answer that tells nothing, such as one during a rebalance."""
+"""After an answer that tells nothing, such as one during a rebalance, and after a new consumer."""
+DEADLINE_S = 10.0
+"""The longest that a question to the group may take."""
 
 GroupAsk = Callable[[], "tuple[int, int] | None"]
 """The partitions of the topics, and how many of them a member of the group owns; ``None`` while
@@ -54,7 +58,13 @@ class EmptyFor:
 class IdleMember:
     """See the module doc. :meth:`check` is called now and then with the number of partitions that
     the member owns; when it returns true, the caller makes a new consumer. ``why`` says what is
-    wrong until the member owns a partition, or the group says that none is without an owner."""
+    wrong until the member owns a partition, or the group says that none is without an owner.
+
+    After a new consumer the group is asked again every ``ASK_AGAIN_S``, so that a wrong answer
+    costs little; the new consumer itself is replaced only after ``empty_s``. ``deadline_s``: the
+    question runs in a thread of its own and is no answer after so long (a call of the client can
+    ignore its timeout); while it still runs, no other one is begun. ``None``: on the calling
+    thread, for tests."""
 
     def __init__(
         self,
@@ -64,9 +74,12 @@ class IdleMember:
         ask: GroupAsk,
         *,
         empty_s: float = EMPTY_S,
+        deadline_s: float | None = DEADLINE_S,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.what = what
+        self.deadline_s = deadline_s
+        self._running: threading.Thread | None = None
         self.topics = tuple(topics)
         self.group = group
         self._ask = ask
@@ -80,26 +93,27 @@ class IdleMember:
         self._empty.restart()
 
     def check(self, owned: int) -> bool:
-        if not self._empty.still(owned == 0):
-            if owned:
-                self.why = None
-                self._next_ask = float("-inf")
+        if owned:
+            self._empty.still(False)
+            self.why = None
+            self._next_ask = float("-inf")
             return False
+        due = self._empty.still(True)
         now = self._monotonic()
-        if now < self._next_ask:
+        if (not due and self.why is None) or now < self._next_ask:
             return False
-        try:
-            answer = self._ask()
-        except Exception as exc:  # noqa: BLE001 - any client error is no answer
-            logger.debug("the group %r could not be asked: %s", self.group, type(exc).__name__)
-            answer = None
+        again = min(ASK_AGAIN_S, self._empty.limit_s)
+        answer = self._answer()
         if answer is None:
-            self._next_ask = now + min(ASK_AGAIN_S, self._empty.limit_s)
+            self._next_ask = now + again
             return False
         total, held = answer
         if held >= total:
             self.why = None
             self._next_ask = now + self._empty.limit_s
+            return False
+        if not due:  # the new consumer has not had its time yet
+            self._next_ask = now + again
             return False
         names = ", ".join(map(repr, self.topics))
         self.why = (
@@ -109,8 +123,32 @@ class IdleMember:
         )
         logger.warning("%s: %s", self.what, self.why)
         self._empty.restart()
-        self._next_ask = float("-inf")
+        self._empty.still(True)  # the new consumer begins now
+        self._next_ask = now + again
         return True
+
+    def _answer(self) -> tuple[int, int] | None:
+        if self.deadline_s is None:
+            return self._call()
+        if self._running is not None and self._running.is_alive():
+            return None  # the last question hangs: not one more client
+        got: queue.SimpleQueue[tuple[int, int] | None] = queue.SimpleQueue()
+        self._running = threading.Thread(
+            target=lambda: got.put(self._call()), name="group-question", daemon=True
+        )
+        self._running.start()
+        try:
+            return got.get(timeout=self.deadline_s)
+        except queue.Empty:
+            logger.debug("the group %r gave no answer in %s s", self.group, self.deadline_s)
+            return None
+
+    def _call(self) -> tuple[int, int] | None:
+        try:
+            return self._ask()
+        except Exception as exc:  # noqa: BLE001 - any client error is no answer
+            logger.debug("the group %r could not be asked: %s", self.group, type(exc).__name__)
+            return None
 
 
 def ask_group(

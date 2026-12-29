@@ -173,7 +173,9 @@ class Monitor:
         worker = self.worker
         if self._idle is None or worker is None:
             return
-        if self._idle.check(len(worker.positions())):
+        # what the consumer owns: partitions that wait for the rules have no position yet
+        owned = getattr(worker, "owned_partitions", None)
+        if self._idle.check(owned() if callable(owned) else len(worker.positions())):
             again = getattr(worker, "resubscribe", None)
             if callable(again):
                 again()

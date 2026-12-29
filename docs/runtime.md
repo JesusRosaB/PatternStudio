@@ -1000,6 +1000,9 @@ do nothing. It answers 503
   created a consumer can join its group before the brokers know the partitions, and then gets none for ever. The log has a `WARNING` that names the
   topics and the group, and the worker joins again with a new consumer; it is healthy again once it has a partition. A worker that has none because
   the others have all of them is healthy. To ask, the user of `--consumer-config` needs Describe on the group, which Read gives.
+  After it joined again it asks every 10 s, so it is healthy again soon if the group says that every partition has an owner; the new consumer
+  itself gets another minute. A question that takes more than 10 s counts as no answer. Not noticed: with several events topics, a member that
+  got the partitions of some of them but not of the others, because it has a partition.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
