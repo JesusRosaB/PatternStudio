@@ -65,9 +65,9 @@ EXTRA: dict[tuple[str, str], tuple[str, ...]] = {
     ("post", "/v2/events/{stream}"): ("503",),
     ("get", "/v2/alerts"): ("503",),
     ("get", "/v2/alerts/stream"): ("503",),
-    ("post", "/v2/webhooks"): ("409", "429"),
+    ("post", "/v2/webhooks"): ("409", "429", "503"),
     ("get", "/v2/webhooks/{webhook_id}"): ("404",),
-    ("delete", "/v2/webhooks/{webhook_id}"): ("404",),
+    ("delete", "/v2/webhooks/{webhook_id}"): ("404", "503"),
     ("post", "/v2/ai-generate"): ("429", "502", "503"),
 }
 OPEN = {("get", "/v2/health")}

@@ -727,6 +727,10 @@
             "title": "Id",
             "type": "string"
           },
+          "owned": {
+            "title": "Owned",
+            "type": "boolean"
+          },
           "rule_ids": {
             "items": {
               "type": "string"
@@ -735,11 +739,18 @@
             "type": "array"
           },
           "stats": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "title": "Stats",
-            "type": "object"
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stats"
           },
           "url": {
             "title": "Url",
@@ -753,7 +764,8 @@
           "rule_ids",
           "description",
           "created_at_ms",
-          "stats"
+          "stats",
+          "owned"
         ],
         "title": "WebhookOut",
         "type": "object"
@@ -3338,6 +3350,7 @@
     },
     "/v2/webhooks": {
       "get": {
+        "description": "With a config topic one instance delivers each webhook. The others answer\n``owned: false`` and ``stats: null``.",
         "operationId": "list_webhooks_v2_webhooks_get",
         "responses": {
           "200": {
@@ -3385,7 +3398,7 @@
         ]
       },
       "post": {
-        "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nBest effort, in memory: registrations are lost when the server restarts. Header values\nand the URL path are never returned.",
+        "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nOn a single server: best effort, in memory, registrations are lost when it restarts. With a\nconfig topic: kept, and every alert is sent at least once, with its ``match_id`` in the\nheader ``Idempotency-Key``. Header values and the URL path are never returned.",
         "operationId": "create_webhook_v2_webhooks_post",
         "requestBody": {
           "content": {
@@ -3485,6 +3498,16 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Create Webhook",
@@ -3559,6 +3582,16 @@
               }
             },
             "description": "Internal server error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Backend unavailable, busy for too long, or shutting down."
           }
         },
         "summary": "Delete Webhook",

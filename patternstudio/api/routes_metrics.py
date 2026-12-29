@@ -27,7 +27,10 @@ def build_metrics_router(ctx: ApiContext) -> APIRouter:
         text = ctx.metrics.render(
             backend=ctx.backend.info() | (ctx.replica.info() if ctx.replica else {}),
             rules_by_status=rules,
-            webhooks=sum_webhook_stats(w.describe()["stats"] for w in ctx.webhooks.list()),
+            webhooks=sum_webhook_stats(
+                stats for w in ctx.webhooks.list() if (stats := w.describe()["stats"]) is not None
+            ),
+            delivery=ctx.webhooks.delivery(),
             sse=ctx.alert_streams.stats(),
         )
         return PlainTextResponse(text, media_type=CONTENT_TYPE)

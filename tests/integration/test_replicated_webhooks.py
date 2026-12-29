@@ -1,0 +1,368 @@
+"""Webhooks of three instances of the API and a real broker, while instances and receivers fail.
+
+Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server; see ``replicated.py``. The instance
+that is cut off reaches the broker through a proxy of this test, at the address that the broker
+advertises on a listener of its own: ``PATTERNSTUDIO_PROXIED=ADVERTISED=REAL``, for example
+``127.0.0.1:33094=127.0.0.1:33095``. Without it that test is skipped.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = pytest.mark.integration
+
+if not os.environ.get("PATTERNSTUDIO_KAFKA"):
+    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
+pytest.importorskip("confluent_kafka")
+pytest.importorskip("fastapi")
+
+from replicated import Api, ThreeApis, Topics, documents, wait
+from test_alert_cursors import Alerts
+
+PROXIED = os.environ.get("PATTERNSTUDIO_PROXIED", "")
+GOES_ON_S = 60.0
+NOTICED_S = 5.0  # the group waits 10 s for an instance: a shorter silence means another one failed
+AWAY_S = 60.0
+
+
+class Receiver:
+    """Records every request: its arrival, ``match_id`` and ``Idempotency-Key``."""
+
+    def __init__(self) -> None:
+        self.got: list[tuple[float, str, str]] = []
+        self.status = 200
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                status = outer.status
+                if status == 200:
+                    entry = (
+                        time.monotonic(),
+                        json.loads(body)["match_id"],
+                        self.headers["Idempotency-Key"],
+                    )
+                    with outer.lock:
+                        outer.got.append(entry)
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/hook"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def names(self) -> list[str]:
+        with self.lock:
+            return [match_id for _, match_id, _ in self.got]
+
+    def longest_silence_s(self) -> float:
+        with self.lock:
+            times = [at for at, _, _ in self.got]
+        return max((b - a for a, b in itertools.pairwise(times)), default=0.0)
+
+    def check(self, count: int) -> None:
+        """Every alert came, and each request names its alert."""
+        names = self.names()
+        assert set(names) == {f"m{n}" for n in range(1, count + 1)}
+        assert all(key == match_id for _, match_id, key in self.got)
+        print(f"{count} alerts, {len(names) - count} repeats, ", end="")
+        print(f"longest silence {self.longest_silence_s():.1f} s")
+
+
+class Traffic:
+    """Alerts all the time, until :meth:`stop`."""
+
+    def __init__(self, topics: Topics) -> None:
+        self.alerts = Alerts(topics)
+        self._stop = threading.Event()
+        self._failed: list[Exception] = []
+        self._thread = threading.Thread(target=self._write)
+        self._thread.start()
+
+    def _write(self) -> None:
+        try:
+            while not self._stop.wait(0.05):
+                self.alerts.write(1)
+        except Exception as exc:  # noqa: BLE001 - shown by the test
+            self._failed.append(exc)
+
+    def stop(self) -> int:
+        self._stop.set()
+        self._thread.join()
+        assert not self._failed
+        return self.alerts.count
+
+
+@pytest.fixture
+def receiver() -> Iterator[Receiver]:
+    made = Receiver()
+    yield made
+    made.server.shutdown()
+    made.server.server_close()
+
+
+def add_webhook(api: Api, receiver: Receiver) -> str:
+    answer: list[Any] = []
+
+    def added() -> bool:  # 503 until the alerts are read
+        answer[:] = [api.http.post("/v2/webhooks", json={"url": receiver.url})]
+        return answer[0].status_code != 503
+
+    wait(added, "the webhook is added")
+    assert answer[0].status_code == 201, answer[0].text
+    return str(answer[0].headers["Location"])
+
+
+def owner_of(path: str, apis: list[Api]) -> Api:
+    found: list[Api] = []
+
+    def look() -> bool:
+        answers = [api.http.get(path) for api in apis]
+        found[:] = [
+            api
+            for api, answer in zip(apis, answers, strict=True)
+            if answer.status_code == 200 and answer.json()["owned"]
+        ]
+        return len(found) == 1
+
+    wait(look, "one instance delivers the webhook")
+    return found[0]
+
+
+def settled_owner(path: str, apis: ThreeApis) -> Api:
+    """The owner once each instance has its third. Before, the first to join has everything."""
+
+    def shared_out() -> bool:
+        found = [re.findall(r"this instance has (\d+) of 12", api.logged()) for api in apis]
+        return all(counts and counts[-1] == "4" for counts in found)
+
+    wait(shared_out, "the partitions are shared out")
+    return owner_of(path, apis)
+
+
+def all_there(receiver: Receiver, count: int) -> Callable[[], bool]:
+    return lambda: len(set(receiver.names())) >= count
+
+
+def suspend(api: Api, *, resume: bool = False) -> None:
+    assert api.process is not None
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel, ntdll = ctypes.windll.kernel32, ctypes.windll.ntdll
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        for pid in [api.process.pid, *children(api.process.pid)]:
+            handle = ctypes.c_void_p(kernel.OpenProcess(0x0800, False, pid))
+            call = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
+            assert call(handle) == 0
+            kernel.CloseHandle(handle)
+    else:
+        api.process.send_signal(signal.SIGCONT if resume else signal.SIGSTOP)
+
+
+def children(pid: int) -> list[int]:
+    """``python.exe`` of a virtual environment on Windows starts the real one."""
+    query = f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId"
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, check=True
+    )
+    return [int(line) for line in done.stdout.split()]
+
+
+def kill_all(api: Api) -> None:
+    """Without a chance to say goodbye, the real process too."""
+    assert api.process is not None
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(api.process.pid)], capture_output=True, check=True
+        )
+    api.kill()
+
+
+class Proxy:
+    """Passes on what comes to ``listen``. While ``cut`` is set nothing gets through, and no
+    connection is closed, as when a cable is unplugged."""
+
+    def __init__(self, listen: str, to: str) -> None:
+        self.to = _address(to)
+        self.cut = threading.Event()
+        self.closed = threading.Event()
+        self.server = socket.create_server(_address(listen))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        with suppress(OSError):
+            while True:
+                client, _ = self.server.accept()
+                broker = socket.create_connection(self.to)
+                for a, b in ((client, broker), (broker, client)):
+                    threading.Thread(target=self._pass, args=(a, b), daemon=True).start()
+
+    def _pass(self, a: socket.socket, b: socket.socket) -> None:
+        with suppress(OSError):
+            while data := a.recv(65536):
+                while self.cut.is_set() and not self.closed.is_set():
+                    time.sleep(0.05)
+                b.sendall(data)
+        for side in (a, b):
+            with suppress(OSError):
+                side.shutdown(socket.SHUT_RDWR)
+            side.close()
+
+    def close(self) -> None:
+        self.closed.set()
+        self.server.close()
+
+
+def _address(text: str) -> tuple[str, int]:
+    host, _, port = text.rpartition(":")
+    return host, int(port)
+
+
+def test_the_owner_is_killed(three_apis: ThreeApis, receiver: Receiver) -> None:
+    path = add_webhook(three_apis[0], receiver)
+    owner = settled_owner(path, three_apis)
+    traffic = Traffic(three_apis.topics)
+    try:
+        wait(lambda: len(receiver.names()) > 50, "alerts arrive")
+        kill_all(owner)
+        others = [api for api in three_apis if api is not owner]
+        before = len(receiver.names())
+        assert owner_of(path, others) in others
+        wait(lambda: len(receiver.names()) > before + 100, "alerts arrive again")
+    finally:
+        count = traffic.stop()
+    wait(all_there(receiver, count), "every alert arrives")
+    receiver.check(count)
+    assert NOTICED_S < receiver.longest_silence_s() < GOES_ON_S
+
+
+def test_the_owner_is_paused(three_apis: ThreeApis, receiver: Receiver) -> None:
+    path = add_webhook(three_apis[0], receiver)
+    owner = settled_owner(path, three_apis)
+    others = [api for api in three_apis if api is not owner]
+    traffic = Traffic(three_apis.topics)
+    try:
+        wait(lambda: len(receiver.names()) > 50, "alerts arrive")
+        suspend(owner)
+        try:
+            began = time.monotonic()
+            assert owner_of(path, others) in others
+            wait(lambda: time.monotonic() - began >= AWAY_S, "the pause is over", AWAY_S + 30)
+        finally:
+            suspend(owner, resume=True)
+        owner_of(path, three_apis)  # one, not two
+        before = len(receiver.names())
+        wait(lambda: len(receiver.names()) > before + 100, "alerts arrive again")
+    finally:
+        count = traffic.stop()
+    wait(all_there(receiver, count), "every alert arrives")
+    receiver.check(count)
+    assert NOTICED_S < receiver.longest_silence_s() < GOES_ON_S
+
+
+@pytest.mark.skipif(not PROXIED, reason="PATTERNSTUDIO_PROXIED is not set")
+def test_the_owner_is_cut_off(three_apis: ThreeApis, receiver: Receiver, tmp_path: Path) -> None:
+    listen, _, to = PROXIED.partition("=")
+    proxy = Proxy(listen, to)
+    alone = Api("alone", three_apis.topics, tmp_path)
+    alone.bootstrap = listen
+    traffic = None
+    try:
+        for api in three_apis:
+            api.stop()
+        alone.start()
+        alone.wait_started()
+        path = add_webhook(alone, receiver)
+        assert owner_of(path, [alone]) is alone
+        traffic = Traffic(three_apis.topics)
+        wait(lambda: len(receiver.names()) > 50, "alerts arrive")
+        proxy.cut.set()
+        began = time.monotonic()
+        three_apis.start()  # they join while the owner is cut off
+        assert owner_of(path, three_apis) in three_apis
+        wait(lambda: time.monotonic() - began >= AWAY_S, "the time is over", AWAY_S + 30)
+        proxy.cut.clear()
+        owner_of(path, [alone, *three_apis])
+        before = len(receiver.names())
+        wait(lambda: len(receiver.names()) > before + 100, "alerts arrive again")
+        count = traffic.stop()
+        wait(all_there(receiver, count), "every alert arrives")
+        receiver.check(count)
+        assert NOTICED_S < receiver.longest_silence_s() < GOES_ON_S
+    finally:
+        if traffic is not None:
+            traffic.stop()
+        kill_all(alone)
+        alone.http.close()
+        proxy.close()
+
+
+def test_a_receiver_that_is_down_for_longer_than_the_memory_reaches(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, receiver: Receiver
+) -> None:
+    monkeypatch.setenv("PATTERNSTUDIO_API_ALERT_BUFFER", "30")
+    apis: ThreeApis = request.getfixturevalue("three_apis")
+    path = add_webhook(apis[0], receiver)
+    owner = settled_owner(path, apis)
+    traffic = Traffic(apis.topics)
+    try:
+        wait(lambda: len(receiver.names()) > 20, "alerts arrive")
+        receiver.status = 503
+        down = traffic.alerts.count
+        wait(lambda: traffic.alerts.count > down + 400, "far more alerts than the memory holds")
+        receiver.status = 200
+        before = len(receiver.names())
+        wait(lambda: len(receiver.names()) > before, "delivery goes on", GOES_ON_S)
+    finally:
+        count = traffic.stop()
+    wait(all_there(receiver, count), "every alert arrives")
+    receiver.check(count)
+    stats = documents(owner.http.get(path))["stats"]
+    assert stats["lost"] == stats["dropped_failed"] == 0
+
+
+def test_all_instances_are_restarted(three_apis: ThreeApis, receiver: Receiver) -> None:
+    alerts = Alerts(three_apis.topics)
+    path = add_webhook(three_apis[0], receiver)
+    alerts.write(10)
+    wait(all_there(receiver, 10), "the first alerts arrive")
+    three_apis.stop()
+    alerts.write(10)
+    three_apis.start()
+    wait(all_there(receiver, 20), "those written meanwhile arrive")
+    receiver.check(20)
+    assert len(receiver.names()) == 20  # after a clean stop nothing is repeated
+    other = next(api for api in three_apis if api is not owner_of(path, three_apis))
+    assert other.http.delete(path).status_code == 204
+    wait(
+        lambda: all(
+            documents(api.http.get("/v2/webhooks"))["webhooks"] == [] for api in three_apis
+        ),
+        "every instance has forgotten the webhook",
+    )
+    alerts.write(5)
+    time.sleep(3)
+    assert len(receiver.names()) == 20

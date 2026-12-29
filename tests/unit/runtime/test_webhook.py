@@ -15,7 +15,7 @@ import pytest
 from patternstudio.engine.match import Match
 from patternstudio.runtime.contracts import Sink
 from patternstudio.runtime.serialize import match_to_json
-from patternstudio.runtime.webhook import WebhookSender, WebhookSink
+from patternstudio.runtime.webhook import Endpoint, WebhookSender, WebhookSink
 from patternstudio.runtime.webhook_http import parse_target, post_json
 
 from ..timing import within
@@ -204,6 +204,21 @@ def test_resolve_hook_runs_before_every_attempt_and_can_block() -> None:
     s.close()
     assert seen == [URL, URL] and len(fake.calls) == 1
     assert s.stats()["dropped_blocked"] == 1 and s.stats()["dropped_failed"] == 0
+
+
+def test_extra_headers_of_one_request_win() -> None:
+    seen: list[dict[str, str]] = []
+
+    def sender(url: str, headers: Any, body: bytes, timeout: float) -> int:
+        seen.append(dict(headers))
+        return 204
+
+    endpoint = Endpoint("http://h/x", {"idempotency-key": "mine", "X-A": "1"}, sender=sender)
+    assert endpoint.post(b"{}", {"Idempotency-Key": "m1"}) == 204
+    assert endpoint.post(b"{}") == 204
+    kept = {"Content-Type": "application/json", "X-A": "1"}
+    assert seen == [kept | {"Idempotency-Key": "m1"}, kept | {"idempotency-key": "mine"}]
+    assert "http" not in repr(endpoint) and "mine" not in repr(endpoint)
 
 
 def test_resolve_failure_is_retried() -> None:

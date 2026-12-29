@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from patternstudio.api.alert_log import AlertLog
 from patternstudio.api.app import create_app
 from patternstudio.api.backend import BackendError
 from patternstudio.api.config_records import FORMAT, encode_key, encode_value
@@ -24,6 +25,7 @@ from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.replica import Replica, StartStopped
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore
+from patternstudio.api.webhook_delivery import WebhookDelivery
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.kafka import KAFKA_ERROR_CODES
 from patternstudio.runtime.streams import STREAM_HEADER
@@ -32,6 +34,7 @@ from . import fake_kafka
 from .conftest import TOKEN
 from .fake_alerts import AlertTopic
 from .fake_log import FakeLog, kafka_error
+from .fake_webhooks import WebhookTopic
 from .kafka_changes import CONFIG, META, RULES, replica
 from .live_rules import cmp, rule, threshold
 
@@ -244,7 +247,13 @@ class Instances:
         self.log.create(RULES)
         self.events = fake_kafka.Cluster()
         self.alerts = AlertTopic()
+        self.webhooks: WebhookTopic | None = None  # None: they are not delivered
+        self.received: list[str] = []
         self.running: list[TestClient] = []
+
+    def receive(self, _url: str, headers: Any, _body: bytes, _timeout: float) -> int:
+        self.received.append(headers["Idempotency-Key"])
+        return 200
 
     def app(self, made: Replica) -> TestClient:
         backend = KafkaBackend(
@@ -261,7 +270,21 @@ class Instances:
             shared=made.expected.shared,
         )
         settings = Settings(tokens=(TOKEN,), event_key_fields=("k",), allow_private_webhooks=True)
-        app = create_app(settings, backend=backend, replica=made)
+        delivery = None
+        if self.webhooks is not None:
+            log = backend.alerts()
+            assert isinstance(log, AlertLog)
+            delivery = WebhookDelivery(
+                *("broker-7:9092", "wh", log, made.state),
+                confirmed_age_s=made.confirmed_age_s,
+                allow_private=True,
+                consumer_factory=self.webhooks.consumer,
+                producer_factory=self.webhooks.producer,
+                sender=self.receive,
+                poll_s=0.01,
+                progress_every_s=0.02,
+            )
+        app = create_app(settings, backend=backend, replica=made, delivery=delivery)
         return TestClient(app, raise_server_exceptions=False, headers=H)
 
     def start(self, **kw: Any) -> TestClient:
@@ -764,3 +787,50 @@ def test_stored_webhooks_are_said_not_to_be_delivered(
     assert "none is delivered" not in caplog.text
     cluster.start()
     assert "1 webhooks are stored" in caplog.text and "none is delivered" in caplog.text
+
+
+def test_one_instance_delivers_a_webhook_and_says_so(cluster: Instances) -> None:
+    cluster.webhooks = WebhookTopic(partitions=1)
+    one, two = cluster.start(), cluster.start()
+    cluster.alerts.fill(3)
+    eventually(lambda: len(one.get("/v2/alerts").json()["alerts"]) == 3)
+    made = one.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"})
+    assert made.status_code == 201
+    path = made.headers["Location"]
+
+    def owners() -> list[TestClient]:
+        return [client for client in (one, two) if client.get(path).json()["owned"]]
+
+    eventually(lambda: len(owners()) == 1)
+    [owner] = owners()
+    [other] = [client for client in (one, two) if client is not owner]
+    new = cluster.alerts.add()
+    eventually(lambda: cluster.received == [new])  # not those from before
+    eventually(lambda: owner.get(path).json()["stats"]["queue_depth"] == 0)
+    assert owner.get(path).json()["stats"]["sent"] == 1
+
+    [listed] = other.get("/v2/webhooks").json()["webhooks"]
+    assert (listed["stats"], listed["owned"]) == (None, False)
+    assert "start" not in listed
+    label = f'{{webhook="{listed["id"]}"}}'
+    text = owner.get("/v2/metrics").text
+    assert f"patternstudio_webhook_oldest_undelivered_seconds{label} 0" in text
+    assert f"patternstudio_webhook_dropped_total{label} 0" in text
+    assert f"patternstudio_webhook_lost_total{label} 0" in text
+    assert 'patternstudio_webhook_events{outcome="sent"} 1' in text
+    assert listed["id"] not in other.get("/v2/metrics").text
+
+    assert other.delete(path).status_code == 204
+    eventually(lambda: cluster.webhooks is not None and cluster.webhooks.logs[0][-1][1] is None)
+    cluster.alerts.add()
+    assert owner.get(path).status_code == 404 and cluster.received == [new]
+
+
+def test_no_webhook_is_made_before_the_alerts_are_read(cluster: Instances) -> None:
+    """It could not be told where it begins."""
+    cluster.webhooks = WebhookTopic()
+    cluster.alerts.conclusive = False
+    client = cluster.start()
+    answer = client.post("/v2/webhooks", json={"url": "http://127.0.0.1:9/x"})
+    assert answer.status_code == 503 and answer.json()["error"]["code"] == "alerts_unavailable"
+    assert client.get("/v2/webhooks").json() == {"webhooks": []}

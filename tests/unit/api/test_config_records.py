@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import threading
@@ -26,6 +27,7 @@ from patternstudio.api.config_records import (
     stored_rule,
     stored_version,
 )
+from patternstudio.api.cursor import Cursor
 from patternstudio.api.store import InvalidRule, InvalidVersion, RuleVersion, StoredRule
 from patternstudio.api.streams import StreamSchema
 
@@ -102,6 +104,7 @@ ROUND_TRIPS: list[tuple[tuple[str | int, ...], Any]] = [
     (("rule", "r1"), head(rules_offset=None, enabled=False)),
     (("version", "r1", 7), version(number=7)),
     (("webhook", "wh_1"), HOOK),
+    (("webhook", "wh_1"), dataclasses.replace(HOOK, start=Cursor("cQ9H6A9px00", (120, 0, 2**40)))),
     (("stream", "default"), SCHEMA),
     (("barrier",), Barrier("op-1")),
     (("barrier",), Barrier("")),
@@ -111,6 +114,13 @@ ROUND_TRIPS: list[tuple[tuple[str | int, ...], Any]] = [
 @pytest.mark.parametrize(("key", "value"), ROUND_TRIPS)
 def test_round_trip(key: tuple[str | int, ...], value: Any) -> None:
     assert decode(encode_key(key), encode_value(value)) == (key, value)
+
+
+@pytest.mark.parametrize("start", ["x", {}, {"topic_id": "a", "offsets": [-1]}, None])
+def test_a_webhook_with_a_wrong_start_cannot_be_read(start: Any) -> None:
+    data = json.loads(encode_value(HOOK) or b"") | {"start": start}
+    with pytest.raises(ConfigRecordError, match="webhook record is"):
+        decode(b'["webhook","wh_1"]', json.dumps(data).encode())
 
 
 def test_keys_are_compact_json_lists() -> None:

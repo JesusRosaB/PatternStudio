@@ -83,6 +83,15 @@ TEMPORARY_CONSUMER: Mapping[str, Any] = {
 }
 """Options of a consumer that reads old alerts for one client. By default each one fetches up to
 64 MB ahead, also while its client reads nothing. A larger record still arrives."""
+
+
+def bounded(config: Mapping[str, Any]) -> dict[str, Any]:
+    """``config`` with :data:`TEMPORARY_CONSUMER`. ``message.max.bytes``, which only limits what a
+    producer sends, is left out: the client refuses a smaller ``fetch.max.bytes``."""
+    kept = {name: value for name, value in config.items() if name != "message.max.bytes"}
+    return {**kept, **TEMPORARY_CONSUMER}
+
+
 MAX_ALERT_DEPTH = MAX_DEPTH + 16
 """Deepest container nesting of an alert. A worker wraps events (up to ``MAX_DEPTH``) in three
 levels; the alerts route cannot serialise much more than this (it fails near 100)."""
@@ -278,10 +287,7 @@ class AlertLog(AlertBuffer):
     # -- for the routes -----------------------------------------------------------------------
 
     def latest_cursor(self) -> str:
-        with self._lock:
-            if self._topic_id is None:
-                raise AlertsNotRead
-            return Cursor(self._topic_id, tuple(self._positions)).encode()
+        return self.latest().encode()
 
     def query(
         self, *, rule_id: str | None = None, since_ms: int | None = None, limit: int = 100
@@ -291,15 +297,26 @@ class AlertLog(AlertBuffer):
         found: list[Any] = super().query(rule_id=rule_id, since_ms=since_ms, limit=limit)
         return [_public(alert) | {"cursor": alert.place.after.encode()} for alert in found]
 
-    def subscribe_from(self, cursor: str | None) -> LogStream:
+    def latest(self) -> Cursor:
+        """The position of this instance. Raises ``AlertsNotRead``."""
+        with self._lock:
+            if self._topic_id is None:
+                raise AlertsNotRead
+            return Cursor(self._topic_id, tuple(self._positions))
+
+    def subscribe_from(self, cursor: str | Cursor | None, *, counted: bool = True) -> LogStream:
+        """``counted=False``: for a reader that is no client. It takes no place of theirs, and
+        whoever calls this limits the replays."""
         wanted: Cursor | None = None
-        if cursor is not None:
+        if isinstance(cursor, Cursor):
+            wanted = cursor
+        elif cursor is not None:
             with suppress(ValueError):
                 wanted = Cursor.parse(cursor)
         with self._lock:
             if self._topic_id is None:
                 raise AlertsNotRead
-            if len(self._streams) >= self._max_subscribers:
+            if counted and sum(s.counted for s in self._streams) >= self._max_subscribers:
                 raise TooManySubscribers(f"at most {self._max_subscribers} streams")
             count = len(self._positions)
             gap = cursor is not None
@@ -313,10 +330,13 @@ class AlertLog(AlertBuffer):
                 position = list(wanted.offsets)
                 position += [0] * (count - len(position))
             replay = bool(self._behind(position))
-            if replay and self._replays >= self._max_replays:
-                raise TooManyReplays
-            self._replays += replay
-            stream = LogStream(self, self._topic_id, position, gap=gap, replay=replay)
+            if counted and replay:
+                if self._replays >= self._max_replays:
+                    raise TooManyReplays
+                self._replays += 1
+            stream = LogStream(
+                self, self._topic_id, position, gap=gap, replay=replay, counted=counted
+            )
             self._streams.add(stream)
             if not replay:
                 self._enter(stream)
@@ -390,9 +410,17 @@ class LogStream:
     ``AlertStreamSource``."""
 
     def __init__(
-        self, source: AlertLog, topic_id: str, position: list[int], *, gap: bool, replay: bool
+        self,
+        source: AlertLog,
+        topic_id: str,
+        position: list[int],
+        *,
+        gap: bool,
+        replay: bool,
+        counted: bool = True,
     ) -> None:
         self.topic_id = topic_id
+        self.counted = counted
         self.position = position
         self._log = source
         self._gap = gap
@@ -423,9 +451,16 @@ class LogStream:
     def replaying(self) -> bool:
         return self._replaying
 
-    def cursor(self) -> str | None:
+    def place(self) -> Cursor | None:
+        """:meth:`cursor`, not as text."""
         # a position after a gap is told with the gap, never before it
-        return self._here() if self._settled and not self._gap else None
+        if not self._settled or self._gap:
+            return None
+        return Cursor(self.topic_id, tuple(self.position))
+
+    def cursor(self) -> str | None:
+        place = self.place()
+        return None if place is None else place.encode()
 
     def _here(self) -> str:
         return Cursor(self.topic_id, tuple(self.position)).encode()
@@ -447,7 +482,8 @@ class LogStream:
     def _release(self) -> None:
         with self._using:
             client, self._client = self._client, None
-        self._log.end_replay()
+        if self.counted:
+            self._log.end_replay()
         if client is not None:
             _close_quietly(client)
 

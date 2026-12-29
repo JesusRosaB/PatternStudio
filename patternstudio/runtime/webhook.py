@@ -28,13 +28,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 
 from patternstudio.engine.match import Match
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.serialize import match_to_json
 from patternstudio.runtime.webhook_http import check_headers, parse_target, post_json
 
-__all__ = ["Resolve", "Sender", "WebhookSender", "WebhookSink"]
+__all__ = ["Blocked", "Endpoint", "Resolve", "Sender", "WebhookSender", "WebhookSink"]
 
 log = logging.getLogger("patternstudio.runtime")
 
@@ -50,17 +51,54 @@ MAX_QUEUE_BYTES = 16 * 1024 * 1024
 _RETRY_4XX = frozenset((408, 429))
 
 
-class _Blocked(Exception):
+class Blocked(Exception):
     """``resolve`` refused the destination."""
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """Where a webhook sends to, and how. ``sender`` replaces the HTTP transport (tests).
+
+    ``resolve`` runs before every request, so a destination can be checked again right before it
+    is used; ``use_env_proxy`` weakens that, see :func:`~.webhook_http.post_json`."""
+
+    url: str = field(repr=False)  # often the secret, like the headers
+    headers: Mapping[str, str] = field(repr=False)
+    timeout_s: float = 5.0
+    sender: Sender | None = None
+    resolve: Resolve | None = None
+    use_env_proxy: bool = False
+
+    def post(self, payload: bytes, extra: Mapping[str, str] | None = None) -> int:
+        """One request; the HTTP status. ``extra`` headers win over those of the webhook. Raises
+        :class:`Blocked`, and ``OSError`` when there was no answer."""
+        addresses = None
+        if self.resolve is not None:
+            try:
+                addresses = self.resolve(self.url)
+            except ValueError:
+                raise Blocked from None
+        added = extra or {}
+        names = {name.lower() for name in added}
+        kept = {name: v for name, v in self.headers.items() if name.lower() not in names}
+        headers = {"Content-Type": "application/json", **kept, **added}
+        if self.sender is not None:
+            return self.sender(self.url, headers, payload, self.timeout_s)
+        return post_json(
+            self.url,
+            headers,
+            payload,
+            self.timeout_s,
+            addresses,
+            use_env_proxy=self.use_env_proxy,
+        )
 
 
 class WebhookSender:
     """POSTs JSON payloads to one URL from its own thread (see the module doc).
 
-    ``resolve`` runs before every attempt, so a destination can be checked again right before it
-    is used; ``use_env_proxy`` weakens that, see :func:`~.webhook_http.post_json`. ``sender``
-    replaces the HTTP transport and ``sleep`` the backoff wait (tests); the default wait ends
-    early when ``close`` gives up.
+    ``resolve``, ``use_env_proxy`` and ``sender``: see :class:`Endpoint`. ``sleep`` replaces the
+    backoff wait (tests); the default wait ends early when ``close`` gives up.
     """
 
     def __init__(
@@ -90,16 +128,13 @@ class WebhookSender:
         target = parse_target(url)
         check_headers(headers or {})
         self.name = name if name is not None else target.host
-        self._url = url
-        self._headers = {"Content-Type": "application/json", **(headers or {})}
-        self._timeout_s = timeout_s
+        self._endpoint = Endpoint(
+            url, dict(headers or {}), timeout_s, sender, resolve, use_env_proxy
+        )
         self._queue_size = queue_size
         self._max_queue_bytes = max_queue_bytes
         self._max_retries = max_retries
         self._backoff_s = backoff_s
-        self._sender = sender
-        self._resolve = resolve
-        self._use_env_proxy = use_env_proxy
         self._abort = threading.Event()  # close() ran out of time: give up at once
         self._sleep = self._abort.wait if sleep is time.sleep else sleep
         self._cond = threading.Condition()  # guards everything below
@@ -188,8 +223,8 @@ class WebhookSender:
         retries = 0
         while True:
             try:
-                status = self._attempt(payload)
-            except _Blocked:
+                status = self._endpoint.post(payload)
+            except Blocked:
                 log.warning("webhook %s: destination not allowed, payload dropped", self.name)
                 return "dropped_blocked"
             except OSError as exc:
@@ -212,24 +247,6 @@ class WebhookSender:
             retries += 1
         log.warning("webhook %s: %s, payload dropped", self.name, problem)
         return "dropped_failed"
-
-    def _attempt(self, payload: bytes) -> int:
-        addresses = None
-        if self._resolve is not None:
-            try:
-                addresses = self._resolve(self._url)
-            except ValueError:
-                raise _Blocked from None
-        if self._sender is not None:
-            return self._sender(self._url, self._headers, payload, self._timeout_s)
-        return post_json(
-            self._url,
-            self._headers,
-            payload,
-            self._timeout_s,
-            addresses,
-            use_env_proxy=self._use_env_proxy,
-        )
 
 
 class WebhookSink(WebhookSender):

@@ -3,7 +3,8 @@
 **Cardinality.** Every label value comes from a fixed set: the route is the *template*
 (``/v2/rules/{rule_id}``) or ``unmatched``, the method one of the standard ones or ``OTHER``,
 the status a class (``2xx``...). Nothing the client sends (paths, ids, stream names, tokens,
-query strings) ever becomes a label or a log field.
+query strings) ever becomes a label or a log field. A webhook is labelled with the id that the
+server gave it; there are at most 20.
 
 **Logs.** One JSON line per request on the logger ``patternstudio.api.access``: ``request_id``,
 ``method``, ``route``, ``status``, ``duration_ms``. No query strings, headers or bodies.
@@ -20,13 +21,16 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
 from starlette.routing import compile_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from patternstudio.api.errors import error_body
+
+if TYPE_CHECKING:
+    from patternstudio.api.webhook_delivery import WebhookStats
 
 log = logging.getLogger("patternstudio.api")
 access_log = logging.getLogger("patternstudio.api.access")  # JSON lines only
@@ -105,6 +109,7 @@ class Metrics:
         rules_by_status: dict[str, int] | None,
         webhooks: dict[str, int],
         sse: dict[str, int],
+        delivery: Mapping[str, WebhookStats] | None = None,
     ) -> str:
         with self._lock:
             requests = dict(self._requests)
@@ -199,6 +204,20 @@ class Metrics:
             )
         family("patternstudio_webhook_queue_depth", "gauge", "Alerts waiting to be sent.")
         out.append(f"patternstudio_webhook_queue_depth {webhooks.get('queue_depth', 0)}")
+        if delivery is not None:
+            name = "patternstudio_webhook_oldest_undelivered_seconds"
+            family(name, "gauge", "Age of the oldest alert that a webhook of this instance needs.")
+            for webhook, stats in sorted(delivery.items()):
+                age = f"{stats.oldest_undelivered_s:.0f}"
+                out.append(f"{name}{_labels(webhook=webhook)} {age}")
+            name = "patternstudio_webhook_dropped_total"
+            family(name, "counter", "Alerts that the receiver refused or did not take in time.")
+            for webhook, stats in sorted(delivery.items()):
+                out.append(f"{name}{_labels(webhook=webhook)} {stats.dropped}")
+            name = "patternstudio_webhook_lost_total"
+            family(name, "counter", "Alerts that Kafka deleted before they were delivered.")
+            for webhook, stats in sorted(delivery.items()):
+                out.append(f"{name}{_labels(webhook=webhook)} {stats.lost}")
         family("patternstudio_sse_subscribers", "gauge", "Open alert streams.")
         out.append(f"patternstudio_sse_subscribers {sse.get('active', 0)}")
         family("patternstudio_sse_stalled_dropped_total", "counter", "Slow stream clients cut.")

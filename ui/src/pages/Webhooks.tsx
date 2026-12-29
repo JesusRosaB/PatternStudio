@@ -170,7 +170,9 @@ export function Webhooks() {
     reload();
   }
 
-  function stats({ sent = 0, queue_depth = 0, ...others }: Webhook["stats"]): string {
+  function stats(found: Webhook["stats"]): string {
+    if (!found) return t("webhooks.elsewhere");
+    const { sent = 0, queue_depth = 0, ...others } = found;
     const lost = Object.values(others).reduce((sum, n) => sum + n, 0);
     const [a, b, c] = [sent, queue_depth, lost].map((n) => formatNumber(lang, n));
     return t("webhooks.stats", { sent: a!, waiting: b!, lost: c! });

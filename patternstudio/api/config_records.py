@@ -21,6 +21,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
+from patternstudio.api.cursor import Cursor
 from patternstudio.api.store import (
     InvalidRule,
     InvalidVersion,
@@ -113,6 +114,8 @@ class WebhookDefinition:  # ["webhook", id]
     rule_ids: tuple[str, ...]
     description: str
     created_at_ms: int
+    start: Cursor | None = None
+    """The end of the alerts topic when it was made: it gets what follows. ``None``: not known."""
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,10 @@ def encode_value(value: object) -> bytes | None:
             del data["rule_id"], data["version"]
         elif isinstance(value, WebhookDefinition):
             del data["id"]
+            if value.start is None:
+                del data["start"]
+            else:
+                data["start"] = dataclasses.asdict(value.start)
     else:
         raise TypeError(f"not a config record: {type(value).__name__}")
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
@@ -200,6 +207,16 @@ class _Fields:
             raise ConfigRecordError(f"field {name!r} of a {self._kind} record is wrong")
         return items
 
+    def start(self) -> Cursor | None:
+        """Of a webhook; records without it are good."""
+        if "start" not in self._data:
+            return None
+        found = _Fields(self.get("start", dict), "webhook")
+        offsets = found.get("offsets", list)
+        if any(type(o) is not int or o < 0 for o in offsets):
+            raise ConfigRecordError("field 'start' of a webhook record is wrong")
+        return Cursor(found.get("topic_id", str), tuple(offsets))
+
 
 def _decode_value(key: Key, value: bytes) -> Any:
     kind = str(key[0])
@@ -254,6 +271,7 @@ def _decode_value(key: Key, value: bytes) -> Any:
             data.texts("rule_ids"),
             data.get("description", str),
             data.get("created_at_ms", int),
+            data.start(),
         )
     if kind == "stream":
         return StreamSchema(data.mapping("fields"), data.get("description", str))
@@ -488,6 +506,11 @@ class ConfigState:
         with self._lock:
             heads = [self._rules[rule_id] for rule_id in sorted(self._rules)]
         return [_copy_head(head) for head in heads]  # the state never changes a document
+
+    def has_webhook(self, webhook_id: str) -> bool:
+        """Also one whose record cannot be read."""
+        with self._lock:
+            return webhook_id in self._webhooks or ("webhook", webhook_id) in self._broken
 
     def webhooks(self) -> list[WebhookDefinition]:
         """Oldest first."""

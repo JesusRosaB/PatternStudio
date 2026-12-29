@@ -1,8 +1,9 @@
-"""Webhook registry and the thread that hands alerts to it.
+"""Webhook registry of a single server, and the thread that hands alerts to it.
 
 The registry lives in memory, per API process: webhooks must be registered again after a
-restart. Secrets (the URL path and query, header values) are kept for sending only;
-:func:`describe` is the one public view.
+restart. (With a config topic it only checks new ones, see
+:mod:`patternstudio.api.webhook_delivery`.) Secrets (the URL path and query, header values) are
+kept for sending only; :func:`describe` is the one public view.
 
 The dispatcher subscribes to the alert feed and only appends to the queue of each webhook, so a
 slow endpoint delays neither ingestion nor the other webhooks. If the dispatcher itself falls
@@ -21,7 +22,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from patternstudio.api.alerts import Subscription, TooManySubscribers
 from patternstudio.api.backend import AlertFeed
@@ -30,6 +31,9 @@ from patternstudio.api.metrics import WEBHOOK_OUTCOMES
 from patternstudio.api.ssrf import Resolver, resolve_webhook_url, validate_webhook_url
 from patternstudio.runtime.webhook import Sender, WebhookSender
 from patternstudio.runtime.webhook_http import parse_target
+
+if TYPE_CHECKING:
+    from patternstudio.api.webhook_delivery import WebhookStats
 
 log = logging.getLogger("patternstudio.api")
 
@@ -56,7 +60,8 @@ class WebhookOut(TypedDict):
     rule_ids: list[str]
     description: str
     created_at_ms: int
-    stats: dict[str, int]
+    stats: dict[str, int] | None
+    owned: bool
 
 
 @dataclass(frozen=True)
@@ -73,8 +78,8 @@ class Webhook:
         return describe(self.definition, self.sender.stats())
 
 
-def describe(definition: WebhookDefinition, stats: dict[str, int] | None = None) -> WebhookOut:
-    """What the API shows, without secrets. No ``stats``: nothing was sent yet."""
+def describe(definition: WebhookDefinition, stats: dict[str, int] | None) -> WebhookOut:
+    """What the API shows, without secrets. No ``stats``: another instance delivers it."""
     return {
         "id": definition.id,
         "url": _redact(definition.url),
@@ -82,7 +87,8 @@ def describe(definition: WebhookDefinition, stats: dict[str, int] | None = None)
         "rule_ids": sorted(set(definition.rule_ids)),
         "description": definition.description,
         "created_at_ms": definition.created_at_ms,
-        "stats": dict.fromkeys((*WEBHOOK_OUTCOMES, "queue_depth"), 0) if stats is None else stats,
+        "stats": stats,
+        "owned": stats is not None,
     }
 
 
@@ -101,8 +107,16 @@ class Webhooks(Protocol):
         rule_ids: Sequence[str] = (),
         description: str = "",
     ) -> WebhookDefinition: ...
+    def created(self, definition: WebhookDefinition) -> WebhookOut:
+        """What the API shows of a webhook that was just added."""
+        ...
+
     def get(self, webhook_id: str) -> Described: ...
     def list(self) -> Sequence[Described]: ...
+    def delivery(self) -> Mapping[str, WebhookStats] | None:
+        """Of the webhooks that this instance delivers, by id; ``None`` on a single server."""
+        ...
+
     def start(self, feed: AlertFeed) -> None: ...
     def stop(self) -> None: ...
 
@@ -205,6 +219,12 @@ class WebhookRegistry:
             webhook = Webhook(definition, frozenset(definition.rule_ids), sender)
             self._webhooks[webhook.id] = webhook
         return webhook
+
+    def created(self, definition: WebhookDefinition) -> WebhookOut:
+        return describe(definition, dict.fromkeys((*WEBHOOK_OUTCOMES, "queue_depth"), 0))
+
+    def delivery(self) -> None:
+        return None
 
     def get(self, webhook_id: str) -> Webhook:
         with self._lock:

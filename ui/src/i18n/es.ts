@@ -657,6 +657,7 @@ export const es: Messages = {
   "webhooks.header.incomplete": "Cada cabecera necesita un nombre y un valor, y un nombre solo puede estar una vez.",
   "webhooks.sends": "Con cabeceras: {names}",
   "webhooks.stats": "Enviadas: {sent}. En espera: {waiting}. Perdidas: {lost}.",
+  "webhooks.elsewhere": "Otra instancia del servidor envía estas alertas y tiene las cifras.",
   "webhooks.error.invalid_webhook": "El servidor no acepta este webhook: {message}",
   "webhooks.error.busy": "El servidor está ocupado con otros webhooks. Vuelve a intentarlo en un momento.",
 };

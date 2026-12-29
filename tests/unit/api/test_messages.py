@@ -32,7 +32,7 @@ SOURCES = [
 # commands, settings, the server itself and its log: nobody reads these through the API
 NOT_API = {
     "__main__.py", "settings.py", "server.py", "openapi.py", "metrics.py", "store.py",
-    "config_reader.py",
+    "config_reader.py", "webhook_delivery.py",
 }  # fmt: skip
 RAISED = {
     "ApiError", "RuleValidationError", "DecodeError", "UnsupportedV1Rule", "RuleRejected",
