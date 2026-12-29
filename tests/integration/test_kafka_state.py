@@ -23,6 +23,7 @@ if not BOOTSTRAP:
     pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
 ck: Any = pytest.importorskip("confluent_kafka")
 
+from cluster import wait_known
 from test_kafka_worker import STATE_TOPIC, _create_topics, _delete_topics
 
 from patternstudio.runtime import SourceError
@@ -270,6 +271,7 @@ def _add_partitions(topic: str, total: int) -> None:
     while len(client.list_topics(topic, timeout=10).topics[topic].partitions) != total:
         assert time.monotonic() < end
         time.sleep(0.2)
+    wait_known({topic: total})
 
 
 def test_partitions_added_to_the_state_topic_hide_nothing(env: _Env) -> None:

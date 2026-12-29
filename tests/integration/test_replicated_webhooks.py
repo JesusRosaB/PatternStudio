@@ -1,9 +1,10 @@
 """Webhooks of three instances of the API and a real broker, while instances and receivers fail.
 
 Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server; see ``replicated.py``. The instance
-that is cut off reaches the broker through a proxy of this test, at the address that the broker
-advertises on a listener of its own: ``PATTERNSTUDIO_PROXIED=ADVERTISED=REAL``, for example
-``127.0.0.1:33094=127.0.0.1:33095``. Without it that test is skipped.
+that is cut off reaches each broker through a proxy of this test, at the address that the broker
+advertises on a listener of its own. ``docker-compose.three.yml`` has these listeners. For another
+broker: ``PATTERNSTUDIO_PROXIED=ADVERTISED=REAL``, for example ``127.0.0.1:33094=127.0.0.1:33095``
+(more, with commas). Without either that test is skipped.
 """
 
 from __future__ import annotations
@@ -33,10 +34,12 @@ if not os.environ.get("PATTERNSTUDIO_KAFKA"):
 pytest.importorskip("confluent_kafka")
 pytest.importorskip("fastapi")
 
+from cluster import CLUSTER
 from replicated import Api, ThreeApis, Topics, documents, wait
 from test_alert_cursors import Alerts
 
-PROXIED = os.environ.get("PATTERNSTUDIO_PROXIED", "")
+OF_THE_THREE = ",".join(f"127.0.0.1:3819{n}=127.0.0.1:3809{n}" for n in (2, 3, 4))
+PROXIED = os.environ.get("PATTERNSTUDIO_PROXIED") or (OF_THE_THREE if CLUSTER else "")
 GOES_ON_S = 60.0
 NOTICED_S = 5.0  # the group waits 10 s for an instance: a shorter silence means another one failed
 AWAY_S = 60.0
@@ -205,9 +208,9 @@ class Proxy:
     """Passes on what comes to ``listen``. While ``cut`` is set nothing gets through, and no
     connection is closed, as when a cable is unplugged."""
 
-    def __init__(self, listen: str, to: str) -> None:
+    def __init__(self, listen: str, to: str, cut: threading.Event) -> None:
         self.to = _address(to)
-        self.cut = threading.Event()
+        self.cut = cut
         self.closed = threading.Event()
         self.server = socket.create_server(_address(listen))
         threading.Thread(target=self._accept, daemon=True).start()
@@ -285,10 +288,11 @@ def test_the_owner_is_paused(three_apis: ThreeApis, receiver: Receiver) -> None:
 
 @pytest.mark.skipif(not PROXIED, reason="PATTERNSTUDIO_PROXIED is not set")
 def test_the_owner_is_cut_off(three_apis: ThreeApis, receiver: Receiver, tmp_path: Path) -> None:
-    listen, _, to = PROXIED.partition("=")
-    proxy = Proxy(listen, to)
+    cut = threading.Event()
+    pairs = [pair.split("=") for pair in PROXIED.split(",")]
+    proxies = [Proxy(listen, to, cut) for listen, to in pairs]
     alone = Api("alone", three_apis.topics, tmp_path)
-    alone.bootstrap = listen
+    alone.bootstrap = ",".join(listen for listen, _ in pairs)
     traffic = None
     try:
         for api in three_apis:
@@ -299,12 +303,12 @@ def test_the_owner_is_cut_off(three_apis: ThreeApis, receiver: Receiver, tmp_pat
         assert owner_of(path, [alone]) is alone
         traffic = Traffic(three_apis.topics)
         wait(lambda: len(receiver.names()) > 50, "alerts arrive")
-        proxy.cut.set()
+        cut.set()
         began = time.monotonic()
         three_apis.start()  # they join while the owner is cut off
         assert owner_of(path, three_apis) in three_apis
         wait(lambda: time.monotonic() - began >= AWAY_S, "the time is over", AWAY_S + 30)
-        proxy.cut.clear()
+        cut.clear()
         owner_of(path, [alone, *three_apis])
         before = len(receiver.names())
         wait(lambda: len(receiver.names()) > before + 100, "alerts arrive again")
@@ -317,7 +321,8 @@ def test_the_owner_is_cut_off(three_apis: ThreeApis, receiver: Receiver, tmp_pat
             traffic.stop()
         kill_all(alone)
         alone.http.close()
-        proxy.close()
+        for proxy in proxies:
+            proxy.close()
 
 
 def test_a_receiver_that_is_down_for_longer_than_the_memory_reaches(

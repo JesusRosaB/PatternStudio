@@ -37,6 +37,19 @@ pytest tests/unit
   PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
   ```
 
+  Those that cut a broker off or stop it need three brokers, and are skipped without them. The other tests
+  run on the three as well, with three replicas:
+
+  ```bash
+  docker compose -f tests/integration/docker-compose.three.yml up -d
+  python tests/integration/cluster.py   # waits until they are in sync
+  export PATTERNSTUDIO_CLUSTER=1 PATTERNSTUDIO_KAFKA=127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
+  python -m pytest -m integration tests/integration
+  docker compose -f tests/integration/docker-compose.three.yml down -v
+  ```
+
+  `PATTERNSTUDIO_NO_SKIPS=1` makes every skipped test a failure, as in CI.
+
 ## Web console
 
 The source is in `ui/` (React, TypeScript, Vite) and needs Node.js 24. The built files in

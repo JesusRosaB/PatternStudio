@@ -96,7 +96,12 @@ class _Run:
 
     def topic(self, name: str, partitions: int = 1, **config: str) -> str:
         full = f"ps-time-{name}-{self.id}"
-        _create_topics({full: (partitions, config)})
+        try:
+            _create_topics({full: (partitions, config)})
+        except BaseException:  # in a constructor nobody else can remove those made before
+            _delete_topics(self.made)
+            self.made.clear()
+            raise
         self.made.append(full)
         return full
 
@@ -218,11 +223,12 @@ class _Run:
             c.close()
 
     def alerts(self, topics: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
-        """``match_id -> alert``; a repeated alert must say the same."""
+        """``match_id -> alert``; a repeated alert must say the same, but for when it was sent."""
         out: dict[str, dict[str, Any]] = {}
         for key, value in self.read((topics or self.topics)["alerts"]):
             assert value is not None
             alert = json.loads(value)
+            assert alert.pop("emitted_at_ms") > 0
             assert out.setdefault(key, alert) == alert
         return out
 
