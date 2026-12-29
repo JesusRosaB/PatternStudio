@@ -43,7 +43,10 @@ from patternstudio.sdk.errors import ApiClientError
 from tests.unit.certs import TestCerts, make_test_certs
 
 HA = REPO / "deploy" / "ha"
-LB_IMAGES = {"haproxy": "haproxy:3.0.7-alpine", "nginx": "nginx:1.27.3-alpine"}
+LB_IMAGES = {
+    "haproxy": "haproxy:3.0.7-alpine@sha256:7965ed622cc3be1311e9fc52c70a3f509b6bdcd9601f2b83e4eac05c3f8d829b",
+    "nginx": "nginx:1.27.3-alpine@sha256:814a8e88df978ade80e584cc5b333144b9372a8e3c98872d07137dbf3b44d0e4",
+}
 NAME = "apis.test"
 PREFIX = os.environ.get("PATTERNSTUDIO_LB_PREFIX", "t35")
 HOST_NETWORK = sys.platform.startswith("linux")  # Docker Desktop reaches the host by its gateway
@@ -184,7 +187,8 @@ class Balancer:
             "listen 8443", f"listen {self.port}"
         )
         if HOST_NETWORK:  # the port of the checks of nginx must be free on the host too
-            config = config.replace("127.0.0.1:8081", f"127.0.0.1:{free_port()}")
+            config = config.replace("8081", str(free_port()))  # listen and $ready_port
+        shutil.copyfile(HA / "nginx-ready.js", files / "ready.js")
         (files / "config").write_text(config, encoding="utf-8", newline="\n")
         if kind == "haproxy":
             mounts = [
@@ -194,7 +198,7 @@ class Balancer:
         else:
             mounts = [
                 f"{files / 'config'}:/etc/nginx/nginx.conf:ro",
-                f"{HA / 'nginx-ready.js'}:/etc/nginx/ready.js:ro",
+                f"{files / 'ready.js'}:/etc/nginx/ready.js:ro",
                 f"{files / 'certs'}:/etc/nginx/certs:ro",
             ]
         if HOST_NETWORK:
@@ -208,7 +212,11 @@ class Balancer:
             ]
         volumes = [arg for mount in mounts for arg in ("-v", mount)]
         docker("run", "-d", "--name", self.name, *network, *volumes, LB_IMAGES[kind])
-        wait(self._answers, f"{kind} answers\n{self.logs()}", 60)
+        try:
+            wait(self._answers, f"{kind} answers", 60)
+        except BaseException:
+            self.close()
+            raise
 
     def _answers(self) -> bool:
         running = docker("inspect", "-f", "{{.State.Running}}", self.name).stdout.strip()
@@ -258,13 +266,12 @@ def balancer(
         lb.close()
 
 
-def _write_alert(topics: Topics, match_id: str) -> None:
-    from confluent_kafka import Producer
-
-    producer: Any = Producer({"bootstrap.servers": BOOTSTRAP, "acks": "all"})
+def _write_alert(producer: Any, topics: Topics, match_id: str) -> float:
+    """When the broker has it: the time from there on is that of the API and the load balancer."""
     doc = {"match_id": match_id, "rule_id": "r", "ts_ms": time.time_ns() // 1_000_000}
     producer.produce(topics["alerts"], value=json.dumps(doc).encode(), partition=0)
     assert producer.flush(30) == 0
+    return time.monotonic()
 
 
 def test_a_server_that_is_not_ready_gets_nothing(balancer: Balancer, backends: Backends) -> None:
@@ -275,6 +282,12 @@ def test_a_server_that_is_not_ready_gets_nothing(balancer: Balancer, backends: B
 
 def test_the_frames_of_an_alert_stream_pass_at_once(balancer: Balancer, backends: Backends) -> None:
     """The heartbeat is 15 s: a frame in less than a second is not one that waited in a buffer."""
+    from confluent_kafka import Producer
+
+    producer: Any = Producer({"bootstrap.servers": BOOTSTRAP, "acks": "all"})
+    assert producer.list_topics(
+        backends.topics["alerts"], timeout=30
+    )  # connected before the clock runs
     conn = balancer.https(timeout_s=30)
     try:
         conn.request("GET", "/v2/alerts/stream", headers={"Authorization": f"Bearer {TOKEN}"})
@@ -282,8 +295,7 @@ def test_the_frames_of_an_alert_stream_pass_at_once(balancer: Balancer, backends
         assert response.status == 200
         assert response.readline() == b": open\n"  # sent at once by the API, before any alert
         for n in range(3):
-            sent = time.monotonic()
-            _write_alert(backends.topics, f"m{n}")
+            sent = _write_alert(producer, backends.topics, f"m{n}")
             frame: dict[str, str] = {}
             while frame.get("event") != "alert":
                 frame = {}

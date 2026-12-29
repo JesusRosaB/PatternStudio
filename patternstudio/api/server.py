@@ -91,7 +91,8 @@ def tls_context(cert: Path, key: Path) -> ssl.SSLContext:
     except _Encrypted:
         raise TlsFileError(f"{key} is encrypted: give a key without a password") from None
     except ssl.SSLError as exc:
-        if "KEY_VALUES_MISMATCH" in str(exc.reason):
+        # the other: a good key of another type (RSA for an EC certificate, say)
+        if exc.reason in ("KEY_VALUES_MISMATCH", "NO_CERTIFICATE_ASSIGNED"):
             raise TlsFileError(
                 f"the key in {key} does not match the certificate in {cert}"
             ) from None

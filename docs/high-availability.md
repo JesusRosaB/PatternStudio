@@ -472,15 +472,65 @@ Both ask `/v2/ready` every 2 s, send requests only to the APIs that answered 200
 and wait 60 s for an answer: a request that sends events can wait 30 s for Kafka, and an alert stream sends something every 15 s. They speak
 HTTPS to the APIs, check their certificates against `ca.pem` and their names (see [Names for a load
 balancer](#certificates-and-passwords)), and serve clients with a certificate of their own, TLS 1.2 at least. The comment at the top of each
-file says which files go where. Change `node1.example.org` and the others to your names.
+file says which files go where, and names the image by its digest. Change `node1.example.org` and the others to your names.
 
-When an API is stopped or killed, HAProxy sends the requests that cannot reach it to another one at once. nginx gives 502 until its next check,
-at most 2 s; the SDK tries a `GET`, `PUT` or `DELETE` again after a 502 or 503, so its calls succeed again within 5 s. A `POST` is not
-tried again: send it again yourself.
+They also take some of the limits of the API in front of it. These numbers are starting points; change them to your clients:
 
-**What was tested** (`tests/integration/test_load_balancers.py`, with `haproxy:3.0.7-alpine` and `nginx:1.27.3-alpine`): the frames of an
-alert stream arrive within a second of the alert; an API killed while the SDK sends requests: calls succeed again within 5 s; an API that
-answers `/v2/ready` with 503 gets no request. The APIs ran on one computer, with one broker.
+- at most 64 connections at once from one client address (clients behind one NAT share them);
+- 10 s for the head of a request, as the API; the body is not buffered, so the API's own 30 s for it hold;
+- 2 s to connect to an API;
+- HAProxy: at most 200 connections to one API (it has 256); more wait up to 10 s in HAProxy's queue.
+
+They pass `X-Forwarded-For` and `X-Forwarded-Proto`, and nginx the client's `Host`. The API does not use them yet.
+
+**The certificate of the load balancer.** Make it with the CA of the machines, or use one from a public CA if clients outside your network
+reach it. With the CA, for the address or name by which clients reach the load balancer:
+
+```bash
+deploy/ha/make-certs.sh node pki lb 192.168.1.20,api.example.org
+sudo install -d -m 755 /etc/patternstudio/lb
+sudo install -m 644 pki/lb/node.crt /etc/patternstudio/lb/lb.crt                  # nginx
+sudo install -m 600 pki/lb/node.key /etc/patternstudio/lb/lb.key                  # nginx reads it as root
+cat pki/lb/node.crt pki/lb/node.key > lb.pem
+sudo install -m 600 -o 99 lb.pem /etc/patternstudio/lb/lb.pem && rm lb.pem         # HAProxy runs as user 99
+sudo install -m 644 pki/ca.pem /etc/patternstudio/lb/ca.pem
+```
+
+HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the file.
+
+**Clients** trust `ca.pem`, or the CA of the load balancer's certificate. With the SDK:
+
+```python
+import ssl
+
+import httpx
+
+from patternstudio.sdk import Client
+
+trust = ssl.create_default_context(cafile="/etc/patternstudio/certs/ca.pem")
+with Client("https://api.example.org:8443", token, http=httpx.Client(verify=trust, timeout=10)) as client:
+    print(client.health())
+```
+
+**When an API goes away.** A process that is stopped or killed refuses connections at once:
+
+- HAProxy sends the requests that cannot reach it to another API at once, and takes it out at the next check, within 2 s.
+- nginx gives 502 for it until its next check, at most 2 s.
+
+A machine that is off, or cut from the network, refuses nothing: connections to it wait. HAProxy takes it out at the next check (the check
+waits 2 s), and a request already sent to it waits the connect timeout, 2 s, before it goes to another API. nginx gives 502 after those 2 s,
+until its check has taken the machine out, 2 to 4 s. So with a machine that is off, expect up to about 4 s of slow or failed requests.
+
+The SDK tries a `GET`, `PUT` or `DELETE` again after a connection error, a 502 or a 503. A `POST` is not tried again: send it again yourself.
+
+**When no API is ready**, the two differ. HAProxy answers its own 503, an HTML page without the API's error format. nginx sends the
+requests to all three, so the clients get the APIs' own 503 `not_ready`, or an answer from one that is ready again before the next check.
+
+**What was tested** (`tests/integration/test_load_balancers.py`, with the images above), on Windows with Docker Desktop, and in Linux with
+the network of the host: the frames of an alert stream arrive within a second of the alert; an API killed while the SDK sends requests:
+calls succeed again within 5 s; an API that answers `/v2/ready` with 503 gets no request. The APIs ran on one computer, with one broker.
+Not tested: a machine that is off (only a killed process); the change of an API that was ready and becomes not ready (the API that is not
+ready in the test never was); the limits above.
 
 **Connections in the TLS handshake** have the time of a request head (`PATTERNSTUDIO_API_REQUEST_HEAD_TIMEOUT_S`, 10 s) and are not counted
 in `PATTERNSTUDIO_API_MAX_CONNECTIONS`, which has no limit for them. A load balancer in front, which keeps its own connections to the APIs,

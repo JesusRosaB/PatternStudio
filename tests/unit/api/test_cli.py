@@ -677,6 +677,12 @@ def certs(tmp_path_factory: pytest.TempPathFactory) -> TestCerts:
     return make_test_certs(tmp_path_factory.mktemp("certs"), ["127.0.0.1"])
 
 
+@pytest.fixture
+def no_logging_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``serve`` in this process: its handlers would stay on the root logger for later tests."""
+    monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
+
+
 @pytest.fixture(scope="module")
 def other_certs(tmp_path_factory: pytest.TempPathFactory) -> TestCerts:
     return make_test_certs(tmp_path_factory.mktemp("other"), ["127.0.0.1"])
@@ -694,8 +700,10 @@ def _key_lines(key: Path) -> list[str]:
         ("key", "key", "key", "no certificate"),
         ("cert", "cert", "cert", "no private key"),
         ("cert", "other_key", "other_key", "does not match"),
+        ("cert", "rsa_key", "rsa_key", "does not match"),  # a good key of another type
     ],
 )
+@pytest.mark.usefixtures("no_logging_setup")
 def test_tls_files_that_cannot_serve_exit_1_naming_the_file(
     certs: TestCerts,
     other_certs: TestCerts,
@@ -706,7 +714,16 @@ def test_tls_files_that_cannot_serve_exit_1_naming_the_file(
     named: str,
     why: str,
 ) -> None:
+    rsa_key = tmp_path / "rsa.key"
+    openssl = shutil.which("openssl")
+    assert openssl is not None  # make_test_certs had it
+    subprocess.run(
+        [openssl, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+         "-out", str(rsa_key)],
+        check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+    )  # fmt: skip
     files = {
+        "rsa_key": rsa_key,
         "cert": certs.cert,
         "key": certs.key,
         "other_key": other_certs.key,
@@ -718,10 +735,11 @@ def test_tls_files_that_cannot_serve_exit_1_naming_the_file(
     err = capsys.readouterr().err
     assert code == EXIT_FAILURE, err
     assert str(files[named]) in err and why in err, err
-    for line in _key_lines(certs.key) + _key_lines(other_certs.key):
+    for line in _key_lines(certs.key) + _key_lines(other_certs.key) + _key_lines(rsa_key):
         assert line not in err
 
 
+@pytest.mark.usefixtures("no_logging_setup")
 def test_an_encrypted_key_is_refused_without_asking_for_its_password(
     certs: TestCerts, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
