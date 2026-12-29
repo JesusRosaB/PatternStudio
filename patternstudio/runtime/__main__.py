@@ -118,6 +118,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
+from patternstudio.runtime.assignment import IdleMember, ask_group
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
@@ -628,11 +629,15 @@ def run(
         return EXIT_USAGE
     store: SnapshotStore = FileSnapshotStore(args.state_dir) if state is None else state
     look = None
+    idle = None
     if consumer_factory is None:
         # as the rules consumer: what it needs to connect, the brokers need too
         ask = ask_broker(rules_config, args.rules_topic, PROBE_TIMEOUT_S)
         look = KafkaProbe(args.bootstrap, ask).look
-    monitor = Monitor(feed, look, stuck)
+        topics = list(config.events_topics)
+        group = ask_group(args.bootstrap, consumer_config, args.group, topics, PROBE_TIMEOUT_S)
+        idle = IdleMember("events consumer", topics, args.group, group)
+    monitor = Monitor(feed, look, stuck, idle=idle)
     if look is not None:
         feed.check_with(monitor.hurry)
     source: Any = None

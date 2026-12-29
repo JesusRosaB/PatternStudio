@@ -478,6 +478,9 @@ same on every instance. Treat them as opaque text.
 - `seq` and `latest_seq` are absent.
 - After a start the memory is filled from the end of the alerts topic, up to `ALERT_BUFFER` alerts in equal parts for the
   partitions. Until then both routes answer 503 `alerts_unavailable`. Instances can list the alerts of different partitions in a different order.
+- A consumer of the alerts topic that gets no partition although the topic has some (it can happen right after the topic was created) makes the
+  instance not ready (`alert_consumer_ready` false in the backend info). After a minute the log has a `WARNING` that names the topic and the
+  group, and the instance joins again with a new consumer. This holds with one instance too.
 - Partitions that are added to the alerts topic are read from their start, and cursors from before stay valid. Keep
   to 48 partitions at most: with more, a cursor can get longer than the 1000 characters that are accepted.
 
@@ -503,6 +506,13 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
 - **An instance that is not fit to deliver gives its webhooks away.** That is so before it has read the alerts topic, and when for more than 45 s it does
   not get what is new there or cannot confirm that it knows all webhooks, for example because a newer release wrote the config topic. It takes part again
   when that is over. The log says why, and `webhook_delivery_up` is 0. If this is true of every instance, no webhook is delivered, and nothing is skipped.
+  A transaction in the alerts topic that stays open does not count: no reader gets its records before it ends, so the brokers are asked for the ends as
+  a reader with `read_committed` sees them. The other partitions go on being delivered. A partition that the brokers do not name in three looks in a
+  row (about 30 s), for example one without a leader, no longer counts as one that the instance does not get: its alerts come when it is back.
+- **An instance without partitions of the webhooks topic** is fine if the other instances have all of them. If for a minute it has none while some have
+  no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
+  again with a new consumer. To ask the group it needs Describe on it, which Read gives. The question holds up the delivery for 5 s at most; each
+  of its calls may take 10 s, for a connection with TLS and SASL, and a later answer counts at the next look.
 - **Repeats.** After a change of the instance an alert can be sent again. Each request has the header `Idempotency-Key` with the `match_id` of
   the alert: remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
 - **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic
@@ -522,6 +532,9 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
 - **Each deployment needs its own webhooks topic.** If two of them use one Kafka cluster, start at least one with another `--webhooks-topic`; all instances of one
   deployment need the same. Two deployments that share the topic leave the records of the other alone, but each delivers only a part of
   its webhooks. When an instance finds records of another config topic there, the log has an error.
+- **The progress belongs to the name of the config topic.** A config topic that is copied to a new name, or a `--config-topic` that changes,
+  begins every webhook again at its creation, so alerts are sent again; the records of the old name stay, and the error about another config topic
+  comes back at each change of the owner. Records of early test builds of 2.1 have no name in their key; they are ignored the same way, and the error names config topic `''`.
 
 ## Regex safety
 

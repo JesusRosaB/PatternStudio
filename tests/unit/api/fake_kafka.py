@@ -131,6 +131,9 @@ class Consumer:
         self.position: int | None = None
         self.closed = False
         self.on_assign: Any = None
+        self.empty = cluster.empty_assignments > 0  # the group gives it nothing
+        cluster.empty_assignments -= self.empty
+        self.told_empty = False
 
     def subscribe(self, topics: list[str], on_assign: Any) -> None:
         self.topics, self.on_assign = topics, on_assign
@@ -145,10 +148,17 @@ class Consumer:
         return 0, len(self.cluster.alerts)
 
     def assign(self, parts: list[Part]) -> None:
-        self.position = parts[0].offset
+        if parts:
+            self.position = parts[0].offset
 
     def poll(self, timeout: float) -> Msg | None:
         if not self.cluster.assignable:
+            time.sleep(0.005)
+            return None
+        if self.empty:
+            if not self.told_empty:
+                self.told_empty = True
+                self.on_assign(self, [])
             time.sleep(0.005)
             return None
         if self.position is None:
@@ -164,6 +174,13 @@ class Consumer:
             return Msg(self.cluster.alerts[self.position - 1], self.position - 1)
         time.sleep(0.005)
         return None
+
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        count = self.cluster.partitions
+        if count is None:
+            raise RuntimeError("broker-7 hunter2")
+        meta = SimpleNamespace(error=None, partitions=dict.fromkeys(range(count)))
+        return SimpleNamespace(topics={topic: meta})
 
     def close(self) -> None:
         self.closed = True
@@ -190,6 +207,7 @@ class Cluster:
         self.dead: set[int] = set()  # partitions of the events topic without a leader
         self.silent: set[int] = set()  # the same, and their messages have not timed out yet
         self.looks = 0  # how often the partitions were asked for
+        self.empty_assignments = 0  # so many new consumers get no partition
 
     def silent_for(self, topic: str, key: bytes) -> bool:
         count = self.partitions

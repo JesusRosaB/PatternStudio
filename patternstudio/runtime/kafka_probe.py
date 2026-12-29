@@ -68,8 +68,13 @@ def _address(broker: Any) -> str:
     return f"[{host}]:{broker.port}" if ":" in host else f"{host}:{broker.port}"
 
 
-def ask_broker(config: Mapping[str, Any], topic: str, timeout_s: float) -> Ask:
-    """Asks one broker for the ends of partitions; ``topic`` is the one whose id is wanted."""
+def ask_broker(
+    config: Mapping[str, Any], topic: str, timeout_s: float, *, committed: bool = False
+) -> Ask:
+    """Asks one broker for the ends of partitions; ``topic`` is the one whose id is wanted.
+
+    ``committed``: the ends for a reader with ``isolation.level=read_committed``, the last stable
+    offsets. They leave out open transactions, whose records no such reader gets."""
     import confluent_kafka
     from confluent_kafka import admin as module
 
@@ -98,7 +103,10 @@ def ask_broker(config: Mapping[str, Any], topic: str, timeout_s: float) -> Ask:
         ends: dict[TopicPartition, int] = {}
         wanted = {kafka.TopicPartition(t, p): ck.OffsetSpec.latest() for t, p in parts}
         if wanted:
-            asked = admin.list_offsets(wanted, request_timeout=timeout_s)
+            isolation = (
+                {"isolation_level": kafka.IsolationLevel.READ_COMMITTED} if committed else {}
+            )
+            asked = admin.list_offsets(wanted, request_timeout=timeout_s, **isolation)
             for tp, answer in asked.items():
                 try:
                     end = answer.result(timeout_s + 1).offset
