@@ -40,8 +40,10 @@ access log (logger ``patternstudio.api.access``, one JSON object per line, no pr
 
 **Import and export.** ``serve --config-topic ... --import-db FILE`` imports the rules, versions and
 streams of a SQLite database of 2.0 at the start, once (:mod:`patternstudio.api.config_transfer`);
-the file is only read. ``export-db --bootstrap ... --config-topic TOPIC FILE`` writes the config
-topic into a new database that the API of 2.0 opens, and never over an existing file::
+the file is only read. Live rules of the rules topic that the file does not hold refuse the import,
+unless ``--import-allow-removals`` takes them away. ``export-db --bootstrap ... --config-topic TOPIC
+FILE`` writes the config topic into a new database that the API of 2.0 opens, and never over an
+existing file::
 
     python -m patternstudio.api export-db --bootstrap k1:9092 --config-topic patternstudio.config \\
         backup.db
@@ -206,7 +208,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="FILE",
         help="with --config-topic: import the rules and streams of this SQLite database of 2.0 at "
-        "the start, once; the file is only read",
+        "the start, once; the file is only read. Once imported, the file is not needed",
+    )
+    s.add_argument(
+        "--import-allow-removals",
+        action="store_true",
+        help="with --import-db: take away the live rules of the rules topic that the file does not "
+        "hold, instead of refusing the import",
     )
     e = sub.add_parser("export-db", help="write the config topic into a new SQLite database")
     e.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
@@ -237,8 +245,8 @@ def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
     if args.import_db is not None:
         if args.config_topic is None:
             return "--import-db needs --config-topic: it imports into the config topic"
-        if not args.import_db.is_file():
-            return f"--import-db: there is no file {str(args.import_db)!r}"
+    elif args.import_allow_removals:
+        return "--import-allow-removals needs --import-db"
     if args.config_topic is None:
         return None
     if args.embedded:
@@ -285,6 +293,7 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
         timeout_s=settings.rule_lock_timeout_s,
         client_config=connection_config(args.kafka_config_file),
         import_from=args.import_db,
+        import_allow_removals=args.import_allow_removals,
     )
 
 

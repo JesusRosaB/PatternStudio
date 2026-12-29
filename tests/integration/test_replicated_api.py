@@ -279,6 +279,15 @@ def _database(path: Path) -> Path:
     return path
 
 
+A_OF_2_0 = (
+    b'{"ir_version":2,"id":"a","name":"a","description":"third","severity":"info","enabled":true,'
+    b'"tags":[],"pattern":{"kind":"event","stream":"default","alias":null,"where":{"kind":"cmp",'
+    b'"field":"t","op":"==","value":"A"}},"partition_by":["k"],"time_semantics":"processing",'
+    b'"allowed_lateness_ms":0,"skip":"skip_past_last","cooldown_ms":0,"output":null}'
+)
+"""What the API of 2.0.0 published for rule ``a`` of :func:`_database`, as stored bytes."""
+
+
 def _export(three: ThreeApis, path: Path) -> subprocess.CompletedProcess[str]:
     command = [
         sys.executable, "-m", "patternstudio.api", "export-db", "--bootstrap", BOOTSTRAP,
@@ -295,12 +304,11 @@ def test_a_database_of_2_0_is_imported_once_and_exported(
 ) -> None:
     """The upgrade: the rules topic holds what the API of 2.0 published."""
     from patternstudio.api.store import SqliteRuleStore
-    from patternstudio.ir.models import Rule
 
     one, two, _ = three_apis
     db = _database(tmp_path / "rules.db")
     before = db.read_bytes()
-    old = Rule.model_validate(rule("a", "A", description="third")).model_dump_json().encode()
+    old = A_OF_2_0
     three_apis.stop()
     three_apis.topics.write("rules", "a", old)
     one.extra = ["--import-db", str(db)]
@@ -329,7 +337,9 @@ def test_a_database_of_2_0_is_imported_once_and_exported(
     one.stop()
     one.start()  # still with --import-db
     one.wait_started()
-    wait(lambda: "was already imported on" in one.logged(), "the second start imports nothing")
+    wait(
+        lambda: "was already imported (content" in one.logged(), "the second start imports nothing"
+    )
     assert _records(three_apis) == records
 
     out = tmp_path / "out.db"

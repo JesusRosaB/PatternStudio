@@ -277,8 +277,10 @@ stopped (`ha stop api` on the three machines):
    ```
 
    with the options of the `api` service in `docker-compose.ha.yml`, and the three addresses of your env file. When the log
-   says `rules.db was imported into config topic 'patternstudio.config': ...`, end it with Ctrl+C.
-4. Start the APIs as usual: `ha up -d api` on the three machines.
+   says `rules.db was imported into config topic 'patternstudio.config' (content sha256:...): ...`, end it with Ctrl+C.
+4. Start the APIs as usual: `ha up -d api` on the three machines. Start no other API before step 3 is complete: an API that
+   finds an import that has begun waits for its end, but one that is the first to write into the config topic leaves no room
+   for the import.
 
 What comes over: every rule with all versions that the file kept, their numbers, times and notes; rules that are switched off;
 streams; and deleted rules that the workers may still hold, which get a tombstone in the rules topic. A rule that did not change
@@ -287,14 +289,30 @@ of 2.0: register them again.
 
 - **A rule that this release refuses** (it was stored by an older one with fewer checks) is imported as it is. The log names it,
   and the API lists it as `invalid`, as 2.0 did.
+- **Rules that the workers run, and the file does not have.** Before anything is written, the file is compared with the rules
+  topic. If it holds rules that are live there, and that the file neither holds nor has deleted, the import is refused, and the
+  log names up to 10 of them: the import would take them away from the workers. The same goes for a file without any rule. Is
+  it the right file, or an old copy? With the right file, start again. If those rules are to go, add
+  `--import-allow-removals`: they get a tombstone in the rules topic, and the log names them.
 - **A rule too large for one record** of the topics (`max.message.bytes`, 1 MB by default) stops the import before anything is
   written; the log names the rule.
-- **Once only.** When the import is complete, `patternstudio.config` holds a mark with its time. An API that is started with
-  `--import-db` again imports nothing and logs `was already imported on ...`. Leave the option out afterwards.
+- **Once only.** When the import is complete, `patternstudio.config` holds a mark with the content hash of the file
+  (`sha256:` and 16 hex digits, the same for every copy of the file) and an id of the import. An API that is started with
+  `--import-db` again imports nothing and logs `was already imported (content sha256:...)`, also when the file is not there
+  any more. Leave the option out afterwards.
 - **Cut short.** A large file is imported in several transactions. If the API stops in between, start it again with the same
-  command: it imports everything again and gives the same result. Until then the other APIs answer `GET /v2/ready` with 503 and
-  change nothing, also when they were started during the import.
+  command and the same file: it imports everything again from the beginning and gives the same result. Until then the other
+  APIs answer `GET /v2/ready` with 503, compare and repair nothing, and change nothing, also when they were started during the
+  import.
+- **Another file after an import that was cut short** is refused, and the log names the content hashes of both: the rules of
+  the two would be mixed. Import the first file again, or start over with a new config topic: a new name for
+  `--config-topic` on every API, and the import into it.
 - **Only into an empty topic.** If `patternstudio.config` holds rules or streams already, the import is refused.
+- **More versions than `PATTERNSTUDIO_API_MAX_RULE_VERSIONS`.** Every version of the file comes over. A rule with more versions
+  than the limit keeps them as they are, until its next change trims them.
+- **The file must not change during the import.** It is read once, at the start, and a change made after that does not come
+  over. If its `-wal` file holds changes, the log asks whether the API of 2.0 still runs: stop it and import again. In a
+  directory that SQLite cannot write (a `:ro` volume), such a file is refused.
 - **Going back** to 2.0 means starting its API with the file, which the import did not change. Changes made since are not in it;
   for those, export first (below).
 

@@ -23,7 +23,10 @@ and refuses every change.
 **Import.** With ``import_from`` the start imports that database first
 (:mod:`patternstudio.api.config_transfer`). An instance that finds an import of another one that has
 begun and not ended is not ready (:meth:`Replica.confirmed_age_s` is infinite) and repairs nothing,
-until the mark of the end is there; it compares and repairs then.
+until the mark of the end is there; it compares and repairs then. The same holds for an import that
+begins while the instance compares: ``settle_meta`` and the repair look at the mark inside their
+transactions. ``import_allow_removals``: live rules of the rules topic that the file does not hold
+are taken away, instead of refusing the import.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import FORMAT, ConfigState, Meta, WebhookDefinition
 from patternstudio.api.config_repair import (
     ForeignRules,
+    ImportPending,
     LookAgain,
     RulesFollower,
     RulesTopic,
@@ -117,6 +121,7 @@ class Replica:
         load_timeout_s: float = LOAD_TIMEOUT_S,
         tend_every_s: float = TEND_EVERY_S,
         import_from: Path | None = None,
+        import_allow_removals: bool = False,
     ) -> None:
         self.state: ConfigState = reader.state
         self.kafka_changes = KafkaChanges(
@@ -136,6 +141,7 @@ class Replica:
         self._load_timeout_s = load_timeout_s
         self._tend_every_s = tend_every_s
         self._import_from = import_from
+        self._import_allow_removals = import_allow_removals
         self._settle_later = False  # an import of another instance had not ended at the start
         self._gave_up = False  # on that, after the import
         self._stopping = threading.Event()
@@ -178,27 +184,42 @@ class Replica:
                 return
 
     def _start(self) -> None:
-        limit = self._load_timeout_s
         self._load(self._reader)
         # before others are disturbed by a transaction, or it writes into a topic of others
         check_settings(self._reader.topic, self.state, self.expected)
         self._load(self._rules_reader)
         if self._import_from is not None:
-            import_db(
-                self._import_from, self.kafka_changes, expected=self.expected, timeout_s=limit
-            )
-        if self.importing:
+            self._import(self._import_from)
+        later = self.importing
+        if not later:
+            try:
+                self._settle()
+            except ImportPending:
+                later = True  # an import has begun meanwhile
+        if later:
             log.warning(
-                "the import into config topic %r that began on %s is not complete. This instance "
-                "is not ready, and compares nothing, until it is. If no instance with --import-db "
-                "runs, start one",
+                "the import into config topic %r (%s) is not complete. This instance is not "
+                "ready, and compares nothing, until it is. If no instance with --import-db runs, "
+                "start one",
                 *(self._reader.topic, self._import_mark()),
             )
             self._settle_later = True
-        else:
-            self._settle()
         self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
         self._thread.start()
+
+    def _import(self, path: Path) -> None:
+        limit = self._load_timeout_s
+        if not self._rules_reader.wait_confirmed(limit):
+            raise StartRefused(self._not_read(self._rules_reader))
+        newest = self._rules_reader.state.newest()
+        import_db(
+            path,
+            self.kafka_changes,
+            expected=self.expected,
+            live_rules=[rule_id for rule_id, (_, value) in newest.items() if value],
+            allow_removals=self._import_allow_removals,
+            timeout_s=limit,
+        )
 
     @property
     def importing(self) -> bool:
@@ -238,6 +259,8 @@ class Replica:
             return
         try:
             self._settle()
+        except ImportPending:
+            return  # another import has begun: after its end
         except Exception as exc:
             if not isinstance(exc, _SAFE_TO_SHOW):
                 raise
@@ -486,6 +509,7 @@ def connect(
     timeout_s: float,
     client_config: Mapping[str, Any] | None = None,
     import_from: Path | None = None,
+    import_allow_removals: bool = False,
 ) -> Replica:
     """An instance that is ready to start. ``client_config`` holds connection options."""
     config = dict(client_config or {})
@@ -502,6 +526,7 @@ def connect(
         allowed=_ask_allowed(bootstrap, config),
         principal=principal(config),
         import_from=import_from,
+        import_allow_removals=import_allow_removals,
     )
 
 

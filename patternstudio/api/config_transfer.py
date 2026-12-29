@@ -7,19 +7,33 @@ rules that are switched off, streams, and the deleted rules that the workers may
 get a tombstone in the rules topic. Every rule gets its record in the rules topic in the same
 transaction, as the workers read it from 2.0, so a rule that did not change is published with equal
 content and the workers keep its open runs. A rule that this release refuses is imported as it is
-and listed as ``invalid``; webhooks were in the memory of 2.0 only.
+and listed as ``invalid``; webhooks were in the memory of 2.0 only. Versions above
+``max_rule_versions`` are kept as they are, until the next change of the rule.
 
-The file is opened read-only, so going back means starting the 2.0 API with it.
+**The file** is opened read-only and copied into memory at once (one snapshot), so going back means
+starting the 2.0 API with it. Every error of reading it refuses the import, before anything is
+written. Its content (not its name or time) gives the *content hash* that the marks carry.
+
+**Live rules.** Before anything is written, the file is compared with the rules topic. A live rule
+there that the file neither holds nor has deleted would be taken away from the workers: the import
+is refused, naming such rules, unless ``allow_removals`` (``--import-allow-removals``) says that
+they are to go. They get a tombstone then. A file without any rule beside live rules is refused in
+the same way. So the checks of the start that come after the import (``settle_meta``) find nothing
+to refuse, and a refused import can be done again with the right file.
 
 **Transactions** hold at most :data:`BATCH_RECORDS` records, so a large file needs several. The
 first one writes the mark of an import that has begun (``Meta.importing``), the last one the mark
-of the end (``Meta.imported``), as its last record. A small file is one transaction with the mark of
-the end only. An import that was cut short is made again from the beginning by the next start with
-``--import-db``, which gives the same records. While the mark of the beginning is there, the other
-instances are not ready (:mod:`patternstudio.api.replica`), and none repairs the rules topic, which
-would take rules away that are not imported yet. Once the mark of the end is there, ``--import-db``
-writes nothing and says so. An import only goes into a config topic that holds nothing but
-``["meta"]``, or that holds an import that was cut short.
+of the end (``Meta.imported``), as its last record. Both are ``"<content hash> <unique id>"``. A
+small file is one transaction with the mark of the end only. An import that was cut short is made
+again from the beginning by the next start with ``--import-db`` and the same content, which gives
+the same records. A file with another content is refused then: the rules of both would be mixed,
+and a new config topic is the way out. While the mark of the beginning is there, the other
+instances are not ready (:mod:`patternstudio.api.replica`), and none compares or repairs the rules
+topic, which would take rules away that are not imported yet: ``settle_meta`` and the repair look
+at the mark inside their own transactions. Once the mark of the end is there, ``--import-db``
+writes nothing and says so; the file need not exist any more. An import only goes into a config
+topic that holds nothing but ``["meta"]``, or that holds an import of the same content that was
+cut short.
 
 **Records too large** for a topic stop the import before anything is written, naming the rule.
 
@@ -31,6 +45,8 @@ holds them. It never writes over a file.
 from __future__ import annotations
 
 import dataclasses
+import glob
+import hashlib
 import json
 import logging
 import os
@@ -38,9 +54,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +118,8 @@ class ExportRefused(Exception):
 class ImportReport:
     """Counts of what was written. ``refused``: ids of rules that this release refuses (imported
     as they are) or that are no rule at all (not imported). ``done_before``: the mark of a complete
-    import was there, and nothing was written."""
+    import was there, and nothing was written. ``removals`` counts the deleted rules of the file and
+    the live rules that ``allow_removals`` takes away. ``content``: the content hash of the file."""
 
     rules: int
     versions: int
@@ -111,6 +127,7 @@ class ImportReport:
     removals: int
     refused: list[str]
     done_before: bool
+    content: str = dataclasses.field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -128,6 +145,11 @@ class _AlreadyDone(Exception):
     def __init__(self, imported: str) -> None:
         super().__init__(imported)
         self.imported = imported
+
+
+def content_of(mark: str) -> str:
+    """The content hash in a mark of an import."""
+    return mark.split(" ", 1)[0]
 
 
 # -- the file -------------------------------------------------------------------------------------
@@ -159,21 +181,85 @@ class _Removal:
 _Unit = _Stream | _Version | _Head | _Removal
 
 
-def _open(path: Path) -> sqlite3.Connection:
-    """Read-only. Raises :class:`ImportRefused` for a file that is no database of rules.
+@dataclass(frozen=True)
+class _File:
+    units: list[_Unit]
+    content: str
+    refused: list[str]  # by this release, imported as they are
+    skipped: list[str]  # rows that are no rule, not imported
+    skipped_versions: list[str]
+
+    @property
+    def rule_ids(self) -> set[str]:
+        return {u.head.rule_id for u in self.units if isinstance(u, _Head)}
+
+    @property
+    def removals(self) -> set[str]:
+        return {u.rule_id for u in self.units if isinstance(u, _Removal)}
+
+
+def _read(path: Path) -> _File:
+    """All that the file holds, from one snapshot. Raises :class:`ImportRefused`."""
+    snapshot = _snapshot(path)
+    try:
+        skipped: tuple[list[str], list[str]] = ([], [])
+        units = list(_units(snapshot, skipped))
+    except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise ImportRefused(f"{path.name} cannot be read: {type(exc).__name__}") from None
+    finally:
+        snapshot.close()
+    digest = hashlib.sha256()
+    for unit in units:
+        digest.update(_canonical(unit))
+    refused = sorted(u.head.rule_id for u in units if isinstance(u, _Head) and u.refused)
+    return _File(units, f"sha256:{digest.hexdigest()[:16]}", refused, *skipped)
+
+
+def _canonical(unit: _Unit) -> bytes:
+    if isinstance(unit, _Stream):
+        data: Any = ["stream", unit.name, unit.schema.fields, unit.schema.description]
+    elif isinstance(unit, _Version):
+        data = ["version", dataclasses.asdict(unit.record)]
+    elif isinstance(unit, _Head):
+        data = ["rule", dataclasses.asdict(unit.head)]
+    else:
+        data = ["removal", unit.rule_id]
+    return json.dumps(data, sort_keys=True, ensure_ascii=False).encode() + b"\n"
+
+
+def _snapshot(path: Path) -> sqlite3.Connection:
+    """The file, copied into memory. Raises :class:`ImportRefused` for a file that is no database
+    of rules.
 
     A file of the store is in WAL mode, and SQLite reads one only if it may make the files ``-wal``
-    and ``-shm`` beside it. In a directory that cannot be written, a file without ``-wal`` (closed
-    by its last user) is read as one that never changes: nothing else may use it then."""
-    if not path.is_file():
+    and ``-shm`` beside it. In a directory that cannot be written, a file without changes in its
+    ``-wal`` (closed by its last user) is read as one that never changes: nothing else may use it
+    then. A link is followed first, as SQLite does."""
+    real = path.resolve()
+    if not real.is_file():
         raise ImportRefused(f"--import-db: there is no file {str(path)!r}")
+    wal = real.with_name(real.name + "-wal")
+    changes = wal.exists() and wal.stat().st_size > 0
+    if changes:
+        log.warning(
+            "%s has changes in %s that were not written into it: is the API of 2.0 still running? "
+            "Stop it before the import",
+            *(path.name, wal.name),
+        )
     try:
-        return _opened(path, "?mode=ro")
+        source = _opened(real, "?mode=ro")
     except _NotOpened as exc:
-        wal = path.with_name(path.name + "-wal")
-        if not exc.readonly or (wal.exists() and wal.stat().st_size):
+        if not exc.readonly or changes:
             raise
-        return _opened(path, "?mode=ro&immutable=1")
+        source = _opened(real, "?mode=ro&immutable=1")
+    try:
+        memory = sqlite3.connect(":memory:")
+        source.backup(memory)
+    except sqlite3.Error as exc:
+        raise ImportRefused(f"{path.name} cannot be read: {type(exc).__name__}") from None
+    finally:
+        source.close()
+    return memory
 
 
 class _NotOpened(ImportRefused):
@@ -184,7 +270,7 @@ class _NotOpened(ImportRefused):
 
 def _opened(path: Path, options: str) -> sqlite3.Connection:
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + options, uri=True)
+        conn = sqlite3.connect(path.as_uri() + options, uri=True)
     except sqlite3.Error as exc:
         raise ImportRefused(f"{path.name} cannot be opened: {type(exc).__name__}") from None
     try:
@@ -200,7 +286,11 @@ def _opened(path: Path, options: str) -> sqlite3.Connection:
             )
     except sqlite3.Error as exc:
         conn.close()
-        readonly = isinstance(exc, sqlite3.OperationalError) and "readonly" in str(exc)
+        # "attempt to write a readonly database" on Linux, "unable to open" on Windows
+        text = str(exc)
+        readonly = isinstance(exc, sqlite3.OperationalError) and (
+            "readonly" in text or "unable to open" in text
+        )
         why = "SQLite may not write the directory of the file" if readonly else type(exc).__name__
         raise _NotOpened(f"{path.name} cannot be read: {why}", readonly=readonly) from None
     except BaseException:
@@ -222,9 +312,7 @@ def _document(text: str, rule_id: str) -> dict[str, Any] | None:
     return found if isinstance(found, dict) and found.get("id") == rule_id else None
 
 
-def _units(
-    conn: sqlite3.Connection, skipped: tuple[list[str], list[str]] | None = None
-) -> Iterator[_Unit]:
+def _units(conn: sqlite3.Connection, skipped: tuple[list[str], list[str]]) -> Iterator[_Unit]:
     """All that the file holds, in the order in which it is written. Rows that are no rule are
     left out, and named in ``skipped``: rule ids, and versions."""
     tables = _tables(conn)
@@ -233,18 +321,20 @@ def _units(
             "SELECT name, fields_json, description FROM streams ORDER BY name"
         ):
             yield _Stream(str(name), StreamSchema(dict(json.loads(fields)), str(description)))
+    # the first store of schema 1 had no generation
+    columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(rules)")}
+    generation_of = "generation" if "generation" in columns else "1"
     ids: set[str] = set()
     rows = conn.execute(
-        "SELECT id, name, rule_json, enabled, version, created_at_ms, updated_at_ms, generation"
-        " FROM rules ORDER BY id"
-    )
+        "SELECT id, name, rule_json, enabled, version, created_at_ms, updated_at_ms, "
+        f"{generation_of} FROM rules ORDER BY id"
+    ).fetchall()
     for rule_id, name, text, enabled, version, created, updated, generation in rows:
         rule_id = str(rule_id)
         ids.add(rule_id)
         document = _document(str(text), rule_id)
         if document is None:
-            if skipped is not None:
-                skipped[0].append(rule_id)
+            skipped[0].append(rule_id)
             continue
         versions = conn.execute(
             "SELECT version, rule_json, created_at_ms, note FROM rule_versions"
@@ -254,8 +344,7 @@ def _units(
         for number, old_text, old_created, note in versions.fetchall():
             old = _document(str(old_text), rule_id)
             if old is None:
-                if skipped is not None:
-                    skipped[1].append(f"{rule_id} v{number}")
+                skipped[1].append(f"{rule_id} v{number}")
                 continue
             record = VersionRecord(rule_id, int(number), int(old_created), str(note), old, "")
             yield _Version(record)
@@ -310,52 +399,135 @@ def _what(unit: _Unit) -> str:
 
 
 def import_db(
-    path: Path, changes: KafkaChanges, *, expected: Meta, timeout_s: float = TRANSACTION_S
+    path: Path,
+    changes: KafkaChanges,
+    *,
+    expected: Meta,
+    live_rules: Collection[str] = (),
+    allow_removals: bool = False,
+    timeout_s: float = TRANSACTION_S,
 ) -> ImportReport:
     """Import ``path`` into the config topic of ``changes``, whose reader has loaded it.
-    ``expected`` are the settings of this instance, written into an empty topic.
+    ``expected`` are the settings of this instance, written into an empty topic. ``live_rules``:
+    the ids of the rules that the rules topic holds, newly confirmed; see "Live rules" in the
+    module doc.
 
     Raises :class:`ImportRefused`, and what :meth:`ConfigWriter.run` raises if a transaction does
     not succeed for ``timeout_s``."""
     writer, reader = changes.writer, changes.reader
+    topic = writer.config_topic
     meta = reader.state.meta
     if meta is not None and meta.imported is not None:
-        return _done_before(path, writer.config_topic, meta.imported)
-    conn = _open(path)
+        return _done_before(path, topic, meta.imported)
+    found = _read(path)
+    _check_sizes(found.units, _limits(writer, reader), path)
+    units = found.units + _taken_away(found, topic, writer.rules_topic, live_rules, allow_removals)
+    _log_file(found, path)
+    mark = f"{found.content} {uuid.uuid4().hex[:8]}"
     try:
-        report = _survey(conn, path, _limits(writer, reader))
-        mark = f"{_now()} from {path.name} ({uuid.uuid4().hex[:8]})"
-        done = ""
-        for i, (batch, last) in enumerate(_last(_batches(_units(conn)))):
-            if last:
-                done = f"{_now()} from {path.name}"
-            work = _work(batch, writer.config_topic, expected, i == 0, mark, done if last else "")
+        for i, (batch, last) in enumerate(_last(_batches(units))):
+            work = _work(batch, topic, expected, first=i == 0, last=last, mark=mark)
             _persist(writer, work, time.monotonic() + timeout_s)
     except _AlreadyDone as exc:
-        if exc.imported != done:  # else it is the own commit, whose answer was lost
-            return _done_before(path, writer.config_topic, exc.imported)
-    finally:
-        conn.close()
+        if exc.imported != mark:  # else it is the own commit, whose answer was lost
+            if content_of(exc.imported) != found.content:
+                there = content_of(exc.imported)
+                raise ImportRefused(_mixed(topic, there, found.content)) from None
+            log.info("another instance has imported %s meanwhile", path.name)
+            return _report(units, found, done_before=True)
+    report = _report(units, found, done_before=False)
     log.info(
-        "%s was imported into config topic %r: %d rules, %d versions, %d streams, %d removals of "
-        "deleted rules",
-        *(path.name, writer.config_topic, report.rules, report.versions, report.streams),
+        "%s was imported into config topic %r (content %s): %d rules, %d versions, %d streams, "
+        "%d removals",
+        *(path.name, topic, found.content, report.rules, report.versions, report.streams),
         report.removals,
     )
     return report
 
 
-def _done_before(path: Path, topic: str, imported: str) -> ImportReport:
-    log.warning(
-        "config topic %r was already imported on %s: --import-db %s imports nothing. Leave the "
-        "option out",
-        *(topic, imported, path.name),
+def _report(units: Iterable[_Unit], found: _File, *, done_before: bool) -> ImportReport:
+    counts = {_Head: 0, _Version: 0, _Stream: 0, _Removal: 0}
+    for unit in units:
+        counts[type(unit)] += 1
+    return ImportReport(
+        *(counts[_Head], counts[_Version], counts[_Stream], counts[_Removal]),
+        refused=sorted(found.refused + found.skipped),
+        done_before=done_before,
+        content=found.content,
     )
-    return ImportReport(0, 0, 0, 0, [], done_before=True)
 
 
-def _now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _done_before(path: Path, topic: str, imported: str) -> ImportReport:
+    """Also when the file is not there any more: it is not needed."""
+    log.warning(
+        "config topic %r was already imported (content %s): --import-db %s imports nothing. Leave "
+        "the option out",
+        *(topic, content_of(imported), path.name),
+    )
+    if path.exists():
+        try:
+            content = _read(path).content
+        except ImportRefused:
+            content = None
+        if content is not None and content != content_of(imported):
+            log.warning(
+                "%s is another file than the one that was imported (content %s, imported %s). To "
+                "import it instead, use a new config topic",
+                *(path.name, content, content_of(imported)),
+            )
+    return ImportReport(0, 0, 0, 0, [], done_before=True, content=content_of(imported))
+
+
+def _mixed(topic: str, there: str, here: str) -> str:
+    return (
+        f"config topic {topic!r} holds an import of another file (content {there}); this one has "
+        f"content {here}. The rules of both would be mixed. Import the file with content {there} "
+        "again, or start over with a new config topic"
+    )
+
+
+def _taken_away(
+    found: _File, topic: str, rules_topic: str, live: Collection[str], allowed: bool
+) -> list[_Unit]:
+    """Removals of the live rules that the file does not have. Raises :class:`ImportRefused`."""
+    missing = sorted(set(live) - found.rule_ids - found.removals)
+    if not missing:
+        return []
+    named = f"{len(missing)} ({_some(missing)})"
+    if not allowed:
+        if not found.rule_ids:
+            why = f"holds no rule, but rules topic {rules_topic!r} holds {named} live ones"
+        else:
+            why = (
+                f"does not hold {named} live rules of rules topic {rules_topic!r}, nor has it "
+                "deleted them"
+            )
+        raise ImportRefused(
+            f"the file {why}. The import would take them away from the workers. Is it the right "
+            "file? If they are to go, start with --import-allow-removals. Nothing was imported "
+            f"into config topic {topic!r}"
+        )
+    log.warning(
+        "live rules of rules topic %r that the file does not hold are taken away from the workers "
+        "(--import-allow-removals): %s",
+        *(rules_topic, named),
+    )
+    return [_Removal(rule_id) for rule_id in missing]
+
+
+def _log_file(found: _File, path: Path) -> None:
+    if found.refused:
+        log.warning(
+            "rules of %s that this release refuses are imported as they are, listed as invalid; "
+            "each worker decides whether it can run them (%d): %s",
+            *(path.name, len(found.refused), _some(found.refused)),
+        )
+    rows = found.skipped + found.skipped_versions
+    if rows:
+        log.error(
+            "rows of %s that hold no rule are not imported (%d): %s",
+            *(path.name, len(rows), _some(rows)),
+        )
 
 
 def _limits(writer: ConfigWriter, reader: ConfigFollower) -> dict[str, int]:
@@ -378,49 +550,18 @@ def _limits(writer: ConfigWriter, reader: ConfigFollower) -> dict[str, int]:
     return limits
 
 
-def _survey(conn: sqlite3.Connection, path: Path, limits: Mapping[str, int]) -> ImportReport:
-    """What will be written. Raises :class:`ImportRefused` for a record that is too large."""
-    counts = {"rules": 0, "versions": 0, "streams": 0, "removals": 0}
-    refused: list[str] = []
-    skipped: tuple[list[str], list[str]] = ([], [])
-    topics = {"config": "config", "rules": "rules"}
-    try:
-        for unit in _units(conn, skipped):
-            for topic, size in _sizes(unit):
-                if size + RECORD_OVERHEAD > limits[topic]:
-                    raise ImportRefused(
-                        f"{_what(unit)} has {size} bytes, more than the {topics[topic]} topic "
-                        f"takes in one record ({limits[topic]} bytes). Nothing was imported from "
-                        f"{path.name}"
-                    )
-            if isinstance(unit, _Head):
-                counts["rules"] += 1
-                if unit.refused:
-                    refused.append(unit.head.rule_id)
-            elif isinstance(unit, _Version):
-                counts["versions"] += 1
-            elif isinstance(unit, _Stream):
-                counts["streams"] += 1
-            else:
-                counts["removals"] += 1
-    except (sqlite3.Error, ValueError, TypeError) as exc:
-        raise ImportRefused(f"{path.name} cannot be read: {type(exc).__name__}") from None
-    if refused:
-        log.warning(
-            "rules of %s that this release refuses are imported as they are, listed as invalid; "
-            "each worker decides whether it can run them (%d): %s",
-            *(path.name, len(refused), _some(refused)),
-        )
-    rows = skipped[0] + skipped[1]
-    if rows:
-        log.error(
-            "rows of %s that hold no rule are not imported (%d): %s",
-            *(path.name, len(rows), _some(rows)),
-        )
-    return ImportReport(**counts, refused=sorted(refused + skipped[0]), done_before=False)
+def _check_sizes(units: Iterable[_Unit], limits: Mapping[str, int], path: Path) -> None:
+    """Raises :class:`ImportRefused` for a record that is too large."""
+    for unit in units:
+        for topic, size in _sizes(unit):
+            if size + RECORD_OVERHEAD > limits[topic]:
+                raise ImportRefused(
+                    f"{_what(unit)} has {size} bytes, more than the {topic} topic takes in one "
+                    f"record ({limits[topic]} bytes). Nothing was imported from {path.name}"
+                )
 
 
-def _batches(units: Iterator[_Unit]) -> Iterator[list[_Unit]]:
+def _batches(units: Iterable[_Unit]) -> Iterator[list[_Unit]]:
     """One record of each transaction is the barrier, and one is kept for ``["meta"]``."""
     batch: list[_Unit] = []
     count, size = 2, 0
@@ -444,15 +585,16 @@ def _last[T](items: Iterator[T]) -> Iterator[tuple[T, bool]]:
 
 
 def _work(
-    batch: list[_Unit], topic: str, expected: Meta, first: bool, mark: str, done: str
+    batch: list[_Unit], topic: str, expected: Meta, *, first: bool, last: bool, mark: str
 ) -> Callable[[ConfigState, str], tuple[None, Draft | None]]:
-    """One transaction; the last one has ``done``, the mark of the end."""
+    """One transaction. ``_check`` runs inside each, so the last one writes the mark of the end
+    only after the settings were compared once more."""
 
     def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
         base = _check(state, topic, expected, first, mark)
         meta: Meta | None = None
-        if done:
-            meta = dataclasses.replace(base, importing=None, imported=done)
+        if last:
+            meta = dataclasses.replace(base, importing=None, imported=mark)
         elif first:
             meta = dataclasses.replace(base, importing=mark, imported=None)
         heads = [unit for unit in batch if isinstance(unit, _Head)]
@@ -490,18 +632,21 @@ def _check(state: ConfigState, topic: str, expected: Meta, first: bool, mark: st
     found = state.meta
     if found is not None and found.imported is not None:
         raise _AlreadyDone(found.imported)
-    if first:
-        if (found is None or found.importing is None) and not state.empty:
-            raise ImportRefused(
-                f"config topic {topic!r} holds rules, streams or webhooks already, and no import "
-                "has begun there: a database is imported into an empty config topic only. Nothing "
-                "was imported"
-            )
-    elif found is None or found.importing != mark:
+    begun = None if found is None else found.importing
+    if begun is not None:
+        # a cut-short import of the same content is done again: the same records
+        if content_of(begun) != content_of(mark):
+            raise ImportRefused(_mixed(topic, content_of(begun), content_of(mark)))
+    elif not first:
         raise ImportRefused(
-            f"another import into config topic {topic!r} began meanwhile "
-            f"({None if found is None else found.importing}); this one stops. Start one instance "
-            "with --import-db"
+            f"the mark of the import into config topic {topic!r} is gone; this import stops. "
+            "Start one instance with --import-db"
+        )
+    elif not state.empty:
+        raise ImportRefused(
+            f"config topic {topic!r} holds rules, streams or webhooks already, and no import "
+            "has begun there: a database is imported into an empty config topic only. Nothing "
+            "was imported"
         )
     return expected if found is None else found
 
@@ -570,19 +715,13 @@ def export_db(path: Path, reader: ConfigFollower) -> ExportReport:
             f"config topic {reader.topic!r} holds an import that is not complete "
             f"({meta.importing}): start an instance with --import-db first"
         )
-    part = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.part")
+    _remove_parts(path)
+    part = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}{PART}")
     try:
         report = _write(part, state)
-        try:
-            os.link(part, path)  # never over a file that came meanwhile
-        except FileExistsError:
-            raise
-        except OSError:  # a file system without links
-            if path.exists():
-                raise FileExistsError(f"{path} exists; the export writes a new file only") from None
-            part.rename(path)
+        _place(part, path)
     finally:
-        for left in (part, part.with_name(part.name + "-wal"), part.with_name(part.name + "-shm")):
+        for left in _part_files(part):
             left.unlink(missing_ok=True)
     if report.left_out:
         log.warning(
@@ -599,6 +738,42 @@ def export_db(path: Path, reader: ConfigFollower) -> ExportReport:
         *(reader.topic, path.name, report.rules, report.versions, report.streams),
     )
     return report
+
+
+PART = ".part"
+"""The end of the name of a file that an export writes, before it gets its name."""
+
+
+def _part_files(part: Path) -> list[Path]:
+    return [part, part.with_name(part.name + "-wal"), part.with_name(part.name + "-shm")]
+
+
+def _remove_parts(path: Path) -> None:
+    """What an export into ``path`` that was cut short left behind."""
+    for part in sorted(path.parent.glob(f".{glob.escape(path.name)}.*{PART}")):
+        log.warning("%s was left behind by an export that was cut short; it is removed", part.name)
+        for left in _part_files(part):
+            left.unlink(missing_ok=True)
+
+
+def _place(part: Path, path: Path) -> None:
+    """Give ``part`` the name ``path``, never over a file. Raises :class:`FileExistsError`."""
+    try:
+        os.link(part, path)
+        return
+    except FileExistsError:
+        raise FileExistsError(f"{path} exists; the export writes a new file only") from None
+    except OSError:  # a file system without links: the name is taken first
+        pass
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        raise FileExistsError(f"{path} exists; the export writes a new file only") from None
+    try:
+        os.replace(part, path)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def _write(path: Path, state: KeepingState) -> ExportReport:

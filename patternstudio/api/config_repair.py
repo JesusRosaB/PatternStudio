@@ -53,6 +53,7 @@ log = logging.getLogger("patternstudio.api")
 
 __all__ = [
     "ForeignRules",
+    "ImportPending",
     "LookAgain",
     "RepairReport",
     "RulesFollower",
@@ -79,6 +80,20 @@ class StartRefused(Exception):
 class LookAgain(StartRefused):
     """Rules were changed while the topics were compared, so newer records may say otherwise. After
     some more looks it is a reason not to start."""
+
+
+class ImportPending(StartRefused):
+    """An import into the config topic has begun and not ended: the rules that it has not written
+    yet are live in the rules topic, so nothing may be compared or repaired before its end."""
+
+
+def check_no_import(topic: str, state: ConfigState) -> None:
+    """Raises :class:`ImportPending`; inside the transaction, against the state at its barrier."""
+    meta = state.meta
+    if meta is not None and meta.importing is not None:
+        raise ImportPending(
+            f"an import into config topic {topic!r} has begun and not ended ({meta.importing})"
+        )
 
 
 class RulesTopic:
@@ -157,6 +172,7 @@ def settle_meta(
     def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
         nonlocal sharing
         check_settings(writer.config_topic, state, expected)
+        check_no_import(writer.config_topic, state)
         live = sorted(rule_id for rule_id, (_, value) in newest_rules.items() if value)
         if live and not state.holds_rules:
             same = rules_changed is None or rules_changed == state.rules_changed
@@ -285,7 +301,9 @@ def repair(
     until = time.monotonic() + timeout_s
     published: list[str] = []
     for batch in _batches(fixes):
-        published += _persist(writer, _rewrite(batch), until, rules_topic_may_be_new=True)
+        published += _persist(
+            writer, _rewrite(batch, writer.config_topic), until, rules_topic_may_be_new=True
+        )
     if published:
         log.warning(
             "rules topic %r did not hold every rule as the config topic has it; written again "
@@ -364,8 +382,11 @@ def _batches(fixes: Sequence[_Fix]) -> list[list[_Fix]]:
     return batches
 
 
-def _rewrite(batch: Sequence[_Fix]) -> Callable[[ConfigState, str], tuple[list[str], Draft | None]]:
+def _rewrite(
+    batch: Sequence[_Fix], topic: str
+) -> Callable[[ConfigState, str], tuple[list[str], Draft | None]]:
     def work(state: ConfigState, operation: str) -> tuple[list[str], Draft | None]:
+        check_no_import(topic, state)
         now = state.rule_stamps()
         left = {
             fix.rule_id: fix

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import importlib.util
@@ -39,6 +40,7 @@ from patternstudio.api.config_transfer import (
     import_db,
 )
 from patternstudio.api.config_writer import OutcomeUnknown
+from patternstudio.api.replica import Replica
 from patternstudio.api.store import SqliteRuleStore
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
 
@@ -49,6 +51,15 @@ from .live_rules import rule, threshold
 REPO = Path(__file__).resolve().parents[3]
 PERSIST = config_transfer._persist
 REFUSED = threshold("bad") | {"pattern": {"kind": "all_of", "items": []}}
+A_OF_2_0 = (
+    b'{"ir_version":2,"id":"a","name":"name-a","description":"third","severity":"info",'
+    b'"enabled":true,"tags":[],"pattern":{"kind":"event","stream":"default","alias":null,'
+    b'"where":{"kind":"cmp","field":"t","op":">","value":30}},"partition_by":[],'
+    b'"time_semantics":"processing","allowed_lateness_ms":0,"skip":"skip_past_last",'
+    b'"cooldown_ms":0,"output":null}'
+)
+"""What the API of 2.0.0 published for rule ``a`` of :func:`database`: stored bytes, so that a
+change of the IR does not change both sides of a comparison."""
 
 
 class Clock:
@@ -169,14 +180,14 @@ def test_rules_versions_streams_and_removals_arrive(
         "sensors": StreamSchema({"temp": "number"}, "of the hall"),
     }
     sent = published(cluster.log)
-    assert sent["a"] == rule(threshold("a", description="third")).model_dump_json().encode()
+    assert sent["a"] == A_OF_2_0
     assert sent["off"] is None and sent["gone"] is None  # the removal is a tombstone
     assert json.loads(sent["bad"] or b"") == REFUSED
     offsets = {k.decode(): i for i, (k, _) in enumerate(cluster.log.committed(RULES)) if k}
     assert a.rules_offset == offsets["a"] and off.rules_offset == offsets["off"]
     meta = one.state.meta
     assert meta is not None and meta.imported is not None and meta.importing is None
-    assert "rules.db" in meta.imported
+    assert meta.imported.startswith(report.content + " ") and report.content.startswith("sha256:")
     assert dataclasses.replace(meta, imported=None) == META
 
 
@@ -220,7 +231,7 @@ def test_a_rule_equal_to_the_rules_topic_is_published_with_equal_content(
     cluster: Cluster, one: Instance, db: Path
 ) -> None:
     """As 2.0 published it: the workers keep their open runs."""
-    there = rule(threshold("a", description="third")).model_dump_json().encode()
+    there = A_OF_2_0
     cluster.log.append(RULES, b"a", there)
     imported(db, one)
     [*_, last] = [v for k, v in cluster.log.committed(RULES) if k == b"a"]
@@ -382,7 +393,7 @@ def test_a_mark_says_already_imported_and_nothing_is_written(
     assert report.done_before and report.rules == 0
     assert (cluster.log.end_of(CONFIG), cluster.log.end_of(RULES)) == ends
     assert len(cluster.log.calls) == calls  # not even a transaction
-    assert f"already imported on {meta.imported}" in caplog.text
+    assert f"already imported (content {meta.imported.split()[0]})" in caplog.text
 
 
 def test_the_settings_are_those_of_the_stored_record(
@@ -438,7 +449,7 @@ def test_another_import_that_began_meanwhile_stops_this_one(
     def interrupted(*args: Any, **kw: Any) -> Any:
         nonlocal done
         done += 1
-        if done == 2:  # another process starts the import of another file
+        if done == 2:  # another process begins the import of another file
             monkeypatch.setattr(config_transfer, "_persist", persist)
             kill_after(monkeypatch, 1)
             with pytest.raises(Killed):
@@ -448,8 +459,9 @@ def test_another_import_that_began_meanwhile_stops_this_one(
         return persist(*args, **kw)
 
     monkeypatch.setattr(config_transfer, "_persist", interrupted)
-    with pytest.raises(ImportRefused, match="another import"):
+    with pytest.raises(ImportRefused, match="another file") as info:
         imported(path, one)
+    assert str(info.value).count("sha256:") == 3 and "new config topic" in str(info.value)
 
 
 def test_a_rule_larger_than_a_record_stops_the_import_before_anything_is_written(
@@ -481,22 +493,20 @@ def test_the_start_imports_before_it_compares_the_topics(
     cluster: Cluster, db: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The upgrade: 2.0 wrote the rules topic, and the config topic is empty."""
-    cluster.log.append(
-        RULES, b"a", rule(threshold("a", description="third")).model_dump_json().encode()
-    )
+    cluster.log.append(RULES, b"a", A_OF_2_0)
     cluster.log.append(RULES, b"stray", b"{}")  # neither in the file nor removed
-    made = replica(cluster.log, import_from=db)
+    made = replica(cluster.log, import_from=db, import_allow_removals=True)
     made.start()
     try:
         sent = published(cluster.log)
-        assert sent["stray"] is None  # the repair after the import
+        assert sent["stray"] is None  # taken away, as the option says
         assert made.state.rule("a") is not None and made.confirmed_age_s() < 30
     finally:
         made.stop()
     again = replica(cluster.log, import_from=db)
     again.start()  # the mark: nothing is imported again
     again.stop()
-    assert "already imported on" in caplog.text
+    assert "already imported (content" in caplog.text
 
 
 def test_instances_that_start_during_an_import_are_not_ready_until_its_end(
@@ -721,3 +731,411 @@ def test_meta_without_a_mark_of_an_import_is_written_as_before() -> None:
     assert b"importing" not in (encode_value(META) or b"")
     marked = dataclasses.replace(META, importing="2026-12-29T10:00:00Z from rules.db (1a2b3c4d)")
     assert decode(encode_key(("meta",)), encode_value(marked))[1] == marked
+
+
+# --------------------------------------------------------------------------- after the review
+def make(path: Path, ids: list[str]) -> Path:
+    store = SqliteRuleStore(str(path))
+    for rule_id in ids:
+        store.create(rule(threshold(rule_id)))
+    store.close()
+    return path
+
+
+def live(log: FakeLog, ids: list[str]) -> None:
+    """As the API of 2.0 published them."""
+    for rule_id in ids:
+        log.append(RULES, rule_id.encode(), rule(threshold(rule_id)).model_dump_json().encode())
+
+
+def test_an_instance_that_settles_while_an_import_begins_repairs_nothing(
+    cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It saw no mark before it compared, and the first transaction of the import came between:
+    the rules that are not imported yet must not get a tombstone."""
+    ids = [f"a{i:02}" for i in range(10)]
+    first = make(tmp_path / "a.db", ids)
+    live(cluster.log, ids)
+    monkeypatch.setattr(config_transfer, "BATCH_RECORDS", 7)
+    settle = Replica._settle
+
+    def late(self: Replica) -> None:
+        kill_after(monkeypatch, 1)
+        with pytest.raises(Killed):
+            imported(first, cluster.instance())
+        monkeypatch.setattr(config_transfer, "_persist", PERSIST)
+        assert self._reader.wait_for(cluster.log.end_of(CONFIG), 20)
+        settle(self)
+
+    monkeypatch.setattr(Replica, "_settle", late)
+    waiting = replica(cluster.log)
+    waiting.start()
+    try:
+        assert waiting.importing and waiting.confirmed_age_s() == float("inf")
+    finally:
+        waiting.stop()
+    assert [k for k, v in published(cluster.log).items() if v is None] == []
+
+
+def test_the_repair_looks_at_the_mark_inside_its_transaction(
+    cluster: Cluster, one: Instance, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from patternstudio.api.config_repair import ImportPending, repair
+
+    ids = [f"a{i:02}" for i in range(10)]
+    live(cluster.log, ids)
+    newest = {i: (0, b"{}") for i in ids}
+    monkeypatch.setattr(config_transfer, "BATCH_RECORDS", 7)
+    kill_after(monkeypatch, 1)
+    with pytest.raises(Killed):
+        imported(make(tmp_path / "a.db", ids), cluster.instance())
+    assert one.reader.wait_for(cluster.log.end_of(CONFIG), 20)
+    ends = cluster.log.end_of(RULES)
+    with pytest.raises(ImportPending):
+        repair(one.writer, one.reader, newest, known={}, end=ends, timeout_s=5)
+    assert cluster.log.end_of(RULES) == ends
+
+
+def test_a_redo_with_another_file_is_refused(
+    cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = make(tmp_path / "a.db", [f"a{i:02}" for i in range(10)])
+    second = make(tmp_path / "b.db", ["b0"])
+    monkeypatch.setattr(config_transfer, "BATCH_RECORDS", 7)
+    kill_after(monkeypatch, 2)
+    with pytest.raises(Killed):
+        imported(first, cluster.instance())
+    monkeypatch.setattr(config_transfer, "_persist", PERSIST)
+    before = cluster.log.committed(CONFIG), cluster.log.committed(RULES)
+    with pytest.raises(ImportRefused, match="another file") as info:
+        imported(second, cluster.instance())
+    text = str(info.value)
+    assert text.count("sha256:") == 3 and "new config topic" in text
+    assert (cluster.log.committed(CONFIG), cluster.log.committed(RULES)) == before
+    again = cluster.instance()
+    assert imported(first, again).rules == 10  # the same file: from the beginning
+    assert again.reader.wait_for(cluster.log.end_of(CONFIG), 20)
+    assert sorted(h.rule_id for h in again.state.rules()) == [f"a{i:02}" for i in range(10)]
+
+
+def test_a_whole_import_of_another_file_with_the_same_name_meanwhile_is_refused(
+    cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two instances that start together with different files: the second one does not take the
+    mark of the first for its own."""
+    (tmp_path / "x").mkdir()
+    (tmp_path / "y").mkdir()
+    mine = make(tmp_path / "x" / "rules.db", ["one"])
+    other = make(tmp_path / "y" / "rules.db", ["two"])
+    one = cluster.instance()
+
+    def first_the_other(*args: Any, **kw: Any) -> Any:
+        monkeypatch.setattr(config_transfer, "_persist", PERSIST)
+        imported(other, cluster.instance())
+        assert one.reader.wait_for(cluster.log.end_of(CONFIG), 20)
+        return PERSIST(*args, **kw)
+
+    monkeypatch.setattr(config_transfer, "_persist", first_the_other)
+    with pytest.raises(ImportRefused, match="another file"):
+        imported(mine, one)
+
+
+def test_a_whole_import_of_the_same_file_meanwhile_is_done_before(
+    cluster: Cluster, db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = cluster.instance()
+
+    def first_the_other(*args: Any, **kw: Any) -> Any:
+        monkeypatch.setattr(config_transfer, "_persist", PERSIST)
+        imported(db, cluster.instance())
+        assert one.reader.wait_for(cluster.log.end_of(CONFIG), 20)
+        return PERSIST(*args, **kw)
+
+    monkeypatch.setattr(config_transfer, "_persist", first_the_other)
+    report = imported(db, one)
+    assert report.done_before and report.rules == 3
+    assert [k for k, _ in config_records(cluster.log)].count(("meta",)) == 1
+
+
+def test_an_empty_file_beside_live_rules_is_refused_and_the_right_file_is_imported_after(
+    cluster: Cluster, tmp_path: Path
+) -> None:
+    live(cluster.log, ["a"])
+    empty = make(tmp_path / "empty.db", [])
+    made = replica(cluster.log, import_from=empty)
+    with pytest.raises(ImportRefused, match="holds no rule") as info:
+        made.start()
+    made.stop()
+    assert "'rules'" in str(info.value) and "a" in str(info.value)
+    assert cluster.log.committed(CONFIG) == []  # no mark: the right file may come
+    again = replica(cluster.log, import_from=make(tmp_path / "good.db", ["a"]))
+    again.start()
+    try:
+        assert again.state.rule("a") is not None and again.confirmed_age_s() < 30
+    finally:
+        again.stop()
+
+
+def test_live_rules_that_the_file_does_not_hold_refuse_the_import(
+    cluster: Cluster, one: Instance, db: Path
+) -> None:
+    missing = [f"m{i:02}" for i in range(12)]
+    with pytest.raises(ImportRefused, match="--import-allow-removals") as info:
+        imported(db, one, live_rules=[*missing, "a", "gone"])  # gone: deleted in the file
+    text = str(info.value)
+    assert "12 (m00, m01" in text and "m09 and 2 more" in text and "'gone'" not in text
+    assert cluster.log.committed(CONFIG) == [] and cluster.log.committed(RULES) == []
+
+
+def test_the_option_takes_the_live_rules_away(cluster: Cluster, one: Instance, db: Path) -> None:
+    report = imported(db, one, live_rules=["stray", "a"], allow_removals=True)
+    assert report.removals == 2 and report.rules == 3
+    sent = published(cluster.log)
+    assert sent["stray"] is None and sent["a"] == A_OF_2_0
+
+
+def test_the_start_refuses_an_import_beside_live_rules_the_file_does_not_hold(
+    cluster: Cluster, db: Path
+) -> None:
+    live(cluster.log, ["stray"])
+    made = replica(cluster.log, import_from=db)
+    with pytest.raises(ImportRefused, match="stray"):
+        made.start()
+    made.stop()
+    assert cluster.log.committed(CONFIG) == []
+
+
+def test_a_link_is_followed_before_the_wal_is_looked_at(
+    cluster: Cluster, one: Instance, db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The -wal beside the file, not beside the link, holds the changes that would be lost."""
+    (tmp_path / "links").mkdir()
+    link = tmp_path / "links" / "rules.db"
+    try:
+        link.symlink_to(db)
+    except OSError:
+        pytest.skip("this system makes no symbolic links for this user")
+    db.with_name(db.name + "-wal").write_bytes(b"changes")
+    opened = config_transfer._opened
+
+    def readonly_directory(path: Path, options: str) -> sqlite3.Connection:
+        if "immutable=1" not in options:
+            raise config_transfer._NotOpened("no -shm", readonly=True)
+        return opened(path, options)
+
+    monkeypatch.setattr(config_transfer, "_opened", readonly_directory)
+    with pytest.raises(ImportRefused, match="no -shm"):
+        imported(link, one)
+    assert cluster.log.committed(CONFIG) == []
+
+
+def test_the_file_is_read_once(
+    cluster: Cluster, one: Instance, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a 2.0 API that still runs writes after the start of the import is not imported."""
+    path = many(tmp_path / "many.db")
+    monkeypatch.setattr(config_transfer, "BATCH_RECORDS", 7)
+    done = 0
+
+    def written_meanwhile(*args: Any, **kw: Any) -> Any:
+        nonlocal done
+        done += 1
+        if done == 1:
+            store = SqliteRuleStore(str(path))
+            store.create(rule(threshold("late")))
+            store.delete("late")
+            store.close()
+        return PERSIST(*args, **kw)
+
+    monkeypatch.setattr(config_transfer, "_persist", written_meanwhile)
+    report = imported(path, one)
+    assert (report.rules, report.removals) == (12, 3)
+    assert "late" not in published(cluster.log)
+
+
+def test_a_row_that_cannot_be_read_refuses_the_import(
+    cluster: Cluster, one: Instance, db: Path
+) -> None:
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE streams SET fields_json = 'not json' WHERE name = 'doors'")
+    conn.close()
+    with pytest.raises(ImportRefused, match="cannot be read"):
+        imported(db, one)
+    assert cluster.log.committed(CONFIG) == [] and cluster.log.committed(RULES) == []
+
+
+def test_changes_in_the_wal_say_that_2_0_may_still_run(
+    one: Instance, db: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = SqliteRuleStore(str(db))
+    try:
+        store.create(rule(threshold("new")))
+        assert db.with_name(db.name + "-wal").stat().st_size > 0
+        report = imported(db, one)
+    finally:
+        store.close()
+    assert report.rules == 4
+    assert "is the API of 2.0 still running?" in caplog.text
+
+
+def test_a_schema_1_file_without_generations_is_imported(
+    cluster: Cluster, one: Instance, tmp_path: Path
+) -> None:
+    """The first store of schema 1 had no column generation."""
+    path = tmp_path / "first.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE schema_version (version INTEGER NOT NULL);
+            INSERT INTO schema_version VALUES (1);
+            CREATE TABLE rules (id TEXT PRIMARY KEY, name TEXT NOT NULL, rule_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL, tags_json TEXT NOT NULL, version INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                deploy_status TEXT NOT NULL, deploy_error TEXT);
+            CREATE TABLE rule_versions (rule_id TEXT NOT NULL, version INTEGER NOT NULL,
+                rule_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, note TEXT NOT NULL,
+                PRIMARY KEY (rule_id, version));
+            """
+        )
+        text = rule(threshold("a")).model_dump_json()
+        conn.execute(
+            "INSERT INTO rules VALUES ('a', 'name-a', ?, 1, '[]', 1, 7, 8, 'deployed', NULL)",
+            (text,),
+        )
+        conn.execute("INSERT INTO rule_versions VALUES ('a', 1, ?, 7, 'v1')", (text,))
+    conn.close()
+    assert imported(path, one).rules == 1
+    head = one.state.rule("a")
+    assert head is not None and head.generation == 1
+
+
+@contextlib.contextmanager
+def not_writable(where: Path) -> Iterator[None]:
+    """This user cannot make files in ``where``, for real."""
+    if os.name == "nt":
+        found = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, check=True
+        ).stdout
+        sid = "*" + found.decode("ascii", "replace").strip().rsplit(",", 1)[1].strip('"')
+        subprocess.run(["icacls", str(where), "/deny", f"{sid}:(WD,AD)"], check=True)
+        try:
+            yield
+        finally:
+            subprocess.run(["icacls", str(where), "/remove:d", sid], check=True)
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root writes any directory")
+        where.chmod(0o555)
+        try:
+            yield
+        finally:
+            where.chmod(0o755)
+
+
+def test_a_real_directory_that_cannot_be_written(cluster: Cluster, one: Instance, db: Path) -> None:
+    """Without mocks: the error that SQLite gives on this system is known as such."""
+    assert not db.with_name(db.name + "-wal").exists()
+    with not_writable(db.parent):
+        assert imported(db, one).rules == 3
+
+
+def test_a_real_directory_that_cannot_be_written_with_changes_in_the_wal(
+    cluster: Cluster, one: Instance, db: Path
+) -> None:
+    db.with_name(db.name + "-wal").write_bytes(b"changes")
+    with not_writable(db.parent), pytest.raises(ImportRefused, match="cannot be read"):
+        imported(db, one)
+    assert cluster.log.committed(CONFIG) == []
+
+
+def test_a_part_left_by_an_export_cut_short_is_removed(
+    cluster: Cluster, one: Instance, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    left = tmp_path / ".out.db.0badf00d.part"
+    left.write_bytes(b"half")
+    left.with_name(left.name + "-wal").write_bytes(b"half")
+    other = tmp_path / ".other.db.0badf00d.part"
+    other.write_bytes(b"of another export")
+    reader = keeping(cluster.log)
+    try:
+        export_db(tmp_path / "out.db", reader)
+    finally:
+        reader.stop()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".other.db.0badf00d.part", "out.db"]
+    assert "cut short" in caplog.text
+
+
+def test_without_links_the_export_never_writes_over_a_file_that_came_meanwhile(
+    cluster: Cluster, one: Instance, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "out.db"
+
+    def no_link(source: Any, name: Any) -> None:
+        Path(name).write_bytes(b"keep")  # another process, at this moment
+        raise OSError(1, "links are not supported")
+
+    def posix_rename(self: Path, name: Any) -> Path:  # as rename is on POSIX: over a file
+        os.replace(self, name)
+        return Path(name)
+
+    exists = Path.exists
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(Path, "rename", posix_rename)
+    monkeypatch.setattr(Path, "exists", lambda self, **kw: self != target and exists(self, **kw))
+    reader = keeping(cluster.log)
+    try:
+        with pytest.raises(FileExistsError):
+            export_db(target, reader)
+    finally:
+        reader.stop()
+    monkeypatch.undo()
+    assert target.read_bytes() == b"keep"
+    assert [p.name for p in tmp_path.iterdir()] == ["out.db"]
+
+
+def test_without_links_the_export_writes_the_file(
+    cluster: Cluster, one: Instance, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_link(source: Any, name: Any) -> None:
+        raise OSError(1, "links are not supported")
+
+    monkeypatch.setattr(os, "link", no_link)
+    reader = keeping(cluster.log)
+    try:
+        report = export_db(tmp_path / "out.db", reader)
+    finally:
+        reader.stop()
+    assert report.rules == 0 and [p.name for p in tmp_path.iterdir()] == ["out.db"]
+    with sqlite3.connect(tmp_path / "out.db") as conn:
+        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone() == (2,)
+    conn.close()
+
+
+def test_once_imported_the_file_need_not_exist(
+    cluster: Cluster, one: Instance, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = make(tmp_path / "rules.db", ["a"])
+    imported(path, one)
+    path.unlink()
+    argv = ["serve", "--bootstrap", "k:9092", "--config-topic", "cfg", "--import-db", str(path)]
+    assert cli.topic_problem(cli.build_parser().parse_args(argv), cli.Settings()) is None
+    report = imported(path, cluster.instance())
+    assert report.done_before and "already imported" in caplog.text
+
+
+def test_import_allow_removals_needs_import_db_and_reaches_the_replica(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    argv = ["serve", "--bootstrap", "k:9092", "--config-topic", "cfg", "--import-allow-removals"]
+    problem = cli.topic_problem(cli.build_parser().parse_args(argv), cli.Settings())
+    assert problem is not None and "--import-db" in problem
+    seen: dict[str, Any] = {}
+
+    def connect(bootstrap: str, **kw: Any) -> str:
+        seen.update(kw)
+        return "made"
+
+    monkeypatch.setattr("patternstudio.api.replica.connect", connect)
+    argv += ["--import-db", str(db)]
+    assert cli.build_replica(cli.build_parser().parse_args(argv), cli.Settings()) == "made"
+    assert seen["import_allow_removals"] is True
