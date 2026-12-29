@@ -1,0 +1,431 @@
+# Three machines: PatternStudio without a single point of failure
+
+With `docker-compose.ha.yml` each of three machines runs a Kafka broker that is also a controller, one or more workers,
+and one API. Any one of them can fail: the others go on, and nothing that was confirmed is lost. When a second one fails, everything
+stops until one of the two is back.
+
+For one machine, use `docker-compose.runtime.yml` ([Docker compose](runtime.md#docker-compose)). A cluster of one broker cannot be turned into
+one of three.
+
+- [What you need](#what-you-need)
+- [The firewall](#the-firewall)
+- [The address after a power cut](#the-address-after-a-power-cut)
+- [Clocks](#clocks)
+- [Certificates and passwords](#certificates-and-passwords)
+- [First start](#first-start)
+- [Everyday commands](#everyday-commands)
+- [Adding workers](#adding-workers)
+- [Producers that write to Kafka](#producers-that-write-to-kafka)
+- [Kafka that you have already](#kafka-that-you-have-already)
+- [Topics and permissions that differ](#topics-and-permissions-that-differ)
+- [When a machine is lost](#when-a-machine-is-lost)
+- [Replacing a machine](#replacing-a-machine)
+- [All machines lose power](#all-machines-lose-power)
+- [When something does not start](#when-something-does-not-start)
+
+**What was tested.** `tests/integration/test_ha_stack.py` starts three nodes of this file on one computer (amd64), with TLS, the
+passwords and the permissions. It checks the start in the order below, alerts from one node to another, the permissions, what the log
+says about a wrong password, a wrong address and a key that cannot be read, a node that is killed, and one that comes back empty.
+Not tested yet: three real machines, arm64, a power cut, and the load that small machines can take. The memory limits are therefore
+estimates. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
+nodes in containers that run Docker.
+
+## What you need
+
+- **Three machines** in one private network, each with a fixed IPv4 address or a name that the others can resolve, at least 4 GB of memory, and a
+  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The three services have memory limits of 2 GB in all.
+- **An SSD, NVMe or eMMC for Kafka**, not an SD card: those are slow, and Kafka writes all the time, which wears them out. Kafka logs a warning
+  if its data is on one.
+- **A clock that NTP keeps right** on every machine ([Clocks](#clocks)).
+- **A fourth place for the CA key**, such as your own computer ([Certificates](#certificates-and-passwords)).
+- The same version of PatternStudio on the three: a copy of this repository on each.
+
+These ports must be open between the machines, and only for them and for your clients:
+
+| Port | For | Who must reach it |
+|---|---|---|
+| 9094 | Kafka: brokers, workers, APIs, producers | the three machines, machines with more workers, producers |
+| 9093 | the controllers of Kafka | the three machines |
+| 8000 | the API, on `127.0.0.1` unless you change it | your clients, through something that adds TLS |
+
+**The API has no TLS of its own yet.** Tokens and events would cross the network in clear text. So it listens on `127.0.0.1`: put a reverse
+proxy with TLS on each machine, or set `PATTERNSTUDIO_API_BIND_ADDRESS` if the network is private and you trust everyone in it.
+
+## The firewall
+
+Two different rules are needed on each machine, because a connection takes another way inside Linux depending on where it comes from.
+
+**1. Connections from other machines** go past the rules of `ufw` and of the `INPUT` chain, as with every port that Docker publishes. So `ufw` does
+not protect these ports. Use the `DOCKER-USER` chain, with your network card, your network and your three machines:
+
+```bash
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9093 -j DROP
+for machine in 192.168.1.11 192.168.1.12 192.168.1.13; do   # each -I goes before the rules above it
+  sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9093 -s $machine -j RETURN
+done
+```
+
+**2. Connections from the containers to their own machine** do go through `INPUT`. Kafka, the workers and the API call the broker of their own machine by
+its address, like the other two. If `ufw` is on, or the `INPUT` chain drops what it does not know, allow it. The Docker network of `docker-compose.ha.yml` has the name
+`patternstudio` for this:
+
+```bash
+sudo ufw allow in on patternstudio to any port 9093,9094 proto tcp
+# without ufw:
+sudo iptables -I INPUT -i patternstudio -p tcp -m multiport --dports 9093,9094 -j ACCEPT
+```
+
+**Keep the rules.** `ufw` keeps its own rules, but everything made with `iptables` above is gone after a restart of the machine.
+
+- **With `ufw`,** put the rules of number 1 in its file instead. Then they are there before Docker starts:
+
+  ```bash
+  sudo tee -a /etc/ufw/after.rules <<'RULES'
+  *filter
+  :DOCKER-USER - [0:0]
+  -A DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -s 192.168.1.11 -j RETURN
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -s 192.168.1.12 -j RETURN
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -s 192.168.1.13 -j RETURN
+  -A DOCKER-USER -i eth0 -p tcp --dport 9093 -j DROP
+  COMMIT
+  RULES
+  sudo ufw reload
+  ```
+
+  Each start or reload of `ufw` replaces the whole `DOCKER-USER` chain with these lines, so add other rules for that chain here too. Do **not** install
+  `iptables-persistent`: on Debian 12 and Ubuntu 24.04 that removes `ufw`.
+- **Without `ufw`,** install `iptables-persistent` and run `sudo netfilter-persistent save` after you have made the rules.
+
+## The address after a power cut
+
+Docker publishes the ports of Kafka on the address of the machine. If the machine does not have that address yet when Docker starts, for example because the
+router or the switch starts more slowly, the container fails with `cannot assign requested address`, and Docker does not try again. Allow
+an address that comes later, on **every** machine:
+
+```bash
+echo net.ipv4.ip_nonlocal_bind=1 | sudo tee /etc/sysctl.d/60-patternstudio.conf
+sudo sysctl --system
+```
+
+## Clocks
+
+The time of an event is the moment at which a broker stored it ([The time setting](runtime.md#the-time-setting-of-the-events-topic)). A broker with a wrong clock gives wrong
+windows and false absences. So Kafka does not start here while the kernel says that the clock is not synchronised; it logs why, and starts by itself as soon as it is.
+
+Check each machine: `timedatectl` must say `System clock synchronized: yes`.
+
+**Machines that forget the time without power**, such as a Raspberry Pi 5 without its battery, start with an old time and correct it
+seconds or minutes later. Let Docker wait for that too, so that no container sees the jump:
+
+```bash
+sudo mkdir -p /etc/systemd/system/docker.service.d
+sudo cp deploy/ha/wait-for-time.conf /etc/systemd/system/docker.service.d/
+sudo systemctl daemon-reload
+sudo systemctl enable systemd-time-wait-sync.service   # with systemd-timesyncd; with chrony: chrony-wait.service
+```
+
+**If the network has no internet**, or could lose it together with the power, run an NTP server inside it, for example on your router, and point the three
+machines to it. Without any time source Kafka waits for ever, and with `wait-for-time.conf` and `systemd-time-wait-sync` Docker does too. To start anyway, do both, but only
+after you have compared the clocks yourself:
+
+```bash
+sudo systemctl disable --now systemd-time-wait-sync.service   # only with wait-for-time.conf: now Docker starts
+echo PATTERNSTUDIO_CLOCK_CHECK=warn >> /etc/patternstudio/node.env
+ha up -d                                                      # `ha` is the alias of "First start"
+```
+
+Undo both when there is a time source again. `chrony-wait` gives up by itself after some minutes, so with chrony only the second part is needed.
+
+The clock is checked only when Kafka starts. If it goes wrong later, nothing here notices: watch it with the monitoring of your machines.
+
+## Certificates and passwords
+
+All connections to Kafka use TLS and a password, those between the brokers too. There are four users:
+
+| User | Who uses it | What it may do |
+|---|---|---|
+| `broker` | the brokers, and you for administration | everything |
+| `worker` | the workers | what the [permissions](#kafka-that-you-have-already) below say |
+| `api` | the APIs | the same |
+| `producer` | your programs that write events to Kafka | write events, nothing else |
+
+Do this **on your own computer**, not on the three machines. It needs bash and openssl. Take the addresses by which the machines
+reach each other, in the same order everywhere:
+
+```bash
+deploy/ha/make-certs.sh ca pki
+deploy/ha/make-certs.sh node pki node1 192.168.1.11
+deploy/ha/make-certs.sh node pki node2 192.168.1.12
+deploy/ha/make-certs.sh node pki node3 192.168.1.13
+deploy/ha/new-cluster.sh env 192.168.1.11,192.168.1.12,192.168.1.13
+```
+
+- A certificate is valid only for the addresses that it names, for 825 days. If clients reach a machine by several, give all of them, with commas:
+  `192.168.1.11,node1.example.org`.
+- **`pki/ca.key` stays here**, or better on a medium that you lock away, with a copy. Whoever has it can pretend to be any broker. You need it
+  again to renew a certificate or to replace a machine.
+- `env/` holds the passwords, the token of the API and the cluster id. Keep a copy of it in a safe place too. The scripts never overwrite a file.
+- `new-cluster.sh` without arguments prints new values instead, if you prefer to write the env files yourself.
+  [`deploy/ha/node.env.example`](../deploy/ha/node.env.example) explains every variable.
+
+Look at the env files now. These values must be the same on the three machines, and **cannot be changed after the first start**:
+
+- `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` (default `sensor_id`): the fields that make the key of an event. Every rule needs them in its `partition_by`.
+- `PATTERNSTUDIO_EVENT_PARTITIONS` (default 6): at most so many workers have something to do, on all machines together.
+
+Then copy to **each machine its own files**, here for the first one:
+
+```bash
+scp -r pki/node1 env/node1.env USER@192.168.1.11:
+```
+
+and on that machine:
+
+```bash
+sudo install -d -m 755 /etc/patternstudio
+sudo install -d -m 755 /etc/patternstudio/certs
+sudo install -m 644 node1/node.crt node1/ca.pem /etc/patternstudio/certs/
+sudo install -m 600 -o 10001 node1/node.key /etc/patternstudio/certs/
+sudo install -m 600 -o "$USER" node1.env /etc/patternstudio/node.env
+rm -r node1 node1.env
+```
+
+The containers run as user 10001, so that user must own `node.key`. A key that it cannot read is the most common mistake: Kafka then ends with a message
+that names the file and the user.
+
+To put the data of Kafka on a disk of your choice, make a directory there and name it in `/etc/patternstudio/node.env`. Without that, it is in a volume of Docker.
+
+```bash
+sudo install -d -m 750 -o 10001 /srv/patternstudio/kafka
+echo PATTERNSTUDIO_KAFKA_DATA=/srv/patternstudio/kafka >> /etc/patternstudio/node.env
+```
+
+Whoever may use Docker on a machine can read the passwords (`docker inspect`). Being allowed to use Docker is as good as being root anyway.
+
+## First start
+
+The order matters. In the directory of the repository, on every machine:
+
+```bash
+alias ha='docker compose --env-file /etc/patternstudio/node.env -f docker-compose.ha.yml'
+```
+
+**1. Kafka, on the three machines.** One alone does nothing: the cluster needs two.
+
+```bash
+ha up -d kafka
+ha ps            # after a minute: healthy
+```
+
+**2. Topics and permissions, on one machine.**
+
+```bash
+ha --profile init run --rm init
+```
+
+It waits for the three brokers, and ends with `done: the topics are on every broker`. You can repeat it: it changes nothing that exists.
+
+**3. Workers and API, on the three machines**, after step 2 has ended. A worker that joins its group while the
+brokers still hear of a new topic can be left without partitions.
+
+```bash
+ha up -d --build
+ha ps            # kafka, worker and api healthy
+```
+
+**4. Try it.** On the first machine, make a rule and send an event:
+
+```bash
+token=$(sed -n 's/^PATTERNSTUDIO_API_TOKENS=//p' /etc/patternstudio/node.env)
+api=http://127.0.0.1:8000/v2
+curl -X POST $api/rules -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+  -d '{"ir_version": 2, "id": "first-test", "name": "First test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+sleep 5
+curl -X POST $api/events -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+  -d '{"events": [{"sensor_id": "a", "temp": 95}]}'
+```
+
+On **another** machine, with the first two lines again:
+
+```bash
+curl "$api/alerts?rule_id=first-test" -H "Authorization: Bearer $token"
+curl -X DELETE $api/rules/first-test -H "Authorization: Bearer $token"
+```
+
+The list must hold one alert. Before you rely on the cluster, switch off one machine and try again.
+
+After a restart of a machine Docker starts the containers by itself, in any order. The order above matters only while the topics are new.
+
+## Everyday commands
+
+The service `init` also runs any tool of Kafka, as the user `broker`:
+
+```bash
+ha --profile init run --rm init kafka-topics.sh --describe
+ha --profile init run --rm init kafka-consumer-groups.sh --describe --group patternstudio-worker --members
+ha --profile init run --rm init kafka-metadata-quorum.sh describe --status
+ha logs -f worker
+```
+
+- **Metrics** of the workers are on `127.0.0.1`, from port 9111, on each machine: [Metrics](runtime.md#metrics).
+- **An update**, one machine after the other: `ha up -d --build`. Go on to the next one only when
+  `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing.
+- **Stopping one machine** for maintenance: `ha stop`, later `ha up -d`. Never stop two.
+- `ha down` keeps the data of Kafka; `ha down -v` deletes it.
+- **Disk space:** Kafka keeps events and alerts for 7 days by default. To change it for one topic, with the time in ms:
+  `ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.events --add-config retention.ms=259200000`.
+
+## Adding workers
+
+**On the three machines:** `ha up -d --scale worker=2`. Every worker may take 512 MB (`PATTERNSTUDIO_WORKER_MEMORY`); count that before you start more.
+
+**On other machines** use `docker-compose.worker.yml` with the `env/worker.env` that `new-cluster.sh` wrote. It has the three
+addresses, so the workers go on when any one of the machines is lost. Copy it with `pki/ca.pem`, which is not secret:
+
+```bash
+sudo install -d -m 755 /etc/patternstudio/certs
+sudo install -m 644 ca.pem /etc/patternstudio/certs/
+sudo install -m 600 -o "$USER" worker.env /etc/patternstudio/worker.env
+docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.worker.yml up -d --build --scale worker=2
+```
+
+More workers than partitions of the events topic leave some idle. [Workers on several machines](runtime.md#workers-on-several-machines) has a table of what the log says
+when a worker cannot connect.
+
+## Producers that write to Kafka
+
+They log in as `producer`, with `ca.pem` and the three addresses, and may only write to `patternstudio.events`:
+
+```
+bootstrap.servers=192.168.1.11:9094,192.168.1.12:9094,192.168.1.13:9094
+security.protocol=SASL_SSL
+sasl.mechanism=PLAIN
+sasl.username=producer
+sasl.password=...
+ssl.ca.location=/path/to/ca.pem
+acks=all
+```
+
+These are the names of librdkafka. Without `acks=all` an event can be lost with one machine. The key and the
+partitioner must be those of the API: [Producing without the API](runtime.md#producing-without-the-api).
+
+## Kafka that you have already
+
+Workers and API run on any Kafka cluster with three or more brokers, also a managed one. Tested is version 3.8. Make these topics, with three
+replicas and `min.insync.replicas=2`, and turn off the automatic creation of topics and unclean leader election:
+
+| Topic | Partitions | Settings |
+|---|---|---|
+| `patternstudio.events` | 6, or as many as you want workers | `message.timestamp.type=LogAppendTime`, `cleanup.policy=delete` |
+| `patternstudio.rules` | 1 | `cleanup.policy=compact` |
+| `patternstudio.alerts` | 3 | `cleanup.policy=delete` |
+| `patternstudio.dead-letter` | 1 | `cleanup.policy=delete` |
+| `patternstudio.state` | 6 | `cleanup.policy=compact`, `segment.ms=600000`, `segment.bytes=67108864`, `min.cleanable.dirty.ratio=0.1` |
+| `patternstudio.config` | 1 | `cleanup.policy=compact` |
+| `patternstudio.webhooks` | 12 | `cleanup.policy=compact` |
+
+Never change the number of partitions of the last three, nor of the rules topic.
+
+These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#permissions) says why each one is needed and what happens without it:
+
+| User | Resource | Operations |
+|---|---|---|
+| `worker` | topics `patternstudio.events`, `patternstudio.state` | Read, Write, DescribeConfigs |
+| `worker` | topic `patternstudio.rules` | Read, DescribeConfigs |
+| `worker` | topics `patternstudio.alerts`, `patternstudio.dead-letter` | Write, DescribeConfigs |
+| `worker` | group `patternstudio-worker` | Read |
+| `worker` | groups with the prefix `patternstudio-rules-` | Describe |
+| `worker` | groups with the prefix `patternstudio-worker-state-reader-` | Describe |
+| `worker` | transactional ids with the prefix `patternstudio-worker-state-` | Write |
+| `api` | topics `patternstudio.rules`, `patternstudio.config`, `patternstudio.webhooks` | Read, Write, DescribeConfigs |
+| `api` | topic `patternstudio.events` | Write, DescribeConfigs |
+| `api` | topic `patternstudio.alerts` | Read, DescribeConfigs |
+| `api` | groups with the prefix `patternstudio-api-` | Read |
+| `api` | groups with the prefix `patternstudio-config-` | Describe |
+| `api` | groups with the prefix `patternstudio-rules-` | Describe |
+| `api` | transactional id `patternstudio.config-writer` | Write |
+| `producer` | topic `patternstudio.events` | Write |
+
+Give workers and API the address and the login with the variables of [Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl), and the options that
+`docker-compose.ha.yml` has under `command`. Wait some seconds between making the topics and starting the workers.
+
+## Topics and permissions that differ
+
+If a topic exists with other settings, `init` says so and leaves it as it is:
+
+```
+patternstudio.events: partitions: 3, expected 6
+```
+
+- **Partitions:** leave them. More partitions send keys to other partitions, away from their open sequences and windows. To
+  get rid of the message for the events topic, set `PATTERNSTUDIO_EVENT_PARTITIONS` to the number that it has.
+- **Settings:** `kafka-configs.sh --alter --entity-type topics --entity-name TOPIC --add-config NAME=VALUE`, run with `init` as above.
+- **`message.timestamp.type` of the events topic:** read [The time setting of the events topic](runtime.md#the-time-setting-of-the-events-topic) first.
+- **Replicas** below 3: use `kafka-reassign-partitions.sh`, as the documentation of Kafka explains.
+
+`permission that this script does not give: ...` names something that `worker`, `api` or `producer` may do and that is not in the table above, from an older version or
+added by hand. `init` does not remove it. If nobody needs it, do that yourself, for example:
+
+```bash
+ha --profile init run --rm init kafka-acls.sh --remove --force --allow-principal User:producer --operation Read --topic patternstudio.alerts
+```
+
+## When a machine is lost
+
+Nothing has to be done. The partitions that it led get another leader, and its workers' partitions move with their state to the other workers after about
+10 s. Requests that send events wait up to 30 s for that; a client that gets no answer or a 503 sends the events again, and some can then be stored twice.
+Clients that used the API of the lost machine must change to another one.
+
+Until the machine is back, the loss of a second one stops everything, so repair it soon. When it returns, Kafka copies what it missed.
+`ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing once that is done.
+
+## Replacing a machine
+
+A machine whose disk is lost, or a new one in its place. **The two others must be running and in sync**, since the new one gets everything from them. It keeps the number and the address of the old one.
+
+1. Install it as in [What you need](#what-you-need) and [Clocks](#clocks).
+2. Give it the env file and the certificate of the old one. If others could have seen the old key, make a new certificate with the CA key:
+   `deploy/ha/make-certs.sh node pki node3-new 192.168.1.13`.
+3. Start only Kafka, with an empty data directory: `ha up -d kafka`.
+4. Wait until `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing. With many events this takes a while.
+5. Start the rest: `ha up -d --build`.
+
+**With another address**, change `PATTERNSTUDIO_HOST_1`, `_2` or `_3` in the env files of all three machines, make a certificate for the new address, and run
+`ha up -d` on the two old machines, one after the other, before step 3. Change `worker.env` and the producers too.
+
+## All machines lose power
+
+Kafka confirms an event when two brokers have it in memory; the operating system writes it to the disk some time later. If one machine loses power, the others
+still have it. If **all** lose power in the same moment, the last moments before that can be lost, although they were confirmed. A small UPS for
+one of the machines avoids it.
+
+When the power is back, everything starts by itself, if you allowed [an address that comes later](#the-address-after-a-power-cut): Docker waits for the clock (with `wait-for-time.conf`), Kafka checks the clock again, and the cluster works as soon as
+two machines are up. Workers and APIs that start earlier end with code 1 after about a minute and are started again; that is normal. Look at
+`ha ps` on each machine afterwards.
+
+If a machine does not come back, see [Replacing a machine](#replacing-a-machine).
+
+## When something does not start
+
+`healthy` for Kafka means that it has joined the cluster once since it started, and listens. A broker that is cut off from the others later still says `healthy`; the command
+for under-replicated partitions in [Everyday commands](#everyday-commands), run on another machine, shows it.
+
+`ha logs kafka`, `ha logs worker`, `ha logs api`. What they say, and why:
+
+| The log says | Reason |
+|---|---|
+| `check-node: ERROR: /certs/node.key cannot be read by user 10001` | the key belongs to somebody else: `sudo chown 10001 /etc/patternstudio/certs/node.key` |
+| `check-node: ERROR: ... is this the env file of another machine?` | `PATTERNSTUDIO_NODE` and `PATTERNSTUDIO_HOST` do not fit together |
+| `check-node: ERROR: /var/lib/kafka/data cannot be written by user 10001` | the same for the directory in `PATTERNSTUDIO_KAFKA_DATA` |
+| `check-node: waiting: the clock of this machine is not synchronised` | [Clocks](#clocks) |
+| `Authentication failed` | the password of the user is not the one that the brokers know. The line `connecting to Kafka at ... as the user ...` above it names the user. All env files must come from the same run of `new-cluster.sh` |
+| `certificate verify failed` | `ca.pem` is of another CA, or the address is not one of those in the certificate: `openssl x509 -in node.crt -noout -ext subjectAltName` |
+| `no permission`, `AUTHORIZATION_FAILED` | step 2 of the [first start](#first-start) was not done |
+| `rules topic 'patternstudio.rules' unavailable` | the same, or fewer than two machines run Kafka |
+| `cannot assign requested address`, from `ha up` or `docker inspect` | [The address after a power cut](#the-address-after-a-power-cut). `ha up -d` starts it once the address is there |
+| timeouts or `No route to host` for the address of one machine, from the other two and from itself, though its Kafka runs | `PATTERNSTUDIO_BIND_ADDRESS` is not an address of that machine. With `ip_nonlocal_bind` Docker does not complain: compare it with `ip -4 addr` |
+| timeouts to the address of the machine itself, while the other two answer | [The firewall](#the-firewall), rule 2 |
+| `is Denied` in the log of Kafka | a client asked for something that its user may not do; the line names the user |
+| `init` says `only 2 of 3 brokers answer` | Kafka does not run on one machine, or a firewall closes 9094 or 9093 |

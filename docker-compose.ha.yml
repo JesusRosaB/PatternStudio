@@ -1,0 +1,249 @@
+# PatternStudio v2 on three machines that survive the loss of any one of them. Every machine runs this same
+# file with an env file of its own: one Kafka broker that is also a controller, workers, and one API.
+# The steps are in docs/high-availability.md. In short, with the files of deploy/ha/new-cluster.sh and
+# deploy/ha/make-certs.sh in place on every machine:
+#
+#   alias ha='docker compose --env-file /etc/patternstudio/node.env -f docker-compose.ha.yml'
+#   ha up -d kafka                       # 1. on the three machines
+#   ha --profile init run --rm init      # 2. on one of them: topics and permissions
+#   ha up -d --build                     # 3. on the three machines
+#
+# Step 3 only after step 2 has ended: a worker that joins its group while the brokers still hear of a new topic
+# can be left without partitions.
+#
+# Every connection to Kafka uses TLS and a password, those between brokers and controllers too, and Kafka
+# refuses what deploy/ha/init.sh does not allow. Other machines reach the ports 9094 (Kafka) and 9093
+# (controllers) of PATTERNSTUDIO_BIND_ADDRESS. The API has no TLS of its own yet, so it stays on 127.0.0.1 unless
+# PATTERNSTUDIO_API_BIND_ADDRESS is set. The metrics of the workers are on 127.0.0.1 only.
+
+name: patternstudio-ha
+
+# Docker keeps the logs of a container for ever unless a size is given
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
+x-kafka-image: &kafka-image apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+
+# always the three machines: any of them can be the one that is down
+x-bootstrap: &bootstrap ${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
+
+x-client: &client
+  PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL: SASL_SSL
+  PATTERNSTUDIO_KAFKA_SASL_MECHANISM: PLAIN
+  PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION: /certs/ca.pem
+
+x-ca: &ca
+  type: bind  # fails if the file is missing, instead of making a directory
+  source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/ca.pem
+  target: /certs/ca.pem
+  read_only: true
+
+services:
+  kafka:
+    image: *kafka-image
+    # the user of the workers and the API too, so the files in PATTERNSTUDIO_CERTS have one owner. The group owns
+    # the data directory of the image
+    user: "10001:0"
+    restart: unless-stopped
+    stop_grace_period: 60s  # it hands its partitions to the others first
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:exec,size=64m  # Java unpacks its libraries for compression there. It counts as memory of the container
+      - /opt/kafka/config:uid=10001,mode=0700  # the settings with the passwords, only in memory
+    mem_limit: 896m
+    logging: *logging
+    # the check runs at every start, also after a power cut, when Docker starts the container without Compose
+    entrypoint: ["/bin/sh", "/ha/check-node.sh"]
+    command: ["/etc/kafka/docker/run"]
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+      # no log files, they would fill the memory: the log goes to stdout, and there is none of the garbage collector
+      KAFKA_LOG4J_OPTS: -Dlog4j.configuration=file:/ha/log4j.properties
+      EXTRA_ARGS: -name kafkaServer
+      LOG_DIR: /tmp/logs  # Kafka makes this directory, and it stays empty
+      PATTERNSTUDIO_CLOCK_CHECK: ${PATTERNSTUDIO_CLOCK_CHECK:-wait}
+      # for the check that the env file is the one of this machine
+      PATTERNSTUDIO_NODE: ${PATTERNSTUDIO_NODE:?1, 2 or 3}
+      PATTERNSTUDIO_HOST: ${PATTERNSTUDIO_HOST:?how the other machines reach this one}
+      PATTERNSTUDIO_HOSTS: ${PATTERNSTUDIO_HOST_1:?} ${PATTERNSTUDIO_HOST_2:?} ${PATTERNSTUDIO_HOST_3:?}
+      CLUSTER_ID: ${PATTERNSTUDIO_CLUSTER_ID:?from deploy/ha/new-cluster.sh, the same on the three machines}
+      KAFKA_NODE_ID: ${PATTERNSTUDIO_NODE:?}
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@${PATTERNSTUDIO_HOST_1:?}:9093,2@${PATTERNSTUDIO_HOST_2:?}:9093,3@${PATTERNSTUDIO_HOST_3:?}:9093
+      KAFKA_LISTENERS: CLIENTS://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: CLIENTS://${PATTERNSTUDIO_HOST:?}:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CLIENTS:SASL_SSL,CONTROLLER:SASL_SSL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: CLIENTS
+      # certificates. check-node.sh writes node.pem, the key and the certificate in one file
+      KAFKA_SSL_KEYSTORE_TYPE: PEM
+      KAFKA_SSL_KEYSTORE_LOCATION: /tmp/node.pem
+      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /certs/ca.pem
+      KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: https  # brokers check the names of each other
+      # users
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_CLIENTS_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="broker" password="${PATTERNSTUDIO_BROKER_PASSWORD:?}"
+        user_broker="${PATTERNSTUDIO_BROKER_PASSWORD:?}"
+        user_worker="${PATTERNSTUDIO_WORKER_PASSWORD:?}"
+        user_api="${PATTERNSTUDIO_API_PASSWORD:?}"
+        user_producer="${PATTERNSTUDIO_PRODUCER_PASSWORD:?}";
+      KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="broker" password="${PATTERNSTUDIO_BROKER_PASSWORD:?}"
+        user_broker="${PATTERNSTUDIO_BROKER_PASSWORD:?}";
+      # permissions: what no rule allows is refused
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+      KAFKA_SUPER_USERS: User:broker
+      # what is confirmed is on two machines at least
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - ./deploy/ha/check-node.sh:/ha/check-node.sh:ro
+      - ./deploy/ha/log4j.properties:/ha/log4j.properties:ro
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}
+        target: /certs
+        read_only: true
+      # a directory (/...) or the name of the volume below
+      - ${PATTERNSTUDIO_KAFKA_DATA:-kafka-data}:/var/lib/kafka/data
+    ports:
+      - "${PATTERNSTUDIO_BIND_ADDRESS:?the IPv4 address of this machine in the private network}:9094:9094"
+      - "${PATTERNSTUDIO_BIND_ADDRESS:?}:9093:9093"
+    healthcheck:
+      # does the broker listen on 9094 (hex 2386)? It does once it has joined the cluster. Read from the kernel,
+      # because every connection without TLS would leave a line in the log
+      test: ["CMD-SHELL", "cat /proc/net/tcp /proc/net/tcp6 | grep -Eq ':2386 [0-9A-F]+:0000 0A '"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+  # topics and permissions, once: docker compose ... --profile init run --rm init. It can be repeated
+  init:
+    profiles: [init]
+    image: *kafka-image
+    user: "10001:0"
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp:exec"]
+    mem_limit: 512m
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx256m
+      LOG_DIR: /tmp/logs
+      BOOTSTRAP: *bootstrap
+      BROKER_PASSWORD: ${PATTERNSTUDIO_BROKER_PASSWORD:?}
+      # at most this many workers have something to do, on all machines together; read only when the topic is
+      # made, and changing it later mixes up which worker has which key
+      EVENT_PARTITIONS: ${PATTERNSTUDIO_EVENT_PARTITIONS:-6}
+    entrypoint: ["/bin/bash", "/ha/init.sh"]
+    volumes:
+      - ./deploy/ha/init.sh:/ha/init.sh:ro
+      - *ca
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.runtime
+    image: patternstudio-runtime:dev
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true  # only /tmp can be written
+    tmpfs: [/tmp]
+    mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
+    logging: *logging
+    # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
+    # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
+    environment:
+      <<: *client
+      PATTERNSTUDIO_KAFKA_SASL_USERNAME: worker
+      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_WORKER_PASSWORD:?}
+    command:
+      - worker
+      - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
+      - --shared-events=patternstudio.events=default
+      - --state-topic=patternstudio.state
+      - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --consumer-config=session.timeout.ms=10000
+    volumes:
+      - *ca
+    ports:
+      - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: patternstudio-api:dev
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    # longer than the server's graceful timeout (35 s with an ingest timeout of 30 s) plus stopping the backend
+    # and the webhooks: docs/api.md
+    stop_grace_period: 80s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true  # only /tmp can be written; its state is in Kafka
+    tmpfs: [/tmp]
+    mem_limit: 640m  # dry-runs, in processes of their own, count too
+    logging: *logging
+    environment:
+      <<: *client
+      PATTERNSTUDIO_KAFKA_SASL_USERNAME: api
+      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_API_PASSWORD:?}
+      PATTERNSTUDIO_API_TOKENS: ${PATTERNSTUDIO_API_TOKENS:?the same on the three machines}
+      PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}  # the same on the three machines
+      PATTERNSTUDIO_API_INGEST_TIMEOUT_S: 30  # most requests outlast the change of a partition leader
+      PATTERNSTUDIO_API_AI_PROVIDER:  # passed through; unset means no AI generation
+      GEMINI_API_KEY:
+      PATTERNSTUDIO_API_CONSOLE:  # passed through as well; false turns the web console off
+    command:
+      - serve
+      - --host=0.0.0.0
+      - --port=8000
+      - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
+      - --config-topic=patternstudio.config
+      - --shared-events-topic=patternstudio.events=default
+      - --rules-topic=patternstudio.rules
+      - --alerts-topic=patternstudio.alerts
+    volumes:
+      - *ca
+    ports:
+      - "${PATTERNSTUDIO_API_BIND_ADDRESS:-127.0.0.1}:8000:8000"
+
+networks:
+  default:
+    driver_opts:
+      # a fixed name for the rule of the firewall: docs/high-availability.md, "The firewall"
+      com.docker.network.bridge.name: patternstudio
+
+volumes:
+  kafka-data:

@@ -125,6 +125,7 @@ from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka_config import (
     connection_config,
     connection_options,
+    principal,
     refused_config,
 )
 from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
@@ -562,6 +563,8 @@ def run(
         stuck_s = watchdog.stuck_s
         return None if stuck_s < stuck_limit_s else f"no progress for {stuck_s:.0f} s"
 
+    # the brokers' answer to a wrong password does not say whose it is
+    logger.info("connecting to Kafka at %s as %s", args.bootstrap, principal(consumer_config))
     try:
         feed = KafkaRuleFeed(
             args.bootstrap,

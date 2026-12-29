@@ -338,7 +338,7 @@ def start_durability_check(
 def serve(args: argparse.Namespace, settings: Settings) -> int:
     """Run the server until a signal; returns the exit code (see the module doc)."""
     from patternstudio.runtime.kafka import KafkaUnavailableError
-    from patternstudio.runtime.kafka_config import connection_config, refused_config
+    from patternstudio.runtime.kafka_config import connection_config, principal, refused_config
 
     try:
         import uvicorn
@@ -362,6 +362,9 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     if settings.db_path == ":memory:" and args.config_topic is None:
         log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
     try:
+        if not args.embedded:  # the brokers' answer to a wrong password does not say whose it is
+            user = principal(connection_config(args.kafka_config_file))
+            log.info("connecting to Kafka at %s as %s", args.bootstrap, user)
         replica = build_replica(args, settings)
         backend = build_backend(args, settings, replica)
         delivery = build_delivery(args, settings, replica, backend)

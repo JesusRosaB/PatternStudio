@@ -1006,7 +1006,8 @@ to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker 
 
 ### Permissions
 
-The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3.8 (the lines about `--config-topic` with PLAIN):
+The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3.8 (the lines about `--config-topic` with PLAIN).
+`deploy/ha/init.sh` gives them to the users of `docker-compose.ha.yml`:
 
 | User of | Resource | Operation |
 |---|---|---|
@@ -1016,6 +1017,7 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | Worker | state topic | Read, Write |
 | Worker | group `GROUP` (`--group`) | Read |
 | Worker | transactional ids with the prefix `GROUP-state-` | Write |
+| Worker, better with | groups with the prefixes `patternstudio-rules-` and `GROUP-state-reader-` | Describe, see below |
 | Worker, better with | rules topic, state topic | DescribeConfigs: without it nobody checks that the topics are compacted, and the log warns |
 | Worker, better with | events topics | DescribeConfigs: without it the worker checks neither the time setting nor its permission to write markers, and the log warns |
 | Worker and API, better with, on three or more brokers | every topic they use | DescribeConfigs: without it nobody checks that the topics [survive a lost broker](#topics-and-a-lost-broker), and the log warns |
@@ -1026,9 +1028,11 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | API with `--config-topic` | webhooks topic | Read, Write |
 | API with `--config-topic` | transactional id `CONFIG_TOPIC-writer` | Write |
 | API with `--config-topic`, better with | config topic, rules topic, webhooks topic | DescribeConfigs, as for the workers |
+| API with `--config-topic`, better with | groups with the prefixes `patternstudio-config-` and `patternstudio-rules-` | Describe, see below |
 
-Describe need not be granted: it comes with Read and Write. The reader of the rules has a group name `patternstudio-rules-...` and never
-joins the group. Without rights on it, the log of each worker has one harmless `GROUP_AUTHORIZATION_FAILED`.
+Describe on topics need not be granted: it comes with Read and Write. The groups with Describe belong to readers that never join
+them. Without that right everything works, and the log has a `GROUP_AUTHORIZATION_FAILED`, but each reader asks again for ever, and the brokers log every
+refusal: with three workers and three APIs that was at a rate of 100 to 200 MB a day in `kafka-authorizer.log`, which Kafka does not delete by itself.
 
 What happens if one is missing, as tried:
 
@@ -1142,6 +1146,9 @@ integration test needs the broker: `docker compose -f docker-compose.runtime.yml
 broker for tests.
 
 ## Workers on several machines
+
+This section adds machines to the stack of one: if the first one stops, everything waits for it. For three machines of which any one can
+fail, see [Three machines](high-availability.md).
 
 The first machine runs the whole stack; each further machine runs only workers. They connect to Kafka on
 the first machine, join the same group and get part of the partitions. Kafka brings them the rules, the events and
@@ -1306,8 +1313,7 @@ On a worker machine, `docker compose -f docker-compose.worker.yml ps` shows the 
 - **Up to 10 workers on one machine** with `--scale`, because `docker-compose.worker.yml` publishes their metrics on the ports 9111 to 9120.
   Give a wider range there for more.
 - **One broker.** If the first machine stops, everything waits until it is back; the workers go on by themselves. To survive that, use a Kafka cluster
-  with three brokers, point `--bootstrap` of all workers and the API to it, and create the topics with
-  replication 3. The compose files do not set that up.
+  with three brokers: `docker-compose.ha.yml` sets one up on three machines ([Three machines](high-availability.md)).
 - **Clocks.** Synchronise them (NTP), those of the brokers above all; see [the time setting](#the-time-setting-of-the-events-topic), and "Hosts whose
   clocks disagree" above for a topic without append times.
 - **Trust.** The password gives full access to Kafka: rules, events, alerts and state. Give it only to machines that
