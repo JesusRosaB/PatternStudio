@@ -69,6 +69,10 @@ class Meta:  # ["meta"]
     default_stream: str
     shared: bool
     imported: str | None
+    """When the import of a database ended, and the file; ``None``: no import was completed."""
+    importing: str | None = None
+    """An import that began and has not ended: when, and the file. Left out of the record when
+    ``None``, so a topic without an import has the record of before."""
 
 
 @dataclass(frozen=True)
@@ -138,7 +142,9 @@ def encode_value(value: object) -> bytes | None:
     elif isinstance(value, (Meta, RuleHead, VersionRecord, WebhookDefinition, Barrier)):
         data = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
         # what the key already says
-        if isinstance(value, RuleHead):
+        if isinstance(value, Meta) and value.importing is None:
+            del data["importing"]
+        elif isinstance(value, RuleHead):
             del data["rule_id"]
         elif isinstance(value, VersionRecord):
             del data["rule_id"], data["version"]
@@ -189,6 +195,9 @@ class _Fields:
         self._data = data
         self._kind = kind
 
+    def __contains__(self, name: str) -> bool:
+        return name in self._data
+
     def get(self, name: str, *types: type) -> Any:
         value = self._data.get(name, ...)
         if type(value) not in types:  # exact: true is no number
@@ -238,6 +247,7 @@ def _decode_value(key: Key, value: bytes) -> Any:
             data.get("default_stream", str),
             data.get("shared", bool),
             data.get("imported", str, none),
+            data.get("importing", str, none) if "importing" in data else None,
         )
     if kind == "rule":
         if data.get("document", dict).get("id") != key[1]:

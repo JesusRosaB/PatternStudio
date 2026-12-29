@@ -509,6 +509,14 @@ class KafkaChanges:
         self._timeout_s = timeout_s
         self._clock = clock
 
+    @property
+    def writer(self) -> ConfigWriter:
+        return self._writer
+
+    @property
+    def reader(self) -> ConfigFollower:
+        return self._reader
+
     def run[T](
         self, work: Callable[[Change], T], *, wait_forever: bool = False, rules: bool = True
     ) -> Done[T]:

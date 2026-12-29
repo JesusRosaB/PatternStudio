@@ -111,6 +111,8 @@ class Api:
         self.name = name
         self.rules = rules
         self.events_option = "--events-topic"
+        self.extra: list[str] = []
+        """More arguments of ``serve``."""
         self.bootstrap = BOOTSTRAP
         self.topics = topics
         self.env = env
@@ -130,6 +132,7 @@ class Api:
             "--bootstrap", self.bootstrap, "--config-topic", self.topics["config"],
             "--rules-topic", self.topics[self.rules], self.events_option, self.topics["events"],
             "--alerts-topic", self.topics["alerts"], "--webhooks-topic", self.topics["webhooks"],
+            *self.extra,
         ]  # fmt: skip
         own = {
             "PYTHONPATH": str(REPO),

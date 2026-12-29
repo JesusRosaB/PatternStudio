@@ -281,6 +281,19 @@ class TopicFollower[S: Followed]:
             self._changed.wait_for(done, timeout_s)
             return not self._stopping.is_set() and done()
 
+    def topic_settings(self, topic: str | None = None) -> Mapping[str, str] | None:
+        """The settings of ``topic`` (default: the own one) as the brokers name them; ``None`` if
+        they cannot be asked, for instance without DescribeConfigs."""
+        read = self._read_config
+        if read is None:
+            return None
+        name = self.topic if topic is None else topic
+        try:
+            return self._calls.run(lambda _: read(name), self._timeout_s + 1)
+        except Exception as exc:  # noqa: BLE001 - the caller decides without them
+            logger.debug("the settings of topic %r were not read: %s", name, type(exc).__name__)
+            return None
+
     def confirmed_age_s(self) -> float:
         """For how long nobody has confirmed that there is nothing newer; infinite before the end
         of the load."""
