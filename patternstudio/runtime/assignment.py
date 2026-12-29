@@ -24,7 +24,8 @@ ASK_AGAIN_S = 10.0
 
 GroupAsk = Callable[[], "tuple[int, int] | None"]
 """The partitions of the topics, and how many of them a member of the group owns; ``None`` while
-the group is rebalancing or the brokers do not say."""
+the group is rebalancing or the brokers do not say. A group without members owns none: so is one
+whose only member waits for the partitions before it joins."""
 
 
 class EmptyFor:
@@ -144,7 +145,13 @@ def ask_group(
             total += len(found.partitions)
         [future] = client.describe_consumer_groups([group], request_timeout=timeout_s).values()
         described = future.result(timeout_s + 1)
-        if described.state != ConsumerGroupState.STABLE:
+        # while it rebalances nobody owns anything; an empty group has nobody who could
+        unsettled = (
+            ConsumerGroupState.PREPARING_REBALANCING,
+            ConsumerGroupState.COMPLETING_REBALANCING,
+            ConsumerGroupState.UNKNOWN,
+        )
+        if described.state in unsettled:
             return None
         held = {
             (part.topic, part.partition)

@@ -248,3 +248,6 @@ def test_the_group_is_asked_which_partitions_have_an_owner() -> None:
     assert ask() == (3, 3)
     admin.state = ConsumerGroupState.PREPARING_REBALANCING  # nobody owns anything meanwhile
     assert ask() is None
+    # a member that waits for the partitions before it joins: the group has nobody
+    admin.state, admin.members = ConsumerGroupState.EMPTY, []
+    assert ask() == (3, 0)
