@@ -146,6 +146,8 @@ jobs:
       PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the tag v2.0.0, for the workers of 2.0 (test_replicated_faults.py)
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -203,6 +205,8 @@ jobs:
       PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the tag v2.0.0, for the workers of 2.0 (test_replicated_faults.py)
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
