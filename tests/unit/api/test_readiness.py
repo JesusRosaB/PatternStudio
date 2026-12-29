@@ -400,6 +400,33 @@ def test_an_unconfirmed_instance_answers_reads_as_stale_and_refuses_changes(
     assert client.get("/v2/ready").status_code == 503
 
 
+def test_a_rules_topic_created_again_takes_no_change_on_any_instance(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refused record of the first instance makes the new topic longer than the old one: the
+    others must not take its offsets for those of the old topic."""
+    one, two = cluster.start(), cluster.start()
+    made = one.post("/v2/rules", json=threshold("a"))
+    assert made.status_code == 201
+    assert two.get("/v2/rules/a", headers={POSITION: made.headers[POSITION]}).status_code == 200
+    cluster.log.delete(RULES)
+    cluster.log.create(RULES)
+    for n, client in enumerate((one, two, one, two)):
+        answer = client.post("/v2/rules", json=threshold(f"b{n}"))
+        assert answer.status_code == 503, answer.text
+    assert [k for k, v in cluster.log.committed(RULES) if v is not None] == []
+    for client in (one, two):
+        assert client.get("/v2/ready").status_code == 503
+        answer = client.post("/v2/rules", json=threshold("c"))
+        assert (answer.status_code, answer.json()["error"]["code"]) == (503, "not_ready")
+        assert client.get("/v2/rules/a").status_code == 200  # reads go on
+    deadline = time.monotonic() + 10
+    while "restart the API instances" not in caplog.text:
+        assert time.monotonic() < deadline, caplog.text
+        time.sleep(0.02)
+    assert f"rules topic {RULES!r}" in caplog.text
+
+
 @pytest.mark.parametrize("method", ["HEAD", "OPTIONS"])
 def test_ready_answers_head_and_options_without_a_token(cluster: Cluster, method: str) -> None:
     """The checks of some load balancers (HAProxy's default is OPTIONS)."""

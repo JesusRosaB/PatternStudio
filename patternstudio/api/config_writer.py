@@ -30,11 +30,14 @@ or a commit without an answer, leaves time to try again.
 
 **A topic that was created again** is noticed here by its offsets: a barrier below what was read
 before, or a rule that is not behind every rule that the state knows. No change is made after that,
-until the process is started again. If the new topic has already grown past that offset, the writer
+until the process is started again. If the new topic has already grown past that offset, the offsets
 cannot tell. For the config topic the reader notices when it asks the brokers the next time, and a
-change made in the seconds before is decided against the old state; for the rules topic nobody
-notices here. A missing topic is never created by this client, whatever the brokers allow: it would
-get their default settings.
+change made in the seconds before is decided against the old state. For the rules topic the
+offsets are not enough: the refused records of one instance make the new topic longer for the
+others. So before a commit that writes rules, the brokers are asked for the id of the rules topic
+(:meth:`check_rules_topic_with`): another id than the one that was read refuses the change, and
+every later one. A missing topic is never created by this client, whatever the brokers allow: it
+would get their default settings.
 """
 
 from __future__ import annotations
@@ -224,6 +227,7 @@ class ConfigWriter:
         self._principal = principal(self._conf)
         self._closed = threading.Event()
         self._other_topic: str | None = None  # why no change is made any more
+        self._rules_check: Callable[[float], tuple[str, bool] | None] | None = None
         self._lock = FairLock()  # guards what follows; no request waits for all the later ones
         self._producer: Any = None
         self._open = False  # a transaction that nobody has tried to commit
@@ -233,6 +237,16 @@ class ConfigWriter:
     def hung(self) -> int:
         """Calls of a client that never returned."""
         return self._calls.hung
+
+    @property
+    def refusing(self) -> str | None:
+        """Why this writer makes no change any more until the process starts again; ``None``."""
+        return self._other_topic
+
+    def check_rules_topic_with(self, check: Callable[[float], tuple[str, bool] | None]) -> None:
+        """Before a commit that writes rules: ``check(timeout_s)`` says why the rules topic is not
+        the one that was read, and whether for good (``RulesFollower.same_topic``)."""
+        self._rules_check = check
 
     @property
     def closed(self) -> bool:
@@ -373,6 +387,8 @@ class ConfigWriter:
         last = self._store(change, self.config_topic, records)[-1] if records else barrier
         written = Written(value, last + 1, max(offsets) + 1 if offsets else None)
 
+        if offsets and self._rules_check is not None:
+            self._check_rules_topic(change)
         if not change.left():
             raise _Failed("the time was up before the commit")
         change.unknown, change.written, self._open = True, written, False
@@ -380,6 +396,20 @@ class ConfigWriter:
         change.unknown = False
         reader.wait_for(written.config_position, change.left())  # late or not, it is written
         return written
+
+    def _check_rules_topic(self, change: _Change[Any]) -> None:
+        assert self._rules_check is not None
+        found = self._rules_check(change.share())
+        if found is None:
+            return
+        why, for_good = found
+        if not for_good:
+            raise _Failed(why)
+        self._other_topic = (
+            f"{why}. It does not hold the rules that the config topic names. Stop every instance "
+            "before you start one with the new topic, or restore the topic"
+        )
+        raise _Failed(self._other_topic, final=True)
 
     def _created_again(self, topic: str, offset: int, known: str) -> _Failed:
         """No change is made any more by this process: the record that was refused took an offset

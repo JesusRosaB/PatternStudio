@@ -320,6 +320,28 @@ class TopicFollower[S: Followed]:
         )
         return f"{self.kind} topic {self.topic!r}: {why}{f'; last error: {error}' if error else ''}"
 
+    def same_topic(self, timeout_s: float) -> tuple[str, bool] | None:
+        """Asks the brokers now whether the topic is still the one that was read. ``None`` if it
+        is, or if they do not give its id; otherwise why not, and whether that holds for good: a
+        topic that was deleted and created again has another id, and is never the one that was
+        read. The offsets cannot tell: other writers can have made the new one longer already."""
+        try:
+            view = self._calls.run(lambda _: self._look([(self.topic, 0)]), timeout_s)
+        except Exception as exc:  # noqa: BLE001 - any client error: not known, for now
+            return f"{self.kind} topic {self.topic!r}: the brokers were not asked ({exc})", False
+        if not view.conclusive:
+            return f"{self.kind} topic {self.topic!r}: less than half of the brokers answer", False
+        known = self._topic_id
+        if view.topic_id is not None and known is not None and view.topic_id != known:
+            why = (
+                f"{self.kind} topic {self.topic!r} was deleted and created again: it has another "
+                "id than the one that was read"
+            )
+            return why, True
+        if (self.topic, 0) not in view.ends and view.topic_id is None:
+            return f"{self.kind} topic {self.topic!r} does not exist", False
+        return None
+
     # -- the start ----------------------------------------------------------------------------
 
     def _connect(self, bootstrap: str | None = None, **settings: Any) -> Any:
