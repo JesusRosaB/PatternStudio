@@ -44,7 +44,8 @@ from test_replicated_webhooks import OF_THE_THREE, Proxy, kill_all, suspend
 POSITION = "PatternStudio-Config-Position"
 ROUNDS = int(os.environ.get("PATTERNSTUDIO_TEST_ROUNDS", "3"))
 NEXT_WRITER_S = 10.0
-UNREADY_S = 30.0
+UNREADY_S = 35.0
+"""Not ready 30 s after the last confirmation (design 6.4), which is asked for every 5 s."""
 OLD_TAG = "v2.0.0"
 needs_cluster = pytest.mark.skipif(not CLUSTER, reason="PATTERNSTUDIO_CLUSTER is not 1")
 
@@ -398,32 +399,21 @@ def _delete(three: ThreeApis, which: str) -> Callable[[int], None]:
 
 @pytest.mark.parametrize("which", ["config", "rules"])
 def test_topic_deleted(three_apis: ThreeApis, which: str) -> None:
-    """No change is accepted, the topic is not created again, reads go on."""
+    """No change is accepted, the topic is not created again, reads go on. After an operator made
+    it again, still no change is made, until the instances are started again."""
     refused = _delete(three_apis, which)
     refused(0)
-    refused(1)
     assert not three_apis.topics.exists(which)
-
-
-CREATED_AGAIN = pytest.mark.xfail(
-    strict=True,
-    reason="known limit (config_writer module doc): once a rules topic that was created again has "
-    "grown past the offset that the config topic names, the writer cannot tell, and the refused "
-    "attempt of one instance makes it grow for the others",
-)
-
-
-@pytest.mark.parametrize("which", ["config", pytest.param("rules", marks=CREATED_AGAIN)])
-def test_topic_deleted_and_created_again(three_apis: ThreeApis, which: str) -> None:
-    """After an operator made it again, still no change is made, until the instances are started
-    again."""
-    refused = _delete(three_apis, which)
-    refused(0)
     three_apis.topics.create(which)
     refused(1)
     refused(2)
     if which == "rules":
         assert sw.committed_values(BOOTSTRAP, three_apis.topics["rules"]) == []
+        for api in three_apis:
+            assert api.http.get("/v2/ready").status_code == 503
+            answer = api.http.post("/v2/rules", json=rule("c", "C"))
+            assert (answer.status_code, _code(answer)) == (503, "not_ready"), answer.text
+            assert "restart the API instances" in api.logged(), api.logged()
 
 
 # -- workers of 2.0 and 2.1 ------------------------------------------------------------------
