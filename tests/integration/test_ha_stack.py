@@ -158,8 +158,10 @@ def test_acls(ha_stack: HaStack, user: str, topic: str, allowed: bool) -> None:
 
 
 def test_the_api_may_join_the_group_of_the_webhooks(ha_stack: HaStack) -> None:
+    """The three APIs are members already, so a fourth one gets a share of the 12 partitions, not all."""
     topic, group = "patternstudio.webhooks", "patternstudio-api-webhooks"
-    assert ha_stack.run(JOIN, topic, group, user="api") == "12"
+    said = ha_stack.run(JOIN, topic, group, user="api")
+    assert said.isdigit() and 1 <= int(said) <= 12, said
     assert "AUTHORIZATION_FAILED" in ha_stack.run(JOIN, topic, group, user="worker")
 
 
