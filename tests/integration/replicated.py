@@ -113,6 +113,8 @@ class Api:
         self.events_option = "--events-topic"
         self.extra: list[str] = []
         """More arguments of ``serve``."""
+        self.program = ["-m", "patternstudio.api"]
+        """What ``python`` runs: the API, or a wrapper of it (``stopping_api.py``)."""
         self.bootstrap = BOOTSTRAP
         self.topics = topics
         self.env = env
@@ -128,7 +130,7 @@ class Api:
 
     def start(self) -> None:
         command = [
-            sys.executable, "-m", "patternstudio.api", "serve", "--port", str(self.port),
+            sys.executable, *self.program, "serve", "--port", str(self.port),
             "--bootstrap", self.bootstrap, "--config-topic", self.topics["config"],
             "--rules-topic", self.topics[self.rules], self.events_option, self.topics["events"],
             "--alerts-topic", self.topics["alerts"], "--webhooks-topic", self.topics["webhooks"],
