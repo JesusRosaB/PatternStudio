@@ -222,6 +222,21 @@ def stopping(three_apis: ThreeApis, tmp_path: Path) -> Callable[[int], Api]:
     return start
 
 
+def _why_not(answer: httpx.Response, api: Api, cluster: Cluster, topics: Topics) -> str:
+    """For a change that an instance refused: what each broker says of the leaders of the config
+    and rules topics, and the end of the log of the instance."""
+    said = []
+    for broker in (1, 2, 3):
+        try:
+            view = cluster._view(broker)
+            parts = {name: view.partitions.get((topics[name], 0)) for name in ("config", "rules")}
+            said.append(f"broker {broker}: {parts}")
+        except OSError as exc:
+            said.append(f"broker {broker}: {exc!r}")
+    log = "\n".join(api.logged().splitlines()[-40:])
+    return f"{answer.text}\n" + "\n".join(said) + f"\nthe end of the log of {api.name}:\n{log}"
+
+
 def _until_done(api: Api, change: Callable[[], httpx.Response], limit_s: float) -> httpx.Response:
     """The first answer that is not 503, or the last one."""
     deadline = time.monotonic() + limit_s
@@ -360,7 +375,7 @@ def test_config_leader_cut_off_with_an_instance_on_its_side(
         # the others go on
         one, two = three_apis[0], three_apis[1]
         made = _until_done(one, lambda: one.http.post("/v2/rules", json=rule("after", "A")), 60)
-        assert made.status_code == 201, made.text
+        assert made.status_code == 201, _why_not(made, one, cluster, topics)
         seen = two.http.get("/v2/rules/after", headers={POSITION: made.headers[POSITION]})
         assert seen.status_code == 200
         wait(lambda: two.http.get("/v2/ready").status_code == 200, "the others are ready", 60)
