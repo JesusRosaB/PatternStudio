@@ -20,6 +20,7 @@ tests/benchmarks/env.single
 tests/benchmarks/env.distributed
 ui/test-results/
 ui/playwright-report/
+ui/frames/
 # made by the commands of the README
 /rules*.db*
 /state/

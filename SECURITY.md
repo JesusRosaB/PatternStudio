@@ -15,14 +15,16 @@ that show the problem. There is no guaranteed response time.
 
 | Version | Fixes |
 |---|---|
-| 2.0.x | yes |
+| 2.1.x | yes |
+| 2.0.x | no: update to 2.1 ([Upgrade from 2.0](docs/high-availability.md#upgrade-from-20)) |
 | 1.x (Flink) | no |
 
 ## Before you expose a server
 
 [docs/api.md](docs/api.md) describes what is protected and what is not. In short:
 
-- The API has no TLS, and every token can do everything. Put a reverse proxy in front of it.
+- Every token can do everything. Without `--tls-cert` and `--tls-key` the API speaks plain HTTP: give it a
+  certificate, or put a reverse proxy with TLS in front of it.
 - The files of the web console under `/ui/` are public and hold no data; its calls to the API need a token
   as any other. The token stays in the `sessionStorage` of the browser tab until the tab is closed, never in
   an address. The console loads nothing from other hosts, and its content security policy blocks them.
@@ -39,3 +41,9 @@ that show the problem. There is no guaranteed response time.
 - Use Docker 28 or newer. With older releases, computers in the same network segment can reach ports that are published
   on `127.0.0.1`, such as the Kafka port without a password.
 - The Kafka workers trust the rules topic: whoever can write to it skips the checks of the API.
+- With `--config-topic` the config topic holds the rules and the webhooks, their secrets and headers included, without
+  encryption. TLS and the permissions of Kafka protect it: in `docker-compose.ha.yml` only the brokers and the user of the
+  APIs may read it. Whoever can read the topic, or a copy of it, has the secrets.
+- `docker-compose.ha.yml` gives each kind of client its own user and only the permissions that it needs
+  ([Permissions](docs/runtime.md#permissions)). The env file of each machine holds the passwords; the guide installs it
+  with mode 600.

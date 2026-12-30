@@ -1,7 +1,7 @@
 # PatternStudio v2 API guide
 
 The `/v2` API manages rules, takes events and serves alerts over HTTP. Status:
-2.0.1. This guide covers what the contract cannot say; the contract itself (every
+2.1.0. This guide covers what the contract cannot say; the contract itself (every
 route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish it at a
 URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
 
@@ -97,8 +97,9 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   change of that rule.
 - **A config topic without any rule next to a rules topic with rules refuses the start**: the instance would take
   these rules away from the workers. This is so if the config topic was deleted, or if the rules belong to an API
-  with a database. There is no import from a database yet. To start without these rules, use a new config topic and
-  a new rules topic, or write a tombstone for each rule into the rules topic.
+  with a database. To bring the rules of a database over, start with `--import-db FILE`
+  ([Rules from a database of 2.0](high-availability.md#rules-from-a-database-of-20)). To start without these rules, use a new
+  config topic and a new rules topic, or write a tombstone for each rule into the rules topic.
 - **A rule whose config record cannot be read** is left alone: the start does not compare what the rules topic has
   for it, and the log names it.
 - **If the config topic is deleted or made again while instances run**, they refuse every change (503
@@ -372,7 +373,8 @@ rejections**; always check them.
   requests wait for late partitions, all of them together. Events of further requests for these partitions
   are refused at once with the same reason. If more requests than that were waiting already, the newest get
   `not confirmed by the broker in time`. Until a partition is late its requests are not limited: if more
-  than 128 of them wait, the next requests get `ingest_busy`, whatever their partition.
+  than 128 of them wait, the next requests get `ingest_busy`, whatever their partition. With `INGEST_TIMEOUT_S` of 2 s
+  or less no partition is ever late, so this limit never applies.
 - **A healthy broker that pauses for more than 2 s** looks the same. If more than 64 requests wait for it
   at that moment, those that give up may have their events stored when it goes on, so sending `failed`
   again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
@@ -852,38 +854,33 @@ The console in `/ui/` has one address, the one it was loaded from, normally a lo
 
 ## What is NOT verified
 
-**What ran for this guide** (2026-12-25, Windows 11, Python 3.12, no broker):
+**What ran for this guide** (@@DATE@@, Windows 11, Python 3.12, no broker):
 
 | Command | Result |
 |---|---|
-| `pytest tests/unit` | `2075 passed, 26 xfailed in 184.55s` |
-| the same with Python 3.14.6, on 2026-12-24 at commit `9b7d311` | `1832 passed, 14 xfailed in 154.19s` |
-| `mypy patternstudio` | `Success: no issues found in 88 source files` |
-| `ruff check patternstudio scripts tests/unit examples` | `All checks passed!` |
-| `ruff format --check patternstudio scripts tests/unit examples` | `192 files already formatted` |
+| `pytest tests/unit` | `@@UNIT@@` |
+| `mypy patternstudio` | `@@MYPY@@` |
+| `ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py` | `All checks passed!` |
+| `ruff format --check patternstudio scripts examples tests/unit` | `@@FORMAT@@` |
 
-The Kafka integration tests are not in this table, because they need a broker. The suite includes
-`tests/unit/test_examples.py`, which runs both scripts of `examples/`, the API one against a real
-embedded server process. The quickstart of the README (curl, PowerShell and the Python client) also ran
-in a new environment with Python 3.14.6, installed with the command given there. The ruff commands
-leave out other directories: v1 code and some tests have older errors (92 with `ruff check .`).
+The Kafka integration tests are not in this table, because they need a broker; what they cover, and what ran on three
+brokers, is in [runtime.md](runtime.md#what-is-not-verified). The suite includes `tests/unit/test_examples.py`, which runs
+both scripts of `examples/`, the API one against a real embedded server process. The quick start of the README ran in a
+new clone (@@CLONE@@). The ruff commands leave out other directories: v1 code and some tests have older errors.
 
 **Not verified:**
 
-- Kafka beyond one broker on one machine. `tests/integration` passed on 2026-12-25 against one
-  `apache/kafka:3.8.0`, and the compose stack with both images was tried by hand: rules, events, alerts by
-  request, by stream and on the topic, tokens, metrics, a restart, and the broker killed for half a
-  minute. Several brokers, and workers in separate containers, were tried for the workers only
-  ([runtime.md](runtime.md#what-is-not-verified)). Not tried: a real fatal client error, startup with 1 000 rules, and the open
-  risks of the workers in [runtime.md](runtime.md).
-- Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
-  over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
+- Anything on real machines or on arm64, and CI on GitHub: see [runtime.md](runtime.md#what-is-not-verified), which lists
+  the runs that are still to be done.
 - Several API instances behind a load balancer on real machines: HAProxy and nginx ran in Docker in front of
   instances on one computer ([high-availability.md](high-availability.md#load-balancers)).
+- Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
+  over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
+- A start with 1 000 rules, and a real fatal error of the Kafka client.
 - `ai-generate` beyond a handful of sentences: the service was tried by hand with seven, and how often the
   generated rule is the intended one has not been measured.
 - Webhooks over TLS with a real certificate, or to a public host.
-- The upgrade of a real older rule database (only a simulated one).
+- The import of a real rule database of 2.0 that was in use: the tests import databases that the API of 2.0.0 made.
 
 ## What is not done
 
@@ -892,5 +889,5 @@ leave out other directories: v1 code and some tests have older errors (92 with `
   the explanation.
 - MQTT, and WebSocket ingestion.
 - Permissions per rule or per token, and tenants.
-- Storage for alerts and webhooks that survives a restart or is shared between instances.
+- Without Kafka: storage for alerts and webhooks that survives a restart.
 - An event-time watermark in embedded mode.

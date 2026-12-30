@@ -1,23 +1,28 @@
-// Takes the pictures of the README: writes docs/images/*.png at 1440 x 900, light theme, in English.
+// Takes the pictures of the README: writes docs/images/*.png at 1440 x 900, light theme, in English, and the
+// frames of the two animations, which scripts/readme_gifs.py turns into docs/images/*.gif.
 //
-//   1. Start a server without rules, with an AI provider (see "Rules from natural language" in the README):
-//        PATTERNSTUDIO_API_TOKENS=dev-token python -m patternstudio.api serve --embedded
-//   2. In ui/:  PATTERNSTUDIO_TOKEN=dev-token node screenshots.mjs
+//   1. Start the demo, and the demo with two instances, from the top of the repository:
+//        python scripts/console_demo.py
+//        python scripts/console_demo.py --replicated --port 8011
+//   2. In ui/:  node screenshots.mjs
+//   3. At the top:  python scripts/readme_gifs.py   (it needs Pillow: pip install pillow)
 //
-// It adds example rules and events to that server, so do not point it at a real one (PATTERNSTUDIO_URL,
-// default http://127.0.0.1:8000). The assistant answers a little differently each time: look at every
-// picture before you commit it.
-import { mkdir } from "node:fs/promises";
+// It adds example rules and events to the first server, so do not point it at a real one (PATTERNSTUDIO_URL,
+// default http://127.0.0.1:8010; PATTERNSTUDIO_REPLICATED_URL, default http://127.0.0.1:8011; the token is
+// PATTERNSTUDIO_TOKEN, default demo-token). Start both demos again before each run. Rules that are there already
+// are kept. Look at every picture before you commit it.
+import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "@playwright/test";
 
-const URL_ = process.env.PATTERNSTUDIO_URL ?? "http://127.0.0.1:8000";
-const TOKEN = process.env.PATTERNSTUDIO_TOKEN;
-if (!TOKEN) throw new Error("Set PATTERNSTUDIO_TOKEN to one of the server's tokens");
+const URL_ = process.env.PATTERNSTUDIO_URL ?? "http://127.0.0.1:8010";
+const REPLICATED = process.env.PATTERNSTUDIO_REPLICATED_URL ?? "http://127.0.0.1:8011";
+const TOKEN = process.env.PATTERNSTUDIO_TOKEN ?? "demo-token";
 const OUT = path.resolve(import.meta.dirname, "../docs/images");
+const FRAMES = path.resolve(import.meta.dirname, "frames"); // not committed
+// what the stand-in of the demo answers with its one rule; with a real model, any sentence
 const SENTENCE =
-  process.env.SENTENCE ??
-  "Three failed logins of the same user and then a successful one, all in 5 minutes. The field status is failure or success";
+  process.env.SENTENCE ?? "Three failed logins of the same user in one minute. The field status is failure";
 
 const MINUTE = 60_000;
 const cmp = (field, op, value) => ({ kind: "cmp", field, op, value });
@@ -119,13 +124,36 @@ const EVENTS = [
   ],
 ];
 
-async function post(route, body) {
-  const response = await fetch(URL_ + route, {
+async function post(route, body, base = URL_) {
+  const response = await fetch(base + route, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (response.status === 409 && route === "/v2/rules") return; // the demo has it already
   if (!response.ok) throw new Error(`${route}: ${response.status} ${await response.text()}`);
+}
+
+/** Screenshots of the page every 200 ms or so, until stop(), for an animation. */
+function record(page, name) {
+  const dir = path.join(FRAMES, name);
+  let running = true;
+  const done = (async () => {
+    await rm(dir, { recursive: true, force: true });
+    await mkdir(dir, { recursive: true });
+    for (let n = 0; running; n++) {
+      const started = Date.now();
+      const file = path.join(dir, `${String(n).padStart(4, "0")}-${started}.png`);
+      await page.screenshot({ path: file, animations: "disabled", caret: "initial" });
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, 200 - (Date.now() - started))));
+    }
+  })();
+  return async () => {
+    await page.waitForTimeout(1500); // the last picture stays a moment
+    running = false;
+    await done;
+    console.log(`ui/frames/${name}/`);
+  };
 }
 
 for (const rule of RULES) await post("/v2/rules", { ir_version: 2, ...rule });
@@ -153,6 +181,33 @@ try {
   await dialog.getByRole("button", { name: "Connect" }).click();
   await dialog.waitFor({ state: "hidden" });
 
+  // the animation: from a sentence to a saved rule and its test, in a smaller window
+  await page.setViewportSize({ width: 1280, height: 760 });
+  const stop = record(page, "first-rule");
+  await page.waitForTimeout(800);
+  await page.getByRole("textbox", { name: "What do you want to detect?" }).pressSequentially(SENTENCE, { delay: 12 });
+  await page.getByRole("button", { name: "Generate" }).click();
+  await page.getByText("Here is your rule.").waitFor();
+  await page.getByText("Diagram", { exact: true }).click();
+  await page.waitForTimeout(1500);
+  await page.getByRole("button", { name: "Save and activate" }).click();
+  await page.getByText("Saved as version 1.").waitFor();
+  await page.waitForTimeout(800);
+  await main.getByRole("link", { name: "Test" }).click();
+  await page.getByRole("button", { name: "Load an example" }).click();
+  await page.waitForTimeout(600);
+  await page.getByRole("button", { name: "Run the test" }).click();
+  await page.getByText("The rule raises 1 alert with these events.").waitFor();
+  await stop();
+  const removed = await fetch(`${URL_}/v2/rules/failed-logins`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${TOKEN}` },
+  });
+  if (removed.status !== 204) throw new Error(`DELETE failed-logins: ${removed.status}`);
+
+  // the pictures, in the full window, of the same steps again
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${URL_}/ui/#/rules/new`);
   await page.getByRole("textbox", { name: "What do you want to detect?" }).fill(SENTENCE);
   await page.getByRole("button", { name: "Generate" }).click();
   await page.getByText("Here is your rule.").waitFor();
@@ -190,6 +245,26 @@ try {
   await page.getByRole("link", { name: "Rules", exact: true }).click();
   await page.getByRole("list", { name: "Rules" }).getByRole("listitem").nth(5).waitFor();
   await shot("rules");
+
+  // the second animation: alerts followed live on two instances behind one address, which changes sides
+  // every 3 s and then ends the stream of the side that it leaves; the page goes on from the last cursor
+  const other = await browser.newPage({ viewport: { width: 1280, height: 760 }, colorScheme: "light", locale: "en-GB" });
+  await other.goto(`${REPLICATED}/ui/#/alerts`);
+  const connect = other.getByRole("dialog");
+  await connect.getByLabel("API token").fill(TOKEN);
+  await connect.getByRole("button", { name: "Connect" }).click();
+  await connect.waitFor({ state: "hidden" });
+  await other.getByText("Live", { exact: true }).waitFor();
+  await other.mouse.move(0, 0);
+  const stopLive = record(other, "alerts-live");
+  await other.waitForTimeout(1000);
+  const users = ["ana", "bob", "carla", "dev-ops", "eve", "farid", "grace", "hugo", "iris", "jon"];
+  for (const [i, user] of users.entries()) {
+    await post("/v2/events/logins", { user, status: "failure", ip: `10.0.0.${i + 1}` }, REPLICATED);
+    await other.waitForTimeout(900);
+  }
+  await other.getByRole("list", { name: "Alerts" }).locator(":scope > li").nth(users.length - 1).waitFor();
+  await stopLive();
 } finally {
   await browser.close();
 }

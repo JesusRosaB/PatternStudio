@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -67,6 +69,75 @@ def test_the_links_of_the_readmes_work_outside_the_repository() -> None:
         assert pictures == {f"docs/images/{p.name}" for p in (ROOT / "docs/images").iterdir()}
         targets.append(local - {"README.md", "README.es.md"})
     assert targets[0] == targets[1] and len(targets[0]) > 8
+
+
+def _documents() -> dict[str, str]:
+    """The guides that users read: those at the top, in docs/ (not its plans) and the Compose files."""
+    paths = [
+        *ROOT.glob("*.md"),
+        *(ROOT / "docs").glob("*.md"),
+        *ROOT.glob("docker-compose*.yml"),
+        ROOT / "pyproject.toml",
+    ]
+    return {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8") for p in paths}
+
+
+def _options(parser: argparse.ArgumentParser) -> set[str]:
+    found = set()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                found |= _options(sub)
+        found |= {o for o in action.option_strings if o.startswith("--") and o != "--help"}
+    return found
+
+
+class _Reads(dict[str, str]):
+    """An empty environment that remembers what was asked of it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: set[str] = set()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        self.asked.add(key)
+        return default
+
+
+def test_documents_name_this_version() -> None:
+    from patternstudio.api.__main__ import build_parser as api_parser
+    from patternstudio.api.settings import Settings
+    from patternstudio.runtime.__main__ import build_parser as runtime_parser
+    from patternstudio.runtime.worker import METRIC_NAMES
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    version = project["version"]
+    documents = _documents()
+    named = {
+        (name, found)
+        for name, text in documents.items()
+        for found in re.findall(r"(?:blob/|--branch )v(\d[\w.]*)", text)
+    }
+    assert {pair for pair in named if pair[1] != version} == set()
+    assert re.search(rf"^## {re.escape(version)} ", documents["CHANGELOG.md"], re.MULTILINE)
+    assert f'"version": "{version}"' in (ROOT / "docs/api/openapi.json").read_text(encoding="utf-8")
+
+    text = "\n".join(documents.values())
+    options = _options(api_parser()) | _options(runtime_parser())
+    assert len(options) > 40
+    assert sorted(o for o in options if not re.search(rf"{re.escape(o)}(?![\w-])", text)) == []
+    env = _Reads()
+    Settings.from_env(env)
+    variables = {k for k in env.asked if k.startswith("PATTERNSTUDIO_API_")}
+    assert len(variables) > 30
+    # docs/api.md names most of them without the prefix, in a table headed by it
+    missing = [
+        v
+        for v in variables
+        if v not in text and f"`{v.removeprefix('PATTERNSTUDIO_API_')}`" not in text
+    ]
+    assert sorted(missing) == []
+    assert [m for m in METRIC_NAMES if not re.search(rf"(?<![\w]){m}(?![\w])", text)] == []
 
 
 @pytest.mark.parametrize("path", sorted(ROOT.glob("docker-compose*.yml")), ids=lambda p: p.name)
