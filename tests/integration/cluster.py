@@ -93,7 +93,7 @@ def _docker(*args: str, stdin: str | None = None) -> str:
 class Cluster:
     """Brokers are named by their ids, 1 to 3."""
 
-    bootstrap = "127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094"
+    bootstrap = "127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094"
 
     # what brokers say
 

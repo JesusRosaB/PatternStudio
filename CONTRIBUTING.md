@@ -46,7 +46,7 @@ pytest tests/unit
   ```bash
   docker compose -f tests/integration/docker-compose.three.yml up -d
   python tests/integration/cluster.py   # waits until they are in sync
-  export PATTERNSTUDIO_CLUSTER=1 PATTERNSTUDIO_KAFKA=127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
+  export PATTERNSTUDIO_CLUSTER=1 PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094
   python -m pytest -m integration tests/integration
   docker compose -f tests/integration/docker-compose.three.yml down -v
   ```
