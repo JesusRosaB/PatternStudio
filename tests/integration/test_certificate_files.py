@@ -127,6 +127,7 @@ def test_check_node_reads_the_dates_of_keytool(tmp_path: Path) -> None:
     shutil.copyfile(soon.key, certs / "node.key")
     (certs / "ca.pem").write_text(late.ca.read_text() + soon.ca.read_text(), encoding="utf-8")
     script = REPO / "deploy" / "ha" / "check-node.sh"
+    before = int(time.time())  # check-node counts in whole seconds
     done = _run(
         "-v", f"{certs}:/certs:ro", "-v", f"{script}:/ha/check-node.sh:ro", "--tmpfs", "/data",
         "-e", "KAFKA_LOG_DIRS=/data", "-e", "KAFKA_SSL_KEYSTORE_LOCATION=/tmp/node.pem",
@@ -134,14 +135,17 @@ def test_check_node_reads_the_dates_of_keytool(tmp_path: Path) -> None:
         "-e", "PATTERNSTUDIO_CLOCK_CHECK=warn",
         "--entrypoint", "sh", KAFKA, "/ha/check-node.sh", "echo", "started",
     )  # fmt: skip
+    after = int(time.time())
     assert (done.returncode, done.stdout) == (0, "started\n"), done.stderr
     warnings = re.findall(r"^check-node: WARNING: a certificate in (\S+) ends in (\d+) days, on (.*?) UTC:",
                           done.stderr, re.MULTILINE)  # fmt: skip
     end = _openssl_end(soon.cert)
-    assert warnings == [
-        ("/certs/node.crt", "9", end),
-        ("/certs/ca.pem", "9", _openssl_end(soon.ca)),
-    ]
+    expected = [("/certs/node.crt", end), ("/certs/ca.pem", _openssl_end(soon.ca))]
+    assert [(path, on) for path, _, on in warnings] == expected
+    for (_, days, on), (path, _) in zip(warnings, expected, strict=True):
+        # 10 days less a few seconds: 9, or 10 if the check ran in the second the file was made
+        end_s = timegm(time.strptime(on, "%Y-%m-%d %H:%M:%S"))
+        assert (end_s - after) // 86_400 <= int(days) <= (end_s - before) // 86_400, (path, days)
     left = (timegm(time.strptime(end, "%Y-%m-%d %H:%M:%S")) - time.time()) / 86_400
     assert 9 < left < 10
     assert done.stderr.rstrip().endswith("check-node: ok")
