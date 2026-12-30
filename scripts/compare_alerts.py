@@ -11,11 +11,13 @@ record of the topic passed, is **overdue**: the worker should have written a tim
 of the run is the newest append time or the clock of this machine, whichever is later, minus
 ``--settle-ms``; keep this clock and those of the brokers in step. With the journal of
 ``event_generator.py`` it also names the **lost events**: confirmed by the server, yet not in the
-topic.
+topic; and those **refused** by the server that are in the topic all the same
+(``refused_in_topic``): a client that sends them again stores them twice.
 
-**Exit codes.** 1: something is missing, false, different, overdue or lost. 2: no verdict, because
-the comparison could not be made, nothing was expected (``--allow-empty``), the journal has no
-stored event, or a topic no longer holds its oldest records (``--allow-trimmed``). 0 otherwise.
+**Exit codes.** 1: something is missing, false, different, overdue, lost or refused yet
+stored. 2: no verdict, because the comparison could not be made, nothing was expected
+(``--allow-empty``), the journal has no stored event, or a topic no longer holds its oldest
+records (``--allow-trimmed``). 0 otherwise.
 
 **Size.** Both topics and the journal are read as streams: memory grows with the number of alerts
 and of engine keys, not of events (the journal takes one byte per event). Millions of alerts still
@@ -390,7 +392,8 @@ def compare(
 
 
 class _Stored:
-    """The events that the journal calls stored and that were not seen yet: a byte for each."""
+    """What the journal says of each event, until it is seen in the topic: a byte for each.
+    1: stored and not seen yet; 2: refused; 3: refused, and yet seen."""
 
     def __init__(self) -> None:
         self.outcomes: Counter[str] = Counter()
@@ -399,25 +402,33 @@ class _Stored:
     def add(self, line: Mapping[str, Any]) -> None:
         outcome = line["outcome"]
         self.outcomes[outcome] += 1
-        if outcome != "stored":
+        if outcome not in ("stored", "refused"):
             return
         number = line["number"]
         flags = self._runs.setdefault(line["run"], bytearray())
         if number >= len(flags):
             flags.extend(bytes(number + 1 - len(flags)))
-        flags[number] = 1
+        flags[number] = 1 if outcome == "stored" else 2
 
     def see(self, record: LogRecord) -> None:
         try:
             event = json.loads(record.value)
             flags, number = self._runs[event["run"]], event["number"]
-            if 0 <= number < len(flags):
-                flags[number] = 0
+            if 0 <= number < len(flags) and flags[number]:
+                flags[number] = 0 if flags[number] == 1 else 3
         except (ValueError, TypeError, KeyError, RecursionError):
             return  # a marker, or not an event of the generator
 
     def lost(self) -> list[int]:
-        return sorted(n for flags in self._runs.values() for n, flag in enumerate(flags) if flag)
+        return sorted(
+            n for flags in self._runs.values() for n, flag in enumerate(flags) if flag == 1
+        )
+
+    def refused_present(self) -> list[int]:
+        """Refused by the server, and in the topic all the same."""
+        return sorted(
+            n for flags in self._runs.values() for n, flag in enumerate(flags) if flag == 3
+        )
 
 
 def lost_events(journal: Iterable[Mapping[str, Any]], records: Iterable[LogRecord]) -> list[int]:
@@ -628,8 +639,8 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
             with path.open(encoding="utf-8") as lines:
                 sources[name] = read_alert_log(lines)
 
-    lost = stored.lost()
-    failed = bool(lost or overdue or junk)
+    lost, refused = stored.lost(), stored.refused_present()
+    failed = bool(lost or refused or overdue or junk)
     reports: dict[str, dict[str, Any]] = {}
     for name, (got, skipped) in sources.items():
         report = compare(
@@ -660,6 +671,7 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
         "sources": reports,
         "overdue": sorted(overdue),
         "lost_events": lost,
+        "refused_in_topic": refused,
         "journal": None if args.journal is None else dict(stored.outcomes),
         "inconclusive": inconclusive,
     }
