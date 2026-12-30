@@ -1098,11 +1098,27 @@ def test_two_brokers_lost_then_one_returns(run: Run) -> None:
         )
         wait(lambda: all(_healthz(stack, node)[0] == 200 for node in NODES), "every worker is healthy again",
              max(1.0, back_s + RECOVER_S - time.time()))  # fmt: skip
+        ready_s = time.time()
+        # A partition that failed again and again rests for up to 4 cooldowns, 20 s, and only one request
+        # tries it meanwhile: the others are refused at once, with their events in "failed", to be sent again
+        # (the module text of kafka_backend). /v2/ready says nothing about these rests, so the cluster is back
+        # once each API has stored events for each partition, and from then on every event is stored.
+        everywhere = {(node, partition) for node in NODES for partition in range(EVENT_PARTITIONS)}
+
+        def storing() -> bool:
+            return everywhere <= {
+                (a.node, a.partition) for a in traffic.answers() if a.at > ready_s and not a.wrong
+            }
+
+        wait(storing, "every API stores events for every partition again",
+             max(1.0, back_s + RECOVER_S - time.time()))  # fmt: skip
         returned_s = time.time()
         time.sleep(30)
     traffic.check()
     lines = traffic.journal()
-    print(f"back {returned_s - back_s:.0f} s after the start of broker 2")
+    print(
+        f"back {returned_s - back_s:.0f} s after the start of broker 2, {returned_s - ready_s:.0f} s after ready"
+    )
     # sent once both were gone, and answered before one came back: a request waits up to 30 s for its broker
     stored = [
         line
