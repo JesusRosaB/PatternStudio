@@ -143,6 +143,9 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   sent (`Server disconnected without sending a response`), because that call has no `Idempotency-Key` and a second
   send could store the events twice. Reads, `PUT`, `DELETE` and streams do retry. Use `retry_events=True` if
   duplicates are acceptable.
+- **The API of `docker-compose.ha.yml` serves HTTPS with the key of the broker** of its machine (`node.key`). Code that runs
+  in the API could pretend to be that broker to Kafka clients; separate CAs for the API and the brokers are not part of
+  2.1 ([What you need](docs/high-availability.md#what-you-need)).
 - **Webhook deliveries are not signed** (no HMAC of the body and time). A receiver can check only a header registered
   with the webhook, and a captured request can be replayed. `http://` webhooks are still taken, with a warning in the
   log, and send that header in clear text: use `https://`.

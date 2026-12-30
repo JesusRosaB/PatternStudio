@@ -64,6 +64,13 @@ These ports must be open between the machines, and only for them and for your cl
 `PATTERNSTUDIO_BIND_ADDRESS`, or on `PATTERNSTUDIO_API_BIND_ADDRESS` if you set that (`127.0.0.1` keeps it to this machine). Clients
 trust `ca.pem` and use an address that the certificate names.
 
+**A limit: the API holds the key of the broker.** `node.key` serves both Kafka and the API of a machine, with one name and one CA.
+Whoever gets code to run in the API, the part that faces your clients, can therefore pretend to be the broker of that machine
+to every Kafka client, and with a place in the network (ARP or DNS) collect their passwords, that of the user `broker` among them.
+A second certificate from the same CA would not help, because Kafka clients check only the name. Separate signers for the API and
+for the brokers are not part of this release. Until then keep the API's port behind your load balancers or firewall, and keep its
+dry-runs and its assistant to trusted users.
+
 ## The firewall
 
 Two different rules are needed on each machine, because a connection takes another way inside Linux depending on where it comes from.
