@@ -274,4 +274,3 @@ def test_status_is_beta_until_the_boards_have_run() -> None:
     assert status == ["Development Status :: 4 - Beta"]
     assert "Beta" in (ROOT / "README.md").read_text(encoding="utf-8").split("\n## ")[0]
     assert "Beta" in (ROOT / "README.es.md").read_text(encoding="utf-8").split("\n## ")[0]
-
