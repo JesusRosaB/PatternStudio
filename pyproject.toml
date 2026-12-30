@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Jesus Rosa" }]
 keywords = ["cep", "complex-event-processing", "event-processing", "kafka", "rules-engine", "streaming"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: FastAPI",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
@@ -31,6 +31,7 @@ dependencies = ["pydantic>=2.8"]
 dev = [
     "pytest",
     "hypothesis",
+    "pyyaml",  # tests/unit/test_ci.py reads the workflow of CI
     "ruff>=0.17,<0.18",
     "mypy>=2.4,<3",
     "psutil",
