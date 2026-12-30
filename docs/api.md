@@ -36,7 +36,8 @@ TOPIC[=STREAM]` (`patternstudio.events=default`) or, in its place, `--shared-eve
 ([several streams in one topic](#kafka-mode-which-rules-can-run)), `--rules-topic` (`patternstudio.rules`),
 `--alerts-topic` (`patternstudio.alerts`), and `--tls-cert FILE --tls-key FILE`, which serve HTTPS only, TLS 1.2 at
 least: the certificate in PEM form followed by its chain, and its key without a password. A file that cannot be read,
-or a key that does not match the certificate, ends the start with code 1 and names the file. The files are read at
+or a key that does not match the certificate, ends the start with code 1 and names the file; for a file that the
+user may not read, also the user, the owner of the file and its mode. The files are read at
 the start: restart after a renewal. Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
 memory and lost on exit. `--config-topic` takes the place of the database: see
 [Several instances](#several-instances).

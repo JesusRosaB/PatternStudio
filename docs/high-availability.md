@@ -1021,6 +1021,7 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | The log says | Reason |
 |---|---|
 | `check-node: ERROR: /certs/node.key cannot be read by user 10001` | the key belongs to somebody else: `sudo chown 10001 /etc/patternstudio/certs/node.key` |
+| `/certs/node.key cannot be read: Permission denied (user 10001); it belongs to user ...` (the API) | the same, after the start of Kafka: the permissions changed since |
 | `check-node: ERROR: ... is this the env file of another machine?` | `PATTERNSTUDIO_NODE` and `PATTERNSTUDIO_HOST` do not fit together |
 | `check-node: ERROR: /var/lib/kafka/data cannot be written by user 10001` | the same for the directory in `PATTERNSTUDIO_KAFKA_DATA` |
 | `check-node: waiting: the clock of this machine is not synchronised` | [Clocks](#clocks) |
