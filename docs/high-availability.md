@@ -13,6 +13,8 @@ one of three.
 - [Clocks](#clocks)
 - [Certificates and passwords](#certificates-and-passwords)
 - [First start](#first-start)
+- [Rules from a database of 2.0](#rules-from-a-database-of-20)
+- [Upgrade from 2.0](#upgrade-from-20)
 - [Everyday commands](#everyday-commands)
 - [Adding workers](#adding-workers)
 - [Producers that write to Kafka](#producers-that-write-to-kafka)
@@ -341,6 +343,165 @@ ha run --rm --no-deps -v /srv/patternstudio/backup:/backup api export-db \
 ```
 
 User 10001 must be able to write `/srv/patternstudio/backup`.
+
+## Upgrade from 2.0
+
+Workers and API of 2.0 change to 2.1 on the Kafka cluster that they use, without a stop and without losing what is open. Topics,
+rules and snapshots of 2.0 stay valid. There are six steps, in this order, and each one can wait for days before the next. To go from
+the one broker of `docker-compose.runtime.yml` to the three machines of this guide is something else: a move to a new cluster, below.
+
+**What was tested.** `tests/integration/test_upgrade_from_2_0.py` (nightly in CI, job `upgrade`) starts the stack of 2.0.0, its own
+`docker-compose.runtime.yml` with images built from the tag `v2.0.0` by `scripts/upgrade_images.sh` (2.0.0 was not published to a
+registry), makes 20 rules through the API of 2.0, some with several versions, three switched off and one more deleted, two streams
+and a webhook, and lets 20 events a second flow into Kafka the whole time. After each step it compares the alerts with a replay of the
+events topic: none missing, none false. Sequences, windows and absences that were open before a step end after it with their alert. In
+step 2, workers of 2.0 and 2.1 give partitions to each other in both directions for 5 minutes (an hour in the lab, not run yet),
+everything goes back to 2.0 once, and forward again. It ran on one computer (amd64) with one broker; arm64 is still to be run. The
+commands below are those of the test, for that stack: the directory of 2.0 with its running stack, and a copy of 2.1 beside it.
+
+```bash
+cd patternstudio-2.0                          # the directory from which the stack of 2.0 runs
+alias old='docker compose -f docker-compose.runtime.yml'
+net=$(old ps -q kafka | xargs docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}')
+data=${net%_default}_api-data                 # the volume with the SQLite file of the API
+kt() { tool=$1; shift; old exec -T kafka /opt/kafka/bin/$tool --bootstrap-server localhost:9092 "$@"; }
+(cd ../patternstudio-2.1 && docker build -t patternstudio-runtime:2.1 -f Dockerfile.runtime . \
+  && docker build -t patternstudio-api:2.1 -f Dockerfile.api .)
+```
+
+With another Kafka, use its address in place of `kafka:9092`, its tools in place of `kt`, and the options of
+[Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl); the steps are the same.
+
+**1. A copy of the SQLite file, and the new permissions.**
+
+```bash
+old exec -T api python -c "import sqlite3; sqlite3.connect('/data/rules.db').backup(sqlite3.connect('/data/rules-2.0.db'))"
+old cp api:/data/rules-2.0.db ./rules-2.0.db
+```
+
+The Compose files of 2.0 have no permissions in Kafka. If your Kafka has them, give the users of 2.1 what the table in
+[Kafka that you have already](#kafka-that-you-have-already) lists **before the step that needs it**. New for the workers: `Write` on the
+events topic, for the time markers. A worker of 2.1 that cannot write one when the topic has append times ends with code 1, so grant it
+before step 2. New for the API (step 4): the topics `patternstudio.config` and `patternstudio.webhooks` with Read, Write and
+DescribeConfigs, Read on the groups with the prefix `patternstudio-api-` (the webhooks use `patternstudio-api-webhooks`), Describe on
+those with the prefix `patternstudio-config-`, and Write on the transactional id `patternstudio.config-writer`.
+
+**2. The workers, one by one.** Every worker of 2.0, also those on other machines (`docker-compose.worker.yml`). Stop one and start one
+of 2.1 with the same options:
+
+```bash
+old stop worker-1
+docker run -d --name worker21-1 --network $net --restart unless-stopped --read-only --tmpfs /tmp \
+  patternstudio-runtime:2.1 worker --bootstrap=kafka:9092 --events=patternstudio.events=default \
+  --state-topic=patternstudio.state --group=patternstudio-worker --dead-letter-topic=patternstudio.dead-letter \
+  --state-ttl-ms=86400000 --metrics-port=9100 --metrics-host=0.0.0.0 --consumer-config=session.timeout.ms=10000
+kt kafka-consumer-groups.sh --describe --group patternstudio-worker --members    # it has partitions
+```
+
+then the same for `worker-2` as `worker21-2`. Workers of 2.0 and 2.1 can run together for as long as you want: the snapshots are
+compatible in both directions, so a partition that moves keeps its open sequences and windows. Going back is free until step 3:
+`docker rm -f worker21-1 && old start worker-1`. A worker of 2.1 warns that the events topic has `CreateTime`; that is right until
+step 3.
+
+**With the Compose file of 2.1** (`docker compose -f docker-compose.runtime.yml up -d --build --no-deps worker-1 worker-2` in the copy
+of 2.1) the workers get `--shared-events` at once, which is step 6 for them. That works, but then **every worker, also on the other
+machines, must be 2.1 before any API of 2.1 starts**. Nothing detects a wrong order: a worker without `--shared-events` accepts a rule
+that joins streams it is not given, and can alert falsely after a partition moves.
+
+**3. Broker time, when every worker is 2.1, runs and has caught up.** Look at the lag first; then the setting:
+
+```bash
+kt kafka-consumer-groups.sh --describe --group patternstudio-worker    # LAG close to 0 on every partition
+kt kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.events \
+  --add-config message.timestamp.type=LogAppendTime
+```
+
+Each partition changes over with its next record; the metric `partitions_broker_time` of the workers then equals `partitions_owned`.
+From now on the time of an event is the moment at which Kafka stored it ([The time setting of the events topic](runtime.md#the-time-setting-of-the-events-topic)).
+**There is no way back to 2.0 from here without losing the open runs:** 2.0 does not read the snapshots that are saved from now on. A
+worker of 2.0 that takes such a partition logs `... for partition ...: restarting from the committed offset, open runs are lost`, and
+its open sequences and windows of that partition are gone (tested).
+
+Why caught up: at the switch, and only then, a partition with a backlog does not give quite the alerts of a live read
+(design 4.1):
+
+- A sequence that was open when the worker stopped or stood still keeps the promise of 2.0 that the downtime does not count. For its
+  rule and key the backlog counts at one instant until the log gets there, or until no run is open, and with a cooldown until the log
+  gets there. So "no heartbeat for 30 s" does not alert about a gap inside the backlog for the devices that it watched, events further
+  apart than the limit can still complete a sequence, and an `any_of` or `all_of`, which is one state with a window in it, can alert
+  falsely on the backlog.
+- Records with `CreateTime` have no usable time; those that were read late count when they were read, and records with append times
+  behind them count no earlier, for the same rule and key.
+- What the clock of a worker did while it got no records stays: an absence that it fired, a window that it dropped.
+
+Windows and cooldowns that are open at the switch count by the append times of the backlog. With workers that run and have caught up
+none of the above has a backlog to act on.
+
+- **A topic that had `LogAppendTime` already under 2.0.** Nothing to change at this step: each partition goes into broker time with
+  the first record that a worker of 2.1 reads, during step 2. Then step 2 is the one without a way back, and the workers must have caught
+  up when each one is replaced. Workers of 2.1 also write time markers into such a topic (records without a value, one when each starts
+  and when an absence is due): workers of 2.0 in the same group put them into the dead-letter topic, which is harmless. Programs of
+  your own that read the topic must ignore them.
+- **A compacted events topic with append times** is refused: markers have no key. Workers of 2.1 end with code 1 and say so.
+
+**4. The config and webhooks topics; the API of 2.0 stops; one API of 2.1 imports its file.**
+
+```bash
+kt kafka-topics.sh --create --topic patternstudio.config --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+kt kafka-topics.sh --create --topic patternstudio.webhooks --partitions 12 --replication-factor 1 --config cleanup.policy=compact
+old stop api
+docker run -d --name api21-1 --network $net --restart unless-stopped -p 127.0.0.1:8001:8000 -v $data:/import:ro \
+  -e PATTERNSTUDIO_API_TOKENS -e PATTERNSTUDIO_API_EVENT_KEY_FIELDS=sensor_id patternstudio-api:2.1 serve \
+  --host=0.0.0.0 --port=8000 --bootstrap=kafka:9092 --config-topic=patternstudio.config \
+  --events-topic=patternstudio.events=default --rules-topic=patternstudio.rules --alerts-topic=patternstudio.alerts \
+  --webhooks-topic=patternstudio.webhooks --import-db=/import/rules.db
+docker logs api21-1 2>&1 | grep 'was imported into'
+curl -s http://127.0.0.1:8001/v2/ready                                    # {"ready":true}
+```
+
+With three brokers give both topics three replicas and `min.insync.replicas=2`. `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` must be the one of
+2.0. Ingestion through the API stops from `old stop api` until the new one is ready (4 s in the test); producers that write to Kafka
+directly do not notice. [Rules from a database of 2.0](#rules-from-a-database-of-20) says what the import does when it cannot go on.
+
+What the import brings over: every rule with all versions that the file kept, their numbers, times and notes; which ones are switched
+off; the streams; and the deleted rules that the workers may still hold, which get a tombstone. Rules that did not change are written
+with the same content, so the workers keep their open runs. If the rules topic holds live rules that the file neither has nor deleted,
+the import is refused and names them; `--import-allow-removals` takes them away. What it does not bring: **webhooks**, which 2.0 kept
+in its memory only (the file has no table for them; the test registers its webhook again), the alert buffer of the API of 2.0 (the
+alerts are in the alerts topic), and tokens and settings, which come from the environment as before. Register the webhooks again now.
+Leave `--import-db` out of later starts: it would only log that the topic `was already imported`.
+
+**5. The other instances, then the clients.** The same command without `-v` and `--import-db`, with another name and port for each.
+Then change the clients, or put the load balancer in front of them ([Load balancers](#load-balancers)). The webhooks that you registered
+are on every instance.
+
+- **The alerts topic has at most 48 partitions** (3 in the Compose files): the cursor of an alert holds a position for each partition,
+  and with more it can get longer than the 1000 characters that are accepted ([api.md](api.md)).
+- **The webhooks topic needs its permissions** (step 1). Without Read on it or on the group `patternstudio-api-webhooks` no webhook is
+  delivered; without Write their progress is not stored, and alerts are sent again after each change of instance
+  ([Permissions](runtime.md#permissions)).
+- **Workers of 2.0 next to the replicated API** work, but are not the order above (workers of a forgotten machine, say). The API writes
+  its changes in transactions. While one is open, the end of the rules topic is ahead of what a worker of 2.0 can read; if that lasts
+  2 s, its rule reader takes it for missing changes, connects again and logs `rule changes are late ... connecting again`, which costs
+  only that line. In the test a worker of 2.0 beside the three APIs, with a change of a rule every second, gave the right alerts and
+  did not connect again once, in two runs of 35 and 38 changes. It also takes the time markers for bad events (`value is not JSON`),
+  as above.
+
+**6. If wanted: one events topic for several streams.** First the workers, one by one, with `--shared-events=patternstudio.events=default`
+in place of `--events=patternstudio.events=default`; then the APIs, one by one, with `--shared-events-topic=patternstudio.events=default`
+in place of `--events-topic=...`. The first API logs `events topic 'patternstudio.events' is now a shared one`, and **from then on no
+instance starts without the option**: it ends with `config topic ... belongs to instances with other settings`. Send events of other
+streams, and make rules that join streams, only when every instance has it: one without it refuses both. A rule such as an `any_of` over
+the default stream and another one works with `--events`, but with a shared topic it is refused and marked failed. Add `--stream-field`
+to the workers only after that too, when they have read everything that was stored before: events of an instance without the option
+have no header, and the field would decide their stream. The same holds for the one API with a database (`docker-compose.runtime.yml`
+of 2.1).
+
+**From one broker to three** is a move to a new cluster: the static quorum of the 2.0 stack cannot grow, and copied topics get other
+offsets, which the snapshots and rule versions refer to. Stop the producers, wait until the workers have no lag, start the three
+machines of this guide, import the rules as in [Rules from a database of 2.0](#rules-from-a-database-of-20), and point the producers to the
+new cluster. Open sequences and windows are lost once. To avoid that, let the producers write to both clusters for the length of the
+longest window, and accept the alerts that both then give twice.
 
 ## Everyday commands
 
