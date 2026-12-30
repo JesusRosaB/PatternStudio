@@ -42,11 +42,11 @@ services:
     networks:
       default: {{aliases: [{aliases}]}}
   worker:
-    image: {name}-runtime
+    image: {images}-runtime
     ports: !reset []
     volumes: !override ["certs:/certs:ro"]
   api:
-    image: {name}-api
+    image: {images}-api
     ports: !override ["127.0.0.1::8000"]
     volumes: !override ["certs:/certs:ro"]
 networks:
@@ -129,41 +129,54 @@ def wait(condition: Callable[[], Any], what: str, limit_s: float = 90) -> None:
 
 
 class HaStack:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, name: str = "", images: str = "") -> None:
+        """``images``: the prefix of images ``PREFIX-runtime`` and ``PREFIX-api`` that are there already;
+        without it, they are built from this tree and removed at the end."""
         self.directory = directory
-        self.name = f"{os.environ.get('PATTERNSTUDIO_HA_PREFIX', 'ps-ha')}-{uuid.uuid4().hex[:8]}"
+        self.name = (
+            name or f"{os.environ.get('PATTERNSTUDIO_HA_PREFIX', 'ps-ha')}-{uuid.uuid4().hex[:8]}"
+        )
+        self.images = images or self.name
+        self.built = not images
         self.client = f"{self.name}-client"
         self.volumes = [f"{self.name}-{v}" for v in ("certs1", "certs2", "certs3", "root")]
         self.ca = f"{directory / 'ca.pem'}:/certs/ca.pem:ro"
         self.env: dict[str, str] = {}
 
     # ------------------------------------------------------------ life
-    def start(self) -> None:
-        """In the order of the guide: Kafka everywhere, topics and permissions, then the rest."""
+    def start(self, rest: tuple[str, ...] = ("worker", "api")) -> None:
+        """In the order of the guide: Kafka everywhere, topics and permissions, then ``rest``."""
         for name, file in (("runtime", "Dockerfile.runtime"), ("api", "Dockerfile.api")):
-            image = f"{self.name}-{name}"
-            docker("build", "-q", "-t", image, "-f", str(REPO / file), str(REPO), limit_s=900)
+            image = f"{self.images}-{name}"
+            if self.built:
+                docker("build", "-q", "-t", image, "-f", str(REPO / file), str(REPO), limit_s=900)
         docker("network", "create", self.name)
         for volume in self.volumes:
             docker("volume", "create", volume)
         self._make_secrets()
         for node in NODES:
             aliases = HOSTS[node] + (f", {STRANGER}" if node == 1 else "")
-            text = OVERRIDE.format(name=self.name, node=node, aliases=aliases)
+            text = OVERRIDE.format(name=self.name, images=self.images, node=node, aliases=aliases)
             (self.directory / f"override{node}.yml").write_text(text, encoding="utf-8")
         for node in NODES:
             self.compose(node, "up", "-d", "kafka")
         out = self.init(EVENT_PARTITIONS)
         assert out.returncode == 0, out.stdout + self.logs("--tail", "15")
         self.first_init = out.stdout
-        for node in NODES:
-            self.compose(node, "up", "-d", "--no-build", "worker", "api")
         docker(
             *("run", "-d", "--init", "--name", self.client, "--network", self.name),
             *("-v", self.ca, "--entrypoint", "sleep"),
-            *(f"{self.name}-runtime", "infinity"),
+            *(f"{self.images}-runtime", "infinity"),
         )
-        wait(self.all_serve, "every API answers", START_S)
+        if rest:
+            self.up(*rest)
+
+    def up(self, *services: str) -> None:
+        """``ha up -d`` of these services on the three nodes; with the API, until each one answers."""
+        for node in NODES:
+            self.compose(node, "up", "-d", "--no-build", *services)
+        if "api" in services:
+            wait(self.all_serve, "every API answers", START_S)
 
     def close(self) -> None:
         """Removes what this run made, and nothing else."""
@@ -175,7 +188,8 @@ class HaStack:
         for volume in self.volumes:
             docker("volume", "rm", volume, check=False)
         docker("network", "rm", self.name, check=False)
-        docker("image", "rm", f"{self.name}-runtime", f"{self.name}-api", check=False)
+        if self.built:
+            docker("image", "rm", f"{self.images}-runtime", f"{self.images}-api", check=False)
 
     def _keep_logs(self) -> None:
         directory = os.environ.get("PATTERNSTUDIO_HA_LOGS")
@@ -224,13 +238,14 @@ class HaStack:
         settings = [f"--env={k}={v}" for k, v in self.connection(user, password).items()]
         return docker(
             *("run", "--rm", "--network", self.name, "-v", self.ca, *settings),
-            *(f"{self.name}-runtime", "worker", "--bootstrap", bootstrap),
+            *(f"{self.images}-runtime", "worker", "--bootstrap", bootstrap),
             *("--shared-events", "patternstudio.events", "--state-topic", "patternstudio.state"),
             *("--group", "patternstudio-worker"),
             check=False,
         )
 
-    def http(self, node: int) -> httpx.Client:
+    def http(self, node: int, **more: Any) -> httpx.Client:
+        """``more``: other arguments of ``httpx.Client``."""
         port = self.compose(node, "port", "api", "8000").stdout.strip().rpartition(":")[2]
         token = self.env["PATTERNSTUDIO_API_TOKENS"]
         # HTTPS with the certificate of the node. Neither its name nor its CA is checked: the port is
@@ -242,6 +257,7 @@ class HaStack:
             verify=tls,
             headers={"Authorization": f"Bearer {token}"},
             timeout=60,
+            **more,
         )
 
     def container(self, node: int, service: str) -> Any:
@@ -266,7 +282,7 @@ class HaStack:
 
     def _script(self, *args: str) -> str:
         scripts = f"{REPO / 'deploy' / 'ha'}:/ha:ro"
-        image = f"{self.name}-runtime"
+        image = f"{self.images}-runtime"
         done = docker("run", "--rm", "-u", "0", "-v", scripts, "--entrypoint", "bash", *args[:-1],
                       image, "-c", args[-1])  # fmt: skip
         return str(done.stdout)
