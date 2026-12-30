@@ -127,9 +127,35 @@ def _name(stack: HaStack, node: int, service: str) -> str:
     return f"{stack.name}-{node}-{service}-1"
 
 
-def _describe(stack: HaStack) -> list[tuple[str, int, int, set[int], set[int]]]:
-    """Topic, partition, leader (-1: none), replicas and those in sync, of every partition."""
-    text = stack.kafka_tool("kafka-topics.sh", "--describe")
+DESCRIBE = """
+import sys
+from confluent_kafka.admin import AdminClient
+from patternstudio.runtime.kafka_config import connection_config
+admin = AdminClient({**connection_config(), "bootstrap.servers": sys.argv[1]})
+for topic in admin.list_topics(timeout=20).topics.values():
+    for p in topic.partitions.values():
+        print(f"Topic: {topic.topic} Partition: {p.id} Leader: {p.leader} "
+              f"Replicas: {','.join(map(str, p.replicas))} Isr: {','.join(map(str, p.isrs))}")
+"""
+
+
+def _describe(
+    stack: HaStack, without: int | None = None
+) -> list[tuple[str, int, int, set[int], set[int]]]:
+    """Topic, partition, leader (-1: none), replicas and those in sync, of every partition. ``without``: as
+    the other brokers know it, asked from the network namespace of one of them, which cannot reach that broker:
+    a broker that is cut off still answers clients with what it knew before."""
+    if without is None:
+        text = stack.kafka_tool("kafka-topics.sh", "--describe")
+    else:
+        peer = next(n for n in NODES if n != without)
+        peers = ",".join(f"node{n}.test:9094" for n in NODES if n != without)
+        user = "broker"
+        settings = [f"--env={k}={v}" for k, v in
+                    stack.connection(user, stack.env["PATTERNSTUDIO_BROKER_PASSWORD"]).items()]  # fmt: skip
+        text = docker("run", "--rm", "-i", "--network", f"container:{_name(stack, peer, 'kafka')}",
+                      "-v", stack.ca, *settings, "--entrypoint", "python", f"{stack.name}-runtime", "-", peers,
+                      stdin=DESCRIBE).stdout  # fmt: skip
     line = r"Topic: (\S+)\s+Partition: (\d+)\s+Leader: (-?\d+|none)\s+Replicas: ([\d,]+)\s+Isr: ([\d,]*)"
     found = []
     for topic, partition, leader, replicas, isr in re.findall(line, text):
@@ -256,8 +282,8 @@ def _gone(stack: HaStack, node: int, dead: set[int], fault_s: float) -> float:
 
     def left() -> bool:
         try:
-            partitions = _describe(stack)
-        except RuntimeError:  # the tool asked the broker that is cut off
+            partitions = _describe(stack, without=node)
+        except RuntimeError:
             return False
         out = all(node not in isr for _, _, _, _, isr in partitions)
         moved = all(
@@ -702,8 +728,9 @@ def _alerted(http: httpx.Client, rule_id: str, sensors: set[str]) -> bool:
 
 def _change(run: Run, node: int, cut_s: float, until_s: float) -> tuple[dict[str, Any], int, str]:
     """A rule made through another API while the leader of the rules is cut off. If it was taken (201) it alerts on
-    every partition before ``until_s``, or every worker says on /healthz that its rules may be old: a worker
-    never goes on with old rules as if they were new (L1). Returns the rule, the answer and what happened."""
+    every partition before ``until_s``, or for each partition where it does not a worker says on /healthz that
+    its rules may be old or that it reads nothing of the partition: a worker never goes on with old rules as if
+    they were new (L1). Returns the rule, the answer and what happened."""
     stack = run.stack
     rule = {**PROBE, "id": f"{run.tag}-change", "name": f"{run.tag}-change",
             "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 90}}}  # fmt: skip
@@ -726,19 +753,29 @@ def _change(run: Run, node: int, cut_s: float, until_s: float) -> tuple[dict[str
             f"rule change taken {time.time() - cut_s:.0f} s after the cut, refused before: {refused}"
         )
         sensors = {f"{run.tag}-change-{n:02}" for n in range(30)}
-        stale: set[int] = set()
         while time.time() < until_s:
             if _alerted(http, rule["id"], sensors):
                 return rule, 201, "the change alerted on every partition during the cut"
-            for other in NODES:
-                code, text = _healthz(stack, other)
-                if code == 503 and text.startswith("rules:"):
-                    stale.add(other)
-            if len(stale) == len(NODES):
-                return rule, 201, "every worker said that its rules may be old"
+            health = [_healthz(stack, other) for other in NODES]
+            missing = {_partition(s) for s in sensors}
+            if all(any(code == 503 and (text.startswith("rules:") or f"{EVENTS}[{p}]" in text)
+                       for code, text in health) for p in missing):  # fmt: skip
+                return (
+                    rule,
+                    201,
+                    f"the change alerted except on {sorted(missing)}, of which a worker said {health}",
+                )
             time.sleep(2)
+    seen = {}  # what each API shows: its alerts consumer may be the one that is stuck
+    for other in NODES:
+        with stack.http(other) as http:
+            answer = http.get("/v2/alerts", params={"rule_id": rule["id"], "limit": 1000})
+            seen[other] = sorted({_partition(s) for s in sensors if s in answer.text})
+    health = {other: _healthz(stack, other) for other in NODES}
     raise AssertionError(f"the change was taken but neither alerted everywhere nor made the workers unhealthy: "
-                         f"sensors without alert {len(sensors)}, workers that said so {sorted(stale)}")  # fmt: skip
+                         f"{len(sensors)} sensors without alert at API {node % len(NODES) + 1}, of partitions "
+                         f"{sorted({_partition(s) for s in sensors})}; those partitions seen by each API {seen}; "
+                         f"workers {health}")  # fmt: skip
 
 
 def _change_after(run: Run, rule: dict[str, Any], status: int) -> str:
