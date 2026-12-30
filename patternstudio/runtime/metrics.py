@@ -30,7 +30,7 @@ job of the deployment layer (Plan 3 Task 7).
 * ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` / ``state_<name>`` gauges from the
   optional ``metrics()`` method of the worker's source / sink / rule feed / snapshot store (e.g.
   ``source_consumer_errors``, ``source_consumer_errors_transport``,
-  ``source_lost_partitions``, ``sink_permanent_errors``, ``sink_fatal``,
+  ``source_lost_partitions``, ``source_reconnects``, ``sink_permanent_errors``, ``sink_fatal``,
   ``sink_dedup_suppressed``, ``rule_feed_topic_missing``);
 * ``checkpoint_pause_ms`` (least time between two checkpoints of a partition: it grows when saving
   takes long), ``process_memory_bytes`` and ``process_memory_limit_bytes`` (Linux; the limit only

@@ -142,8 +142,9 @@ no alert came from a wrong version, no worker ended, and at the end the API, the
 How long old rules were used: [When a broker is cut off](#when-a-broker-is-cut-off). Events that were stored on the new
 leader while the old one was cut off for 180 s waited less than a second for their alert (those of the other partitions up to 10 s), and 126 s before the consumer asked for the leader every 10 s
 (`topic.metadata.refresh.interval.ms`, which `--consumer-config` changes). That was not so in a later test, where
-the consumer kept the connection to the old leader during the cut: there the partition gave nothing until the cut ended
-([When a broker is cut off](#when-a-broker-is-cut-off), "What remains too").
+the consumer kept the connection to the old leader during the cut: there the partition gave nothing until the cut ended.
+Since then the worker connects again after 20 s
+([When a broker is cut off](#when-a-broker-is-cut-off), "The events of a partition whose leader is cut off").
 A worker that could not reach one broker for 4 minutes answered 503 on `/healthz` 74 s and 27 s after the cut (two runs), and 200 again 15 s after it ended.
 
 **Repeated on 2026-12-26, before the last corrections of the health check and of the check for a recreated rules topic:**
@@ -422,7 +423,7 @@ leader, but the old one does not know it. It goes on answering that there is not
 connected to it believes that: it asks only brokers that it is connected to who the leader is. A shorter
 `topic.metadata.refresh.interval.ms` does not help here, because the client asks the same broker. (The worker sets it to 10 s for the consumer of the events,
 which is usually connected to several brokers. That helped in one test, but not in a later one where that consumer
-kept its connection to the old leader: see "What remains too" below.) In a test of seven minutes the workers
+kept its connection to the old leader: see "The events of a partition whose leader is cut off" below.) In a test of seven minutes the workers
 used the old rules all the time, without any error.
 
 So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches. If any of them has
@@ -453,13 +454,44 @@ rules, so it uses the old ones for the partitions that it still can read: up to 
 503 after 30 s and the log has the error, and about 5 s after the cut the worker had every change. End such a worker if
 old rules do more harm than a missing worker; its partitions go to the others.
 
-**What remains too: the events of a partition whose leader is cut off.** The consumer of the events can stay with the old
+**The events of a partition whose leader is cut off.** The consumer of the events can stay with the old
 leader as well. In `tests/integration/test_ha_faults.py` the leader of the rules, which also led a partition of `patternstudio.events`,
 was cut off from the other brokers for 90 s. They chose a new leader after about 15 s, but in three of four runs that partition
-gave no alerts until the cut ended. In the two runs with logs, the worker that read it read nothing of it for that time, and
-`/healthz` answered 503 `events: no progress` after 61 and 62 s. No event was lost: the worker read on once the cut ended, and the alerts of that partition
-came that much later. The 10 s refresh of the leader did not help, most likely because the consumer asked the old leader, which still named
-itself. Ending such a worker should move its partitions to the others, as above for the rules, but that was not tried.
+gave no alerts until the cut ended, about 75 s later: the worker that read it read nothing of it, and `/healthz` answered 503
+`events: no progress` after 61 and 62 s. The 10 s refresh of the leader did not help, most likely because the consumer asked the
+old leader, which still named itself.
+
+So the worker compares, at each look of the brokers (every 5 s), the end of each partition with the end that its consumer got
+with its last fetch. If another broker has had more for 20 s, and the worker read nothing of that partition meanwhile, it reads
+on through a new consumer that starts at that broker. The log says `events: no progress: ... connecting again through`, and
+`source_reconnects` grows. 20 s is what the consumer needs to find a new leader by itself: the next refresh of the leader (10 s)
+plus a fetch that hangs (`socket.timeout.ms`, 10 s). The worker gives up its partitions as in a rebalance: it saves their state
+and commits their offsets through the old consumer, if the brokers still take them, and the group gives them out again, so no event
+is lost; what was read after the last saved state is read again, as after any rebalance, and its alerts have the same
+`match_id`s. A partition that is quiet (the consumer knows its end), one that reads slowly, one that waits for a retry, and one whose
+leader does not answer at all (no broker knows better) do not count, nor a worker that hangs. An open transaction does not count
+either: the consumer reads `read_committed`, so before it connects again the worker asks the brokers for the ends that such a
+reader gets (the last stable offsets), and does nothing unless one of them is still past what the consumer has seen. Nor does a
+worker that no longer owns any partition connect again: that would cost the group a rebalance and help nothing. A reconnect that
+does not help is tried again after 30 s, then after 60 s, and so on up to 5 minutes; once a reconnect has helped for 5 minutes,
+the next one waits 30 s again.
+
+Measured in the cut cases of that test (cuts of 60 and 90 s; the cut broker was out of every ISR after about 16 s). Without the
+reconnect, a partition that stayed with the old leader alerted again only after the cut ended, 62, 64, 93 and 94 s after it (four
+runs). With it, the partition alerted 46 and 48 s after the cut, 2 to 6 s after the worker connected again (two runs). In
+the other runs the group gave the partition to another worker by itself after 28 to 36 s, most likely because the coordinator of
+the group was on the cut off broker as well. The case of the leader of the rules now requires the alert within 70 s: the new
+leader (up to 25 s), one look (5 s), the 20 s, the rebalance (session timeout of the workers, 10 s) and 10 s for the rest.
+
+What remains. Seen in the test: a worker whose thread waited 15 s for each of several commits, while the group was already
+moving its partition, read nothing meanwhile and connected again too (three runs); that costs one more rebalance, nothing else.
+(Since then a worker whose partitions were all taken away before it connects again does not.)
+The producer of the alerts can also stay with a cut off leader of a partition of `patternstudio.alerts` (once: 86 alerts not
+confirmed within 10 s); the worker then writes those alerts again, and they came in time. Not tested: a worker that stays in the
+group as a cut off coordinator knows it, while its new consumer joins the group as the other brokers know it, would read some
+partitions together with another worker for a while. A save carries the member and the generation of its group, and the brokers
+refuse it once the group has moved on ([The state topic](#the-state-topic)), so the state should not be mixed up, but alerts can
+be written twice (with the same `match_id`).
 
 ## Watermarks and timers
 
@@ -1062,7 +1094,8 @@ do nothing. It answers 503
 - when it does not keep up: for ten minutes a partition has been behind by more than it processes in a minute (and by 1000 events or more), and
   never got closer. One that is catching up is healthy;
 - when a partition makes no progress for a minute: it cannot be taken over, its alerts cannot be written, its state or its offset
-  cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get. A failed save
+  cannot be saved, the leader of its events does not answer, or the topic holds events that the consumer does not get (after 20 s of
+that the worker connects again: [When a broker is cut off](#when-a-broker-is-cut-off)). A failed save
   is repeated after `--snapshot-every-ms`, or after `checkpoint_pause_ms` if that is longer: if it is more than a minute, the worker is unhealthy from the second failure on;
 - when for a minute it has had no partition while some partitions of the events topics have no owner in the group. Right after the topics are
   created a consumer can join its group before the brokers know the partitions, and then gets none for ever. The log has a `WARNING` that names the
@@ -1184,6 +1217,8 @@ most, and closes any further one.
 - Of the rule feed: `rule_feed_position` (how far it has read), `rule_feed_end` (how far the topic reaches, as far as the worker knows),
   `rule_feed_unconfirmed_seconds` (since when no majority of the brokers confirmed that there is nothing newer; some
   seconds are normal) and `rule_feed_reconnects`.
+- Of the consumer of the events: `source_reconnects`, how often it connected again because the leader of one of its partitions
+  seemed cut off ([When a broker is cut off](#when-a-broker-is-cut-off)).
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`
   (a rule and its open runs left out), `stalls` (the worker stood still for seconds),
   `checkpoint_failures` and `commit_failures` (offsets do not advance, replay grows),

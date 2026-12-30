@@ -32,6 +32,13 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
       keeps its partition from reading from the new leader, while the timers go on.
     * ``topic.metadata.refresh.interval.ms=10000`` (librdkafka: 5 min): a leader that is cut off
       from the other brokers goes on answering, and only the other brokers know the new one.
+    * That refresh asks a broker the consumer is connected to, which can be the one that is cut
+      off. :meth:`KafkaSource.reconnect` (called by
+      :class:`~patternstudio.runtime.health.Monitor` when another broker has had more records
+      of a partition for ``RECONNECT_S`` while it read nothing) gives up every owned partition
+      as in an eager rebalance (the worker checkpoints and commits through the old consumer),
+      and joins the group again with a new consumer whose ``bootstrap.servers`` is a broker that
+      knows. The old one leaves the group in a thread of its own; its callbacks touch nothing.
     * Ownership (:meth:`KafkaSource.assign`) is tracked here, from the callbacks: a revoked
       partition is still owned **during** its ``on_revoke`` callback (so the worker's revoke
       checkpoint may commit it) and removed right after; a **lost** partition (``on_lost``:
@@ -616,10 +623,13 @@ class KafkaSource:
         self._header_logs = LogLimit()
         self._factory = factory
         self._again = threading.Event()
+        self._move_to: str | None = None  # set by any thread, taken by the one that polls
+        self._move_lock = threading.Lock()
+        self.reconnects = 0
         self._consumer = self._subscribed()
 
-    def _subscribed(self) -> Any:
-        consumer = self._factory(self.config)
+    def _subscribed(self, config: dict[str, Any] | None = None) -> Any:
+        consumer = self._factory(self.config if config is None else config)
         consumer.subscribe(
             self.topics,
             on_assign=self._on_assign,
@@ -651,6 +661,58 @@ class KafkaSource:
         threading.Thread(
             target=_close_quietly, args=(old,), name="consumer-close", daemon=True
         ).start()
+
+    def reconnect(self, address: str) -> bool:
+        """Read through a new consumer that starts at the broker ``address``: the leader of a
+        partition may be cut off from the other brokers (see the module doc). Any thread may call
+        it; the thread that polls does it. False if the consumer owns no partition: nothing to
+        read, and a new member costs the group a rebalance."""
+        if not self._owned:
+            logger.debug(
+                "consumer of group %r owns no partition: no reconnect", self.config["group.id"]
+            )
+            return False
+        with self._move_lock:
+            self._move_to = address
+        return True
+
+    def _move(self) -> None:
+        # under the lock: a request that the monitor makes meanwhile is neither lost nor taken twice
+        with self._move_lock:
+            address, self._move_to = self._move_to, None
+        if address is None or self._closed:
+            return
+        if not self._owned:  # the group took them away since the request
+            logger.debug(
+                "consumer of group %r owns no partition: no reconnect", self.config["group.id"]
+            )
+            return
+        try:
+            # not to every broker: the client could choose the one that is cut off again
+            new = self._subscribed({**self.config, "bootstrap.servers": address})
+        except Exception as exc:  # noqa: BLE001 - the old one goes on; asked again later
+            why = type(exc).__name__  # the text of the library can quote a secret option
+            logger.warning("no new consumer of group %r: %s", self.config["group.id"], why)
+            return
+        self.reconnects += 1
+        owned = set(self._owned)
+        logger.warning(
+            "consumer of group %r connects again through %s; it gives up %s as in a rebalance",
+            self.config["group.id"],
+            address,
+            sorted(owned),
+        )
+        try:
+            if owned and self._revoked_cb is not None:
+                self._revoked_cb(set(owned))  # still owned here: the worker may commit
+        finally:
+            self._release(owned)
+            self._member = None
+            old, self._consumer = self._consumer, new
+            # it leaves the group; a close that hangs must not hold up the worker
+            threading.Thread(
+                target=_close_quietly, args=(old,), name="consumer-close", daemon=True
+            ).start()
 
     @property
     def transient_errors(self) -> int:
@@ -743,6 +805,7 @@ class KafkaSource:
         if max_records <= 0:
             raise ValueError(f"max_records must be positive, got {max_records}")
         self._renew()
+        self._move()
         self._apply_deferred_seeks()
         out: list[Record] = []
         timeout = self.poll_timeout_s
@@ -934,12 +997,13 @@ class KafkaSource:
 
     def metrics(self) -> dict[str, int]:
         """``consumer_errors`` (all tolerated codes), ``consumer_errors_<code name>`` per code,
-        ``lost_partitions``, ``pending_seeks``."""
+        ``lost_partitions``, ``pending_seeks``, ``reconnects`` (:meth:`reconnect`)."""
         names = {code: name.strip("_").lower() for name, code in KAFKA_ERROR_CODES.items()}
         out = {
             "consumer_errors": self.transient_errors,
             "lost_partitions": self.lost_partitions,
             "pending_seeks": len(self._deferred_seeks),
+            "reconnects": self.reconnects,
         }
         for code, n in sorted(self.error_counts.items()):
             out[f"consumer_errors_{names.get(code, f'code{abs(code)}')}"] = n

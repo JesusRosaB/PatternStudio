@@ -1428,6 +1428,13 @@ class Worker:
         if callable(again):
             again()
 
+    def reconnect(self, address: str) -> bool:
+        """Read through a new consumer that starts at the broker ``address``, if the source can:
+        the leader of a partition may be cut off from the other brokers. For any thread. False if
+        it will not (it cannot, or reads no partition)."""
+        again = getattr(self.source, "reconnect", None)
+        return callable(again) and again(address) is not False
+
     def _flush_dead_letter(self) -> None:
         """Before the offsets move past the refused records; a failure is only counted."""
         flush = getattr(self.dead_letter, "flush", None)

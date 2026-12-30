@@ -73,6 +73,12 @@ RESTART_S = 5.0  # the slowest answer while brokers restart in turn (1.3 s measu
 RECOVER_S = 90.0  # from the start of a broker that gives back the majority (24 and 29 s measured)
 HEALTH_S = 2.0  # the slowest health answer in the ten minutes without a fault (0.12 s measured)
 POST_S = 2.0  # the slowest POST /v2/events in those ten minutes (0.17 s measured)
+# Task 44: a partition of a leader that is cut off alerts again within this time of the cut, also when its worker
+# stayed with the old leader: the new leader is known within FENCE_S, the worker's monitor looks every 5 s, replaces
+# the consumer after RECONNECT_S (20 s) without progress, and the group gives the partition out again within the
+# session timeout of the workers (10 s); 10 s for the restore, the alert and the API that reads it. Before Task 44
+# it alerted only after the heal, 90 s after the cut
+L1_S = FENCE_S + 5 + 20 + 10 + 10
 ROUTES_IMAGE = "alpine:latest"  # its busybox has "ip"; it must be there already, nothing is pulled
 CUT_OFF: set[int] = set()  # brokers whose routes to the others are dropped
 TOOLS = "/tmp/t22-tools"
@@ -807,6 +813,131 @@ def _change(run: Run, node: int, cut_s: float, until_s: float) -> tuple[dict[str
                          f"workers {health}")  # fmt: skip
 
 
+class _AlertsAgain(threading.Thread):
+    """Seconds from the cut until each partition of the leader that is cut off alerts again, with a rule that every
+    worker had before the cut (so the rules feed plays no part). An event of a new sensor of each such partition
+    is sent every 2 s through the APIs of the other nodes, until its alert is seen at any API, or until
+    ``until_s``."""
+
+    def __init__(self, run: Run, node: int, dead: set[int], until_s: float) -> None:
+        super().__init__(daemon=True)
+        self.stack, self.node, self.until_s = run.stack, node, until_s
+        self.prefix = f"{run.tag}-l1-"
+        self.rule = {**PROBE, "id": f"{run.tag}-l1", "name": f"{run.tag}-l1",
+                     "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "sensor_id",
+                                                            "op": "starts_with", "value": self.prefix}}}  # fmt: skip
+        run.extra.append(self.rule["id"])
+        self.dead = dead
+        self.cut_s = 0.0
+        self.seen: dict[int, float] = {}
+        self.owners: dict[
+            str, dict[int, set[int]]
+        ] = {}  # the workers of each partition, at the cut and at its alert
+        self.errors: list[BaseException] = []
+        self._numbers = iter(range(10**6))
+
+    def sensor(self, partition: int) -> str:
+        while True:
+            name = f"{self.prefix}{next(self._numbers):06}"
+            if _partition(name) == partition:
+                return name
+
+    def deploy(self) -> None:
+        """Before the cut: the rule alerts on every partition, so every worker has it."""
+        with self.stack.http(1) as http:
+            assert http.post("/v2/rules", json=self.rule).status_code == 201
+            sensors = {self.sensor(p) for p in range(EVENT_PARTITIONS)}
+            wait(
+                lambda: _alerted(http, self.rule["id"], sensors),
+                "the L1 rule alerts everywhere",
+                120,
+            )
+
+    def _owners(self, when: str, partitions: set[int]) -> None:
+        lags = _lags(self.stack)
+        found = self.owners.setdefault(when, {})
+        for p in partitions:
+            found.setdefault(p, {n for n, mine in lags.items() if p in mine})
+
+    def start_at(self, cut_s: float) -> None:
+        self.cut_s = cut_s
+        self._owners("cut", self.dead)
+        self.start()
+
+    def run(self) -> None:
+        peers = [n for n in NODES if n != self.node]
+        clients = {n: self.stack.http(n) for n in NODES}
+        sent: dict[str, int] = {}  # sensor -> partition
+        try:
+            while set(self.seen) != self.dead and time.time() < self.until_s:
+                for partition in sorted(self.dead - set(self.seen)):
+                    sensor = self.sensor(partition)
+                    sent[sensor] = partition
+                    try:
+                        # no waiting for the answer: while the partition has no leader it comes late
+                        clients[peers[len(sent) % len(peers)]].post(
+                            "/v2/events",
+                            json={"events": [{"sensor_id": sensor, "temp": 1}]},
+                            timeout=2,
+                        )
+                    except httpx.HTTPError:
+                        pass  # stored or not, the next sensor follows
+                for n in NODES:
+                    try:
+                        answer = clients[n].get(
+                            "/v2/alerts",
+                            params={"rule_id": self.rule["id"], "limit": 1000},
+                            timeout=10,
+                        )
+                    except httpx.HTTPError:
+                        continue
+                    if answer.status_code != 200:
+                        continue
+                    for sensor, partition in sent.items():
+                        if partition not in self.seen and sensor in answer.text:
+                            self.seen[partition] = time.time() - self.cut_s
+                # who read it: the same worker, or another one after a rebalance
+                if set(self.seen) != set(self.owners.get("alert", {})):
+                    self._owners("alert", set(self.seen))
+                time.sleep(2)
+        except BaseException as exc:  # noqa: BLE001 - told by check()
+            self.errors.append(exc)
+        finally:
+            for client in clients.values():
+                client.close()
+
+    def check(self, required: bool) -> None:
+        """Prints the times; with ``required`` each must be within L1_S."""
+        self.join(timeout=60)
+        assert self.errors == [], self.errors
+        said = {
+            p: f"{self.seen[p]:.1f} s" if p in self.seen else "never" for p in sorted(self.dead)
+        }
+        print(
+            f"partitions of the cut leader alert again after the cut: {said}; their workers {self.owners}; "
+            f"reconnects {_reconnects(self.stack)}"
+        )
+        late = {p: said[p] for p in self.dead if self.seen.get(p, float("inf")) > L1_S}
+        assert not (required and late), (
+            f"partitions of the leader that was cut off alerted after more than {L1_S:.0f} s: {late}"
+        )
+
+
+def _reconnects(stack: HaStack) -> dict[int, str]:
+    """How often the consumer of the events of each worker connected again (Task 44)."""
+    code = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
+    out = {}
+    for node in NODES:
+        text = docker(
+            "exec", _name(stack, node, "worker"), "python", "-c", code, check=False
+        ).stdout
+        found = re.findall(
+            r"^patternstudio_source_reconnects(?:\{.*?\})? (\S+)$", text, re.MULTILINE
+        )
+        out[node] = found[0] if found else "?"
+    return out
+
+
 def _excused(partition: int, owners: set[int], health: dict[int, tuple[int, str]]) -> bool:
     """Whether every worker that has the partition says on /healthz that its rules may be old or that it reads
     nothing of the partition. Without a known owner every worker must say so."""
@@ -845,17 +976,28 @@ CUTS = [
 @pytest.mark.parametrize("topic, node", CUTS, ids=[f"{t}-{n or 'its-leader'}" for t, n in CUTS])
 def test_broker_cut_off(run: Run, topic: str, node: int) -> None:
     """A broker that leads a partition of the topic is cut off from the other brokers for 60 s; the cases cut
-    each broker once at least. During the cut of the leader of the rules a rule is made."""
+    each broker once at least. During the cut of the leader of the rules a rule is made. In every case the time
+    until the partitions of the events that the cut broker leads alert again is printed, if it leads any; in that
+    of the rules it must then be within L1_S."""
     stack = run.stack
     leaders = _leaders(stack, TOPICS[topic])
     node = node or leaders[0]
     assert node in leaders.values(), f"broker {node} leads no partition of {topic}: {leaders}"
     dead = {p for p, leader in _leaders(stack, EVENTS).items() if leader == node}
     peers = [other for other in NODES if other != node]
+    # measured if the broker leads a partition of the events, then required in the case of the rules (Task 44)
+    again = _AlertsAgain(run, node, dead, time.time() + 600) if dead else None
+    if again is None:
+        print(f"broker {node} leads no partition of the events: no time until they alert again")
+    else:
+        again.deploy()
     with run.traffic() as traffic:
         time.sleep(20)
         cut(stack, node)
         cut_s = time.time()
+        if again is not None:
+            again.until_s = cut_s + 150
+            again.start_at(cut_s)
         assert all(not _reaches(stack, _name(stack, other, "kafka"), node) for other in peers), (
             "peers reach it"
         )
@@ -876,6 +1018,8 @@ def test_broker_cut_off(run: Run, topic: str, node: int) -> None:
         time.sleep(20)
     if topic == "rules":
         print(f"rule change: {_change_after(run, change, status)}")
+    if again is not None:
+        again.check(required=topic == "rules")
     traffic.check()
     check_ingestion(traffic, dead, cut_s)
     compare(stack, traffic, run.rules)
