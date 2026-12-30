@@ -18,6 +18,7 @@ AI_PROVIDERS = frozenset({"", "gemini"})
 _AI_MODEL_RE = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 _AT_LEAST_1 = (
     "max_body_bytes",
+    "max_ingest_bytes",
     "max_ingest_batch",
     "max_dryrun_events",
     "max_rule_bytes",
@@ -44,6 +45,9 @@ class Settings:
     auth_disabled: bool = False
     console: bool = True  # serve the web console at /ui/ (its static files need no token)
     max_body_bytes: int = 1_048_576
+    # the bodies of ingestion requests that are read, parsed or wait for the broker, together. Each
+    # byte of a body takes several in memory while it waits (parsed, and queued for the broker)
+    max_ingest_bytes: int = 64 * 1024 * 1024
     max_ingest_batch: int = 1000
     max_dryrun_events: int = 10_000
     max_rule_bytes: int = 262_144
@@ -101,6 +105,10 @@ class Settings:
         for name in _AT_LEAST_1:
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1")
+        if self.max_ingest_bytes < self.max_body_bytes:
+            raise ValueError(
+                "max_ingest_bytes (MAX_INGEST_BYTES) must be >= max_body_bytes (MAX_BODY_BYTES)"
+            )
         if not math.isfinite(self.dryrun_timeout_s) or self.dryrun_timeout_s <= 0:
             raise ValueError("dryrun_timeout_s must be a finite number > 0")
         if not 0 < self.rule_lock_timeout_s <= 3600:  # a lock refuses very long waits
@@ -196,6 +204,7 @@ class Settings:
             auth_disabled=flag("AUTH_DISABLED"),
             console=switch("CONSOLE", d.console),
             max_body_bytes=num("MAX_BODY_BYTES", d.max_body_bytes),
+            max_ingest_bytes=num("MAX_INGEST_BYTES", d.max_ingest_bytes),
             max_ingest_batch=num("MAX_INGEST_BATCH", d.max_ingest_batch),
             max_dryrun_events=num("MAX_DRYRUN_EVENTS", d.max_dryrun_events),
             max_rule_bytes=num("MAX_RULE_BYTES", d.max_rule_bytes),

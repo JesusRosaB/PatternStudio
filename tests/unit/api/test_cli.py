@@ -779,6 +779,35 @@ def test_a_key_that_everyone_can_read_is_warned_about(
         assert not [r for r in caplog.records if str(key) in r.getMessage()]
 
 
+def test_a_key_the_user_cannot_read_names_the_user_the_owner_and_the_mode(
+    certs: TestCerts, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As deploy/ha/check-node.sh does for the broker: who runs the API, and whose the file is."""
+    import pathlib
+
+    from patternstudio.api import server
+
+    key = tmp_path / "node.key"
+    shutil.copyfile(certs.key, key)
+    opened = pathlib.Path.open
+
+    def refused(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == key:
+            raise PermissionError(13, "Permission denied", str(self))
+        return opened(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", refused)
+    monkeypatch.setattr(server, "POSIX", True)
+    monkeypatch.setattr(os, "geteuid", lambda: 4242, raising=False)
+    with pytest.raises(server.TlsFileError) as caught:
+        server.tls_context(certs.cert, key)
+    text = str(caught.value)
+    mode = oct(key.stat().st_mode & 0o777)[2:]
+    assert str(key) in text and "Permission denied" in text
+    assert "user 4242" in text and f"user {key.stat().st_uid}, mode {mode}" in text, text
+    assert "chown 4242" in text
+
+
 def test_tls_is_at_least_1_2(certs: TestCerts) -> None:
     from patternstudio.api.server import tls_context
 

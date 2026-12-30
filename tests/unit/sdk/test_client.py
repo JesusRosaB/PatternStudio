@@ -1168,6 +1168,55 @@ def test_a_conflict_on_the_first_try_is_never_compared(sleeps: Sleeps) -> None:
     assert seen == ["PUT"]
 
 
+@pytest.mark.parametrize("first", ["timeout", "outcome_unknown"])
+def test_a_retried_delete_that_finds_no_rule_is_a_success(sleeps: Sleeps, first: str) -> None:
+    """The first try may have deleted it: its answer was lost, or the server did not know."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        if request.url.host == "a.test":
+            if first == "timeout":
+                raise httpx.ReadTimeout("slow", request=request)
+            return json_response(503, err_body("outcome_unknown"))
+        return json_response(404, err_body("rule_not_found"))
+
+    with multi_client(handler, sleeps) as c:
+        assert c.rules.delete("r1") is None
+    assert seen == ["a.test", "b.test"]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [(503, "not_caught_up"), (503, "backend_unavailable"), (502, "bad_gateway")],
+    ids=lambda f: f[1],
+)
+def test_a_delete_retried_after_an_answer_that_did_nothing_is_not_found(
+    sleeps: Sleeps, first: tuple[int, str]
+) -> None:
+    """A misspelled id during a failover: the first instance did nothing, the next one has no such rule.
+    The caller must hear it, not believe that the rule it meant is gone."""
+    status, code = first
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "a.test":
+            return json_response(status, err_body(code))
+        return json_response(404, err_body("rule_not_found"))
+
+    with multi_client(handler, sleeps) as c, pytest.raises(ApiClientError) as exc:
+        c.rules.delete("temp-sensr")
+    assert (exc.value.status, exc.value.code) == (404, "rule_not_found")
+
+
+def test_a_delete_of_no_rule_on_the_first_try_is_not_found(sleeps: Sleeps) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(404, err_body("rule_not_found"))
+
+    with multi_client(handler, sleeps) as c, pytest.raises(ApiClientError) as exc:
+        c.rules.delete("r1")
+    assert (exc.value.status, exc.value.code) == (404, "rule_not_found")
+
+
 def test_the_highest_config_position_is_sent_and_never_lowered(sleeps: Sleeps) -> None:
     sent: list[str | None] = []
     answers = iter(["7", "5", None, "abc", "9"])

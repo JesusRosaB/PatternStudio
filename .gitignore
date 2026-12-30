@@ -29,3 +29,6 @@ ui/frames/
 # made by the steps of docs/high-availability.md: keys and passwords
 /pki/
 /env/
+# local to one machine: device addresses and passwords, and the settings of a coding assistant
+/devices.json
+.claude/

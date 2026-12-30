@@ -36,7 +36,7 @@ from patternstudio.api.context import (
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
-from patternstudio.api.messages import lang_of, translate, translate_details
+from patternstudio.api.messages import lang_of, request_lang, translate, translate_details
 from patternstudio.api.metrics import ObservabilityMiddleware, RouteTemplates
 from patternstudio.api.openapi import build_openapi
 from patternstudio.api.replica import Replica, StartStopped, StoredWebhooks
@@ -93,6 +93,60 @@ async def _lifespan_step(what: str, step: Callable[..., None], *args: Any) -> No
 
 class _TooLarge(Exception):
     pass
+
+
+INGEST_BUSY_BYTES = "too many bytes of events are waiting; nothing was stored"
+
+
+class IngestBytesMiddleware:
+    """Pure ASGI: a limit for the bodies of ``POST /v2/events`` and ``/v2/events/{stream}`` that
+    are in flight together, from before the body is read until the answer is sent. Each request
+    counts with its ``Content-Length``, or ``max_body_bytes`` without one (the limit of
+    :class:`BodyLimitMiddleware`). Above ``max_bytes``: 503 ``ingest_busy`` with
+    ``Retry-After: 1`` at once, and nothing was read or stored. All runs on the event loop, so a
+    plain counter is enough."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+        self.max_body_bytes = max_body_bytes
+        self.in_flight = 0
+
+    def _weight(self, scope: Scope) -> int | None:
+        """The bytes of an ingestion request; ``None`` for other requests."""
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return None
+        path: str = scope["path"]
+        if path != "/v2/events" and not path.startswith("/v2/events/"):
+            return None
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                try:
+                    return max(0, min(int(value), self.max_body_bytes))
+                except ValueError:
+                    break  # BodyLimitMiddleware counts what comes
+        return self.max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        weight = self._weight(scope)
+        if weight is None:
+            await self.app(scope, receive, send)
+            return
+        if self.in_flight + weight > self.max_bytes:
+            lang = request_lang(Headers(scope=scope).get("accept-language"))
+            response = error_response(
+                503,
+                "ingest_busy",
+                translate(INGEST_BUSY_BYTES, lang),
+                headers={"Retry-After": "1"},
+            )
+            await response(scope, receive, send)
+            return
+        self.in_flight += weight
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.in_flight -= weight
 
 
 class BodyLimitMiddleware:
@@ -435,6 +489,12 @@ def create_app(
 
     app.openapi = _openapi  # type: ignore[method-assign]
 
+    # inside the check of the token: a request without one takes no room
+    app.add_middleware(
+        IngestBytesMiddleware,
+        max_bytes=settings.max_ingest_bytes,
+        max_body_bytes=settings.max_body_bytes,
+    )
     app.add_middleware(AuthMiddleware, settings=settings, cors=bool(settings.cors_origins))
     if settings.cors_origins:
         app.add_middleware(

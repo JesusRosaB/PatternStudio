@@ -36,7 +36,8 @@ TOPIC[=STREAM]` (`patternstudio.events=default`) or, in its place, `--shared-eve
 ([several streams in one topic](#kafka-mode-which-rules-can-run)), `--rules-topic` (`patternstudio.rules`),
 `--alerts-topic` (`patternstudio.alerts`), and `--tls-cert FILE --tls-key FILE`, which serve HTTPS only, TLS 1.2 at
 least: the certificate in PEM form followed by its chain, and its key without a password. A file that cannot be read,
-or a key that does not match the certificate, ends the start with code 1 and names the file. The files are read at
+or a key that does not match the certificate, ends the start with code 1 and names the file; for a file that the
+user may not read, also the user, the owner of the file and its mode. The files are read at
 the start: restart after a renewal. Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
 memory and lost on exit. `--config-topic` takes the place of the database: see
 [Several instances](#several-instances).
@@ -198,6 +199,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
 | Time for the broker to confirm the events of a request (Kafka) | 10 s, at most 120 s | `INGEST_TIMEOUT_S` | the events not confirmed are rejected by index; 503 `backend_unavailable` if none was confirmed |
 | Ingestion requests at once | 128, half of `MAX_CONNECTIONS` | `MAX_CONNECTIONS` | 503 `ingest_busy`, nothing was stored |
+| Bytes of the ingestion requests at once (their `Content-Length`, or `MAX_BODY_BYTES` without one, held from before the body arrives: a slow upload holds its share for up to `REQUEST_BODY_TIMEOUT_S`) | 64 MiB, at least `MAX_BODY_BYTES` | `MAX_INGEST_BYTES` | 503 `ingest_busy` with `Retry-After: 1` before the body is read, nothing was stored |
 | Wait for another rule change | 5 s | `RULE_LOCK_TIMEOUT_S` | 503 `rules_busy`, nothing was changed |
 | Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
@@ -380,10 +382,20 @@ rejections**; always check them.
   again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
 - **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
   answer comes and does not learn which events were stored. That of the Python SDK is 15 s, longer than
-  the default of the server: with a higher `INGEST_TIMEOUT_S` use `Client(url, token, timeout_s=...)` above it.
+  the default of the server: with a higher `INGEST_TIMEOUT_S` use `Client(url, token, timeout_s=...)` above it
+  (`timeout_s=40` for the 30 s of `docker-compose.ha.yml`).
 - Requests that wait for the broker take up connections, so at most half of `MAX_CONNECTIONS` may do so.
   The next one gets 503 `ingest_busy` at once, with `Retry-After: 1`, and nothing of it was stored. This
   holds for the embedded mode too.
+- **Their bodies have a limit too**: `MAX_INGEST_BYTES` (64 MiB) for all ingestion requests together, counted by their
+  `Content-Length` from before the body is read until the answer is sent. A request that does not fit gets the same 503
+  `ingest_busy` at once. So a client that sends its body slowly holds its share all that time, up to
+  `REQUEST_BODY_TIMEOUT_S` (30 s): 32 clients that announce 1 MiB and send it slowly fill the 32 MiB of
+  `docker-compose.ha.yml` for everyone else. Load balancers that limit the connections of one address bound this. Each byte of a body takes several bytes of memory while it waits: parsed and queued for the
+  broker, a body of 1 MiB took 3.4 MiB (events with text) to 6.2 MiB (arrays of numbers) in a test with 100 such
+  requests at once, of which 64 were let in. The queue of the producer holds at most twice `MAX_INGEST_BYTES`
+  (`queue.buffering.max.kbytes`, which `--kafka-config-file` can change). Lower `MAX_INGEST_BYTES` where an API has
+  little memory: `docker-compose.ha.yml` sets 32 MiB for its 640 MiB.
 
 ### Embedded mode
 
@@ -511,6 +523,12 @@ followed, and a full queue drops the oldest alerts. In every mode, URLs that res
 non-public addresses are refused, and the address is checked again before each attempt.
 `ALLOW_PRIVATE_WEBHOOKS` lifts this for internal receivers. `WEBHOOK_USE_ENV_PROXY` weakens it,
 because the proxy resolves the host name again.
+
+**Deliveries are not signed.** A receiver cannot prove that a request came from PatternStudio, or when; the only proof
+is a header that you register with the webhook, such as a token, and it is the same in every request. Whoever sees one
+request (a log, a proxy) can send it again as often as they like. Use `https://`: an `http://` webhook is taken, but its
+alerts and header values travel unencrypted, and the API logs a warning that names the webhook when it is registered.
+Receivers that must not count an alert twice remove repeats by `match_id` (`Idempotency-Key`).
 
 ### Webhooks of several instances
 
@@ -701,6 +719,9 @@ Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 `sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change, and `topics_not_durable`, how
 many topics at least [do not survive a lost broker](runtime.md#topics-and-a-lost-broker) (absent if none is known to be weak and some could not be read). In Kafka mode also `certificate_days_left{file}` for the certificate files of the connection, below 0 once expired, and `certificate_unreadable{file}`; below 30 days the log warns at the start and once a day. With `--config-topic` also
 `config_foreign_rule_records_total`: alert on any increase, and `config_reader_up{topic="config"|"rules"}`: alert on 0.
+Also `config_records_unknown_total`, records of a kind that this release does not know (written by a newer release:
+upgrade this instance), and `config_records_unreadable_total`, records that cannot be read (the log names the
+offset). Both are skipped; alert on any increase.
 Then this instance no longer knows what is new in that topic, for example because the topic was made again: with
 `config` it refuses changes, with `rules` it no longer finds foreign records. The log says why.
 The instance that delivers a webhook also has `webhook_oldest_undelivered_seconds{webhook}`, `webhook_dropped_total{webhook}` and
@@ -748,7 +769,7 @@ with Client("http://127.0.0.1:8000", token) as client:
   through a proxy, pass your own `http=httpx.Client(proxy=...)`; then the proxy gets the requests too, and with
   `http://` addresses it reads the token.
 - **Timeout.** `timeout_s` is 15 s, longer than the default `INGEST_TIMEOUT_S` of the server. Raise it above a
-  higher `INGEST_TIMEOUT_S`.
+  higher `INGEST_TIMEOUT_S`: `docker-compose.ha.yml` sets 30 s, so use `timeout_s=40` there.
 - **TLS.** `verify=` takes `False`, the path of a CA file or an `ssl.SSLContext`, for an API that serves a
   certificate of a private CA (`serve --tls-cert`): `Client("https://node1:8000", token, verify="ca.pem")`. With
   your own `http=httpx.Client(...)` set it there instead; giving both is a `ValueError`, and so is `verify` with
@@ -761,7 +782,7 @@ Give the client the addresses of all instances of one deployment, all `http` or 
 
 ```python
 addresses = ["https://node1:8000", "https://node2:8000", "https://node3:8000"]
-with Client(addresses, token, verify="ca.pem") as client:
+with Client(addresses, token, verify="ca.pem", timeout_s=40) as client:  # above INGEST_TIMEOUT_S: 30 s in docker-compose.ha.yml
     ...
 ```
 
@@ -820,7 +841,10 @@ with Client(addresses, token, verify="ca.pem") as client:
 
 Known limitations:
 
-- A retried DELETE can raise `rule_not_found` although the first try worked. A retried PUT without
+- `rules.delete` that was retried after a try whose answer was lost once sent, or after 503 `outcome_unknown`, and
+  then gets `rule_not_found` returns as if it had deleted the rule, because that try may have done it; another
+  client's delete in the meantime looks the same. After answers that say nothing was done (`not_caught_up`, a 502
+  of a load balancer and other 502 or 503 answers) `rule_not_found` is raised, so a misspelled id is noticed. Other DELETEs (streams, webhooks) can still raise their not-found error after a retry. A retried PUT without
   `expected_version` cannot tell its own earlier try from another change: it just writes the rule again,
   which adds no version when it is the same.
 - Inside `ingest`, an auth or rate limit error arrives as `IngestError.cause`.

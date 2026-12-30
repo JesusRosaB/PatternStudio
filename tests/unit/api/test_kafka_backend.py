@@ -85,6 +85,20 @@ def test_connection_options_reach_every_client_but_cannot_break_the_guarantees(
     assert "hunter2" not in repr(b.info())
 
 
+@pytest.mark.parametrize(
+    ("given", "kbytes"), [({}, 2 * 8 * 1024), ({"queue.buffering.max.kbytes": 99}, 99)]
+)
+def test_the_queue_of_the_events_producer_is_bounded_by_the_bytes_in_flight(
+    cluster: Cluster, given: dict[str, Any], kbytes: int
+) -> None:
+    """Twice the bytes that ingestion requests may hold (``MAX_INGEST_BYTES``), not the 1 GiB of
+    librdkafka: room for the records of the requests that wait, and no more."""
+    mk(cluster, max_ingest_bytes=8 * 1024 * 1024, client_config=given)
+    rules, events = cluster.producers  # in this order
+    assert rules.conf.get("queue.buffering.max.kbytes") == given.get("queue.buffering.max.kbytes")
+    assert events.conf["queue.buffering.max.kbytes"] == kbytes
+
+
 def test_idle_producers_are_polled(running: KafkaBackend, cluster: Cluster) -> None:
     polled: set[int] = set()
     for producer in cluster.producers:

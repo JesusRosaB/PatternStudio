@@ -453,6 +453,57 @@ def test_damaged_data_counts_as_corrupt_and_gives_nothing(
     assert _store(state).load("t", 0) == _doc(2)
 
 
+def test_a_snapshot_that_unpacks_beyond_the_limit_counts_as_corrupt() -> None:
+    """A small record that unpacks to gigabytes (a zlib bomb, from anybody who may write the topic) is
+    refused while it is unpacked, before it fills the worker's memory."""
+    state = _State(partitions=1)
+    big = {"next_offset": 1, "engine": "a" * 200_000}  # packs to a few hundred bytes
+    _store(state).save("t", 0, big)
+    assert _store(state).load("t", 0) == big
+    store = _store(state, max_snapshot_bytes=100_000)
+    assert store.load("t", 0) is None and store.corrupt_count == 1
+
+
+def test_a_snapshot_beyond_the_limit_is_not_saved() -> None:
+    """Saving it would lose the state at the next load, so the checkpoint fails and commits nothing."""
+    state = _State(partitions=1)
+    store = _store(state, max_snapshot_bytes=100_000)
+    with pytest.raises(SnapshotNotSavedError, match="100000"):
+        store.save("t", 0, {"next_offset": 1, "engine": "a" * 200_000})
+    assert not state.logs.get(0) and store.metrics()["save_failures"] == 1
+
+
+def test_a_snapshot_beyond_the_limit_is_not_compressed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It can never be saved: no CPU for compressing it at every trigger."""
+    import zlib
+
+    from patternstudio.runtime import kafka_state
+
+    packed: list[int] = []
+    real = zlib.compress
+    monkeypatch.setattr(
+        kafka_state.zlib, "compress", lambda data, *a: packed.append(len(data)) or real(data, *a)
+    )
+    store = _store(_State(partitions=1), max_snapshot_bytes=100_000)
+    with pytest.raises(SnapshotNotSavedError):
+        store.save("t", 0, {"next_offset": 1, "engine": "a" * 200_000})
+    assert packed == []
+
+
+def test_a_snapshot_of_exactly_the_limit_is_saved_and_loaded() -> None:
+    from patternstudio.runtime.snapshot import FORMAT, _dumps
+
+    data = {"next_offset": 1, "engine": "a" * 50_000}
+    envelope = {"format": FORMAT, "group": "g", "topic": "t", "partition": 0, "data": data}
+    size = len(_dumps(envelope).encode("utf-8"))  # what save measures
+    state = _State(partitions=1)
+    _store(state, max_snapshot_bytes=size).save("t", 0, data)
+    store = _store(state, max_snapshot_bytes=size)
+    assert store.load("t", 0) == data and store.corrupt_count == 0
+    with pytest.raises(SnapshotNotSavedError):
+        _store(state, max_snapshot_bytes=size - 1).save("t", 0, data)
+
+
 def test_headers_that_cannot_be_read_count_as_corrupt(monkeypatch: pytest.MonkeyPatch) -> None:
     state = _State(partitions=1)
     _store(state).save("t", 0, _doc(1))

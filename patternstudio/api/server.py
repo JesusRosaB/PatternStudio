@@ -64,6 +64,23 @@ def _no_password() -> bytes:
     raise _Encrypted
 
 
+def _whose(path: Path, exc: OSError) -> str:
+    """For a file that the user may not read: who runs the API, and whose the file is, as
+    deploy/ha/check-node.sh says for the broker. Nothing elsewhere."""
+    if not POSIX or not isinstance(exc, PermissionError):
+        return ""
+    user = os.geteuid()  # type: ignore[attr-defined,unused-ignore]  # POSIX only
+    try:
+        found = path.stat()
+    except OSError:
+        return f" (user {user})"
+    mode = oct(stat.S_IMODE(found.st_mode))[2:]
+    return (
+        f" (user {user}); it belongs to user {found.st_uid}, mode {mode}."
+        f" On the machine: sudo chown {user} {path.name}"
+    )
+
+
 def tls_context(cert: Path, key: Path) -> ssl.SSLContext:
     """A server context with the certificate (and its chain) in ``cert`` and its key in ``key``.
 
@@ -76,7 +93,7 @@ def tls_context(cert: Path, key: Path) -> ssl.SSLContext:
                 pass
         except OSError as exc:
             raise TlsFileError(
-                f"{path} cannot be read: {exc.strerror or type(exc).__name__}"
+                f"{path} cannot be read: {exc.strerror or type(exc).__name__}{_whose(path, exc)}"
             ) from None
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

@@ -176,6 +176,13 @@ def test_the_api_outlasts_a_change_of_leader_and_has_time_to_stop() -> None:
     assert "    stop_grace_period: 80s\n" in _service("api")  # docs/api.md
 
 
+def test_the_bodies_that_the_api_holds_fit_in_its_memory() -> None:
+    """Each byte of an ingestion request took up to 6.2 in memory while it waited for Kafka (docs/api.md):
+    with ten, those in flight together take at most half of the memory of the container."""
+    held = int(_settings("api")["PATTERNSTUDIO_API_MAX_INGEST_BYTES"])
+    assert 1_048_576 <= held and 10 * held <= _limit("api") * 1024 * 1024 // 2
+
+
 def test_the_check_runs_at_every_start_of_kafka() -> None:
     """Not as a service of its own: after a power cut Docker starts the containers without Compose."""
     service = _service("kafka")
@@ -199,6 +206,19 @@ def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
     service = _service(name)
     assert "restart: unless-stopped" in service and "logging: *logging" in service
     assert "read_only: true" in service and "cap_drop: [ALL]" in service
+
+
+@pytest.mark.parametrize(
+    ("name", "limit"), [("kafka", 1024), ("init", 1024), ("worker", 1024), ("api", 2048)]
+)
+def test_a_service_has_a_limit_of_processes(name: str, limit: int) -> None:
+    """A fork bomb, for instance in a dry-run child of the API, ends at the limit instead of filling memory.
+    Every thread counts, so the limit is several times what a service needs at its peak: the API, during a change of
+    leader, has up to 128 ingestion threads, 100 alert streams, 40 in its pool, 20 webhook runners and about 20 Kafka
+    clients of about 9 threads each, about 500 in all."""
+    found = re.search(r"^    pids_limit: (\d+)\b", _service(name), re.MULTILINE)
+    assert found, name
+    assert int(found[1]) == limit
 
 
 def test_passwords_have_no_default() -> None:

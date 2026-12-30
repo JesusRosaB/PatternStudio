@@ -467,6 +467,9 @@ export interface paths {
          *     On a single server: best effort, in memory, registrations are lost when it restarts. With a
          *     config topic: kept, and every alert is sent at least once, with its ``match_id`` in the
          *     header ``Idempotency-Key``. Header values and the URL path are never returned.
+         *
+         *     Deliveries are not signed. Over ``http://`` the alerts and the header values travel
+         *     unencrypted, so the API logs a warning: use ``https://``.
          */
         post: operations["create_webhook_v2_webhooks_post"];
         delete?: never;

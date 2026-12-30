@@ -107,6 +107,23 @@ def test_webhook_secret_headers_not_returned(
     assert doc["id"] in caplog.text
 
 
+def test_a_webhook_over_http_is_taken_with_a_warning(
+    c: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its alerts and header values travel unencrypted; deliveries are not signed either."""
+    caplog.set_level(logging.WARNING)
+    add(c)  # https
+    assert not [r for r in caplog.records if "http://" in r.getMessage()]
+    plain = c.post(
+        "/v2/webhooks",
+        json={"url": "http://hooks.example.com/in", "headers": {"X-Key": "value-1"}},
+    )
+    assert plain.status_code == 201
+    [line] = [r.getMessage() for r in caplog.records if "http://" in r.getMessage()]
+    assert plain.json()["id"] in line and "unencrypted" in line
+    assert "value-1" not in caplog.text and "hooks.example.com" not in caplog.text
+
+
 def test_list_get_delete(c: TestClient) -> None:
     a, b = add(c), add(c)
     assert [w["id"] for w in c.get("/v2/webhooks").json()["webhooks"]] == [a["id"], b["id"]]

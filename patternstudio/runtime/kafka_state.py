@@ -44,13 +44,15 @@ transaction can be written, committed and read back. For that it writes a tombst
 ``["check", group]``, which compaction removes.
 
 **Failures.** ``load`` returns ``None`` when there is no snapshot. Damaged data (a missing part,
-bad zlib or JSON, another envelope) gives ``None`` too and counts in :attr:`corrupt_count`, like
-``FileSnapshotStore``. A broker that does not answer raises: that is no evidence that the snapshot
-is gone. ``save`` raises :class:`SnapshotNotSavedError`; the worker counts a failed checkpoint and
-commits nothing. After a timeout the outcome is unknown, which is safe: the producer is replaced by
-one with the same ``transactional.id``, which ends the old transaction, and if that one did commit,
-its snapshot and offset are both in place. For ``COOLDOWN_S`` after a timeout further saves fail at
-once, so that a dead broker does not cost one timeout per partition.
+bad zlib or JSON, another envelope, more than ``max_snapshot_bytes`` once unpacked) gives ``None``
+too and counts in :attr:`corrupt_count`, like ``FileSnapshotStore``. A broker that does not answer
+raises: that is no evidence that the snapshot is gone. ``save`` raises
+:class:`SnapshotNotSavedError` (also for a snapshot beyond ``max_snapshot_bytes``); the worker
+counts a failed checkpoint and commits nothing. After a timeout the outcome is unknown, which is
+safe: the producer is replaced by one with the same ``transactional.id``, which ends the old
+transaction, and if that one did commit, its snapshot and offset are both in place. For
+``COOLDOWN_S`` after a timeout further saves fail at once, so that a dead broker does not cost one
+timeout per partition.
 
 **Calls that never return.** ``send_offsets_to_transaction`` can ignore its timeout when a broker
 went away: always after a restart with confluent-kafka 2.16, now and then with 2.15.1 and three
@@ -95,6 +97,9 @@ logger = logging.getLogger(__name__)
 __all__ = ["KafkaSnapshotStore", "SnapshotNotSavedError", "SnapshotUnavailableError"]
 
 CHUNK_BYTES = 500_000
+MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
+"""The most a snapshot may unpack to. A record that unpacks further (a zlib bomb from anybody who
+may write the topic) is refused while it is unpacked and counts as corrupt."""
 FIRST_WINDOW = 64
 """Offsets read first, counted from the end of the log; each further window is 8 times larger."""
 COOLDOWN_S = 5.0
@@ -150,6 +155,7 @@ class KafkaSnapshotStore:
         *,
         config: Mapping[str, Any] | None = None,
         chunk_bytes: int = CHUNK_BYTES,
+        max_snapshot_bytes: int = MAX_SNAPSHOT_BYTES,
         timeout_s: float = 10.0,
         grace_s: float = 5.0,
         settle_s: float = 1.0,
@@ -168,6 +174,7 @@ class KafkaSnapshotStore:
         self.topic = topic
         self.group = group
         self.chunk_bytes = chunk_bytes
+        self.max_snapshot_bytes = max_snapshot_bytes
         self.timeout_s = timeout_s
         self._calls = BoundedCalls(grace_s)
         self.settle_s = settle_s
@@ -438,10 +445,16 @@ class KafkaSnapshotStore:
             "partition": partition,
             "data": dict(data),
         }
-        payload = zlib.compress(_dumps(envelope).encode("utf-8"), 1)
+        text = _dumps(envelope).encode("utf-8")
         next_offset = data["next_offset"]
         tp = (topic, partition)
+        payload = b""
         try:
+            if len(text) > self.max_snapshot_bytes:  # it could not be loaded again: not packed
+                raise SnapshotNotSavedError(
+                    f"snapshot of {tp} has {len(text)} bytes, more than {self.max_snapshot_bytes}"
+                )
+            payload = zlib.compress(text, 1)
             owner = self._owner
             member = None if owner is None or tp not in owner.assign() else owner.group_metadata()
             if member is None:
@@ -613,7 +626,11 @@ class KafkaSnapshotStore:
 
     def _open(self, payload: bytes, topic: str, partition: int) -> dict[str, Any] | None:
         try:
-            envelope = _loads(zlib.decompress(payload).decode("utf-8"))
+            unpack = zlib.decompressobj()
+            text = unpack.decompress(payload, self.max_snapshot_bytes)
+            if unpack.unconsumed_tail or not unpack.eof:  # beyond the limit, or cut short
+                return None
+            envelope = _loads(text.decode("utf-8"))
         except (ValueError, RecursionError, zlib.error):
             return None
         expected = {"format": FORMAT, "group": self.group, "topic": topic, "partition": partition}

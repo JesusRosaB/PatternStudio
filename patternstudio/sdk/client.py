@@ -376,8 +376,13 @@ class Client:
         params: Mapping[str, Any] | None = None,
         body: Any = None,
         retry: bool | None = None,
+        unknown: list[bool] | None = None,
     ) -> tuple[httpx.Response, bool]:
         """The answer, and whether an earlier try of this call may have been carried out.
+
+        ``unknown``, when given, gets ``True`` appended when an earlier try may truly have been
+        carried out: its answer was lost after it was sent, or it was 503 ``outcome_unknown``.
+        Other 502 and 503 answers set ``maybe_done`` too, but most say that nothing was done.
 
         ``retry`` (default: for idempotent methods): go on at the next address after a timeout,
         a broken connection, 502 or 503, for ``max_attempts`` rounds over the addresses. A
@@ -410,6 +415,8 @@ class Client:
                     continue
                 except httpx.TransportError as exc:
                     failure, broken, maybe_done = None, type(exc).__name__, True
+                    if unknown is not None:
+                        unknown.append(True)
                     index = self._leave(index)
                     if stale:
                         return self._freshest(stale), maybe_done
@@ -427,6 +434,8 @@ class Client:
                     if not retry:
                         return response, maybe_done
                     failure, maybe_done = response, True
+                    if unknown is not None and _code(response) == "outcome_unknown":
+                        unknown.append(True)
                     if response.status_code == 503 and _code(response) == "not_caught_up":
                         behind += 1
                     after = _retry_after(response)
@@ -960,7 +969,20 @@ class Rules:
         return out
 
     def delete(self, rule_id: str) -> None:
-        self._c._request("DELETE", f"/v2/rules/{_id(rule_id)}")
+        """Delete a stored rule; ``rule_not_found`` when there is none.
+
+        If an earlier try may have deleted it (its answer was lost after it was sent, or it was
+        503 ``outcome_unknown``) and the next one gets ``rule_not_found``, that counts as done.
+        Another client's delete in the meantime looks the same. After answers that say nothing
+        was done (``not_caught_up``, a 502 of a load balancer, ...) ``rule_not_found`` is raised."""
+        unknown: list[bool] = []
+        response, _ = self._c._call("DELETE", f"/v2/rules/{_id(rule_id)}", unknown=unknown)
+        if response.status_code == 404 and unknown:
+            error = self._c._error(response)
+            if error.code == "rule_not_found":
+                return
+            raise error
+        self._c._decode(response)
 
     def enable(self, rule_id: str) -> JsonDict:
         out: JsonDict = self._c._request("POST", f"/v2/rules/{_id(rule_id)}/enable")

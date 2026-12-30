@@ -329,6 +329,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
+    w.add_argument(
+        "--max-snapshot-bytes",
+        type=_positive,
+        default=256 * 1024 * 1024,  # MAX_SNAPSHOT_BYTES of kafka_state, which needs the kafka extra
+        help="with --state-topic: the most a snapshot may unpack to (default 256 MiB)",
+    )
     w.add_argument("--poll-max", type=_positive, default=500)
     w.add_argument("--metrics-port", type=_non_negative, default=None)
     w.add_argument(
@@ -624,6 +630,7 @@ def run(
                 beat=watchdog.beat,
                 consumer_factory=consumer_factory,
                 producer_factory=producer_factory,
+                max_snapshot_bytes=args.max_snapshot_bytes,
             )
         )
         marker_writer = (

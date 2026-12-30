@@ -677,6 +677,18 @@ def test_foreign_records_at_the_start_and_later(cluster: Instances) -> None:
     eventually(lambda: metric(client, "rules_position") == cluster.log.end_of(RULES))
 
 
+def test_config_records_that_are_skipped_are_counted_in_the_metrics(cluster: Instances) -> None:
+    """A kind of a newer release, and a record that cannot be read: each is skipped and logged, and the
+    metrics count them so that an operator can alert on them."""
+    client = cluster.start()
+    assert metric(client, "config_records_unknown_total") == 0
+    assert metric(client, "config_records_unreadable_total") == 0
+    cluster.log.append(CONFIG, b'["later","x",2]', b"anything")
+    cluster.log.append(CONFIG, b'["rule","zz"]', b'{"not":"a rule"}')
+    eventually(lambda: metric(client, "config_records_unknown_total") == 1)
+    eventually(lambda: metric(client, "config_records_unreadable_total") == 1)
+
+
 def test_the_start_compares_with_the_newest_records(
     cluster: Instances, monkeypatch: pytest.MonkeyPatch
 ) -> None:

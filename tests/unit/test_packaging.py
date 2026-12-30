@@ -140,6 +140,38 @@ def test_documents_name_this_version() -> None:
     assert [m for m in METRIC_NAMES if not re.search(rf"(?<![\w]){m}(?![\w])", text)] == []
 
 
+def test_the_sdk_in_the_guides_of_three_machines_waits_longer_than_the_api() -> None:
+    """The SDK gives up after ``timeout_s``; the API of docker-compose.ha.yml waits ``INGEST_TIMEOUT_S`` for the
+    broker. A client that gives up first does not learn which events were stored, and sending them again can store
+    them twice. Every example for three machines sets a longer ``timeout_s``, and the numbers in the text are those of
+    the Compose file and of the SDK."""
+    import inspect
+
+    from patternstudio.sdk import Client
+
+    compose = (ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8")
+    [server] = re.findall(r"PATTERNSTUDIO_API_INGEST_TIMEOUT_S: (\d+)", compose)
+    default = inspect.signature(Client).parameters["timeout_s"].default
+    documents = _documents()
+    examples = {
+        "docs/high-availability.md": r'Client\("https://api\.example\.org[^\n]*',
+        "README.md": r"Client\(\[\"https://node1[^\n]*",
+        "README.es.md": r"Client\(\[\"https://node1[^\n]*",
+        "docs/api.md": r"Client\(addresses[^\n]*",
+    }
+    for name, pattern in examples.items():
+        calls = re.findall(pattern, documents[name])
+        assert calls, name
+        for call in calls:
+            found = re.search(r"timeout_s=(\d+)", call)
+            assert found and int(found[1]) > int(server) + 5, (name, call)
+    guide = documents["docs/high-availability.md"]
+    stated = re.findall(r"`INGEST_TIMEOUT_S` \((\d+) s\)", guide)
+    assert stated and set(stated) == {server}, stated
+    sdk = re.findall(r"(?:SDK|default timeout)[^.]* is (\d+) s", guide)
+    assert sdk and set(sdk) == {str(int(default))}, sdk
+
+
 @pytest.mark.parametrize("path", sorted(ROOT.glob("docker-compose*.yml")), ids=lambda p: p.name)
 def test_kafka_is_advertised_with_the_address_it_is_published_on(path: Path) -> None:
     """``localhost`` can be ::1 first, where nothing listens: clients then fail now and then."""

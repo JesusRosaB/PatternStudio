@@ -192,6 +192,18 @@ class Metrics:
             name = "patternstudio_config_foreign_rule_records_total"
             family(name, "counter", "Rule records that did not come through the config topic.")
             out.append(f"{name} {_number(foreign)}")
+        for kind, about in (
+            ("unknown", "Config records of a kind that this release does not know, skipped."),
+            (
+                "unreadable",
+                "Config records that could not be read, skipped; the log names the offset.",
+            ),
+        ):
+            count = backend.get(f"config_records_{kind}")
+            if count is not None:
+                name = f"patternstudio_config_records_{kind}_total"
+                family(name, "counter", about)
+                out.append(f"{name} {_number(count)}")
         if self.topics_not_durable is not None:
             family(
                 "patternstudio_topics_not_durable",

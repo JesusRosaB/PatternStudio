@@ -45,7 +45,9 @@ nodes in containers that run Docker.
 ## What you need
 
 - **Three machines** in one private network, each with a fixed IPv4 address or a name that the others can resolve, at least 4 GB of memory, and a
-  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The three services have memory limits of 2 GB in all.
+  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The three services have memory limits of 2 GB in all,
+  and limits of processes, threads included (`pids_limit`: Kafka 1024, a worker 1024, the API 2048). These are estimates of a few
+  times the peak (about 500 threads for the API during a change of leader), not yet measured on real machines.
 - **An SSD, NVMe or eMMC for Kafka**, not an SD card: those are slow, and Kafka writes all the time, which wears them out. Kafka logs a warning
   if its data is on one.
 - **A clock that NTP keeps right** on every machine ([Clocks](#clocks)).
@@ -63,6 +65,13 @@ These ports must be open between the machines, and only for them and for your cl
 **The API serves HTTPS** with the certificate and key of its machine (`node.crt`, `node.key`), TLS 1.2 at least, on
 `PATTERNSTUDIO_BIND_ADDRESS`, or on `PATTERNSTUDIO_API_BIND_ADDRESS` if you set that (`127.0.0.1` keeps it to this machine). Clients
 trust `ca.pem` and use an address that the certificate names.
+
+**A limit: the API holds the key of the broker.** `node.key` serves both Kafka and the API of a machine, with one name and one CA.
+Whoever gets code to run in the API, the part that faces your clients, can therefore pretend to be the broker of that machine
+to every Kafka client, and with a place in the network (ARP or DNS) collect their passwords, that of the user `broker` among them.
+A second certificate from the same CA would not help, because Kafka clients check only the name. Separate signers for the API and
+for the brokers are not part of this release. Until then keep the API's port behind your load balancers or firewall, and keep its
+dry-runs and its assistant to trusted users.
 
 ## The firewall
 
@@ -308,6 +317,9 @@ of 2.0: register them again.
 
 - **A rule that this release refuses** (it was stored by an older one with fewer checks) is imported as it is. The log names it,
   and the API lists it as `invalid`, as 2.0 did.
+- **A rule with an unsafe regex** (one that the API of 2.1 would refuse with `unsafe_regex`, for instance in a file that was
+  edited by hand) is imported switched off and is not given to the workers, whose regexes have no time limit. The log names
+  it. Enabling it answers `unsafe_regex` until the rule is changed.
 - **Rules that the workers run, and the file does not have.** Before anything is written, the file is compared with the rules
   topic. If it holds rules that are live there, and that the file neither holds nor has deleted, the import is refused, and the
   log names up to 10 of them: the import would take them away from the workers. The same goes for a file without any rule. Is
@@ -688,6 +700,12 @@ when a worker cannot connect.
 The Python SDK takes the addresses of the three APIs, stays on one and goes on at another when it fails, without a load
 balancer: [The SDK with several instances](api.md#the-sdk-with-several-instances).
 
+While Kafka changes a leader, requests that send events wait for it, up to `INGEST_TIMEOUT_S` (30 s). So that many large batches
+cannot fill the 640 MiB of an API meanwhile, the bodies of those requests may hold 32 MiB together
+(`PATTERNSTUDIO_API_MAX_INGEST_BYTES` in `docker-compose.ha.yml`; each byte takes several in memory). Further requests get
+503 `ingest_busy` with `Retry-After: 1` at once, and nothing of them was stored: send them again a moment later (the SDK does not
+do that by itself for events). Raise the value with the memory of the API ([Limits](api.md#limits)).
+
 ## Producers that write to Kafka
 
 They log in as `producer`, with `ca.pem` and the three addresses, and may only write to `patternstudio.events`:
@@ -813,12 +831,14 @@ HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the f
 ```python
 from patternstudio.sdk import Client
 
-with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem") as client:
+with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem", timeout_s=40) as client:
     print(client.health())
 ```
 
-Its timeout is 15 s, longer than the API's `INGEST_TIMEOUT_S` (10 s); with your own `http=httpx.Client(...)` keep its timeout above
-that too, or the client gives up before it learns which events were stored. Without a load balancer, give the SDK the three addresses
+`timeout_s=40`: the default timeout of the SDK is 15 s, shorter than the API's `INGEST_TIMEOUT_S` (30 s) in
+`docker-compose.ha.yml`. A client whose timeout is shorter gives up while the API still waits for Kafka, for instance during
+a change of a partition leader, and does not learn which events were stored; sending them again can store them twice. With
+your own `http=httpx.Client(...)` keep its timeout above `INGEST_TIMEOUT_S` too, and so do clients in other languages. Without a load balancer, give the SDK the three addresses
 instead: [The SDK with several instances](api.md#the-sdk-with-several-instances).
 
 **When an API goes away.** A process that is stopped or killed refuses connections at once:
@@ -1021,6 +1041,7 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | The log says | Reason |
 |---|---|
 | `check-node: ERROR: /certs/node.key cannot be read by user 10001` | the key belongs to somebody else: `sudo chown 10001 /etc/patternstudio/certs/node.key` |
+| `/certs/node.key cannot be read: Permission denied (user 10001); it belongs to user ...` (the API) | the same, after the start of Kafka: the permissions changed since |
 | `check-node: ERROR: ... is this the env file of another machine?` | `PATTERNSTUDIO_NODE` and `PATTERNSTUDIO_HOST` do not fit together |
 | `check-node: ERROR: /var/lib/kafka/data cannot be written by user 10001` | the same for the directory in `PATTERNSTUDIO_KAFKA_DATA` |
 | `check-node: waiting: the clock of this machine is not synchronised` | [Clocks](#clocks) |

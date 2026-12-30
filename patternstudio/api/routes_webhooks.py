@@ -8,7 +8,13 @@ from fastapi import APIRouter, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.backend import AlertsNotRead
-from patternstudio.api.context import ApiContext, alerts_not_read, config_read, position_headers
+from patternstudio.api.context import (
+    ApiContext,
+    alerts_not_read,
+    config_read,
+    log,
+    position_headers,
+)
 from patternstudio.api.errors import ApiError
 from patternstudio.api.schemas import RULE_ID_PATTERN
 from patternstudio.api.webhooks import (
@@ -53,7 +59,10 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
 
         On a single server: best effort, in memory, registrations are lost when it restarts. With a
         config topic: kept, and every alert is sent at least once, with its ``match_id`` in the
-        header ``Idempotency-Key``. Header values and the URL path are never returned."""
+        header ``Idempotency-Key``. Header values and the URL path are never returned.
+
+        Deliveries are not signed. Over ``http://`` the alerts and the header values travel
+        unencrypted, so the API logs a warning: use ``https://``."""
         try:
             definition = ctx.webhooks.define(
                 body.url,
@@ -72,6 +81,12 @@ def build_webhooks_router(ctx: ApiContext) -> APIRouter:
             raise ApiError(
                 429, "busy", "too many registrations at once", headers={"Retry-After": "1"}
             ) from None
+        if body.url[:7].lower() == "http://":  # the URL is never logged: it may hold a token
+            log.warning(
+                "webhook %s sends to an http:// address: its alerts and header values travel "
+                "unencrypted, and anybody on the way can read or replay them. Use https",
+                definition.id,
+            )
         response.headers["Location"] = f"/v2/webhooks/{definition.id}"
         response.headers.update(position_headers(done))
         return ctx.webhooks.created(definition)

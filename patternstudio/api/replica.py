@@ -73,6 +73,7 @@ from patternstudio.api.config_writer import (
     WriterUnavailable,
 )
 from patternstudio.api.errors import ApiError
+from patternstudio.api.limits import MAX_STRING_LEN
 from patternstudio.api.webhooks import DRAIN_S, WebhookOut, WebhookRegistry, describe
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka import UNCONFIRMED_S, _confluent
@@ -126,6 +127,7 @@ class Replica:
         tend_every_s: float = TEND_EVERY_S,
         import_from: Path | None = None,
         import_allow_removals: bool = False,
+        max_text_len: int = MAX_STRING_LEN,
     ) -> None:
         self.state: ConfigState = reader.state
         self.kafka_changes = KafkaChanges(
@@ -146,6 +148,7 @@ class Replica:
         self._tend_every_s = tend_every_s
         self._import_from = import_from
         self._import_allow_removals = import_allow_removals
+        self._max_text_len = max_text_len
         self._settle_later = False  # an import of another instance had not ended at the start
         self._gave_up = False  # on that, after the import
         self._stopping = threading.Event()
@@ -226,6 +229,7 @@ class Replica:
             live_rules=[rule_id for rule_id, (_, value) in newest.items() if value],
             allow_removals=self._import_allow_removals,
             timeout_s=limit,
+            max_text_len=self._max_text_len,
         )
 
     @property
@@ -390,6 +394,8 @@ class Replica:
         return {
             "rules_position": self._rules_reader.state.position,
             "foreign_rule_records": self._foreign.count,
+            "config_records_unknown": self.state.unknown_records,
+            "config_records_unreadable": self.state.bad_records,
             "config_readers": {
                 f.kind: f.problem() is None for f in (self._reader, self._rules_reader)
             },
@@ -545,6 +551,7 @@ def connect(
     client_config: Mapping[str, Any] | None = None,
     import_from: Path | None = None,
     import_allow_removals: bool = False,
+    max_text_len: int = MAX_STRING_LEN,
 ) -> Replica:
     """An instance that is ready to start. ``client_config`` holds connection options."""
     config = dict(client_config or {})
@@ -562,6 +569,7 @@ def connect(
         principal=principal(config),
         import_from=import_from,
         import_allow_removals=import_allow_removals,
+        max_text_len=max_text_len,
     )
 
 
