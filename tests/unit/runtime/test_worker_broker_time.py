@@ -263,6 +263,22 @@ def test_create_time_records_behave_as_2_0() -> None:
     assert world.alerts == [10_000]
 
 
+@pytest.mark.parametrize("own", [True, False], ids=["own timestamp", "no timestamp"])
+def test_a_rule_without_state_alerts_with_the_time_of_the_event(own: bool) -> None:
+    """A rule of one event and no cooldown: its alert has the event's own ``timestamp``, not the append
+    time, and the append time when the event has none (docs/runtime.md, "broker time")."""
+    world = _World(_rule("one", _step("A")["event"]))
+    world.start()
+    world.live(0, {"t": "x"})  # switches the partition to append times
+    event: dict[str, Any] = {"t": "A"}
+    if own:
+        event["timestamp"] = T0 - 7 * MINUTE  # it happened long before it was stored
+    world.live(3 * MINUTE, event)
+    world.run()
+    assert world.runtime.clock is not None  # in broker time
+    assert world.alerts == [-7 * MINUTE if own else 3 * MINUTE]
+
+
 def test_first_append_time_record_switches_for_good(caplog: pytest.LogCaptureFixture) -> None:
     world = _World(_rule("r", ABSENCE))
     worker = world.start()
