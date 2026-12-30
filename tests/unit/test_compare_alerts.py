@@ -144,6 +144,33 @@ def test_an_event_of_another_run_does_not_hide_a_loss() -> None:
     assert cmp.lost_events([_line(1, "stored")], log) == [1]
 
 
+def test_a_refused_event_in_the_topic_is_named() -> None:
+    """The server said it was not stored: a client that sends it again stores it twice."""
+    log = [record(0, ORDER, T0)]
+    stored = cmp._Stored()
+    for line in (_line(1, "refused"), _line(2, "refused"), _line(3, "unknown")):
+        stored.add(line)
+    for item in log:
+        stored.see(item)
+    assert stored.refused_present() == [1] and stored.lost() == []
+
+
+def test_a_refused_event_in_the_topic_fails_the_run(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    alert = next(iter(cmp.replay(changes(single()), events).values()))
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text(
+        json.dumps(_line(1, "refused")) + "\n" + json.dumps(_line(2, "stored")) + "\n"
+    )
+    code, report = _run(tmp_path, events, [alert], "--journal", str(journal))
+    assert code == 1 and report["refused_in_topic"] == [1] and report["lost_events"] == [2]
+    journal.write_text(
+        json.dumps(_line(1, "stored")) + "\n" + json.dumps(_line(2, "refused")) + "\n"
+    )
+    code, report = _run(tmp_path, events, [alert], "--journal", str(journal))
+    assert code == 0 and report["refused_in_topic"] == [] and report["lost_events"] == []
+
+
 # ------------------------------------------------------------------------------ replay
 def test_replay_uses_append_time_and_time_markers() -> None:
     # the event claims another time; only the append times count, and only the marker fires
