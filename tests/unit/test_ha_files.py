@@ -141,6 +141,21 @@ def test_workers_have_the_same_options_as_those_of_other_machines() -> None:
     assert "      - --config-topic=patternstudio.config\n" in COMPOSE and "--db" not in COMPOSE
 
 
+def test_workers_and_apis_share_one_events_topic() -> None:
+    """Shared mode, so that rules can join streams: the workers read every stream of the topic, the APIs write
+    the stream into each record, and both name the same default stream. init.sh makes the topic with append
+    times, and the workers may write their time markers into it."""
+    options = re.findall(r"^      - (--[\w-]*events[\w-]*=.*?)(?:  #.*)?$", COMPOSE, re.MULTILINE)
+    events = "patternstudio.events=default"
+    assert options == [f"--shared-events={events}", f"--shared-events-topic={events}"]
+    assert f"      - --shared-events={events}\n" in _service("worker")
+    assert f"      - --shared-events-topic={events}\n" in _service("api")
+    assert '  echo "patternstudio.events $EVENT_PARTITIONS ' in INIT
+    assert "allow worker Read,Write,DescribeConfigs --topic $topic.events " in INIT
+    assert "allow api Write,DescribeConfigs --topic $topic.events\n" in INIT
+    assert "allow producer Write --topic $topic.events\n" in INIT
+
+
 def test_the_worker_watches_the_certificate_of_its_broker() -> None:
     """Kafka exports no such metric itself; the worker mounts the same file, without the key."""
     worker = _service("worker")
