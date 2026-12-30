@@ -208,7 +208,8 @@ class Proxy:
             self.server = socket.create_server(_address(listen))
         except OSError as exc:
             raise OSError(f"{exc}; {_holders(listen)}") from None
-        threading.Thread(target=self._accept, daemon=True).start()
+        self._accepting = threading.Thread(target=self._accept, daemon=True)
+        self._accepting.start()
 
     def _accept(self) -> None:
         with suppress(OSError):
@@ -230,8 +231,13 @@ class Proxy:
             side.close()
 
     def close(self) -> None:
+        """On Linux a socket that a thread waits on in ``accept`` stays open, and listening, after
+        ``close``: ``shutdown`` ends the wait first."""
         self.closed.set()
+        with suppress(OSError):
+            self.server.shutdown(socket.SHUT_RDWR)
         self.server.close()
+        self._accepting.join(10)
 
 
 def _address(text: str) -> tuple[str, int]:
@@ -253,6 +259,16 @@ def _holders(listen: str) -> str:
     except (OSError, subprocess.SubprocessError):
         return "who has it is not known"
     return f"sockets with port {port}: {done.stdout.strip() or done.stderr.strip() or 'none'}"
+
+
+def test_a_closed_proxy_gives_its_port_back() -> None:
+    """The proxies of one test listen at the ports of the next one (test_replicated_faults.py)."""
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        listen = f"127.0.0.1:{free.getsockname()[1]}"
+    proxy = Proxy(listen, "127.0.0.1:9", threading.Event())
+    time.sleep(0.2)  # its thread waits in accept
+    proxy.close()
+    Proxy(listen, "127.0.0.1:9", threading.Event()).close()
 
 
 def test_the_owner_is_killed(three_apis: ThreeApis, receiver: Receiver) -> None:
