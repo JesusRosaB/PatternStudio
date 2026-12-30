@@ -12,9 +12,7 @@
 # names broker1 to broker3 exist only on "brokers", so that nothing goes around the cut.
 # A client that starts at the listener PROXIED is sent on to 127.0.0.1:28192 to 28194, where nothing
 # is: a test puts a proxy there to cut off that client alone (test_replicated_webhooks.py). These
-# ports are below those that Linux takes for outgoing connections by default (32768 and up): the
-# test binds late. Where the range is wider, reserve them first, as CI does:
-#   sudo sysctl -w net.ipv4.ip_local_reserved_ports=28192-28194
+# ports are below those that Linux takes for outgoing connections (32768 and up): the test binds late.
 # KAFKA_IMAGE names another version.
 
 name: patternstudio-three
