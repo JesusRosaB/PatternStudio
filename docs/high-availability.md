@@ -5,7 +5,7 @@ and one API. Any one of them can fail: the others go on, and nothing that was co
 stops until one of the two is back.
 
 For one machine, use `docker-compose.runtime.yml` ([Docker compose](runtime.md#docker-compose)). A cluster of one broker cannot be turned into
-one of three.
+one of three: [From one broker to three](#from-one-broker-to-three) moves to a new one.
 
 - [What you need](#what-you-need)
 - [The firewall](#the-firewall)
@@ -15,6 +15,7 @@ one of three.
 - [First start](#first-start)
 - [Rules from a database of 2.0](#rules-from-a-database-of-20)
 - [Upgrade from 2.0](#upgrade-from-20)
+- [From one broker to three](#from-one-broker-to-three)
 - [Everyday commands](#everyday-commands)
 - [Adding workers](#adding-workers)
 - [Producers that write to Kafka](#producers-that-write-to-kafka)
@@ -511,11 +512,139 @@ to the workers only after that too, when they have read everything that was stor
 have no header, and the field would decide their stream. The same holds for the one API with a database (`docker-compose.runtime.yml`
 of 2.1).
 
-**From one broker to three** is a move to a new cluster: the static quorum of the 2.0 stack cannot grow, and copied topics get other
-offsets, which the snapshots and rule versions refer to. Stop the producers, wait until the workers have no lag, start the three
-machines of this guide, import the rules as in [Rules from a database of 2.0](#rules-from-a-database-of-20), and point the producers to the
-new cluster. Open sequences and windows are lost once. To avoid that, let the producers write to both clusters for the length of the
-longest window, and accept the alerts that both then give twice.
+**From one broker to three** is a move to a new cluster: [From one broker to three](#from-one-broker-to-three).
+
+## From one broker to three
+
+The one broker of `docker-compose.runtime.yml` (of 2.0, or of 2.1) cannot become one of three. Do **not** add brokers to its Compose
+file: its quorum of controllers was made for one, and when we tried it with containers, three brokers started together with the
+old one lost every topic, and Kafka did not refuse to start. Copying the topics into a new cluster does not help either: the copies get
+other offsets, and the snapshots of the workers and the versions of the rules refer to offsets. So the three machines of this guide
+are a new cluster, and the rules go over as a file. There are two ways:
+
+- **The move:** the producers stop for some minutes. Sequences and windows that are open at that moment are lost once:
+  their beginning is in the old cluster, their end in the new one, and neither cluster gives their alert.
+- **Side by side:** both clusters run, the producers write every event to both for longer than the longest window of your rules
+  (`within_ms`, `size_ms`), and then the old one stops. Nothing is lost, but the alerts of the events that went to both come
+  twice, once from each cluster.
+
+**What was tested.** `tests/integration/test_move_to_three_brokers.py` (nightly in CI, job `move`) runs both ways on one computer
+(amd64): the one broker is `docker-compose.runtime.yml` of 2.1, with its API and the rules in its SQLite file; the three are three
+nodes of `docker-compose.ha.yml` with TLS, passwords and permissions, as in `test_ha_stack.py`. It makes a stream, a rule that is
+switched off, a sequence, a sliding window and a filter, and sends the events through the APIs. After the move it checks that
+every alert of a sequence or window that ended before the move or began after it came, that none is false, and that those that
+were open at the move gave no alert. Side by side it checks that the two clusters together gave every alert that one cluster would
+have given, and that the alerts that came twice have the same rule, key and events. In each cluster it also compares the alerts with a
+replay of its events topic (`scripts/compare_alerts.py`). The commands below are those of the test, except where they say **not
+run by the test**: copying the file from one machine to another, producers that write to Kafka directly (the test sends through the
+APIs), and the way with `export-db`. Three real machines and arm64 are not tested.
+
+On the machine of the one broker, in the directory from which it runs:
+
+```bash
+old() { docker compose -f docker-compose.runtime.yml "$@"; }
+```
+
+**1. The new cluster.** Steps 1 and 2 of [First start](#first-start) on the three machines: Kafka, then topics and permissions. Do
+not start workers and APIs yet. This can be done days before.
+
+**2. Stop the producers**, all of them: clients of the API and programs that write to Kafka. Then wait until the workers have read
+everything:
+
+```bash
+old exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group patternstudio-worker
+```
+
+`LAG` must be 0 on every partition of `patternstudio.events`. Alerts are written together with the progress of a worker, so from now on
+no alert of an event comes into `patternstudio.alerts` of the old cluster. Absences are different: the workers fire them by the time
+markers that they write themselves, so an absence that falls due later still gives an alert there while the workers run. Programs
+that read that topic, or the alerts of the old API, should read to its end now, and again before step 4.
+
+**3. The rules, as a file.** A copy of the SQLite file, which SQLite makes while the API runs; then the API stops, and the copy comes
+out of its stopped container:
+
+```bash
+old exec -T api python -c "import sqlite3; sqlite3.connect('/data/rules.db').backup(sqlite3.connect('/data/rules-move.db'))"
+old stop api
+old cp api:/data/rules-move.db ./rules.db
+```
+
+Copy `rules.db` to the first of the three machines, into a directory of its own that user 10001 can read (**not run by the test**:
+there both are on one computer, in a directory with mode 755 and the file with 644):
+
+```bash
+scp rules.db USER@192.168.1.11:
+sudo install -d -m 755 /srv/patternstudio/import && sudo install -m 644 rules.db /srv/patternstudio/import/
+```
+
+and import it there with step 3 of [Rules from a database of 2.0](#rules-from-a-database-of-20): the API that runs with
+`--import-db=/import/rules.db` until its log says `rules.db was imported into config topic 'patternstudio.config'`. (The test starts it
+with `ha run -d --no-deps --name ...` and removes it after that line.) Everything that section says holds here: rules with all
+their versions, those that are switched off, streams; webhooks are not in the file and must be registered again.
+
+**If the one broker already has a config topic** (you did step 4 of [Upgrade from 2.0](#upgrade-from-20) on it), the file comes from
+`export-db` instead of the three lines of step 3 (**not run by this test**; `export-db` and the import of what it writes are tested
+in `tests/integration/test_replicated_api.py`). Its APIs and workers of 2.1 were started with `docker run`, so `old stop` does not
+stop them: stop them by name. `$net` and the image are those of [Upgrade from 2.0](#upgrade-from-20), and user 10001 must be able to
+write the directory:
+
+```bash
+docker stop api21-1 api21-2 api21-3            # every API of 2.1 that you started
+mkdir -m 777 move
+docker run --rm --network $net -v $PWD/move:/backup patternstudio-api:2.1 export-db --bootstrap=kafka:9092 \
+  --config-topic=patternstudio.config /backup/rules.db
+cp move/rules.db ./rules.db                     # the file that the lines above copy to the first machine
+```
+
+In step 4, stop its workers by name as well (`docker stop worker21-1 worker21-2`) next to `old stop`.
+
+**4. Start the rest of the new cluster**, and stop the old one:
+
+```bash
+old stop                     # on the machine of the one broker
+ha up -d --build             # on the three machines
+```
+
+(The test starts the workers and APIs with `--no-build`, from images it built before.)
+
+Then point the producers to the new cluster: clients to the new APIs ([Clients of the API](#clients-of-the-api)), programs that write to
+Kafka as [Producers that write to Kafka](#producers-that-write-to-kafka) says. Keep the old stack, stopped, until you are content;
+`old down -v` deletes its data.
+
+**What is lost.** A sequence or window that had begun in the old cluster and was still open at step 2 gives no alert: the old
+cluster never sees its end, and the new one never saw its beginning. In the test, a sequence `open` then `close` and a window of three
+`tick`s for each of three sensors, begun before the move and ended after it, gave no alert in either cluster, as expected. Rules with
+short windows lose little; for long ones, use the other way.
+
+**Absences were not tested.** One that is waiting at step 2 can still fire in the old cluster while its workers run, also when the
+event that would have ended it goes to the new cluster; the new cluster never saw its beginning.
+
+### Side by side
+
+Steps 1 and 3 as above, but the old API keeps running: take the copy of the SQLite file with the `exec` line of step 3 and leave out
+`old stop api`. **Change no rule from the copy until the old cluster stops**, or make each change in both clusters. Then:
+
+1. Import as above (step 3, on the first machine), then `ha up -d --build` on the three machines. Not the other way round: an API
+   that writes into the config topic before the import leaves no room for it. The old cluster goes on as before.
+2. Every producer writes each event to **both** clusters, for longer than the longest `within_ms` or `size_ms` of your rules. The test
+   uses 45 s and writes to both for 60 s.
+3. The producers stop writing to the old cluster. When `LAG` is 0 there (step 2 above), stop it: `old stop`.
+
+A sequence or window that began before the producers wrote to both ends in the old cluster, because it gets every event until it
+stops; one that ends after the old cluster stops began while the new one already got every event. The test checks both, and that a
+sequence whose end came more than its `within_ms` after its beginning, with both events in both clusters, gives no alert in either. Together the two
+clusters gave the alerts that a replay of every event sent, as one cluster, gives.
+
+**Absences were not tested here either.** After the producers stop writing to the old cluster, its workers go on until `old stop`,
+and can fire an absence whose ending event went only to the new cluster: a false alert. Stop the old cluster soon after its `LAG` is
+0, and do not trust its absence alerts after step 3.
+
+**Every alert of the events that went to both comes twice**, once from each cluster, through webhooks, the alert stream and the alerts
+topic, for as long as both get the same events. The two have the same rule, key and events, but **other `match_id`s**: the
+`match_id` and the `event_ids` hold the offsets of the events (`topic:partition:offset`), and those differ between the clusters.
+So the usual way to recognise a copy, by `match_id`, does not work here. A receiver that must see each alert once compares
+`rule_id`, `partition_key` and the content of `events` (best a field of your own that names each event, as the field `n` of the test),
+not `match_id`. In a run of the test 21 alerts came from both clusters, each with two `match_id`s.
 
 ## Everyday commands
 
