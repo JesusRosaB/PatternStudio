@@ -155,10 +155,11 @@ jobs:
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
       # test_ha_stack.py starts brokers of its own: job integration-tls; the upgrade too: job upgrade; the move
-      # to three brokers too: job move
+      # to three brokers too: job move. test_ha_faults.py starts them too and takes about an hour: it runs only
+      # in the lab or by hand (PATTERNSTUDIO_HA=1), not in any job of this file
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_ha_faults.py
           --ignore=tests/integration/test_move_to_three_brokers.py --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
@@ -187,7 +188,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
-      # the renewal last: it leaves the stack with a new CA
+      # the renewal last: it leaves the stack with a new CA. Not test_ha_faults.py: about an hour, more than the
+      # limit of this job; it runs only in the lab or by hand
       - run: >-
           python -m pytest -m integration tests/integration/test_ha_stack.py
           tests/integration/test_certificate_renewal.py --durations=20
@@ -221,10 +223,11 @@ jobs:
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
       # test_ha_stack.py starts brokers of its own: job integration-tls; the upgrade too: job upgrade; the move
-      # to three brokers too: job move
+      # to three brokers too: job move. test_ha_faults.py starts them too and takes about an hour: it runs only
+      # in the lab or by hand (PATTERNSTUDIO_HA=1), not in any job of this file
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_ha_faults.py
           --ignore=tests/integration/test_move_to_three_brokers.py --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers

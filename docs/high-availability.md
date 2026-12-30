@@ -862,6 +862,14 @@ Nothing has to be done. The partitions that it led get another leader, and its w
 10 s. Requests that send events wait up to 30 s for that; a client that gets no answer or a 503 sends the events again, and some can then be stored twice.
 Clients that used the API of the lost machine must change to another one.
 
+Until Kafka has taken the lost broker out of the replicas in sync, about 10 s, events wait on every partition, also on those whose
+leader is still there: a leader confirms an event only when each replica in sync has it. In `tests/integration/test_ha_faults.py`
+the slowest answer for such a partition took 13 s, as long as for the partition that lost its leader. An answer covers all events of
+its request, so a request with events for a partition without a leader is answered once that partition has a new leader, up to 30 s,
+also for its other events. A client that needs the events of the other partitions confirmed at once sends the events of each
+partition in a request of its own, as that test does: the key decides the partition (see [api.md](api.md#kafka-mode-which-rules-can-run)). Keep at
+most 64 such requests waiting on one API; more are answered without a confirmation and must be sent again.
+
 With a [load balancer](#load-balancers) in front of the three APIs, clients need not change anything.
 
 A load balancer in front of the three APIs checks `/v2/ready` on each, with `GET`, `HEAD` or `OPTIONS` and no token: 200 means
