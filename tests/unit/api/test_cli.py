@@ -303,10 +303,13 @@ def test_a_stop_signal_ends_a_start_that_waits_for_kafka(tmp_path: Path) -> None
     assert "stopped before the start was complete" in text and "cannot start" not in text
 
 
+@pytest.mark.parametrize("raises", [True, False])
 def test_a_signal_before_uvicorn_listens_for_it_ends_the_start(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, raises: bool
 ) -> None:
-    """uvicorn has handlers of its own, but only from its start on."""
+    """uvicorn has handlers of its own, but only from its start on. When the start fails, newer
+    versions of uvicorn raise SystemExit(3); older ones, like 0.30, the lowest that pyproject.toml
+    allows, return from ``run`` without having started."""
     handlers: dict[int, Any] = {}
     monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
     monkeypatch.setattr("patternstudio.api.__main__.signal.signal", handlers.__setitem__)
@@ -317,7 +320,8 @@ def test_a_signal_before_uvicorn_listens_for_it_ends_the_start(
     def run(server: Any) -> None:
         handlers[signal.SIGINT](signal.SIGINT, None)
         assert made.cancelled
-        raise SystemExit(3)  # as uvicorn does when the start fails
+        if raises:
+            raise SystemExit(3)  # as uvicorn does when the start fails
 
     monkeypatch.setattr("patternstudio.api.server.ApiServer.run", run)
     args = build_parser().parse_args(["serve", *REPLICATED])
