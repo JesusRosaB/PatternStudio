@@ -89,7 +89,11 @@ class _Load(threading.Thread):
     def __init__(self, topic: str) -> None:
         super().__init__(daemon=True)
         self.topic = topic
-        self.producer = ck.Producer({"bootstrap.servers": BOOTSTRAP, "acks": "all"})
+        # idempotent: across a broker restart (test_broker_restart.py) a plain producer may write
+        # an event twice, and each copy is an alert of its own
+        self.producer = ck.Producer(
+            {"bootstrap.servers": BOOTSTRAP, "acks": "all", "enable.idempotence": True}
+        )
         self.stopping = threading.Event()
         self.orders = 0
         self.probes: dict[int, tuple[int, float, float]] = {}  # order -> v, sent, stored
@@ -214,6 +218,7 @@ class _Hot(_Run):
             assert value is not None
             alert = json.loads(value)
             rule, [order] = alert["rule_id"], alert["partition_key"]
+            # match ids name the records: two ids are two records of the same event
             assert ids.setdefault((rule, order), key) == key, f"two alerts of {rule} for {order}"
             out.setdefault(rule, Counter())[order] += 1
         return out
