@@ -168,7 +168,7 @@ def _describe(
         settings = [f"--env={k}={v}" for k, v in
                     stack.connection(user, stack.env["PATTERNSTUDIO_BROKER_PASSWORD"]).items()]  # fmt: skip
         text = docker("run", "--rm", "-i", "--network", f"container:{_name(stack, peer, 'kafka')}",
-                      "-v", stack.ca, *settings, "--entrypoint", "python", f"{stack.name}-runtime", "-", peers,
+                      "-v", stack.ca, *settings, "--entrypoint", "python", f"{stack.images}-runtime", "-", peers,
                       stdin=DESCRIBE).stdout  # fmt: skip
     line = r"Topic: (\S+)\s+Partition: (\d+)\s+Leader: (-?\d+|none)\s+Replicas: ([\d,]+)\s+Isr: ([\d,]*)"
     found = []
@@ -1002,7 +1002,7 @@ def test_disk_of_one_broker_full(run: Run) -> None:
         for m in stack.container(node, "kafka")["Mounts"]
         if m["Destination"] == "/var/lib/kafka/data"
     ]
-    image = f"{stack.name}-runtime"
+    image = f"{stack.images}-runtime"
     with_files = ("run", "--rm", "-u", "0", "--entrypoint", "sh")
     filler = ("run", "-u", "0", "--entrypoint", "sh")
 
