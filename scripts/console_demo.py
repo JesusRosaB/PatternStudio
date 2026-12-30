@@ -250,9 +250,42 @@ class Sides:
         await send({"type": "lifespan.shutdown.complete"})
 
 
-def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
-    import httpx
+async def call(app: App, method: str, path: str, body: object) -> None:
+    """One request to the app itself, without a client library (the ``api`` extra has none)."""
+    data = json.dumps(body).encode()
+    headers = [
+        (b"authorization", f"Bearer {TOKEN}".encode()),
+        (b"content-type", b"application/json"),
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": (HOST, 0),
+        "server": (HOST, 0),
+    }
+    status: list[int] = []
 
+    async def receive() -> Message:
+        return {"type": "http.request", "body": data, "more_body": False}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            status.append(message["status"])
+
+    await app(scope, receive, send)
+    if not status or status[0] >= 300:
+        raise RuntimeError(f"{method} {path} answered {status}")
+
+
+def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
     from patternstudio.api.config_records import FORMAT, Meta
     from patternstudio.api.kafka_backend import KafkaBackend
     from tests.unit.api import fake_kafka
@@ -312,16 +345,11 @@ def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
             time.sleep(0.02)
 
     async def seed() -> None:
-        transport = httpx.ASGITransport(app=apps[0])
-        auth = {"Authorization": f"Bearer {TOKEN}"}
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://demo", headers=auth
-        ) as c:
-            for rule in EXAMPLES:
-                (await c.post("/v2/rules", json={**rule, "partition_by": []})).raise_for_status()
-            for name, schema in STREAMS.items():
-                body = {"fields": schema.fields, "description": schema.description}
-                (await c.put(f"/v2/streams/{name}", json=body)).raise_for_status()
+        for rule in EXAMPLES:
+            await call(apps[0], "POST", "/v2/rules", {**rule, "partition_by": []})
+        for name, schema in STREAMS.items():
+            body = {"fields": schema.fields, "description": schema.description}
+            await call(apps[0], "PUT", f"/v2/streams/{name}", body)
         threading.Thread(target=worker, name="demo-worker", daemon=True).start()
 
     app = Sides(apps, args.switch_s, seed)
