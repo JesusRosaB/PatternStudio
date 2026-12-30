@@ -1847,7 +1847,8 @@ class Worker:
                     rec.offset,
                 )
             return clock.time_ms
-        self._create_time.discard(tp)
+        if self._create_time:
+            self._create_time.discard(tp)
         switched = clock is None
         if clock is None:
             self._asleep.pop(tp, None)
@@ -1864,9 +1865,10 @@ class Worker:
                 now, matches = rt.advance_to(rec.ts_ms)
             else:  # watermarks are disabled
                 now, matches = clock.read(rec.ts_ms), []
-            for m in matches:
-                self.sink.emit(m)
-                n_matches += 1
+            if matches:
+                for m in matches:
+                    self.sink.emit(m)
+                    n_matches += 1
         except FatalSinkError:
             raise
         except Exception as exc:
@@ -1875,7 +1877,8 @@ class Worker:
             self._failed(tp, rec, exc, poisonable=False)
             return None
         finally:
-            self.metrics["matches"] += n_matches
+            if n_matches:
+                self.metrics["matches"] += n_matches
         if rt.watermark != watermark:
             self.metrics["watermarks"] += 1
         if self._failures:
@@ -1944,6 +1947,7 @@ class Worker:
         create_time = self._create_time
         newest_append = self._newest_append
         save_switch = self._save_switch
+        stream_events = self._stream_events
         touched: set[TopicPartition] = set()
         skip = self._skip  # partitions reset/sought in this batch (``_reset`` adds to it)
         skip.clear()
@@ -2050,7 +2054,12 @@ class Worker:
                             self._failed(tp, rec, exc, poisonable=True)
                             continue
                         n_events += 1
-                        self._count_stream(rt, stream)
+                        if stream in stream_events:  # ``_count_stream`` without a call
+                            stream_events[stream] += 1
+                            if not rt.engine.reads(stream):
+                                self.metrics["events_without_rule"] += 1
+                        else:
+                            self._count_stream(rt, stream)
                         if rec.headers and shared is None:
                             self._check_foreign(rec, stream)
                         try:

@@ -730,11 +730,14 @@ class Engine:
         self._ctx.event_id = None  # no event is being offered
         out: list[Match] = []
         enabled = self._enabled  # immutable tuple: safe to iterate while firing
-        if any(heap and heap[0][0] <= ts_ms for heap in self._deadlines.values()):
-            for entry in enabled:
-                if not entry.stateless:  # stateless rules never hold deadlines
-                    out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
-            self._earliest(self._alerts, alerts=True)  # drops the entries that are over now
+        # a loop, not ``any()`` over a generator: called before every event in broker time
+        for heap in self._deadlines.values():
+            if heap and heap[0][0] <= ts_ms:
+                for entry in enabled:
+                    if not entry.stateless:  # stateless rules never hold deadlines
+                        out.extend(self._fire_deadlines(entry.rule_id, entry.rule, ts_ms))
+                self._earliest(self._alerts, alerts=True)  # drops the entries that are over now
+                break
         if self._idle_next is not None and self._idle_next <= ts_ms:
             self._drop_idle(ts_ms)
         if evict and self._overdue:

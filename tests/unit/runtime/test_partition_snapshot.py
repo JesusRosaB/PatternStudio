@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from patternstudio.engine.match import Match
@@ -727,9 +727,75 @@ def test_a_record_with_an_older_append_time_counts_at_the_partition_time() -> No
     assert rt.watermark == 1699
 
 
+def test_what_is_due_fires_although_time_stands_still() -> None:
+    """A restored state can be due at or before the saved watermark (``Engine.next_deadline``).
+    The first record after the restore fires it, also when its append time moves nothing."""
+    rt = _brokered(_absence(600))
+    _feed(rt, 1000, "A")  # the absence is due at 1600
+    snap = _json_roundtrip(rt.snapshot(0))
+    snap["watermark"], snap["broker_time"] = 5000, {"t": 5001, "newest": 5001}
+    back = PartitionRuntime.restore(snap, {}, None)
+    now, (match,) = back.advance_to(4000)  # behind the clock: time stands still at 5001
+    assert (now, back.watermark, match.ts_ms) == (5001, 5000, 1600)
+    assert back.advance_to(5001) == (5001, [])
+
+
 def test_advance_to_needs_broker_time() -> None:
     with pytest.raises(RuntimeError, match="broker time"):
         PartitionRuntime(TOPIC, PART, {}, None).advance_to(1)
+
+
+def _advance_by_watermark(rt: PartitionRuntime, append_ms: int) -> tuple[int, list[Match]]:
+    """What :meth:`PartitionRuntime.advance_to` did before it moved the watermark itself."""
+    assert rt.clock is not None
+    before = rt.clock.time_ms
+    now = rt.clock.read(append_ms)
+    first, rt._first_advance = rt._first_advance, False
+    if now == before and not first:
+        return now, []
+    if rt.watermark is None or now - 1 > rt.watermark:
+        return now, rt.advance_watermark(now - 1, every_event=True)
+    return now, rt.engine.on_watermark(rt.watermark, evict=False)
+
+
+# mostly steps within a tenth of the TTL, so that the eviction is held back between tenths, and
+# some about as long as the TTL, so that states fall overdue
+_STEPS = st.one_of(
+    st.integers(0, 15), st.integers(0, 60), st.integers(150, 260), st.integers(-3000, 4000)
+)
+# a state of key x is overdue and not yet evicted when the next event of x comes
+_HELD_BACK = [
+    (5, "-", "x"), (198, "B", "y"), (15, "-", "y"), (1, "-", "y"), (25, "A", "x"),
+    (10, "B", "x"), (42, "A", "x"), (12, "A", "y"), (2, "-", "y"),
+]  # fmt: skip
+
+
+@settings(max_examples=150, deadline=None)
+@example(ttl=200, records=_HELD_BACK)
+@given(
+    ttl=st.sampled_from([None, 200, 700, 5000]),
+    records=st.lists(st.tuples(_STEPS, st.sampled_from("AB-"), st.sampled_from("xy")), max_size=60),
+)
+def test_advance_to_moves_time_as_the_watermark_did(
+    ttl: int | None, records: list[tuple[int, str, str]]
+) -> None:
+    """Same matches, state, evictions and snapshots, also for steps back and repeated times. The
+    eviction of states past the TTL runs only when the watermark enters a new tenth of the TTL: a
+    state that is overdue stays until then, and an event of its key meets it."""
+    rules = {**_all_rules(), **_count_rule()}
+    fast, slow = _brokered(rules, ttl), _brokered(rules, ttl)
+    at = 10_000
+    for step, t, key in records:
+        at = max(0, at + step)
+        got = []
+        for rt, advance in ((fast, PartitionRuntime.advance_to), (slow, _advance_by_watermark)):
+            now, out = advance(rt, at)
+            event = {"t": t, "k": key, "v": 1}
+            out = out + rt.engine.on_event(event, now, event_id=f"e{rt.next_offset}", now_ms=now)
+            rt.next_offset += 1
+            got.append((now, _view(out), rt.watermark, rt.engine.state_size()))
+        assert got[0] == got[1]
+    assert fast.snapshot(0) == slow.snapshot(0)
 
 
 def test_snapshot_without_broker_time_has_the_keys_of_2_0() -> None:

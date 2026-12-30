@@ -641,6 +641,20 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
   still owns its partitions (`stalls`). So prefer more partitions to larger ones. Saves together take about a tenth of the time up to 3 s for all partitions (some 175 000 windows
   here), and then more: a third at 10 s.
 - **Events.** How many a second depends on the rules: [load-test.md](load-test.md) has figures for five simple ones, on a fast computer.
+- **Broker time costs about 1 µs per event.** Before each event whose append time is new, the worker moves the time of the partition and
+  asks the engine what is due (design 4.2 of 2.1). This cost is the same for every event, so it shows only when the rules do almost nothing.
+  `tests/benchmarks/runtime_bench.py` measures it with `--time append`. Two more options change the input: `--append-batch N` gives N records one
+  append time, as a Kafka batch does, and `--shared` puts the events in a shared topic. It was measured on one x86-64 laptop (i7-13620H,
+  Python 3.12) against 2.0.0, with the in-memory broker, and the runs varied by 7 to 10 %. It was not measured on arm64.
+
+  | Workload | Throughput compared with 2.0.0 |
+  |---|---|
+  | 250 rules, the default of the benchmark | 0.93 to 1.04; shared topics 0.92 to 1.02 |
+  | One trivial rule, a new append time at every record | 0.81 to 0.88; shared topics 0.79 to 0.86 |
+  | One trivial rule, ten records per append time | 0.83 to 0.93 |
+  | With `CreateTime`, as in 2.0, either workload | 0.95 to 1.10 |
+
+  With one trivial rule a worker still reads over 100 000 events a second on one core, so the engine is rarely the limit there.
 
 A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
 `process_memory_bytes`, `engine_state_size` (open keys, over all rules), `checkpoint_ms` and `partition_lag` in the metrics.

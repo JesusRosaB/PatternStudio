@@ -72,6 +72,11 @@ def _pair(within_ms: int, mode: str = "strict", **second: Any) -> dict[str, Any]
     return {"kind": "sequence", "within_ms": within_ms, "steps": steps}
 
 
+def unsent(alert: dict[str, Any]) -> dict[str, Any]:
+    """An alert without the time at which it was sent, which differs between copies."""
+    return {name: value for name, value in alert.items() if name != "emitted_at_ms"}
+
+
 def _wait(cond: Callable[[], bool], what: str, timeout: float = DEADLINE_S) -> None:
     end = time.monotonic() + timeout
     while not cond():
@@ -222,14 +227,23 @@ class _Run:
         finally:
             c.close()
 
-    def alerts(self, topics: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
-        """``match_id -> alert``; a repeated alert must say the same, but for when it was sent."""
-        out: dict[str, dict[str, Any]] = {}
+    def every_alert(self, topics: dict[str, str] | None = None) -> list[dict[str, Any]]:
+        """Every alert of the alerts topic, repeated ones too, in the order they were written."""
+        out = []
         for key, value in self.read((topics or self.topics)["alerts"]):
             assert value is not None
             alert = json.loads(value)
-            assert alert.pop("emitted_at_ms") > 0
-            assert out.setdefault(key, alert) == alert
+            assert alert["match_id"] == key and alert["emitted_at_ms"] > 0
+            out.append(alert)
+        return out
+
+    def alerts(self, topics: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
+        """``match_id -> alert``, as it was sent first; a repeated alert must say the same, but for
+        when it was sent (``emitted_at_ms``)."""
+        out: dict[str, dict[str, Any]] = {}
+        for alert in self.every_alert(topics):
+            first = out.setdefault(alert["match_id"], alert)
+            assert unsent(first) == unsent(alert)
         return out
 
     def orders(self, rule_id: str) -> list[int]:
@@ -342,7 +356,11 @@ def test_event_time_alerts_do_not_depend_on_a_restart(run: _Run) -> None:
         ("paired", 4, 15_000),
         ("absent", 5, 21_000),
     }
-    assert run.alerts(killed) == run.alerts(steady)
+
+    def sent(topics: dict[str, str]) -> dict[str, dict[str, Any]]:
+        return {match_id: unsent(a) for match_id, a in run.alerts(topics).items()}
+
+    assert sent(killed) == sent(steady)
 
 
 def test_a_rule_over_two_topics_is_refused_when_it_arrives(run: _Run) -> None:

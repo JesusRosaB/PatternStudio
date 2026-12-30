@@ -5,8 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from patternstudio.api import streams as api_streams
+from patternstudio.runtime import streams
 from patternstudio.runtime.contracts import Headers
 from patternstudio.runtime.decode import DecodeError
 from patternstudio.runtime.streams import (
@@ -107,3 +110,41 @@ def test_the_reason_of_a_huge_name_is_short() -> None:
 def test_unreadable_headers_never_give_a_stream(shared: SharedTopic) -> None:
     with pytest.raises(DecodeError, match="headers"):
         record_stream((), {"kind": "order"}, shared, unreadable=True)
+
+
+def _answer(headers: Headers, event: dict[str, Any], unreadable: bool) -> str:
+    try:
+        return record_stream(headers, event, FIELD, unreadable=unreadable)
+    except DecodeError as exc:
+        return f"refused: {exc.reason}"
+
+
+_VALUES = st.sampled_from([b"orders", b"pagos.v2", b"", b"bad name", b"\xff", b"x" * 65, None])
+
+
+@given(
+    records=st.lists(
+        st.tuples(
+            st.lists(st.tuples(st.sampled_from([STREAM_HEADER, "other"]), _VALUES), max_size=3),
+            st.sampled_from([{}, {"kind": "order"}, {"kind": 7}]),
+            st.booleans(),
+        ),
+        max_size=20,
+    )
+)
+def test_names_seen_before_give_the_answer_of_the_first_time(
+    records: list[tuple[list[tuple[str, bytes | None]], dict[str, Any], bool]],
+) -> None:
+    """Also for headers that the shortcut does not take: several, an invalid name, unreadable."""
+    for headers, event, unreadable in records:
+        later = _answer(tuple(headers), event, unreadable)
+        streams._known.clear()
+        assert _answer(tuple(headers), event, unreadable) == later
+
+
+def test_the_names_seen_before_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(streams, "_known", {})
+    for n in range(streams.MAX_KNOWN_NAMES + 10):
+        assert of((header(f"s{n}".encode()),), {}) == f"s{n}"
+    assert len(streams._known) == streams.MAX_KNOWN_NAMES
+    assert of((header(b"s5"),), {}) == "s5"

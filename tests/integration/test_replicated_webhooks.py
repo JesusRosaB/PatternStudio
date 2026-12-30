@@ -13,7 +13,6 @@ import itertools
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -34,6 +33,7 @@ if not os.environ.get("PATTERNSTUDIO_KAFKA"):
 pytest.importorskip("confluent_kafka")
 pytest.importorskip("fastapi")
 
+import processes
 from cluster import CLUSTER
 from replicated import Api, ThreeApis, Topics, documents, wait
 from test_alert_cursors import Alerts
@@ -183,27 +183,7 @@ def all_there(receiver: Receiver, count: int) -> Callable[[], bool]:
 
 def suspend(api: Api, *, resume: bool = False) -> None:
     assert api.process is not None
-    if sys.platform == "win32":
-        import ctypes
-
-        kernel, ntdll = ctypes.windll.kernel32, ctypes.windll.ntdll
-        kernel.OpenProcess.restype = ctypes.c_void_p
-        for pid in [api.process.pid, *children(api.process.pid)]:
-            handle = ctypes.c_void_p(kernel.OpenProcess(0x0800, False, pid))
-            call = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
-            assert call(handle) == 0
-            kernel.CloseHandle(handle)
-    else:
-        api.process.send_signal(signal.SIGCONT if resume else signal.SIGSTOP)
-
-
-def children(pid: int) -> list[int]:
-    """``python.exe`` of a virtual environment on Windows starts the real one."""
-    query = f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId"
-    done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, check=True
-    )
-    return [int(line) for line in done.stdout.split()]
+    processes.suspend(api.process, resume=resume)
 
 
 def kill_all(api: Api) -> None:
