@@ -133,6 +133,56 @@ jobs:
           --deselect tests/unit/api/test_metrics_openapi.py::test_committed_openapi_is_current
           --deselect tests/unit/api/test_metrics_openapi.py::test_export_script_matches_committed_file
 
+  # Spikes V1 and V5 of 3.0: google-re2 and cryptography install from wheels, without a compiler, on
+  # every Python and platform that PatternStudio supports, and work (scripts/check_native.py)
+  native-wheels:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/v3.0'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: "python -m pip install --only-binary=:all: google-re2 cryptography"
+      - run: python -m pip list
+      - run: python scripts/check_native.py
+      - if: matrix.os == 'ubuntu-24.04' && matrix.python == '3.12'
+        run: python tests/benchmarks/regex_bench.py --corpus tests/unit/engine/data/regex_corpus.json
+
+  # The same install and check in both images, each on its own platform, as the user of the image:
+  # a throwaway stage on top of the built image. Nothing is pushed
+  native-wheels-images:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/v3.0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for image in runtime api; do
+            tag="patternstudio-$image:native-check"
+            docker build --platform "${{ matrix.platform }}" -f "Dockerfile.$image" -t "$tag" .
+            printf '%s\n' \
+              "FROM $tag" \
+              "COPY scripts/check_native.py /tmp/check_native.py" \
+              "RUN python -m pip install --user --no-cache-dir --only-binary=:all: google-re2 cryptography \\" \
+              " && python /tmp/check_native.py" \
+              | docker build --platform "${{ matrix.platform }}" --no-cache -f - .
+          done
+
   # Kafka tests with the three brokers of tests/integration/docker-compose.three.yml, over the plain
   # listener. GitHub runs a schedule only from the default branch.
   integration:

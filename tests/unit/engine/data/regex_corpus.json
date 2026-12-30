@@ -1,0 +1,559 @@
+{
+ "about": "Regex corpus of PatternStudio. 'bench': patterns of the kind that rules use, with short texts and one log line of the longest allowed length; it decides the per-call cost of RE2 against re. 'worst_case': the known slow shapes of scripts/regex_worst_case.py (KNOWN) with the texts that script makes for them; RE2 refuses some of them. Texts are referenced by id from 'texts'.",
+ "max_text_len": 256,
+ "sets": {
+  "bench": [
+   {
+    "pattern": "^ERROR",
+    "texts": [
+     "t0",
+     "t1",
+     "t2",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "timeout|refused",
+    "texts": [
+     "t4",
+     "t5",
+     "t6",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "(?i)error",
+    "texts": [
+     "t7",
+     "t8",
+     "t9",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "\\b(fail|failed|failure)\\b",
+    "texts": [
+     "t10",
+     "t11",
+     "t12",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "^(?:\\d{1,3}\\.){3}\\d{1,3}$",
+    "texts": [
+     "t13",
+     "t14",
+     "t15",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "^sensor-[0-9]+$",
+    "texts": [
+     "t16",
+     "t17",
+     "t18",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "temp(?:erature)?",
+    "texts": [
+     "t19",
+     "t20",
+     "t21",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "[\\w.+-]+@[\\w-]+\\.[\\w.]+",
+    "texts": [
+     "t22",
+     "t23",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "^[A-Z]{2}\\d{4}$",
+    "texts": [
+     "t24",
+     "t25",
+     "t26",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "^/api/v[12]/",
+    "texts": [
+     "t27",
+     "t28",
+     "t29",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "\\.(?:jpg|png|gif)$",
+    "texts": [
+     "t30",
+     "t31",
+     "t32",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "user=(\\w+)",
+    "texts": [
+     "t33",
+     "t34",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "^[a-f0-9]{32}$",
+    "texts": [
+     "t35",
+     "t36",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "status=[45]\\d\\d",
+    "texts": [
+     "t37",
+     "t38",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "\\s+$",
+    "texts": [
+     "t39",
+     "t40",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "(?i)^(?:get|post) ",
+    "texts": [
+     "t41",
+     "t42",
+     "t43",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "door.*open",
+    "texts": [
+     "t44",
+     "t45",
+     "t46",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "^\\+?\\d{9,12}$",
+    "texts": [
+     "t47",
+     "t48",
+     "t49",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "[^\\x00-\\x7f]",
+    "texts": [
+     "t50",
+     "t51",
+     "t3"
+    ]
+   },
+   {
+    "pattern": "code=(?:E|W)\\d{3}",
+    "texts": [
+     "t52",
+     "t53",
+     "t3"
+    ]
+   }
+  ],
+  "worst_case": [
+   {
+    "pattern": "a*a*a*$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*a*b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*a*(?:aa){30}$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*(?:aa){30}$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "(?i)a*a*(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})(?=(?:a){80})$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*(?=(?:a){80})$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a{0,15}a{0,15}a{0,15}$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*(?:a|a)$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "(?=a*a*$b)a*$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": ".*.*.*x",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*a*(a)*$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "\\w*\\w*\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w\\w$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()a*(aa)*$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "(a*)a*\\1$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "(?i)(a*)a*\\1$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "\\d+\\.\\d+\\.\\d+",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "\\w*\\w*\\B\\B\\B\\B\\B\\B\\B\\B$b",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()(?:.{0,40}a*a*[^a]){1}",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()(?:[^b]?a*a*[^a]){1}",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()(?:a*a*[^a]){1}",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()(?:a{0,90}a{0,90}a{0,20}$b){1}",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*(?:a){3}+\\B((?:)(?!b)(?:a|b){1}(?=aa){1}(a*(?!b))){1}[^(?(1)a|b)a]",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   },
+   {
+    "pattern": "a*(?:a){3}+\\B((?:)(?!b)()(?:a|b){1}[\\w\\s\\d](a*(?!b))){1}[^(?(1)a|b)a]",
+    "texts": [
+     "t54",
+     "t55",
+     "t56",
+     "t57",
+     "t58",
+     "t59",
+     "t60",
+     "t61"
+    ]
+   }
+  ]
+ },
+ "texts": {
+  "t0": "ERROR disk full on /dev/sda1",
+  "t1": "INFO all good",
+  "t2": "WARN ERROR later",
+  "t3": "2026-12-31T10:00:00Z host=node-7 level=INFO msg=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx user=carol status=200 took=4ms",
+  "t4": "connect to 10.0.0.7:9092 timeout after 30s",
+  "t5": "connection refused",
+  "t6": "ok",
+  "t7": "Error while reading sensor 12",
+  "t8": "nothing to see",
+  "t9": "ERRORS: 3",
+  "t10": "job 42 failed after 3 retries",
+  "t11": "no failures",
+  "t12": "fail",
+  "t13": "192.168.1.20",
+  "t14": "10.0.0.256x",
+  "t15": "not an ip",
+  "t16": "sensor-17",
+  "t17": "sensor-",
+  "t18": "actuator-3",
+  "t19": "temperature high",
+  "t20": "temp=81",
+  "t21": "humidity=40",
+  "t22": "mail from alice@example.org",
+  "t23": "no address here",
+  "t24": "AB1234",
+  "t25": "ab1234",
+  "t26": "ABC123",
+  "t27": "/api/v1/rules",
+  "t28": "/api/v3/rules",
+  "t29": "/static/app.js",
+  "t30": "photo.png",
+  "t31": "photo.png.exe",
+  "t32": "notes.txt",
+  "t33": "login ok user=bob ip=1.2.3.4",
+  "t34": "login failed",
+  "t35": "d41d8cd98f00b204e9800998ecf8427e",
+  "t36": "xyz",
+  "t37": "GET /x status=503 took=12ms",
+  "t38": "GET /x status=200 took=3ms",
+  "t39": "trailing   ",
+  "t40": "clean",
+  "t41": "GET /index.html",
+  "t42": "post /form",
+  "t43": "DELETE /x",
+  "t44": "door 3 is open",
+  "t45": "window open",
+  "t46": "door closed",
+  "t47": "+34600111222",
+  "t48": "12345",
+  "t49": "phone",
+  "t50": "caf\u00e9",
+  "t51": "plain ascii",
+  "t52": "unit 4 code=E101 at 12:00",
+  "t53": "code=I001",
+  "t54": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "t55": "\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd\u00bd",
+  "t56": "                                                                                                                                                                                                                                                                ",
+  "t57": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+  "t58": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+  "t59": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+  "t60": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+  "t61": "1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+ }
+}
