@@ -34,7 +34,7 @@ from replicated import BOOTSTRAP, REPO, TOKEN, Api, ThreeApis, documents, rule, 
 from test_kafka_worker import _worker
 from test_replicated_webhooks import kill_all
 
-KILLS = 20
+KILLS = {"tuned": 20, "defaults": 6}
 
 
 def _state(api: Api) -> list[Any]:
@@ -370,11 +370,13 @@ def test_a_database_of_2_0_is_imported_once_and_exported(
     assert again.returncode == 1 and "exists" in again.stderr
 
 
+@pytest.mark.parametrize("setting", sorted(KILLS))
 def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
-    three_apis: ThreeApis, tmp_path: Path
+    three_apis: ThreeApis, tmp_path: Path, setting: str
 ) -> None:
     """One client of the three addresses: changes with ``expected_version``, events with
-    ``retry_events`` and a stream, while the instance that it uses is killed 20 times."""
+    ``retry_events`` and a stream, while the instance that it uses is killed 20 times (with more
+    tries and reconnections than the defaults), or 6 times with the defaults of the SDK."""
     from patternstudio.sdk import Client
 
     by_port = {api.port: api for api in three_apis}
@@ -386,9 +388,17 @@ def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
         used[kind] = int(request.url.port or 0)
         sends[f"{request.method} {request.url.path}"] += 1
 
-    http = httpx.Client(timeout=30, event_hooks={"request": [note]})
+    kills = KILLS[setting]
     addresses = [f"http://127.0.0.1:{api.port}" for api in three_apis]
-    client = Client(addresses, TOKEN, http=http, max_attempts=8, max_backoff_s=2)
+    if setting == "tuned":
+        http = httpx.Client(timeout=30, event_hooks={"request": [note]})
+        client = Client(addresses, TOKEN, http=http, max_attempts=8, max_backoff_s=2)
+        reconnects: dict[str, Any] = {"max_reconnects": 1000, "read_timeout_s": 20.0}
+    else:
+        client = Client(addresses, TOKEN)  # its own httpx.Client, 3 rounds, 15 s
+        http = client._http
+        http.event_hooks = {"request": [note]}
+        reconnects = {}
     worker = _worker("worker", three_apis.topics.names, tmp_path / "state", tmp_path)
     seen: set[int] = set()
     problems: list[Any] = []
@@ -396,7 +406,7 @@ def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
 
     def follow() -> None:
         try:
-            with closing(client.stream_alerts(max_reconnects=1000, read_timeout_s=20)) as stream:
+            with closing(client.stream_alerts(**reconnects)) as stream:
                 for alert in stream:
                     if alert.get("event") == "gap":
                         problems.append(alert)
@@ -425,7 +435,7 @@ def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
         sent: list[int] = []
         n = 0
         kinds: list[str] = []
-        for i in range(KILLS):
+        for i in range(kills):
             kind = "stream" if i % 2 else "call"
             kinds.append(kind)
             victim = by_port[used[kind]]
@@ -451,7 +461,7 @@ def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
             victim.wait_started()
         print(f"killed {kinds.count('call')} for calls, {kinds.count('stream')} for the stream")
         print(f"requests sent: {dict(sends)}")
-        calls = 9 * KILLS - probe  # 4 replaces, 4 batches and a stream each round; the probes
+        calls = 9 * kills - probe  # 4 replaces, 4 batches and a stream each round; the probes
         tried = sends["PUT /v2/rules/a"] + sends["POST /v2/events"] + sends["PUT /v2/streams/s"]
         assert tried - calls >= kinds.count("call")  # each kill made a call go on elsewhere
         assert sends["GET /v2/alerts/stream"] > kinds.count("stream")
@@ -460,7 +470,7 @@ def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
         assert [v["version"] for v in versions] == list(range(version, version - len(versions), -1))
         kept = [v["rule"]["description"] for v in reversed(versions)]
         assert version == len(texts) and kept == texts[-len(kept) :]  # none lost or doubled
-        assert client.streams.get("s")["description"] == f"round {KILLS - 1}"
+        assert client.streams.get("s")["description"] == f"round {kills - 1}"
         wait(lambda: set(sent) <= seen, "every alert came by the stream", 120)
         assert problems == []
     finally:

@@ -23,6 +23,7 @@ import random
 import ssl
 import threading
 import time
+import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Self
@@ -49,6 +50,8 @@ RETRY_STATUSES = frozenset({502, 503})
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
 CONFIG_POSITION = "PatternStudio-Config-Position"
 STALE = "PatternStudio-Stale"
+MAX_POSITION = 2**63 - 1  # what the server accepts in the header
+STALE_ASKED = 2  # at most so many other addresses are asked for a fresh answer
 NO_REASON = "not stored; the server answered 503 and gave no reason for this event"
 # used when /v2/health of an older server has no ``limits``: below every default of the server
 FALLBACK_MAX_BATCH = 100
@@ -143,6 +146,24 @@ def _number(response: httpx.Response, name: str) -> int | None:
     return None
 
 
+def _code(response: httpx.Response) -> str | None:
+    """``error.code`` of an error answer, if it has one."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def _index(value: Any, count: int) -> int:
+    """An index that the server gave for a request of ``count`` events."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < count:
+        return value
+    raise ApiClientError(202, "invalid_response", "the answer names an event that was not sent")
+
+
 def _last_id(value: int | str | None) -> str | None:
     """``last_event_id`` as the text of the header: a number, or a cursor sent as it is."""
     if value is None:
@@ -206,6 +227,15 @@ class Client:
             raise ValueError("max_attempts must be >= 1")
         if http is not None and verify is not None:
             raise ValueError("verify configures the own client only; set it on your httpx.Client")
+        if verify is not None and all(url.startswith("http://") for url in self._bases):
+            raise ValueError("verify is for https addresses; these are all http")
+        if verify is False:
+            warnings.warn(
+                "verify=False: the certificate of the API is not checked, so anyone on the way "
+                "can read the token",
+                UserWarning,
+                stacklevel=2,
+            )
         self._auth = {"Authorization": f"Bearer {token}"}
         self._token = token
         self._timeout_s = timeout_s
@@ -219,7 +249,10 @@ class Client:
         self._local = threading.local()
         self._owns_http = http is None
         self._http = (
-            http if http is not None else httpx.Client(timeout=timeout_s, verify=_verify(verify))
+            http
+            if http is not None
+            # no proxy from the environment: the token goes to the addresses given, nowhere else
+            else httpx.Client(timeout=timeout_s, verify=_verify(verify), trust_env=False)
         )
         self._limits: tuple[int, int] | None = None
         self.rules = Rules(self)
@@ -262,6 +295,17 @@ class Client:
         with self._lock:
             return self._position
 
+    def reset_config_position(self) -> None:
+        """Forget the config position, for instance after the config topic was created again
+        or restored: no instance would ever reach the old one."""
+        with self._lock:
+            self._position = None
+
+    def _drop_position(self, position: int | None) -> None:
+        with self._lock:
+            if self._position == position:
+                self._position = None
+
     @property
     def stale_s(self) -> int | None:
         """``PatternStudio-Stale`` of the last answer in this thread: the instance could not
@@ -289,7 +333,7 @@ class Client:
 
     def _note(self, response: httpx.Response) -> None:
         position = _number(response, CONFIG_POSITION)
-        if position is not None:
+        if position is not None and position <= MAX_POSITION:
             with self._lock:
                 if self._position is None or position > self._position:
                     self._position = position
@@ -338,7 +382,9 @@ class Client:
         ``retry`` (default: for idempotent methods): go on at the next address after a timeout,
         a broken connection, 502 or 503, for ``max_attempts`` rounds over the addresses. A
         refused connection goes on in any case, within one round. A GET answered by a stale
-        instance is asked of the others in the round, and the freshest answer is kept."""
+        instance is asked of at most ``STALE_ASKED`` others, until one of them fails, and the
+        freshest answer is kept. When every address of a round answers ``not_caught_up``, the
+        config position that was sent is dropped and that answer is returned."""
         method = method.upper()
         if retry is None:
             retry = method in IDEMPOTENT
@@ -351,6 +397,9 @@ class Client:
         for attempt in range(rounds):
             retry_after: float | None = None
             stale: list[tuple[int, int, httpx.Response]] = []
+            behind = 0  # answers ``not_caught_up`` in this round
+            sent = self.config_position
+
             for _ in range(count):
                 kwargs = self._build(index, method, path, params, body)
                 try:
@@ -362,6 +411,8 @@ class Client:
                 except httpx.TransportError as exc:
                     failure, broken, maybe_done = None, type(exc).__name__, True
                     index = self._leave(index)
+                    if stale:
+                        return self._freshest(stale), maybe_done
                     if not retry:
                         raise ApiConnectionError(f"could not reach the API ({broken})") from None
                     continue
@@ -370,10 +421,14 @@ class Client:
                 self._note(response)
                 if response.status_code in RETRY_STATUSES:
                     index = self._leave(index)
+                    if stale:
+                        return self._freshest(stale), maybe_done
                     self._local.stale_s = _number(response, STALE)
                     if not retry:
                         return response, maybe_done
                     failure, maybe_done = response, True
+                    if response.status_code == 503 and _code(response) == "not_caught_up":
+                        behind += 1
                     after = _retry_after(response)
                     if after is not None:
                         retry_after = max(after, retry_after or 0.0)
@@ -382,20 +437,30 @@ class Client:
                 if age is not None and method == "GET" and count > 1:
                     stale.append((age, index, response))
                     index = self._leave(index)
+                    if len(stale) > STALE_ASKED:
+                        return self._freshest(stale), maybe_done
                     continue
                 self._settle(index)
                 self._local.stale_s = age
                 return response, maybe_done
             if stale:
-                age, index, response = min(stale, key=lambda found: found[0])
-                self._settle(index)
-                self._local.stale_s = age
-                return response, maybe_done
+                return self._freshest(stale), maybe_done
+            if behind == count and sent is not None and failure is not None:
+                # no instance has that position: a topic made again, or another deployment
+                self._drop_position(sent)
+                return failure, maybe_done
             if attempt < rounds - 1:
                 self._sleep(self._delay(attempt, retry_after))
         if failure is not None:
             return failure, maybe_done
         raise ApiConnectionError(f"could not reach the API ({broken})")
+
+    def _freshest(self, stale: list[tuple[int, int, httpx.Response]]) -> httpx.Response:
+        """The stale answer with the lowest age, whose address becomes the one in use."""
+        age, index, found = min(stale, key=lambda item: item[0])
+        self._settle(index)
+        self._local.stale_s = age
+        return found
 
     def _request(
         self,
@@ -590,7 +655,7 @@ class Client:
                 try:
                     response, _ = self._call("POST", "/v2/events", body=body, retry=False)
                     retry_after = _retry_after(response)
-                    out = self._decode(response)
+                    out, done, refused, again_ = self._ingested(self._decode(response), pending)
                 except ApiClientError as exc:
                     again = _failed_of(exc, len(pending))
                     if again is not None:
@@ -604,14 +669,12 @@ class Client:
                         continue
                     known = [] if again is None else [start + p for p in pending]
                     raise give_up(exc, known) from exc
-                accepted += int(out.get("accepted", 0))
+                accepted += done
                 for text in out.get("warnings") or []:
                     if text not in warnings:
                         warnings.append(text)
-                for r in out.get("rejected", []):
-                    p = pending[int(r["index"])]
+                for p, r in refused:
                     decided[p] = {**r, "index": start + p}
-                again_ = [pending[int(j)] for j in out.get("failed") or []]
                 if again_ and retry_events and not last:
                     for p in again_:
                         decided.pop(p, None)
@@ -639,6 +702,27 @@ class Client:
         if chunk:
             flush()
         return {"accepted": accepted, "rejected": rejected, "failed": failed, "warnings": warnings}
+
+    @staticmethod
+    def _ingested(
+        out: Any, pending: list[int]
+    ) -> tuple[JsonDict, int, list[tuple[int, JsonDict]], list[int]]:
+        """A 202 of a request with the events at ``pending``, checked: the answer, the number
+        accepted, the rejections by position and the positions of ``failed``."""
+        bad = ApiClientError(202, "invalid_response", "the answer of the events is not valid")
+        if not isinstance(out, dict):
+            raise bad
+        done = out.get("accepted", 0)
+        rejected = out.get("rejected") or []
+        failed = out.get("failed") or []
+        if not isinstance(done, int) or isinstance(done, bool) or not isinstance(rejected, list):
+            raise bad
+        if not isinstance(failed, list) or not all(isinstance(r, dict) for r in rejected):
+            raise bad
+        count = len(pending)
+        refused = [(pending[_index(r.get("index"), count)], r) for r in rejected]
+        again = [pending[_index(j, count)] for j in failed]
+        return out, done, refused, again
 
     # ------------------------------------------------------------------ SSE
     def stream_alerts(
@@ -865,7 +949,10 @@ class Rules:
         if response.status_code == 409 and maybe_done and expected:
             error = self._c._error(response)
             if error.code == "version_conflict":
-                stored = self.get(rid)
+                try:
+                    stored = self.get(rid)
+                except ApiClientError as exc:
+                    raise error from exc  # the conflict is the answer; the read failed after it
                 if _canonical(stored.get("rule")) == _canonical(payload):
                     return stored
             raise error

@@ -741,11 +741,17 @@ with Client("http://127.0.0.1:8000", token) as client:
 - The token is only sent to the addresses given to the client, redirects are not followed, and it does not appear in
   `repr` or in errors: `code`, `message` and `details` have it replaced by `***`. An address with a user or
   password in it is refused (`ValueError`); the error does not repeat the address.
+- **Proxies.** The client's own `httpx.Client` ignores `HTTP_PROXY`, `HTTPS_PROXY` and the other proxy
+  settings of the environment (`trust_env=False`), so the token goes to the addresses and nowhere else. To go
+  through a proxy, pass your own `http=httpx.Client(proxy=...)`; then the proxy gets the requests too, and with
+  `http://` addresses it reads the token.
 - **Timeout.** `timeout_s` is 15 s, longer than the default `INGEST_TIMEOUT_S` of the server. Raise it above a
   higher `INGEST_TIMEOUT_S`.
 - **TLS.** `verify=` takes `False`, the path of a CA file or an `ssl.SSLContext`, for an API that serves a
   certificate of a private CA (`serve --tls-cert`): `Client("https://node1:8000", token, verify="ca.pem")`. With
-  your own `http=httpx.Client(...)` set it there instead; giving both is a `ValueError`.
+  your own `http=httpx.Client(...)` set it there instead; giving both is a `ValueError`, and so is `verify` with
+  `http://` addresses only, where it would do nothing. `verify=False` gives a `UserWarning`: anyone on the way
+  could then read the token.
 
 ### The SDK with several instances
 
@@ -771,28 +777,44 @@ with Client(addresses, token, verify="ca.pem") as client:
   up to `max_attempts` times. **Events can be stored twice** that way; accept it, or drop repeats by
   `match_id` of the alerts.
 - **A retried `replace(..., expected_version=n)` that gets 409 `version_conflict`** reads the rule: if it is the
-  rule that was sent, the earlier try had been carried out, and the answer of that read is returned (without
-  `rules_position`). Any other content raises the 409. The rules are compared with their defaults, as the
-  server compares them.
+  rule that was sent, the earlier try had been carried out, and the answer of that read is returned. It has the
+  shape of `GET /v2/rules/{id}`: no `rules_position`, and a `version` that can be above `n + 1` when others wrote
+  the rule in between and then wrote it back. The config position of the lost answer is not learnt, so a read on
+  another instance right after may not show it yet. Any other content raises the 409, and so does a failing read
+  (its error is the `__cause__`). The rules are compared with their defaults, as the server compares them.
 - **Your own changes are always seen.** Every answer of a change has `PatternStudio-Config-Position`. The client
   keeps the highest one (`client.config_position`, never lowered) and sends it with every request, so an
   instance that has not read that far waits up to 2 s, then answers 503 `not_caught_up`, and the client asks the next one.
+  Values above 2^63-1 are ignored.
+- **A position that no instance reaches.** If every address answers `not_caught_up` in one round, the client drops
+  the position it sent and raises that 503, so the next call starts without one. This happens after the config
+  topic was created again or restored, or when the client is pointed at another deployment: there the numbers
+  start again. In those cases call `client.reset_config_position()`, or make a new `Client`; otherwise the first
+  read takes up to 2 s per address before it fails once.
 - **Stale instances.** A read answered with `PatternStudio-Stale` (the instance could not confirm its state for
-  so many seconds) is asked of the other addresses too, and a fresh answer is preferred; if all are stale, the
-  freshest. `client.stale_s` is that header of the last answer in the calling thread, `None` for a fresh one.
+  so many seconds) is asked of at most two other addresses, and a fresh answer is preferred; if all are stale, the
+  freshest. The search ends at the first of them that fails or times out. When all instances are stale (a broker
+  outage) every read is sent up to three times, so it costs more requests. `client.stale_s` is that header of the
+  last answer in the calling thread, `None` for a fresh one.
 - **The alert stream** goes on at the next address after a refused or broken connection, a 502 or a 503, with
   `Last-Event-ID` set to the last id: of an alert, or of a frame with only an id, which the stream sends when it
   opens and in place of heartbeats. `last_event_id=` takes such a cursor (`"v1.<topic id>.120-88-301"`) or a
   number, and sends it as text; one with a line break, or that is not printable ASCII, is a `ValueError`. Up to
   `max_reconnects` (5) reconnections in a row without progress are made, with the same pauses, but a refused
   address is passed at once; then `ApiConnectionError`. Progress is an alert, a gap, an id that moved, or a second
-  frame on one connection (a heartbeat).
+  frame on one connection (a heartbeat). So in practice progress needs an alert, or a connection that lived for one
+  heartbeat (15 s): six connections in a row that end sooner without an alert end the stream with the default
+  `max_reconnects`; raise it where kills or restarts come in quick series. A single server sends heartbeats as
+  comments, which never count, as in 2.0.
 - A gap is yielded among the alerts: `{"event": "gap", "cursor": "..."}` with `--config-topic`, else
   `{"event": "gap", "oldest_seq": n}`. Alerts were lost before it; check for it.
 - **Threads.** A client may be shared between threads: the address in use and the position are guarded by
   a lock. Each thread has its own `stale_s`. There is no async client.
 - With one address everything works as in 2.0, except the longer timeout, the fields `failed` and `warnings`
-  of `ingest`, and cursors as `last_event_id`.
+  of `ingest`, `IngestError.failed`, cursors as `last_event_id`, the proxies of the environment, which are no
+  longer used, and `IngestError.rejected`: after a 503 with `details.failed` it also holds the other events of
+  the batch, with the reason `not stored; the server answered 503 and gave no reason for this event`. An answer
+  of the events that names events which were not sent raises `IngestError` with `invalid_response`.
 
 Known limitations:
 
@@ -806,8 +828,11 @@ Known limitations:
   timeouts of that client.
 - A 503 that says nothing was done (`not_ready`, `ingest_busy`, `rules_busy`) is not tried again for a POST
   either: the client does not read the codes.
-- With `retry_events=True` an `IngestError` after an earlier try of the same batch does not say which of its
-  events that try stored: they are counted in `accepted` only.
+- With `retry_events=True`, an `IngestError` after an earlier try of the same batch does not say which of its
+  events that try stored: they are counted in `accepted` only. And if that earlier try was a 202 with `failed`,
+  and the next try of those events fails without naming any (a timeout, a 502), those events are in neither
+  `failed` nor `rejected` of the error. Their fate is unknown: send the batch from `failed_from` again if repeats
+  are acceptable, or read the alerts to see what arrived.
 
 ## What is NOT verified
 

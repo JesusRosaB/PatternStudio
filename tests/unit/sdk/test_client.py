@@ -901,6 +901,11 @@ CALLS: dict[str, Callable[[Client], Any]] = {
     "POST ai": lambda c: c.ai_generate("x"),
     "POST events": lambda c: c.ingest([{"t": 1}]),
     "stream": lambda c: next(c.stream_alerts(reconnect=False)),
+    "POST dry-run": lambda c: c.dry_run(v2("r1"), [{"t": 1}]),
+    "POST enable": lambda c: c.rules.enable("r1"),
+    "POST disable": lambda c: c.rules.disable("r1"),
+    "POST webhook": lambda c: c.webhooks.create("https://hooks.example.com/x"),
+    "PUT stream": lambda c: c.streams.put("s1", {"t": "number"}),
 }
 
 
@@ -980,7 +985,7 @@ def test_timeout_502_and_503_go_to_the_next_address_only_for_get_put_delete(
         return inner(request)
 
     with multi_client(handler, sleeps) as c:
-        if name in ("GET", "PUT", "DELETE", "stream"):
+        if name in ("GET", "PUT", "DELETE", "stream", "PUT stream"):
             CALLS[name](c)
             assert [h for _, h in hosts] == ["a.test", "b.test"]
         else:
@@ -1324,7 +1329,7 @@ def test_a_private_ca_can_be_trusted() -> None:
     context = ssl.create_default_context()
     with Client("https://a.test", TOKEN, verify=context) as c:
         assert c._http._transport._pool._ssl_context is context  # type: ignore[attr-defined]
-    with Client("https://a.test", TOKEN, verify=False):
+    with pytest.warns(UserWarning), Client("https://a.test", TOKEN, verify=False):
         pass
     own = httpx.Client()
     with pytest.raises(ValueError, match="verify"):
@@ -1364,3 +1369,131 @@ def test_a_client_can_be_shared_between_threads(sleeps: Sleeps) -> None:
             t.join()
         highest = c.config_position
     assert highest is not None and highest >= 390
+
+
+# ------------------------------------------------------------------ review fixes
+def not_caught_up(request: httpx.Request) -> httpx.Response:
+    return json_response(503, err_body("not_caught_up"), **{"Retry-After": "1"})
+
+
+def test_a_position_above_the_servers_limit_is_ignored(sleeps: Sleeps) -> None:
+    sent: list[str | None] = []
+    answers = iter(["9999999999999999999", str(2**63 - 1), str(2**63)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("patternstudio-config-position"))
+        headers = {"PatternStudio-Config-Position": next(answers, "1")}
+        return httpx.Response(200, json={"rule": {}}, headers=headers)
+
+    with mock_client(handler, sleeps) as c:
+        for _ in range(4):
+            c.rules.get("r1")
+    assert sent == [None, None, str(2**63 - 1), str(2**63 - 1)]
+
+
+def test_a_position_that_no_instance_reaches_is_dropped(sleeps: Sleeps) -> None:
+    sent: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        position = request.headers.get("patternstudio-config-position")
+        sent.append(position)
+        if request.method == "PUT":
+            return httpx.Response(
+                200, json={"rule": {}}, headers={"PatternStudio-Config-Position": "500"}
+            )
+        if position is not None:
+            return not_caught_up(request)
+        return json_response(200, {"rule": {"id": "r1"}})
+
+    with multi_client(handler, sleeps) as c:
+        c.rules.replace(v2("r1"))
+        assert c.config_position == 500
+        with pytest.raises(ApiClientError) as exc:
+            c.rules.get("r1")
+        assert (exc.value.status, exc.value.code) == (503, "not_caught_up")
+        assert sent[1:] == ["500"] * 3 and sleeps.calls == []  # one round, then given up
+        assert c.config_position is None
+        assert c.rules.get("r1")["rule"]["id"] == "r1"  # the next call starts clean
+        c.rules.replace(v2("r1"))
+        c.reset_config_position()
+        assert c.config_position is None
+
+
+def test_a_malformed_202_is_an_ingest_error(sleeps: Sleeps) -> None:
+    bodies = [
+        {"accepted": 0, "rejected": [{"index": 5, "reason": "x"}], "failed": []},
+        {"accepted": 0, "rejected": [{"reason": "x"}], "failed": []},
+        {"accepted": 0, "rejected": [], "failed": [7]},
+        {"accepted": 0, "rejected": [], "failed": ["a"]},
+        {"accepted": "many", "rejected": [], "failed": []},
+        ["not", "a", "dict"],
+    ]
+    for body in bodies:
+
+        def handler(request: httpx.Request, body: Any = body) -> httpx.Response:
+            return health_or(request) or json_response(202, body)
+
+        with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
+            c.ingest([{"t": 1}], retry_events=True)
+        assert exc.value.cause.code == "invalid_response", body
+
+
+def test_all_stale_asks_at_most_two_others(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+    names = ("a.test", "b.test", "c.test", "d.test", "e.test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={"rule": {}}, headers={"PatternStudio-Stale": "40"})
+
+    with multi_client(handler, sleeps, hosts=names) as c:
+        c.rules.get("r1")
+        assert hosts == ["a.test", "b.test", "c.test"] and c.stale_s == 40
+
+
+def test_a_failing_other_ends_the_search_for_a_fresh_answer(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "b.test":
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"rule": {}}, headers={"PatternStudio-Stale": "40"})
+
+    with multi_client(handler, sleeps) as c:
+        c.rules.get("r1")
+    assert hosts == ["a.test", "b.test"] and sleeps.calls == []
+
+
+def test_the_own_client_ignores_proxies_of_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.test:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
+    with Client("http://a.test", TOKEN) as c:
+        assert c._http._mounts == {}  # type: ignore[attr-defined]
+        assert c._http.trust_env is False
+
+
+def test_verify_false_warns_and_verify_with_http_only_is_refused() -> None:
+    with (
+        pytest.warns(UserWarning, match="verify=False"),
+        Client("https://a.test", TOKEN, verify=False),
+    ):
+        pass
+    with pytest.raises(ValueError, match="verify"):
+        Client(["http://a.test", "http://b.test"], TOKEN, verify="ca.pem")
+
+
+def test_a_failing_read_in_the_409_compare_raises_the_409(sleeps: Sleeps) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT" and request.url.host == "a.test":
+            raise httpx.ReadTimeout("slow", request=request)
+        if request.method == "PUT":
+            return json_response(409, err_body("version_conflict"))
+        return json_response(404, err_body("rule_not_found"))
+
+    with multi_client(handler, sleeps) as c, pytest.raises(ApiClientError) as exc:
+        c.rules.replace(v2("r1"), expected_version=1)
+    assert (exc.value.status, exc.value.code) == (409, "version_conflict")
+    assert isinstance(exc.value.__cause__, ApiClientError) and exc.value.__cause__.status == 404

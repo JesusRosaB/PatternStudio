@@ -72,7 +72,9 @@ class IngestError(_SdkError):
     ``accepted``, so do not send all of them again.
     ``failed``: indexes of valid events that the server says it did not store, before the
     failing chunk (from its 202 answers) and in it (from ``details.failed`` of a 503): these are
-    safe to send again.
+    safe to send again. After a 503 that names them, the other events of that chunk are in
+    ``rejected`` with a reason that says the server gave none. Events of ``failed`` of an earlier
+    202 whose next try then failed without a list are in neither list: their fate is unknown.
     """
 
     def __init__(
