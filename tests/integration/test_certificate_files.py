@@ -40,12 +40,13 @@ def _docker_works() -> bool:
 if not _docker_works():
     pytest.skip("Docker is not running", allow_module_level=True)
 
+from scripts.lab.labels import with_label  # labelled only under the lab runner
 from tests.unit.certs import make_test_certs
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
     name = f"{PREFIX}-certs-{uuid.uuid4().hex[:8]}"
-    command = ["docker", "run", "--rm", "--name", name, *args]
+    command = ["docker", *with_label(["run", "--rm", "--name", name, *args])]
     try:
         return subprocess.run(
             command,

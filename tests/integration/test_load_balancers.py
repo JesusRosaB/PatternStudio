@@ -40,6 +40,7 @@ from replicated import BOOTSTRAP, REPO, TOKEN, Api, Topics, wait
 
 from patternstudio.sdk.client import Client
 from patternstudio.sdk.errors import ApiClientError
+from scripts.lab.labels import with_label
 from tests.unit.certs import TestCerts, make_test_certs
 
 HA = REPO / "deploy" / "ha"
@@ -55,8 +56,8 @@ CHECK_S = 2.0  # how often the examples ask /v2/ready
 
 def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=180, check=check
-    )
+        ["docker", *with_label(args)], capture_output=True, text=True, timeout=180, check=check
+    )  # labelled only under the lab runner
 
 
 def free_port() -> int:

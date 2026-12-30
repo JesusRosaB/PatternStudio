@@ -1,12 +1,14 @@
 # The integration tests on a lab machine (scripts/lab/remote.py test). Only for tests.
 # The source is mounted at run time on the path it has on the machine, so that the Compose files
 # that the tests start find their files; the docker CLI here talks to the machine's daemon.
-FROM docker:29-cli AS docker
+# The digest is that of the multi-architecture index. To update it: docker buildx imagetools inspect docker:29-cli
+FROM docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS docker
 
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PATTERNSTUDIO_LAB=1
 COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 

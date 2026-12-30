@@ -25,6 +25,8 @@ from typing import Any
 
 import httpx
 
+from scripts.lab.labels import with_label
+
 REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "docker-compose.ha.yml"
 NODES = (1, 2, 3)
@@ -106,7 +108,7 @@ c.close()
 
 def docker(*args: str, stdin: str | None = None, check: bool = True, limit_s: float = 300) -> Any:
     done = subprocess.run(
-        ["docker", *args],
+        ["docker", *with_label(args)],  # labelled only under the lab runner
         input=stdin,
         stdin=subprocess.DEVNULL if stdin is None else None,
         stdout=subprocess.PIPE,
