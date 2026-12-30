@@ -127,10 +127,16 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   noticed.
 - **Full loss of power.** Kafka confirms an event when two brokers have it in memory. If all three machines lose power
   in the same moment, the last confirmed moments can be lost. A UPS for one machine avoids it.
-- **A broker cut off from the others** that keeps its connections to clients can hold up the events of its partitions
-  until the cut ends: the worker of such a partition reads nothing for about 75 s after a new leader exists, and its
-  alerts come late. No event is lost. ([When a broker is cut off](docs/runtime.md#when-a-broker-is-cut-off).)
-  *Task 44, in progress: the result of the reconnection of the events consumer goes here.*
+- **A broker cut off from the others** that keeps its connections to clients: after 20 s without progress the events
+  consumer of a worker connects again to the new leader (`source_reconnects`); its alerts come back about 46 to 52 s
+  after the cut in the tests, instead of at the end of the cut. No event is lost. Not tested: a group coordinator on
+  the cut broker (two workers could read the same partition for a while, with the same `match_id`s). The alerts
+  producer can also stay on a stale leader for a few seconds; the worker sends again what was not confirmed.
+  ([When a broker is cut off](docs/runtime.md#when-a-broker-is-cut-off).)
+- **The SDK does not send `POST /v2/events` again** when the API closes an idle connection just as the request is
+  sent (`Server disconnected without sending a response`), because that call has no `Idempotency-Key` and a second
+  send could store the events twice. Reads, `PUT`, `DELETE` and streams do retry. Use `retry_events=True` if
+  duplicates are acceptable.
 - [What is not verified](docs/runtime.md#what-is-not-verified) lists what has not been run yet, the runs on the lab
   machines among them.
 

@@ -15,6 +15,9 @@ source .venv/bin/activate        # PowerShell: .venv\Scripts\Activate.ps1
 pip install -e ".[dev,kafka]"
 ```
 
+On Windows with Python 3.12, `pip install -e` does not work in a folder whose path has letters such as `ú`; use
+Python 3.13 or later there, or another folder.
+
 ## Checks
 
 These are the checks that CI runs. They must pass:

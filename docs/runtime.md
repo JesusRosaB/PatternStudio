@@ -52,8 +52,9 @@ where a later change touched it; the whole integration suite has not run in one 
   `HYPOTHESIS_PROFILE=random`.
 - **CI on GitHub** has never run the workflow of 2.1. Every run above was by hand.
 - A real power cut of all three machines, load balancers on a real network, keepalived, and DNS with three addresses.
-- The events consumer of a worker after its partition leader was cut off reads nothing until the cut ends ([When a broker is
-  cut off](#when-a-broker-is-cut-off)). *Task 44, in progress: its result goes here.*
+- A group coordinator on the broker that is cut off, together with the reconnect of the events consumer: two workers
+  could read the same partition for a while. Not tested ([When a broker is
+  cut off](#when-a-broker-is-cut-off)).
 
 ### Runs of 2.0
 
