@@ -201,6 +201,16 @@ def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
     assert "read_only: true" in service and "cap_drop: [ALL]" in service
 
 
+@pytest.mark.parametrize(
+    ("name", "most"), [("kafka", 1024), ("init", 1024), ("worker", 512), ("api", 512)]
+)
+def test_a_service_has_a_limit_of_processes(name: str, most: int) -> None:
+    """A fork bomb, for instance in a dry-run child of the API, ends at the limit instead of filling memory."""
+    found = re.search(r"^    pids_limit: (\d+)\b", _service(name), re.MULTILINE)
+    assert found, name
+    assert 64 <= int(found[1]) <= most
+
+
 def test_passwords_have_no_default() -> None:
     secrets = re.findall(r"\$\{(PATTERNSTUDIO_\w*(?:PASSWORD|TOKENS|CLUSTER_ID))(.*?)\}", COMPOSE)
     assert len(secrets) > 8 and all(rest.startswith(":?") for _, rest in secrets)
