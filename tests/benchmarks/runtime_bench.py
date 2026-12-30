@@ -312,6 +312,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     variants = _subset(args.variants, VARIANTS, "variants")
     if args.append_batch < 1:
         raise SystemExit("--append-batch must be at least 1")
+    if args.append_batch != 1 and args.time != "append":
+        raise SystemExit("--append-batch needs --time append: records with CreateTime have none")
     timing = Timing(args.time, args.shared, args.append_batch)
     if args.profile:
         _subset(args.profile, SCENARIOS, "scenario")

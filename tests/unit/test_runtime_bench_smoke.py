@@ -56,6 +56,12 @@ def test_runtime_bench_rejects_unknown(tmp_path: Path) -> None:
         runtime_bench.main(["--scenarios", "zzz", "--out", str(tmp_path / "x.csv")])
     with pytest.raises(SystemExit):
         runtime_bench.main(["--variants", "zzz", "--out", str(tmp_path / "x.csv")])
+    with pytest.raises(SystemExit, match="needs --time append"):
+        runtime_bench.main(["--append-batch", "10", "--out", str(tmp_path / "x.csv")])
+    with pytest.raises(SystemExit, match="at least 1"):
+        runtime_bench.main(
+            ["--time", "append", "--append-batch", "0", "--out", str(tmp_path / "x.csv")]
+        )
 
 
 @pytest.mark.parametrize(

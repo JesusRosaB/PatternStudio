@@ -15,9 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
-import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -34,6 +32,7 @@ if not BOOTSTRAP:
 ck: Any = pytest.importorskip("confluent_kafka")
 admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
 
+from processes import suspend
 from test_kafka_time import _pair, _rule, _Run, _wait
 
 from patternstudio.ir.models import Rule
@@ -57,7 +56,8 @@ QUICK_REBALANCE = ("--consumer-config", "max.poll.interval.ms=7000")
 CRASH_FLAG = "PS_TEST_CRASH_AFTER_SAVE"
 CRASH_CODE = 3
 # Loaded by every Python process that has its directory on PYTHONPATH (``site``): once the file
-# that CRASH_FLAG names exists, the worker dies right after it saved a snapshot, before the commit.
+# that CRASH_FLAG names exists, the worker dies right after it saved a snapshot that reaches past the
+# offset written in that file, before the commit. A save with nothing new (the timed one) is no such.
 SITECUSTOMIZE = f"""
 import os
 
@@ -68,7 +68,8 @@ _save = snapshot.FileSnapshotStore.save
 
 def _save_then_die(self, topic, partition, data):
     _save(self, topic, partition, data)
-    if os.path.exists(os.environ["{CRASH_FLAG}"]):
+    flag = os.environ["{CRASH_FLAG}"]
+    if os.path.exists(flag) and data["next_offset"] > int(open(flag).read()):
         os._exit({CRASH_CODE})
 
 
@@ -82,33 +83,6 @@ def _absent(within_ms: int) -> dict[str, Any]:
 
 def _paired(within_ms: int) -> dict[str, Any]:
     return _rule("paired", _pair(within_ms))
-
-
-def _suspend(proc: subprocess.Popen[bytes], *, resume: bool = False) -> None:
-    """Stops every thread of the worker, as ``docker pause`` does for a container."""
-    if sys.platform == "win32":
-        import ctypes
-
-        kernel, ntdll = ctypes.windll.kernel32, ctypes.windll.ntdll
-        kernel.OpenProcess.restype = ctypes.c_void_p
-        for pid in [proc.pid, *_children(proc.pid)]:
-            handle = ctypes.c_void_p(kernel.OpenProcess(0x0800, False, pid))  # SUSPEND_RESUME
-            try:
-                call = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
-                assert call(handle) == 0
-            finally:
-                kernel.CloseHandle(handle)
-    else:
-        proc.send_signal(signal.SIGCONT if resume else signal.SIGSTOP)
-
-
-def _children(pid: int) -> list[int]:
-    """``python.exe`` of a virtual environment on Windows starts the real one, as a child."""
-    query = f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId"
-    done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, check=True
-    )
-    return [int(line) for line in done.stdout.split()]
 
 
 class _Timed(_Run):
@@ -128,7 +102,7 @@ class _Timed(_Run):
     def close(self) -> None:
         for proc in self.suspended:
             if proc.poll() is None:
-                _suspend(proc, resume=True)
+                suspend(proc, resume=True)
         super().close()
 
     def rule(self, rule: dict[str, Any], topics: dict[str, str] | None = None) -> None:
@@ -136,11 +110,11 @@ class _Timed(_Run):
         super().rule(rule, topics)
 
     def pause(self, proc: subprocess.Popen[bytes]) -> None:
-        _suspend(proc)
+        suspend(proc)
         self.suspended.append(proc)
 
     def unpause(self, proc: subprocess.Popen[bytes]) -> None:
-        _suspend(proc, resume=True)
+        suspend(proc, resume=True)
         self.suspended.remove(proc)
 
     def events(self, t: str, orders: Any) -> None:
@@ -219,6 +193,8 @@ def test_worker_paused_with_traffic(timed: _Timed, pause_s: int) -> None:
         timed.events("B", orders[::2])
         timed.events("X", [0])
         _wait(lambda w=wave: time.monotonic() - paused > pause_s * (w + 1) / 3, "the pause")
+    # the orders of the first two waves were due long ago: a worker that runs would have sent them
+    assert timed.orders("absent") == [1, 3, 5, 7, 9], "the worker was not paused"
     timed.unpause(worker)
 
     absent = [n for n in range(40) if n % 2]
@@ -247,11 +223,11 @@ def test_owner_killed_between_save_and_commit(
         within = 8000
         run.rule(_absent(within))
         run.rule(_paired(within))
-        worker = run.start()
+        worker = run.start(None, *QUICK_REBALANCE)
         run.wait_metric(worker, "partitions_owned", 1)
         run.events("A", range(5))
         run.wait_saved()
-        flag.touch()
+        flag.write_text(str(_committed(run)), encoding="utf-8")
         run.events("B", [0])  # saved, then the worker dies
         assert worker.wait(timeout=60) == CRASH_CODE
         saved = FileSnapshotStore(tmp_path / "state").load(run.topics["events"], 0)
@@ -259,7 +235,7 @@ def test_owner_killed_between_save_and_commit(
         run.events("B", [1])
         run.events("A", [5, 6])
         flag.unlink()
-        run.start()
+        run.start(None, *QUICK_REBALANCE)  # the dead one is still a member
         run.events("B", [5])
         run.wait_orders("absent", [2, 3, 4, 6])
         assert run.orders("paired") == [0, 1, 5]
@@ -399,7 +375,10 @@ def test_switch_of_the_setting_with_open_runs(tmp_path: Path) -> None:
 
 def test_two_owners_for_a_moment(timed: _Timed) -> None:
     """The owner stops for longer than its session; another worker takes the partition over and
-    the first one goes on. It may send an alert again, with the same ``match_id``, but no other."""
+    the first one goes on. Spec 4.7 allows repeated alerts with the same ``match_id`` and no other.
+    Here none is repeated: after a stall the first worker confirms that it still owns the partition
+    before it processes anything (``confirm_ownership``, spec 4.5), so this tests that guard, not a
+    real overlap of two owners that both send."""
     within = 8000
     timed.rule(_absent(within))
     timed.rule(_paired(within))
@@ -413,6 +392,7 @@ def test_two_owners_for_a_moment(timed: _Timed) -> None:
     timed.events("B", [0, 1])
     timed.events("A", [5, 6])
     timed.wait_metric(second, "records", 4)
+    assert timed.metrics(first) == {}, "the first worker was not paused: it answers"
     timed.unpause(first)
     timed.events("B", [5])
     timed.wait_orders("absent", [2, 3, 4, 6])
@@ -421,4 +401,5 @@ def test_two_owners_for_a_moment(timed: _Timed) -> None:
     report = compare(replay(rules, dump), alerts, LATE_MS)
     assert not report.missing and not report.false, report
     assert not report.differs, report
-    print(f"repeated alerts: {report.repeated}")
+    assert report.repeated == 0, report
+    assert first.poll() is None, "the first worker died after it went on"
