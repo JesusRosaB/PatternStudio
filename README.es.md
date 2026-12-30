@@ -552,9 +552,12 @@ topic `patternstudio.config` (`serve --config-topic`), así que cualquiera acept
 momento después. Pon un balanceador de carga delante, o da al cliente de Python las tres direcciones:
 
 ```python
-with Client(["https://node1:8000", "https://node2:8000", "https://node3:8000"], token, verify="ca.pem") as client:
+with Client(["https://node1:8000", "https://node2:8000", "https://node3:8000"], token, verify="ca.pem", timeout_s=40) as client:
     ...
 ```
+
+`timeout_s=40` es más que los 30 s que estas APIs esperan a que Kafka confirme los eventos (`INGEST_TIMEOUT_S`); con
+los 15 s por defecto el cliente podría rendirse antes de saber qué eventos se guardaron.
 
 La guía, desde los certificados hasta una máquina perdida, es
 [Three machines](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/high-availability.md) (en inglés).

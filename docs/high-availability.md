@@ -813,12 +813,14 @@ HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the f
 ```python
 from patternstudio.sdk import Client
 
-with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem") as client:
+with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem", timeout_s=40) as client:
     print(client.health())
 ```
 
-Its timeout is 15 s, longer than the API's `INGEST_TIMEOUT_S` (10 s); with your own `http=httpx.Client(...)` keep its timeout above
-that too, or the client gives up before it learns which events were stored. Without a load balancer, give the SDK the three addresses
+`timeout_s=40`: the default timeout of the SDK is 15 s, shorter than the API's `INGEST_TIMEOUT_S` (30 s) in
+`docker-compose.ha.yml`. A client whose timeout is shorter gives up while the API still waits for Kafka, for instance during
+a change of a partition leader, and does not learn which events were stored; sending them again can store them twice. With
+your own `http=httpx.Client(...)` keep its timeout above `INGEST_TIMEOUT_S` too, and so do clients in other languages. Without a load balancer, give the SDK the three addresses
 instead: [The SDK with several instances](api.md#the-sdk-with-several-instances).
 
 **When an API goes away.** A process that is stopped or killed refuses connections at once:

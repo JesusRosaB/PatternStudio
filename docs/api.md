@@ -381,7 +381,8 @@ rejections**; always check them.
   again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
 - **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
   answer comes and does not learn which events were stored. That of the Python SDK is 15 s, longer than
-  the default of the server: with a higher `INGEST_TIMEOUT_S` use `Client(url, token, timeout_s=...)` above it.
+  the default of the server: with a higher `INGEST_TIMEOUT_S` use `Client(url, token, timeout_s=...)` above it
+  (`timeout_s=40` for the 30 s of `docker-compose.ha.yml`).
 - Requests that wait for the broker take up connections, so at most half of `MAX_CONNECTIONS` may do so.
   The next one gets 503 `ingest_busy` at once, with `Retry-After: 1`, and nothing of it was stored. This
   holds for the embedded mode too.
@@ -752,7 +753,7 @@ with Client("http://127.0.0.1:8000", token) as client:
   through a proxy, pass your own `http=httpx.Client(proxy=...)`; then the proxy gets the requests too, and with
   `http://` addresses it reads the token.
 - **Timeout.** `timeout_s` is 15 s, longer than the default `INGEST_TIMEOUT_S` of the server. Raise it above a
-  higher `INGEST_TIMEOUT_S`.
+  higher `INGEST_TIMEOUT_S`: `docker-compose.ha.yml` sets 30 s, so use `timeout_s=40` there.
 - **TLS.** `verify=` takes `False`, the path of a CA file or an `ssl.SSLContext`, for an API that serves a
   certificate of a private CA (`serve --tls-cert`): `Client("https://node1:8000", token, verify="ca.pem")`. With
   your own `http=httpx.Client(...)` set it there instead; giving both is a `ValueError`, and so is `verify` with
@@ -765,7 +766,7 @@ Give the client the addresses of all instances of one deployment, all `http` or 
 
 ```python
 addresses = ["https://node1:8000", "https://node2:8000", "https://node3:8000"]
-with Client(addresses, token, verify="ca.pem") as client:
+with Client(addresses, token, verify="ca.pem", timeout_s=40) as client:  # above INGEST_TIMEOUT_S: 30 s in docker-compose.ha.yml
     ...
 ```
 
