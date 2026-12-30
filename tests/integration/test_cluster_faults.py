@@ -6,6 +6,7 @@ on this machine.
 
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 import time
@@ -172,6 +173,84 @@ def test_only_labelled_containers_are_touched(monkeypatch: pytest.MonkeyPatch, f
     with pytest.raises(RuntimeError, match="patternstudio-lab=1"):
         getattr(Cluster(), fault)(1)
     assert done == []
+
+
+class _Clock:
+    """``time`` for ``cluster.py``: a sleep only moves the clock on."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_a_broker_that_stops_by_itself_while_it_is_healed_is_started_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kafka 4.1 can end its own process some seconds after a pause: "Unexpected error in raft
+    IO thread", an IllegalStateException. heal_all had started what was stopped before, and
+    then waited 120 s for a broker that nobody started."""
+    running = {broker: True for broker in BROKERS}
+    done: list[tuple[str, ...]] = []
+
+    def docker(*args: str, stdin: str | None = None) -> str:
+        broker = int(args[-1].removeprefix(f"{cluster_module.PROJECT}-kafka").removesuffix("-1"))
+        if args[:2] == ("container", "inspect"):
+            up = running[broker]
+            state = {"Paused": False, "Running": up, "ExitCode": 0 if up else 1}
+            networks = {"Networks": {cluster_module.NETWORK: {}}}
+            config = {"Labels": {"patternstudio-lab": "1"}}
+            return json.dumps([{"State": state, "NetworkSettings": networks, "Config": config}])
+        done.append(args)
+        running[broker] = args[0] == "start" or running[broker]
+        return ""
+
+    views = itertools.count()
+
+    def view(self: Cluster, broker: int) -> cluster_module.View:
+        if next(views) == 0:
+            running[2] = False  # it answers once more, then its process ends
+        return cluster_module.View(frozenset(b for b, up in running.items() if up), {})
+
+    monkeypatch.setattr(cluster_module, "_docker", docker)
+    monkeypatch.setattr(cluster_module, "time", _Clock())
+    monkeypatch.setattr(Cluster, "_view", view)
+    monkeypatch.setattr(Cluster, "_forwarding_problem", lambda self, broker, body: "")
+    with pytest.warns(UserWarning, match="broker 2 stopped by itself"):
+        Cluster().heal_all()
+    assert done == [("start", f"{cluster_module.PROJECT}-kafka2-1")]
+
+
+def test_a_broker_that_stops_again_is_not_started_without_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    done: list[tuple[str, ...]] = []
+
+    def docker(*args: str, stdin: str | None = None) -> str:
+        if args[:2] == ("container", "inspect"):
+            stopped = args[-1].endswith("kafka2-1")
+            state = {"Paused": False, "Running": not stopped, "ExitCode": 1 if stopped else 0}
+            networks = {"Networks": {cluster_module.NETWORK: {}}}
+            config = {"Labels": {"patternstudio-lab": "1"}}
+            return json.dumps([{"State": state, "NetworkSettings": networks, "Config": config}])
+        done.append(args)
+        return ""
+
+    everyone = cluster_module.View(frozenset(BROKERS), {})
+    monkeypatch.setattr(cluster_module, "_docker", docker)
+    monkeypatch.setattr(cluster_module, "time", _Clock())
+    monkeypatch.setattr(Cluster, "_view", lambda self, broker: everyone)
+    with (
+        pytest.warns(UserWarning, match="broker 2 stopped by itself"),
+        pytest.raises(AssertionError, match="broker 2 stopped again"),
+    ):
+        Cluster().heal_all()
+    starts = [args for args in done if args[0] == "start"]
+    assert len(starts) == 2  # the one of the first pass, and one more
 
 
 def test_one_broker_that_cannot_be_healed_does_not_stop_the_others(
