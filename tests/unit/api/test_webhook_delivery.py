@@ -134,6 +134,7 @@ def world() -> Iterator[World]:
     made = World()
     yield made
     made.close()
+    assert not made.topic.calls_in_callbacks
 
 
 def hold(event: threading.Event, status: int = 200) -> Callable[[str], int]:

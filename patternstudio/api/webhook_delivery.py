@@ -480,6 +480,7 @@ class _Member:
     """At this time the group still had this member."""
     asked_at: float | None = None  # when the commit was sent that has no answer yet
     next_ask: float = 0.0
+    given: int | None = None  # partitions of an assignment whose topic was not counted yet
 
 
 class _GroupError(Exception):
@@ -765,6 +766,8 @@ class WebhookDelivery:
     def _step(self, member: _Member) -> None:
         for msg in self._calls.run(partial(self._poll, member), self._poll_s):
             self._read(member, msg)
+        if member.given is not None:
+            self._recount(member)
         self._ask(member)
         if self._idle is not None and self._idle.check(len(member.owned)):
             raise _NoPartition
@@ -803,12 +806,9 @@ class WebhookDelivery:
     # -- partitions ---------------------------------------------------------------------------
 
     def _assigned(self, member: _Member, consumer: Any, parts: list[Any]) -> None:
+        """In a callback of the consumer, which must not ask the brokers here (see _recount)."""
         if self._member is not member:
             return  # it hung and was given up
-        try:
-            member.partitions = self._count(consumer, _CALL_S)
-        except Exception as exc:  # noqa: BLE001 - it was known a moment ago
-            log.warning("the partitions of the webhooks topic: %s", type(exc).__name__)
         for part in parts:
             part.offset = OFFSET_BEGINNING
         consumer.assign(parts)
@@ -816,7 +816,21 @@ class WebhookDelivery:
         member.entries = {part.partition: {} for part in parts}
         member.contact = member.polled_at
         member.next_ask = 0.0
-        log.info("webhooks: this instance has %d of %d partitions", len(parts), member.partitions)
+        member.given = len(parts)
+
+    def _recount(self, member: _Member) -> None:
+        """The partitions of the topic after an assignment, before any webhook is placed on them.
+        Not in the callback of the assignment: confluent-kafka loses there the state of the poll
+        that runs the callback, so the next callback of that poll (a log line, an error, the
+        answer to a commit) aborts the whole process."""
+        given, member.given = member.given, None
+        try:
+            member.partitions = self._calls.run(partial(self._count, member.consumer), _CALL_S)
+        except ClientHungError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - it was known a moment ago
+            log.warning("the partitions of the webhooks topic: %s", type(exc).__name__)
+        log.info("webhooks: this instance has %d of %d partitions", given, member.partitions)
 
     def _hand_over(self, member: _Member, *, write: bool) -> None:
         """Stop what belongs to this member. ``write``: another owner can go on from here."""
@@ -834,7 +848,7 @@ class WebhookDelivery:
                 if entry is not None and self._state.has_webhook(name):
                     self._write_progress(p, name, entry, runner, now)
             self._with_producer(lambda producer: producer.flush(_FLUSH_S))
-        member.owned, member.entries = {}, {}
+        member.owned, member.entries, member.given = {}, {}, None
 
     def _read(self, member: _Member, msg: Any) -> None:
         err = msg.error()
