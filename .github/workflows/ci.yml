@@ -154,6 +154,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
+      # The proxies of test_replicated_webhooks.py listen on 28192 to 28194, the ports that the brokers advertise.
+      # In the first run of CI another socket had 28192 already: no port that Linux picks by itself is one of them.
+      - run: |
+          sysctl net.ipv4.ip_local_port_range
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=28192-28194
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
       # test_ha_stack.py and test_certificate_renewal.py start brokers of their own: job integration-tls; the
@@ -288,6 +293,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
+      # The proxies of test_replicated_webhooks.py listen on 28192 to 28194, the ports that the brokers advertise.
+      # In the first run of CI another socket had 28192 already: no port that Linux picks by itself is one of them.
+      - run: |
+          sysctl net.ipv4.ip_local_port_range
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=28192-28194
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
       # test_ha_stack.py and test_certificate_renewal.py start brokers of their own: job integration-tls; the
