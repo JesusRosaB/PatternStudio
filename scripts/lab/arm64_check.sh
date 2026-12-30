@@ -85,7 +85,9 @@ build() {
         echo "build_${kind}_size=$(docker image inspect --format '{{.Size}}' "$image" 2>/dev/null)"
         echo "import_$kind=$(docker run --rm --label "$LABEL" --entrypoint python "$image" -c \
             'import platform, confluent_kafka, pydantic_core; print("ok", platform.machine(), "confluent-kafka", confluent_kafka.version()[0], "librdkafka", confluent_kafka.libversion()[0], "pydantic-core", pydantic_core.__version__)' 2>&1 | tail -1)"
-        docker image rm "$image" >/dev/null 2>&1
+        if [ "$(docker image inspect --format '{{index .Config.Labels "patternstudio-lab"}}' "$image" 2>/dev/null)" = 1 ]; then
+            docker image rm "$image" >/dev/null 2>&1
+        fi
     done
 }
 
