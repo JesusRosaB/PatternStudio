@@ -221,6 +221,7 @@ class Verdict:
     report: cmp.Report
     bound: list[tuple[str, list[str]]] = field(default_factory=list)  # of the alerts judged
     took_s: float = 0.0
+    twice: list[str] = field(default_factory=list)  # rule and records with two match_ids
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -230,6 +231,8 @@ class Verdict:
             "missing": len(self.report.missing),
             "false": len(self.report.false),
             "repeated": self.report.repeated,
+            "written twice": len(self.twice),
+            "differ": len(self.report.differs),
             "took_s": round(self.took_s, 1),
         }
 
@@ -362,6 +365,19 @@ class Pins:
             self._send(user, "pin-close")
             self._send(user, "pin-tick")
 
+    def read_by(self, group: str, users: list[str], what: str) -> None:
+        """Wait until the group has committed every event sent so far for these users."""
+        need: dict[int, int] = {}
+        for user in users:
+            for ids in self.sent[user].values():
+                for place in filter(None, map(_id, ids)):
+                    need[place[0]] = max(need.get(place[0], 0), place[1] + 1)
+        _wait(
+            lambda: all(self.kafka.committed(group).get(p, 0) >= o for p, o in need.items()),
+            f"{group} has read the pins of {what}",
+            180,
+        )
+
     def missing(self, users: list[str], bound: list[tuple[str, list[str]]]) -> list[str]:
         """The alerts that the users of one step did not get: open before the step, ended after it."""
         out = []
@@ -405,14 +421,27 @@ class Judge:
             verdict = Verdict(
                 what, len(replay.expected), len(judged), report, bound, time.monotonic() - began
             )
-            if report.false or not report.missing or time.monotonic() - began > limit_s:
+            verdict.twice = _twice(judged)
+            done = report.false or report.differs or verdict.twice or not report.missing
+            if done or time.monotonic() - began > limit_s:
                 break
             time.sleep(5)  # the workers have not got there yet
         print(f"{what}: {verdict.summary()}")
         self.verdicts.append(verdict)
         assert verdict.expected > 0
         assert report.missing == report.false == [], (what, report.missing[:10], report.false[:10])
+        # a copy of an alert has its match_id (design 1); a second match_id is a second alert
+        assert verdict.twice == [], (what, verdict.twice[:10])
+        assert report.differs == [], (what, report.differs[:10])
         return verdict
+
+
+def _twice(alerts: list[dict[str, Any]]) -> list[str]:
+    """Rule and records that came with more than one ``match_id``: written again, not copied."""
+    ids: dict[str, set[str]] = {}
+    for alert in alerts:
+        ids.setdefault(str(alert["match_id"]), set()).add(str(alert.get("raw_match_id")))
+    return sorted(key for key, raw in ids.items() if len(raw) > 1)
 
 
 # ------------------------------------------------------------------------------------------- Docker
@@ -546,7 +575,13 @@ class Stack:
 
     # ------------------------------------------------------------ containers of 2.1 (and of 2.0, beside the stack)
     def run(
-        self, name: str, image: str, *args: str, port: int | None = None, volume: str = ""
+        self,
+        name: str,
+        image: str,
+        *args: str,
+        port: int | None = None,
+        volume: str = "",
+        memory: str = "512m",
     ) -> str:
         container = f"{self.name}-{name}"
         env = [
@@ -569,9 +604,20 @@ class Stack:
             container,
             "--network",
             self.network,
+            # what the Compose file of 2.0.0 gives its containers, as the guide runs them
             "--read-only",
             "--tmpfs",
             "/tmp",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--memory",
+            memory,
+            "--log-opt",
+            "max-size=10m",
+            "--log-opt",
+            "max-file=3",
             *env,
             *published,
             *mounted,
@@ -657,6 +703,7 @@ class Stack:
             *more,
             port=8000,
             volume=volume,
+            memory="1g",
         )
         if client:
             new = self._client(self.port_of(container, 8000))
@@ -839,14 +886,25 @@ def test_upgrade_from_2_0_0_step_by_step(stack: Stack, tmp_path: Path) -> None:
     judge, pins = Judge(kafka), Pins(kafka)
     generator = Generator(stack.bootstrap, tmp_path)
 
+    def save_report() -> None:
+        """After every step too: a run that CI kills on its time limit leaves what it had."""
+        report["checks"] = [v.summary() for v in judge.verdicts]
+        if LOGS:
+            Path(LOGS).mkdir(parents=True, exist_ok=True)
+            (Path(LOGS) / "upgrade-report.json").write_text(
+                json.dumps(report, indent=2), encoding="utf-8"
+            )
+
     def step(label: str, work: Callable[[], None]) -> None:
         users = pins.begin(label)
+        pins.read_by(GROUP, users, label)  # the runs are open in the workers, not only in the log
         began = time.monotonic()
         work()
         pins.end(users)
         verdict = judge.check(f"after {label}")
         assert pins.missing(users, verdict.bound) == [], label
         report.setdefault("steps", {})[label] = round(time.monotonic() - began, 1)
+        save_report()
 
     changes: RuleChanges | None = None
     try:
@@ -1072,17 +1130,15 @@ def test_upgrade_from_2_0_0_step_by_step(stack: Stack, tmp_path: Path) -> None:
         step("step 6", step6)
         changes.stop()
         report["rule changes"] = {"done": changes.done, "refused": changes.refused[:5]}
+        # no event after the ends of this check: every alert is judged, also those of the last events
+        generator.stop()
+        judge.check("after the traffic stopped")
     finally:
         generator.stop()
         if changes is not None:
             changes.stop()
-        report["checks"] = [v.summary() for v in judge.verdicts]
+        save_report()
         print(json.dumps(report, indent=2))
-        if LOGS:
-            Path(LOGS).mkdir(parents=True, exist_ok=True)
-            (Path(LOGS) / "upgrade-report.json").write_text(
-                json.dumps(report, indent=2), encoding="utf-8"
-            )
     lost = generator.lost(kafka.dump(EVENTS))
     assert lost == [], f"{len(lost)} confirmed events are not in the topic"
 
@@ -1141,7 +1197,9 @@ def _a_2_0_worker_loses_its_open_runs(stack: Stack, kafka: Kafka, pins: Pins) ->
         180,
     )
     pins.end(users)
-    time.sleep(30)
+    pins.read_by(
+        group, users, "the side worker of 2.0"
+    )  # past the closing events: no alert to come
     lost = pins.missing(users, [b for b in map(_bound, kafka.read(alerts)) if b])
     stack.stop(old)
     # every one of its sequences and windows was open when the worker of 2.0 took over, and is lost

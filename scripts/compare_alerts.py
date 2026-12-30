@@ -45,7 +45,10 @@ the workers time each event by their own clock when they read it, and that time 
 the records that they bind (``event_ids``, ``topic:partition:offset``), takes the time of a
 ``CreateTime`` record from the record, and compares neither ``ts_ms`` nor lateness. It judges only
 rules whose alerts do not depend on the exact time of an event: filters, and sequences, windows
-and absences whose limits are far from the gaps between their events.
+and absences whose limits are far from the gaps between their events. Two matches of one rule over
+the same records are one alert for it: a rule that can match the same records twice is not judged
+right. Each alert keeps its own ``match_id`` as ``raw_match_id``, so that copies of one alert can be
+told from two alerts of the same records.
 """
 
 from __future__ import annotations
@@ -269,9 +272,10 @@ def _slim(alert: dict[str, Any]) -> dict[str, Any]:
 
 def by_event_ids(alert: dict[str, Any]) -> dict[str, Any]:
     """:func:`_slim` with the rule and the bound records in place of ``match_id``, and no times
-    (module doc, ``--by-event-ids``). An alert without ``event_ids`` keeps its ``match_id``,
-    which then matches nothing."""
+    (module doc, ``--by-event-ids``), and the ``match_id`` of the alert as ``raw_match_id``. An
+    alert without ``event_ids`` keeps its ``match_id``, which then matches nothing."""
     out = _slim(alert)
+    out["raw_match_id"] = alert.get("match_id")
     ids = alert.get("event_ids")
     if isinstance(ids, list):
         out["match_id"] = json.dumps([alert.get("rule_id"), [str(i) for i in ids]])

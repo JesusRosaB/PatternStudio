@@ -357,11 +357,13 @@ and a webhook, and lets 20 events a second flow into Kafka the whole time. After
 events topic: none missing, none false. Sequences, windows and absences that were open before a step end after it with their alert. In
 step 2, workers of 2.0 and 2.1 give partitions to each other in both directions for 5 minutes (an hour in the lab, not run yet),
 everything goes back to 2.0 once, and forward again. It ran on one computer (amd64) with one broker; arm64 is still to be run. The
-commands below are those of the test, for that stack: the directory of 2.0 with its running stack, and a copy of 2.1 beside it.
+commands of steps 1 to 6 below are those of the test, for that stack: the directory of 2.0 with its running stack, and a copy of 2.1
+beside it. Not run by the test: the setup lines just below (the test knows its network and volume, and builds its own images), the
+other way of step 2 with the Compose file of 2.1, and permissions (the Compose files have none).
 
 ```bash
 cd patternstudio-2.0                          # the directory from which the stack of 2.0 runs
-alias old='docker compose -f docker-compose.runtime.yml'
+old() { docker compose -f docker-compose.runtime.yml "$@"; }
 net=$(old ps -q kafka | xargs docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}')
 data=${net%_default}_api-data                 # the volume with the SQLite file of the API
 kt() { tool=$1; shift; old exec -T kafka /opt/kafka/bin/$tool --bootstrap-server localhost:9092 "$@"; }
@@ -387,11 +389,12 @@ DescribeConfigs, Read on the groups with the prefix `patternstudio-api-` (the we
 those with the prefix `patternstudio-config-`, and Write on the transactional id `patternstudio.config-writer`.
 
 **2. The workers, one by one.** Every worker of 2.0, also those on other machines (`docker-compose.worker.yml`). Stop one and start one
-of 2.1 with the same options:
+of 2.1 with the options and the container settings of the Compose file of 2.0:
 
 ```bash
 old stop worker-1
 docker run -d --name worker21-1 --network $net --restart unless-stopped --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges:true --memory 512m --log-opt max-size=10m --log-opt max-file=3 \
   patternstudio-runtime:2.1 worker --bootstrap=kafka:9092 --events=patternstudio.events=default \
   --state-topic=patternstudio.state --group=patternstudio-worker --dead-letter-topic=patternstudio.dead-letter \
   --state-ttl-ms=86400000 --metrics-port=9100 --metrics-host=0.0.0.0 --consumer-config=session.timeout.ms=10000
@@ -403,10 +406,19 @@ compatible in both directions, so a partition that moves keeps its open sequence
 `docker rm -f worker21-1 && old start worker-1`. A worker of 2.1 warns that the events topic has `CreateTime`; that is right until
 step 3.
 
-**With the Compose file of 2.1** (`docker compose -f docker-compose.runtime.yml up -d --build --no-deps worker-1 worker-2` in the copy
-of 2.1) the workers get `--shared-events` at once, which is step 6 for them. That works, but then **every worker, also on the other
-machines, must be 2.1 before any API of 2.1 starts**. Nothing detects a wrong order: a worker without `--shared-events` accepts a rule
-that joins streams it is not given, and can alert falsely after a partition moves.
+**With the Compose file of 2.1 (not run by the test).** In place of the `docker run` commands, Compose can replace the workers. It must
+be the project of 2.0, so that the new workers are in its network and take over its ports 9101 and 9102: name it with `-p`, from the
+directory of 2.0.
+
+```bash
+docker compose -p ${net%_default} -f ../patternstudio-2.1/docker-compose.runtime.yml up -d --build --no-deps worker-1 worker-2
+```
+
+Compose stops each worker of 2.0 and starts the one of 2.1 in its place, both at once: 2.0 and 2.1 do not run together, and the open
+runs go over in the snapshots. `--build` gives the images of 2.1 the tag `patternstudio-runtime:dev` of the images of 2.0, so going
+back then needs the images of 2.0 built again from 2.0. The workers of 2.1 get `--shared-events` at once, which is step 6 for them.
+Then **every worker, also on the other machines, must be 2.1 before any API of 2.1 starts**. Nothing detects a wrong order: a worker
+without `--shared-events` accepts a rule that joins streams it is not given, and can alert falsely after a partition moves.
 
 **3. Broker time, when every worker is 2.1, runs and has caught up.** Look at the lag first; then the setting:
 
@@ -451,7 +463,9 @@ kt kafka-topics.sh --create --topic patternstudio.config --partitions 1 --replic
 kt kafka-topics.sh --create --topic patternstudio.webhooks --partitions 12 --replication-factor 1 --config cleanup.policy=compact
 old stop api
 docker run -d --name api21-1 --network $net --restart unless-stopped -p 127.0.0.1:8001:8000 -v $data:/import:ro \
-  -e PATTERNSTUDIO_API_TOKENS -e PATTERNSTUDIO_API_EVENT_KEY_FIELDS=sensor_id patternstudio-api:2.1 serve \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true --memory 1g \
+  --log-opt max-size=10m --log-opt max-file=3 -e PATTERNSTUDIO_API_TOKENS -e PATTERNSTUDIO_API_EVENT_KEY_FIELDS=sensor_id \
+  patternstudio-api:2.1 serve \
   --host=0.0.0.0 --port=8000 --bootstrap=kafka:9092 --config-topic=patternstudio.config \
   --events-topic=patternstudio.events=default --rules-topic=patternstudio.rules --alerts-topic=patternstudio.alerts \
   --webhooks-topic=patternstudio.webhooks --import-db=/import/rules.db
@@ -484,7 +498,7 @@ are on every instance.
   its changes in transactions. While one is open, the end of the rules topic is ahead of what a worker of 2.0 can read; if that lasts
   2 s, its rule reader takes it for missing changes, connects again and logs `rule changes are late ... connecting again`, which costs
   only that line. In the test a worker of 2.0 beside the three APIs, with a change of a rule every second, gave the right alerts and
-  did not connect again once, in two runs of 35 and 38 changes. It also takes the time markers for bad events (`value is not JSON`),
+  did not connect again once, in four runs of 35 to 39 changes. It also takes the time markers for bad events (`value is not JSON`),
   as above.
 
 **6. If wanted: one events topic for several streams.** First the workers, one by one, with `--shared-events=patternstudio.events=default`

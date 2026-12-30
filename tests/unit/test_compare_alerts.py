@@ -428,6 +428,13 @@ def test_by_event_ids_names_the_rule_and_the_records(tmp_path) -> None:
     assert cmp.by_event_ids({"match_id": "m", "rule_id": "r"})["match_id"] == "m"
 
 
+def test_by_event_ids_keeps_the_match_id_of_the_alert() -> None:
+    alert = {"match_id": "m-1", "rule_id": "r", "event_ids": ["events:0:4"]}
+    kept = cmp.by_event_ids(alert)
+    assert kept["match_id"] == json.dumps(["r", ["events:0:4"]])
+    assert kept["raw_match_id"] == "m-1"  # tells a copy (same) from a second alert (other)
+
+
 def test_exit_code_and_report(tmp_path) -> None:
     events = [record(0, ORDER, T0)]
     alert = next(iter(cmp.replay(changes(single()), events).values()))
