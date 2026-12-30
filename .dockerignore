@@ -28,3 +28,6 @@ tests/benchmarks/env.*
 ca.pem
 pki
 env
+# local to one machine, never part of an image
+devices.json
+.claude
