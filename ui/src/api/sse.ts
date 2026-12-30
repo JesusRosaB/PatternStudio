@@ -4,25 +4,31 @@ import { api, authHeaders } from "./client";
 import { parseJson } from "./json";
 
 export interface SseEvent {
+  /** "" for a frame with only an id, which moves the position: the stream of a server with a
+   * config topic sends one when it opens and in place of heartbeats. */
   event: string;
   data: string;
   /** The last id seen, which an event without one keeps. */
   id: string | null;
 }
 
-/** Feed it text in pieces of any size; it returns the events that are complete. */
+/** Feed it text in pieces of any size; it returns the events that are complete, and the frames
+ * that only set an id. */
 export function sseParser(): (chunk: string) => SseEvent[] {
   let buffer = "";
   let scanned = 0; // no line break before this position
   let event = "";
   let data: string[] = [];
   let id: string | null = null;
+  let idSet = false; // in this frame
 
   function line(text: string, out: SseEvent[]): void {
     if (text === "") {
       if (data.length > 0) out.push({ event: event || "message", data: data.join("\n"), id });
+      else if (idSet) out.push({ event: "", data: "", id });
       event = "";
       data = [];
+      idSet = false;
       return;
     }
     const colon = text.indexOf(":");
@@ -31,7 +37,10 @@ export function sseParser(): (chunk: string) => SseEvent[] {
     const value = colon < 0 ? "" : text.slice(colon + 1).replace(/^ /, "");
     if (field === "event") event = value;
     else if (field === "data") data.push(value);
-    else if (field === "id" && !value.includes("\0")) id = value;
+    else if (field === "id" && !value.includes("\0")) {
+      id = value;
+      idSet = true;
+    }
   }
 
   return (chunk) => {
@@ -60,12 +69,15 @@ export type StreamState = "open" | "retrying" | "denied";
 
 export interface StreamOptions<A> {
   ruleId?: string;
-  /** Start after this alert: `latest_seq` of `GET /v2/alerts`, or 0 for all that are kept. Needed,
-   * as without a position the alerts of an interruption before the first one would be lost. */
-  after: number;
+  /** Start after this alert: `latest_cursor` of `GET /v2/alerts`, sent as it is. Needed, as
+   * without a position the alerts of an interruption before the first one would be lost. With a
+   * config topic it is a cursor that means the same on every instance, else a number of the one
+   * server ("0" for all that it keeps). */
+  after: string;
   onAlert(alert: A): void;
   onState(state: StreamState): void;
-  /** Alerts between the last one received and the next one are lost, or the server restarted. */
+  /** Alerts between the last one received and the next one are lost: the server restarted, or
+   * retention removed them from the alerts topic, or that topic was created again. */
   onGap?(): void;
 }
 
@@ -109,7 +121,7 @@ function guard(action: () => void): void {
 
 async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> {
   const query = opts.ruleId === undefined ? "" : `?rule_id=${encodeURIComponent(opts.ruleId)}`;
-  let lastId = String(opts.after);
+  let lastId = opts.after;
   let failures = 0;
   let silenceMs = FIRST_SILENCE_MS;
   let state: StreamState | null = null;
@@ -120,14 +132,19 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
   };
 
   const handle = ({ event, data, id }: SseEvent) => {
-    if (event === "alert") {
+    if (event === "alert" || event === "") {
       if (id !== null) lastId = id; // first: an alert that fails is not asked for again
-      opts.onAlert(parseJson(data) as A);
+      if (event === "alert") opts.onAlert(parseJson(data) as A);
     } else if (event === "gap") {
-      // After a restart the numbers start again at 1: our old id would skip new alerts.
-      const { oldest_seq } = parseJson(data) as { oldest_seq: unknown };
-      if (!Number.isSafeInteger(oldest_seq)) throw new Error("a gap without a position");
-      lastId = String((oldest_seq as number) - 1);
+      const { cursor, oldest_seq } = parseJson(data) as { cursor?: unknown; oldest_seq?: unknown };
+      if (typeof cursor === "string" && cursor !== "") {
+        lastId = cursor; // with a config topic: go on from there, on any instance
+      } else if (Number.isSafeInteger(oldest_seq)) {
+        // After a restart the numbers start again at 1: our old id would skip new alerts.
+        lastId = String((oldest_seq as number) - 1);
+      } else {
+        throw new Error("a gap without a position");
+      }
       opts.onGap?.();
     }
   };
@@ -150,7 +167,12 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
     let refused = false;
     try {
       const response = await fetch(`/v2/alerts/stream${query}`, {
-        headers: { Accept: "text/event-stream", "Last-Event-ID": lastId, ...authHeaders(token) },
+        // an empty id means none, as in the standard: the stream then starts with new alerts
+        headers: {
+          Accept: "text/event-stream",
+          ...(lastId === "" ? {} : { "Last-Event-ID": lastId }),
+          ...authHeaders(token),
+        },
         cache: "no-store",
         signal: connection.signal,
       }).catch(() => null);

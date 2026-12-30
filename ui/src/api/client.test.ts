@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { setLang } from "../i18n";
 import { session } from "../state/session";
 import { json, refused, stubServer } from "../test-server";
@@ -13,6 +13,9 @@ const caught = (promise: Promise<unknown>) =>
 beforeEach(() => {
   sessionStorage.clear();
   session.reset();
+});
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 test("sends the bearer header and lossless JSON, and never the token in the URL", async () => {
@@ -118,4 +121,81 @@ test("asks for messages in the language of the console", async () => {
   setLang("en");
   await api.get("/v2/rules");
   expect(calls.map((c) => c.headers.get("Accept-Language"))).toEqual(["es", "en"]);
+});
+
+const POSITION = "PatternStudio-Config-Position";
+const at = (position: string | null, body: object = {}, status = 200) => {
+  const response = json(body, status);
+  if (position !== null) response.headers.set(POSITION, position);
+  return response;
+};
+const notCaughtUp = () => {
+  const response = json({ error: { code: "not_caught_up", message: "not yet", details: null } }, 503);
+  response.headers.set("Retry-After", "1");
+  return response;
+};
+
+test("sends the highest config position that it saw, also after a reload", async () => {
+  const answers = [at("5"), at("3"), at("x"), at("99999999999999999999"), at(null), at("7"), at(null)];
+  const calls = stubServer(() => answers.shift()!);
+  for (let i = 0; i < 7; i++) await api.get("/v2/rules");
+  expect(calls.map((c) => c.headers.get(POSITION))).toEqual([null, "5", "5", "5", "5", "5", "7"]);
+  session.reset(); // a reload keeps the session storage of the tab
+  const later = stubServer(() => json({}));
+  await api.get("/v2/streams");
+  expect(later[0]!.headers.get(POSITION)).toBe("7");
+});
+
+test("a position from a change is sent with the next read", async () => {
+  const calls = stubServer((c) => (c.method === "POST" ? at("12", {}, 201) : json({})));
+  await api.post("/v2/rules", { id: "a" });
+  await api.get("/v2/rules/a");
+  expect(calls[1]!.headers.get(POSITION)).toBe("12");
+});
+
+test("not_caught_up is tried again once", async () => {
+  vi.useFakeTimers();
+  stubServer(() => at("4"));
+  await api.get("/v2/rules");
+  const answers = [notCaughtUp(), json({ rules: [1] })];
+  const calls = stubServer(() => answers.shift()!);
+  const read = api.get("/v2/rules");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await read).toEqual({ rules: [1] });
+  expect(calls).toHaveLength(2);
+  expect(calls.map((c) => c.headers.get(POSITION))).toEqual(["4", "4"]);
+});
+
+test("a position that the server does not reach is dropped after the second try", async () => {
+  vi.useFakeTimers();
+  stubServer(() => at("40"));
+  await api.get("/v2/rules");
+  const calls = stubServer(() => notCaughtUp());
+  const read = caught(api.get("/v2/rules"));
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await read).toMatchObject({ status: 503, code: "not_caught_up" });
+  expect(calls).toHaveLength(2);
+  const next = stubServer(() => json({}));
+  await api.get("/v2/rules");
+  expect(next[0]!.headers.get(POSITION)).toBeNull();
+});
+
+test("a stale answer is noted in the session, and a fresh one clears it", async () => {
+  const stale = (status = 200) => {
+    const response = json(status === 200 ? { rules: [] } : { error: { code: "not_found", message: "x" } }, status);
+    response.headers.set("PatternStudio-Stale", "42");
+    return response;
+  };
+  stubServer(() => stale());
+  await api.get("/v2/rules");
+  expect(session.get().stale).toBe(42);
+  stubServer(() => json({ status: "ok" }));
+  await api.get("/v2/health"); // says nothing about the state of the rules
+  expect(session.get().stale).toBe(42);
+  stubServer(() => json({ streams: [] }));
+  await api.get("/v2/streams");
+  expect(session.get().stale).toBeNull();
+  stubServer(() => stale(404));
+  await caught(api.get("/v2/webhooks/none"));
+  expect(session.get().stale).toBe(42);
 });

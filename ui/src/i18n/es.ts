@@ -30,6 +30,7 @@ export const es: Messages = {
 
   "banner.denied": "El servidor no acepta el token de esta pestaña, o no hay ninguno. No se pierde nada de lo que has escrito.",
   "banner.offline": "El servidor no responde. Lo que has escrito sigue en esta página.",
+  "banner.stale": "Esta instancia del servidor no ha podido confirmar su estado desde hace {s} s: las reglas, los streams y los webhooks pueden no estar al día, y no acepta cambios hasta que pueda. No se pierde nada de lo que has escrito.",
 
   "token.title": "Conectar con PatternStudio",
   "token.intro": "Introduce uno de los tokens de la API con los que se inició el servidor.",
@@ -572,7 +573,7 @@ export const es: Messages = {
   "alerts.pause": "Pausar",
   "alerts.resume": "Reanudar",
   "alerts.waiting": "Nuevas: {n}",
-  "alerts.gap": "Faltan algunas alertas: el servidor se ha reiniciado, o había más de las que guarda.",
+  "alerts.gap": "Faltan algunas alertas: el servidor se ha reiniciado, había más de las que guarda, fueron borradas por la retención, o el topic se creó de nuevo.",
   "alerts.rule": "Regla",
   "alerts.rule.all": "Todas las reglas",
   "alerts.severity": "Severidad",
@@ -635,7 +636,7 @@ export const es: Messages = {
   "streams.save": "Guardar",
 
   "webhooks.title": "Webhooks",
-  "webhooks.intro": "El servidor puede enviar cada alerta a otro programa, en la dirección que indiques. Olvida estas direcciones cuando se reinicia.",
+  "webhooks.intro": "El servidor puede enviar cada alerta a otro programa, en la dirección que indiques. Con un topic de configuración guarda estas direcciones en Kafka; sin él las olvida cuando se reinicia.",
   "webhooks.empty": "Las alertas aún no se envían a ningún sitio.",
   "webhooks.add": "Añadir un webhook",
   "webhooks.delete": "Borrar {name}",

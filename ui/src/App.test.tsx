@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
+import { api } from "./api/client";
 import { App } from "./App";
 import { openApp } from "./editor/test-app";
 import { setLang } from "./i18n";
@@ -108,6 +109,24 @@ test("a check that fails is shown as such and repeated", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("an instance that could not confirm its state says so, in both languages", async () => {
+  let stale = true;
+  stubServer((c) => {
+    const response = json(c.path === "/v2/health" ? HEALTH : { rules: [], next_after: null });
+    if (stale && c.path.startsWith("/v2/rules")) response.headers.set("PatternStudio-Stale", "75");
+    return response;
+  });
+  window.location.hash = "#/rules";
+  render(<App />);
+  expect(await screen.findByText(/could not confirm its state for 75 s/)).toBeTruthy();
+  act(() => setLang("es"));
+  expect(await screen.findByText(/no ha podido confirmar su estado desde hace 75 s/)).toBeTruthy();
+  stale = false;
+  act(() => setLang("en"));
+  await act(() => api.get("/v2/rules"));
+  await waitFor(() => expect(screen.queryByText(/could not confirm/)).toBeNull());
 });
 
 test("the side columns have names, to tell them apart", async () => {

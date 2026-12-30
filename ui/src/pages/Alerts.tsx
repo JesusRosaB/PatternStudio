@@ -14,14 +14,21 @@ const MAX_ALERTS = 500;
 /** Alerts that arrive together are shown together, so that many of them do not block the page. */
 const REFRESH_MS = 200;
 
-const keyOf = (a: Alert) => `${String(a.seq)} ${a.match_id}`;
+/** The same alert can come twice, from a worker that restarted or from two instances of the API,
+ * always with its `match_id`. */
+const keyOf = (a: Alert) => a.match_id;
+/** Instances can send the alerts of different partitions in a different order. */
+const timeOf = (a: Alert) => {
+  const time = Number(String(a.ts_ms));
+  return Number.isFinite(time) ? time : 0;
+};
 
-/** Newest first, without repetitions, at most `MAX_ALERTS` of each severity: many of one do not push
- * out the few of another. */
+/** Newest first by `ts_ms` (those of the same time in the order of arrival), without repetitions,
+ * at most `MAX_ALERTS` of each severity: many of one do not push out the few of another. */
 function merge(fresh: Alert[], old: Alert[]): Alert[] {
   const seen = new Set<string>();
   const counts = new Map<string, number>();
-  return [...fresh, ...old].filter((a) => {
+  return [...fresh, ...old].sort((a, b) => timeOf(b) - timeOf(a)).filter((a) => {
     const count = counts.get(a.severity) ?? 0;
     if (count >= MAX_ALERTS || seen.has(keyOf(a))) return false;
     seen.add(keyOf(a));
@@ -51,7 +58,8 @@ function useAlerts(ruleId: string | null, paused: boolean) {
 
   if (load.data && !start) {
     setStart(load.data);
-    setLists({ alerts: ((load.data.alerts ?? []) as unknown as Alert[]).toReversed(), waiting: [] });
+    // oldest first in the answer: those of the same time stay in that order, newest first
+    setLists({ alerts: merge(((load.data.alerts ?? []) as unknown as Alert[]).toReversed(), []), waiting: [] });
   }
 
   const stopped = useRef(paused);
@@ -73,7 +81,7 @@ function useAlerts(ruleId: string | null, paused: boolean) {
       setLists((old) => ({ ...old, [list]: merge(batch, old[list]) }));
     };
     const stop = streamAlerts<Alert>({
-      after: Number(start.latest_seq ?? 0),
+      after: start.latest_cursor,
       ...(ruleId === null ? {} : { ruleId }),
       onAlert(alert) {
         fresh.push(alert);

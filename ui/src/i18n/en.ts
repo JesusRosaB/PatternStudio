@@ -29,6 +29,7 @@ export const en = {
 
   "banner.denied": "The server does not accept the token of this tab, or there is none. Nothing you wrote is lost.",
   "banner.offline": "The server does not answer. What you wrote stays in this page.",
+  "banner.stale": "This instance of the server could not confirm its state for {s} s: rules, streams and webhooks may be out of date, and it refuses changes until it can. Nothing you wrote is lost.",
 
   "token.title": "Connect to PatternStudio",
   "token.intro": "Enter one of the API tokens the server was started with.",
@@ -571,7 +572,7 @@ export const en = {
   "alerts.pause": "Pause",
   "alerts.resume": "Resume",
   "alerts.waiting": "New: {n}",
-  "alerts.gap": "Some alerts are missing here: the server restarted, or there were more than it keeps.",
+  "alerts.gap": "Some alerts are missing here: the server restarted, there were more than it keeps, they were removed by retention, or the topic was created again.",
   "alerts.rule": "Rule",
   "alerts.rule.all": "All rules",
   "alerts.severity": "Severity",
@@ -634,7 +635,7 @@ export const en = {
   "streams.save": "Save",
 
   "webhooks.title": "Webhooks",
-  "webhooks.intro": "The server can send each alert to another program, at an address that you give. It forgets these addresses when it restarts.",
+  "webhooks.intro": "The server can send each alert to another program, at an address that you give. With a config topic it keeps these addresses in Kafka; without one it forgets them when it restarts.",
   "webhooks.empty": "Alerts are not sent anywhere yet.",
   "webhooks.add": "Add a webhook",
   "webhooks.delete": "Delete {name}",
