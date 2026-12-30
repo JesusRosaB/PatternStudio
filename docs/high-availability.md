@@ -698,6 +698,12 @@ when a worker cannot connect.
 The Python SDK takes the addresses of the three APIs, stays on one and goes on at another when it fails, without a load
 balancer: [The SDK with several instances](api.md#the-sdk-with-several-instances).
 
+While Kafka changes a leader, requests that send events wait for it, up to `INGEST_TIMEOUT_S` (30 s). So that many large batches
+cannot fill the 640 MiB of an API meanwhile, the bodies of those requests may hold 32 MiB together
+(`PATTERNSTUDIO_API_MAX_INGEST_BYTES` in `docker-compose.ha.yml`; each byte takes several in memory). Further requests get
+503 `ingest_busy` with `Retry-After: 1` at once, and nothing of them was stored: send them again a moment later (the SDK does not
+do that by itself for events). Raise the value with the memory of the API ([Limits](api.md#limits)).
+
 ## Producers that write to Kafka
 
 They log in as `producer`, with `ca.pem` and the three addresses, and may only write to `patternstudio.events`:

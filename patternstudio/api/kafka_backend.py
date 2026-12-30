@@ -157,6 +157,8 @@ lets more requests for a dead partition take the places of the others before the
 _LOOK_S = 0.25  # how often a request that waits for a late partition counts the others
 _MAX_REST_FACTOR = 4  # of the cooldown, after repeated failures
 _QUEUE_SIZE = "queue.buffering.max.messages"
+_QUEUE_KBYTES = "queue.buffering.max.kbytes"
+MAX_INGEST_BYTES = 64 * 1024 * 1024
 _COUNT_AGE_S = 60.0  # how long the number of partitions is used before it is asked for again
 _COUNT_RETRY_S = 5.0  # the same after no answer
 _COUNT_TIMEOUT_S = 5.0
@@ -368,6 +370,7 @@ class _Publisher:
         max_late: int | None,
         monotonic: Callable[[], float],
         client_config: Mapping[str, Any],
+        queue_kbytes: int | None = None,
     ) -> None:
         self.topic = topic
         self._error_logs = LogLimit()
@@ -377,6 +380,7 @@ class _Publisher:
         self._monotonic = monotonic
         self._conf: dict[str, Any] = {
             _QUEUE_SIZE: 100_000,
+            **({} if queue_kbytes is None else {_QUEUE_KBYTES: queue_kbytes}),
             **client_config,
             "bootstrap.servers": bootstrap,
             "acks": "all",
@@ -743,6 +747,7 @@ class KafkaBackend:
         delivery_timeout_s: float = 10.0,
         ingest_timeout_s: float | None = None,  # of events; None: delivery_timeout_s
         max_late_requests: int = 64,
+        max_ingest_bytes: int = MAX_INGEST_BYTES,
         cooldown_s: float = 5.0,
         start_timeout_s: float = 10.0,
         retry_s: float = 1.0,
@@ -817,6 +822,9 @@ class KafkaBackend:
                 max_late=max_late_requests if of_events else None,
                 monotonic=monotonic,
                 client_config=self._client_config,
+                # the records of the requests that wait, which hold at most ``max_ingest_bytes``,
+                # with room for their keys and headers; not the 1 GiB of librdkafka
+                queue_kbytes=max(1, 2 * max_ingest_bytes // 1024) if of_events else None,
             )
 
         self._of_state = None if rules_from is None else _RulesOfState(rules_from)

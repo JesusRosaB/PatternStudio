@@ -351,6 +351,7 @@ def build_backend(
         max_regex_field_len=settings.max_event_string_len,
         ingest_timeout_s=settings.ingest_timeout_s,
         max_late_requests=max(1, settings.ingest_places // 2),
+        max_ingest_bytes=settings.max_ingest_bytes,
         client_config=connection_config(args.kafka_config_file),
         rules_from=None if replica is None else replica.state,
     )

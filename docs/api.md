@@ -199,6 +199,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
 | Time for the broker to confirm the events of a request (Kafka) | 10 s, at most 120 s | `INGEST_TIMEOUT_S` | the events not confirmed are rejected by index; 503 `backend_unavailable` if none was confirmed |
 | Ingestion requests at once | 128, half of `MAX_CONNECTIONS` | `MAX_CONNECTIONS` | 503 `ingest_busy`, nothing was stored |
+| Bytes of the ingestion requests at once (their `Content-Length`, or `MAX_BODY_BYTES` without one) | 64 MiB, at least `MAX_BODY_BYTES` | `MAX_INGEST_BYTES` | 503 `ingest_busy` with `Retry-After: 1` before the body is read, nothing was stored |
 | Wait for another rule change | 5 s | `RULE_LOCK_TIMEOUT_S` | 503 `rules_busy`, nothing was changed |
 | Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
@@ -386,6 +387,12 @@ rejections**; always check them.
 - Requests that wait for the broker take up connections, so at most half of `MAX_CONNECTIONS` may do so.
   The next one gets 503 `ingest_busy` at once, with `Retry-After: 1`, and nothing of it was stored. This
   holds for the embedded mode too.
+- **Their bodies have a limit too**: `MAX_INGEST_BYTES` (64 MiB) for all ingestion requests together, counted by their
+  `Content-Length` from before the body is read until the answer is sent. A request that does not fit gets the same 503
+  `ingest_busy` at once. Each byte of a body takes several bytes of memory while it waits: parsed, it holds about 6 to
+  10 times its size, and its records wait in the queue of the producer, which holds at most twice `MAX_INGEST_BYTES`
+  (`queue.buffering.max.kbytes`, which `--kafka-config-file` can change). Lower `MAX_INGEST_BYTES` where an API has
+  little memory: `docker-compose.ha.yml` sets 32 MiB for its 640 MiB.
 
 ### Embedded mode
 

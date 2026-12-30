@@ -217,6 +217,7 @@ ES = {
     "dry-run exceeded {s} seconds": "La prueba tardó más de {s} segundos.",
     "the backend could not accept the events": "El servidor no puede recibir eventos ahora.",
     "too many ingestion requests are waiting; nothing was stored": "Hay demasiados envíos de eventos en espera; no se guardó nada.",
+    "too many bytes of events are waiting; nothing was stored": "Hay demasiados bytes de eventos en espera; no se guardó nada.",
     "the server has no permission to read the alerts in Kafka; its log says which one is missing": "El servidor no tiene permiso para leer las alertas en Kafka. Su registro dice cuál falta.",
     "the body must be one JSON object (the event)": "El contenido debe ser un objeto JSON: el evento.",
     "the server has not read the alerts in Kafka yet": "El servidor todavía no ha leído las alertas en Kafka.",

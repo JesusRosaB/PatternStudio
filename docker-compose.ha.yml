@@ -240,6 +240,8 @@ services:
       PATTERNSTUDIO_API_TOKENS: ${PATTERNSTUDIO_API_TOKENS:?the same on the three machines}
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}  # the same on the three machines
       PATTERNSTUDIO_API_INGEST_TIMEOUT_S: 30  # most requests outlast the change of a partition leader
+      # the bodies of the requests that wait for Kafka, together: each byte takes about 6 to 10 in memory
+      PATTERNSTUDIO_API_MAX_INGEST_BYTES: 33554432  # 32 MiB
       PATTERNSTUDIO_API_AI_PROVIDER:  # passed through; unset means no AI generation
       GEMINI_API_KEY:
       PATTERNSTUDIO_API_CONSOLE:  # passed through as well; false turns the web console off

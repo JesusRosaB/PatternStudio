@@ -89,6 +89,9 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
 - **Ingestion per partition**: while a partition has no leader, events of the other partitions are still stored.
   A partition is late when an event has waited 2 s and it confirmed nothing for 2 s; then at most 64 requests wait
   for it. `PATTERNSTUDIO_API_INGEST_TIMEOUT_S` (10 s) bounds the wait.
+- **A limit for the bytes of ingestion requests in flight**: `PATTERNSTUDIO_API_MAX_INGEST_BYTES` (64 MiB; 32 MiB in
+  `docker-compose.ha.yml`), counted by `Content-Length` before the body is read. Above it: 503 `ingest_busy` with
+  `Retry-After: 1`. The queue of the events producer holds at most twice that (`queue.buffering.max.kbytes`).
 - Metrics of the workers: `append_time_steps_back`, `time_markers_written`, `time_marker_errors`,
   `events_without_rule`, `foreign_stream_events`, `partitions_broker_time`, `broker_clock_difference_ms`. Metrics of the API:
   `config_foreign_rule_records_total`, `config_records_unknown_total`, `config_records_unreadable_total`,
