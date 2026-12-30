@@ -199,7 +199,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
 | Time for the broker to confirm the events of a request (Kafka) | 10 s, at most 120 s | `INGEST_TIMEOUT_S` | the events not confirmed are rejected by index; 503 `backend_unavailable` if none was confirmed |
 | Ingestion requests at once | 128, half of `MAX_CONNECTIONS` | `MAX_CONNECTIONS` | 503 `ingest_busy`, nothing was stored |
-| Bytes of the ingestion requests at once (their `Content-Length`, or `MAX_BODY_BYTES` without one) | 64 MiB, at least `MAX_BODY_BYTES` | `MAX_INGEST_BYTES` | 503 `ingest_busy` with `Retry-After: 1` before the body is read, nothing was stored |
+| Bytes of the ingestion requests at once (their `Content-Length`, or `MAX_BODY_BYTES` without one, held from before the body arrives: a slow upload holds its share for up to `REQUEST_BODY_TIMEOUT_S`) | 64 MiB, at least `MAX_BODY_BYTES` | `MAX_INGEST_BYTES` | 503 `ingest_busy` with `Retry-After: 1` before the body is read, nothing was stored |
 | Wait for another rule change | 5 s | `RULE_LOCK_TIMEOUT_S` | 503 `rules_busy`, nothing was changed |
 | Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
@@ -389,7 +389,9 @@ rejections**; always check them.
   holds for the embedded mode too.
 - **Their bodies have a limit too**: `MAX_INGEST_BYTES` (64 MiB) for all ingestion requests together, counted by their
   `Content-Length` from before the body is read until the answer is sent. A request that does not fit gets the same 503
-  `ingest_busy` at once. Each byte of a body takes several bytes of memory while it waits: parsed and queued for the
+  `ingest_busy` at once. So a client that sends its body slowly holds its share all that time, up to
+  `REQUEST_BODY_TIMEOUT_S` (30 s): 32 clients that announce 1 MiB and send it slowly fill the 32 MiB of
+  `docker-compose.ha.yml` for everyone else. Load balancers that limit the connections of one address bound this. Each byte of a body takes several bytes of memory while it waits: parsed and queued for the
   broker, a body of 1 MiB took 3.4 MiB (events with text) to 6.2 MiB (arrays of numbers) in a test with 100 such
   requests at once, of which 64 were let in. The queue of the producer holds at most twice `MAX_INGEST_BYTES`
   (`queue.buffering.max.kbytes`, which `--kafka-config-file` can change). Lower `MAX_INGEST_BYTES` where an API has
