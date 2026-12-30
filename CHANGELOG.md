@@ -53,6 +53,8 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
 - **A rule such as `any_of(default, "cámara 1")`** works with `--events`, but with a shared topic the stream name is
   refused, and the rule is marked `failed`.
 - `INGEST_TIMEOUT_S` of 2 s or less turns off the limit for late partitions (below).
+- **Reload every tab of the web console** that was opened on a 2.0 API before it became 2.1 with `--config-topic`:
+  such a tab does not show that alerts were skipped (a `gap`) until it is reloaded.
 
 ### Added
 
