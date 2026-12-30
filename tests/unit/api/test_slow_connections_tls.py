@@ -349,20 +349,27 @@ def test_a_closing_connection_still_delivers_to_a_slow_reader(tls_server: TlsSer
     assert received.count(b"HTTP/1.1 ") == 351
 
 
-def test_a_slow_reader_is_not_cut(tls_server: TlsServed) -> None:
+def test_a_slow_reader_is_not_cut(certs: TestCerts) -> None:
     """The time starts again whenever the client has made room.
 
     As without TLS, "room" is 64 KiB: asyncio's TLS layer would hold 512 KiB before it pauses, and
-    the client would have to take about that within the read time.
+    the client would have to take about that within the read time. At 200 KB/s one pause lasts
+    about 0.4 s: the read time of the other tests (0.7 s) left too little margin for a runner that
+    stalls the client for a moment, so this one has 2 s, and the client reads for three of them.
     """
-    with _pipelining(tls_server) as sock:
-        wait_until(lambda: _stalled(tls_server) == 1)
-        started, received = time.monotonic(), 0
-        while time.monotonic() < started + 3 * READ_TIMEOUT_S:
+    read_s = 2.0
+    with serving_tls(certs, read_s=read_s) as served, _pipelining(served) as sock:
+        wait_until(lambda: _stalled(served) == 1)
+        started, received, pauses, paused = time.monotonic(), 0, 0, True
+        while time.monotonic() < started + 3 * read_s:
             received += len(_read(sock, 4096))  # 200 KB/s
             time.sleep(0.02)
+            now_paused = _stalled(served) == 1
+            pauses += now_paused and not paused
+            paused = now_paused
         assert received > 0
-        assert tls_server.connections() == 1
+        assert pauses >= 2, "the server must pause again and again, or no time starts again"
+        assert served.connections() == 1
 
 
 class TlsSse(Sse):
