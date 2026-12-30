@@ -98,7 +98,9 @@ no alert came from a wrong version, no worker ended, and at the end the API, the
 
 How long old rules were used: [When a broker is cut off](#when-a-broker-is-cut-off). Events that were stored on the new
 leader while the old one was cut off for 180 s waited less than a second for their alert (those of the other partitions up to 10 s), and 126 s before the consumer asked for the leader every 10 s
-(`topic.metadata.refresh.interval.ms`, which `--consumer-config` changes).
+(`topic.metadata.refresh.interval.ms`, which `--consumer-config` changes). That was not so in a later test, where
+the consumer kept the connection to the old leader during the cut: there the partition gave nothing until the cut ended
+([When a broker is cut off](#when-a-broker-is-cut-off), "What remains too").
 A worker that could not reach one broker for 4 minutes answered 503 on `/healthz` 74 s and 27 s after the cut (two runs), and 200 again 15 s after it ended.
 
 **Repeated on 2026-12-26, before the last corrections of the health check and of the check for a recreated rules topic:**
@@ -375,8 +377,9 @@ last `--metrics-interval-ms` (5 s).
 A worker reads the rules from one broker, the leader of their topic. If that broker is cut off from the others, they choose a new
 leader, but the old one does not know it. It goes on answering that there is nothing new, and a Kafka client that is
 connected to it believes that: it asks only brokers that it is connected to who the leader is. A shorter
-`topic.metadata.refresh.interval.ms` does not help here, because the client asks the same broker. (It does help the consumer of the events, which is
-usually connected to several brokers: the worker sets it to 10 s there.) In a test of seven minutes the workers
+`topic.metadata.refresh.interval.ms` does not help here, because the client asks the same broker. (The worker sets it to 10 s for the consumer of the events,
+which is usually connected to several brokers. That helped in one test, but not in a later one where that consumer
+kept its connection to the old leader: see "What remains too" below.) In a test of seven minutes the workers
 used the old rules all the time, without any error.
 
 So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches. If any of them has
@@ -412,7 +415,8 @@ leader as well. In `tests/integration/test_ha_faults.py` the leader of the rules
 was cut off from the other brokers for 90 s. They chose a new leader after about 15 s, but in three of four runs that partition
 gave no alerts until the cut ended. In the two runs with logs, the worker that read it read nothing of it for that time, and
 `/healthz` answered 503 `events: no progress` after 61 and 62 s. No event was lost: the worker read on once the cut ended, and the alerts of that partition
-came that much later.
+came that much later. The 10 s refresh of the leader did not help, most likely because the consumer asked the old leader, which still named
+itself. Ending such a worker should move its partitions to the others, as above for the rules, but that was not tried.
 
 ## Watermarks and timers
 
