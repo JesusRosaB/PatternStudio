@@ -38,6 +38,14 @@ missed, but each must carry the name of one of its versions.
 
 **Logs of receivers.** One alert per line: the JSON of the alert, ``{"body": alert}``, or the
 lines of a server-sent event stream.
+
+**A topic that had no append times** for a while, as in an upgrade from 2.0: before the switch,
+the workers time each event by their own clock when they read it, and that time is part of the
+``match_id``, so no replay can know it. ``--by-event-ids`` then compares alerts by their rule and
+the records that they bind (``event_ids``, ``topic:partition:offset``), takes the time of a
+``CreateTime`` record from the record, and compares neither ``ts_ms`` nor lateness. It judges only
+rules whose alerts do not depend on the exact time of an event: filters, and sequences, windows
+and absences whose limits are far from the gaps between their events.
 """
 
 from __future__ import annotations
@@ -170,8 +178,11 @@ def _is_marker(record: LogRecord) -> bool:
 class _Partition:
     """One engine and the time of one partition (design 4.2)."""
 
-    def __init__(self, partition: int, rules: Sequence[RuleChange]) -> None:
+    def __init__(
+        self, partition: int, rules: Sequence[RuleChange], create_time: bool = False
+    ) -> None:
         self.partition = partition
+        self.create_time = create_time
         self.engine = Engine()
         self.time: int | None = None
         self.last_offset = -1
@@ -208,10 +219,11 @@ class _Partition:
         return matches + self.engine.on_watermark(end_ms - 1)
 
     def feed(self, record: LogRecord, default_stream: str, max_skew_ms: int | None) -> list[Match]:
-        if not record.append_time:
+        if not record.append_time and not self.create_time:
             raise CompareError(
                 f"offset {record.offset} of partition {record.partition} has no append time: "
-                "set message.timestamp.type=LogAppendTime on the events topic"
+                "set message.timestamp.type=LogAppendTime on the events topic, or compare "
+                "--by-event-ids"
             )
         if record.offset <= self.last_offset:
             raise CompareError(f"partition {record.partition} was not read in order")
@@ -255,6 +267,19 @@ def _slim(alert: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def by_event_ids(alert: dict[str, Any]) -> dict[str, Any]:
+    """:func:`_slim` with the rule and the bound records in place of ``match_id``, and no times
+    (module doc, ``--by-event-ids``). An alert without ``event_ids`` keeps its ``match_id``,
+    which then matches nothing."""
+    out = _slim(alert)
+    ids = alert.get("event_ids")
+    if isinstance(ids, list):
+        out["match_id"] = json.dumps([alert.get("rule_id"), [str(i) for i in ids]])
+    for name in ("ts_ms", "emitted_at_ms"):
+        out.pop(name, None)
+    return out
+
+
 class Replay:
     """The engine over the records as they come, in offset order within each partition."""
 
@@ -265,8 +290,11 @@ class Replay:
         default_stream: str = "default",
         max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
         keep: Callable[[dict[str, Any]], dict[str, Any]] = _whole,
+        create_time: bool = False,
     ) -> None:
+        """``create_time``: replay records without an append time at their own time."""
         self._rules = rules
+        self._create_time = create_time
         self._default_stream = default_stream
         self._max_skew_ms = max_future_skew_ms
         self._keep = keep
@@ -278,13 +306,15 @@ class Replay:
     def _add(self, matches: list[Match], into: dict[str, dict[str, Any]]) -> None:
         for match in matches:
             if match.rule_id not in self._version_only:
-                into[match.match_id] = self._keep(match_to_dict(match))
+                kept = self._keep(match_to_dict(match))
+                into[str(kept["match_id"])] = kept
 
     def feed(self, record: LogRecord) -> None:
         key = (record.topic, record.partition)
         partition = self._partitions.get(key)
         if partition is None:
-            partition = self._partitions[key] = _Partition(record.partition, self._rules)
+            partition = _Partition(record.partition, self._rules, self._create_time)
+            self._partitions[key] = partition
         self._add(partition.feed(record, self._default_stream, self._max_skew_ms), self.expected)
         if self.newest_ms is None or record.ts_ms > self.newest_ms:
             self.newest_ms = record.ts_ms
@@ -304,9 +334,15 @@ def replay_to_end(
     *,
     default_stream: str = "default",
     max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
+    create_time: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """``(expected, overdue)`` of records given in any order (they are sorted, so all are held)."""
-    replayer = Replay(rules, default_stream=default_stream, max_future_skew_ms=max_future_skew_ms)
+    replayer = Replay(
+        rules,
+        default_stream=default_stream,
+        max_future_skew_ms=max_future_skew_ms,
+        create_time=create_time,
+    )
     for record in sorted(records, key=lambda r: (r.topic, r.partition, r.offset)):
         replayer.feed(record)
     return replayer.expected, {} if end_ms is None else replayer.finish(end_ms)
@@ -318,6 +354,7 @@ def replay(
     *,
     default_stream: str = "default",
     max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
+    create_time: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """``match_id -> alert`` of the engine over ``records``, one engine per partition."""
     return replay_to_end(
@@ -326,6 +363,7 @@ def replay(
         None,
         default_stream=default_stream,
         max_future_skew_ms=max_future_skew_ms,
+        create_time=create_time,
     )[0]
 
 
@@ -438,7 +476,9 @@ def _json_line(text: str, number: int, what: str) -> Any:
         raise CompareError(f"line {number} of the {what} is not JSON") from None
 
 
-def read_alert_log(lines: Iterable[str]) -> tuple[list[dict[str, Any]], int]:
+def read_alert_log(
+    lines: Iterable[str], keep: Callable[[dict[str, Any]], dict[str, Any]] = _slim
+) -> tuple[list[dict[str, Any]], int]:
     """The alerts of a receiver's log (module doc), and how many lines of data were not one."""
     out: list[dict[str, Any]] = []
     skipped = 0
@@ -451,13 +491,15 @@ def read_alert_log(lines: Iterable[str]) -> tuple[list[dict[str, Any]], int]:
             body = doc["body"]
             doc = _json_line(body, number, "alert log") if isinstance(body, str) else body
         if isinstance(doc, dict) and "match_id" in doc:
-            out.append(_slim(doc))
+            out.append(keep(doc))
         else:
             skipped += 1
     return out, skipped
 
 
-def read_alert_topic(records: Iterable[LogRecord]) -> tuple[list[dict[str, Any]], list[str]]:
+def read_alert_topic(
+    records: Iterable[LogRecord], keep: Callable[[dict[str, Any]], dict[str, Any]] = _slim
+) -> tuple[list[dict[str, Any]], list[str]]:
     """The alerts of the alerts topic, and where it holds something else."""
     out: list[dict[str, Any]] = []
     junk: list[str] = []
@@ -467,7 +509,7 @@ def read_alert_topic(records: Iterable[LogRecord]) -> tuple[list[dict[str, Any]]
         except (ValueError, RecursionError):
             doc = None
         if isinstance(doc, dict) and isinstance(doc.get("match_id"), str):
-            out.append(_slim(doc))
+            out.append(keep(doc))
         else:
             junk.append(f"no match_id at partition {record.partition} offset {record.offset}")
     return out, junk
@@ -590,6 +632,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--settle-ms", type=int, default=SETTLE_MS, help="time the workers had to write")
     p.add_argument("--allow-empty", action="store_true", help="expecting no alert is right")
     p.add_argument("--allow-trimmed", action="store_true", help="topics may have lost old records")
+    p.add_argument(
+        "--by-event-ids",
+        action="store_true",
+        help="compare by rule and bound records, for a topic that had CreateTime (module doc)",
+    )
     return p
 
 
@@ -604,7 +651,10 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
             for number, line in enumerate(journal, 1):
                 if line.strip():
                     stored.add(_json_line(line, number, "journal"))
-    replayer = Replay(rules, default_stream=args.default_stream, keep=_slim)
+    keep = by_event_ids if args.by_event_ids else _slim
+    replayer = Replay(
+        rules, default_stream=args.default_stream, keep=keep, create_time=args.by_event_ids
+    )
     events = 0
     # events first: an alert of an event that arrives meanwhile shows as false, never hides one
     for record in dump(args, args.events_topic):
@@ -621,12 +671,12 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
         if change.rule is not None and change.rule_id in names:
             names[change.rule_id].add(change.rule.name)
 
-    alerts, junk = read_alert_topic(dump(args, args.alerts_topic))
+    alerts, junk = read_alert_topic(dump(args, args.alerts_topic), keep)
     sources = {"alerts": (alerts, 0)}
     for name, path in (("webhook", args.webhook_log), ("stream", args.stream_log)):
         if path is not None:
             with path.open(encoding="utf-8") as lines:
-                sources[name] = read_alert_log(lines)
+                sources[name] = read_alert_log(lines, keep)
 
     lost = stored.lost()
     failed = bool(lost or overdue or junk)
