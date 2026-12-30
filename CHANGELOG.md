@@ -108,6 +108,8 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   the topic.
 - A consumer that joins its group and gets no partition, although the topic has some, makes the API not ready, and
   joins again after a minute.
+- `--import-db` checks the regexes of every rule as the API does: a rule with an unsafe regex is imported switched off
+  and not published.
 - The SDK's `rules.delete`, when retried after a lost answer or `outcome_unknown`, takes `rule_not_found` as done.
 
 ### Fixed

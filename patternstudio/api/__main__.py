@@ -324,6 +324,7 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
         client_config=connection_config(args.kafka_config_file),
         import_from=args.import_db,
         import_allow_removals=args.import_allow_removals,
+        max_text_len=settings.max_event_string_len,
     )
 
 
