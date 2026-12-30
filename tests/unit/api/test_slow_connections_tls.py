@@ -244,12 +244,13 @@ def test_a_connection_with_no_next_request_is_closed(tls_server: TlsServed) -> N
         wait_until(lambda: tls_server.connections() == 0, timeout_s=10)
 
 
-def _read(sock: ssl.SSLSocket, size: int) -> bytes:
-    """At least ``size`` bytes, less only at the end. One ``recv`` of a TLS socket returns one
-    record, here one answer of some 200 bytes: the client would read far slower than without TLS."""
+def _read(sock: ssl.SSLSocket, size: int, *, at_most: bool = False) -> bytes:
+    """At least ``size`` bytes (``at_most``: exactly), less only at the end. One ``recv`` of a TLS
+    socket returns one record, here one answer of some 200 bytes: the client would read far slower
+    than without TLS."""
     data = bytearray()
     while len(data) < size:
-        piece = sock.recv(16384)
+        piece = sock.recv(size - len(data) if at_most else 16384)
         if not piece:
             break
         data += piece
@@ -353,22 +354,30 @@ def test_a_slow_reader_is_not_cut(certs: TestCerts) -> None:
     """The time starts again whenever the client has made room.
 
     As without TLS, "room" is 64 KiB: asyncio's TLS layer would hold 512 KiB before it pauses, and
-    the client would have to take about that within the read time. At 200 KB/s one pause lasts
-    about 0.4 s: the read time of the other tests (0.7 s) left too little margin for a runner that
-    stalls the client for a moment, so this one has 2 s, and the client reads for three of them.
+    the client would have to take about that within the read time. The client takes 2 KiB every
+    20 ms, at most 100 KB/s, far less than the server writes, so the server pauses again after each
+    room it gets, however fast the runner is; one pause lasts about 0.5 s. The read time is 2 s, so
+    that a runner that stalls the client for a moment does not use it up, and the client reads for
+    three of them. The pauses are counted where the server makes them, not seen from outside.
     """
     read_s = 2.0
     with serving_tls(certs, read_s=read_s) as served, _pipelining(served) as sock:
         wait_until(lambda: _stalled(served) == 1)
-        started, received, pauses, paused = time.monotonic(), 0, 0, True
+        [connection] = list(served.server.server_state.connections)
+        pauses: list[float] = []
+        pause = connection.pause_writing
+
+        def counted() -> None:  # on the loop of the server
+            pauses.append(time.monotonic())
+            pause()
+
+        connection.pause_writing = counted
+        started, received = time.monotonic(), 0
         while time.monotonic() < started + 3 * read_s:
-            received += len(_read(sock, 4096))  # 200 KB/s
+            received += len(_read(sock, 2048, at_most=True))
             time.sleep(0.02)
-            now_paused = _stalled(served) == 1
-            pauses += now_paused and not paused
-            paused = now_paused
         assert received > 0
-        assert pauses >= 2, "the server must pause again and again, or no time starts again"
+        assert len(pauses) >= 2, "the server must pause again and again, or no time starts again"
         assert served.connections() == 1
 
 
