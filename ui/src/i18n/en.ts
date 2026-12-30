@@ -29,7 +29,7 @@ export const en = {
 
   "banner.denied": "The server does not accept the token of this tab, or there is none. Nothing you wrote is lost.",
   "banner.offline": "The server does not answer. What you wrote stays in this page.",
-  "banner.stale": "This instance of the server could not confirm its state for {s} s: rules, streams and webhooks may be out of date, and it refuses changes until it can. Nothing you wrote is lost.",
+  "banner.stale": "This instance of the server could not confirm its state with Kafka for more than half a minute: rules, streams and webhooks may be out of date, and it refuses changes until it can. Nothing you wrote is lost.",
 
   "token.title": "Connect to PatternStudio",
   "token.intro": "Enter one of the API tokens the server was started with.",
@@ -109,6 +109,7 @@ export const en = {
   "rule.until": "until {condition}",
 
   "error.network": "The server does not answer.",
+  "error.not_caught_up": "This instance of the server has not read the latest changes yet, so what it would show may be older. Try again in a few seconds.",
   "error.unauthorized": "The server does not accept the token.",
   "error.rate_limited": "Too many requests. Wait a moment and try again.",
   "error.bad_response": "The answer of the server could not be read.",
@@ -581,6 +582,7 @@ export const en = {
   "alerts.shown": "Alerts: {n}",
   "alerts.shownOf": "Alerts: {n} of {total}",
   "alerts.kept": "Only the last {max} stay in this page.",
+  "alerts.cut": "Alerts that came but are not in the list, as they are older than all those kept here: {n}.",
   "alerts.older": "This page started with the last {max} alerts. The server may have older ones of this severity.",
   "alerts.empty": "No alerts yet",
   "alerts.empty.text": "They appear here by themselves when an active rule finds something in the events that the server receives. You can send some from the Test page.",

@@ -40,6 +40,10 @@ test("follows the alerts on both instances: none missing, none twice", async ({ 
   expect(new Set(streams)).toEqual(new Set(["a", "b"]));
   await page.waitForTimeout(1500); // nothing more comes
   await expect(keys).toHaveCount(ALERTS);
+  // the page hides repeats: the frames that the streams sent show them
+  const { alerts } = (await (await client.get("/demo/alert-frames")).json()) as { alerts: string[] };
+  expect(alerts).toHaveLength(ALERTS);
+  expect(new Set(alerts).size).toBe(ALERTS);
 });
 
 test("a rule saved on one instance is shown after the reload on the other", async ({ page, demo, client }) => {

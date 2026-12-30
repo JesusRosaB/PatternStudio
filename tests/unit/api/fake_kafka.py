@@ -209,6 +209,10 @@ class Cluster:
         self.looks = 0  # how often the partitions were asked for
         self.empty_assignments = 0  # so many new consumers get no partition
 
+    def sent_after(self, done: int) -> list[tuple[str, bytes, bytes | None]]:
+        """The messages delivered after the first ``done`` (``scripts/console_demo.py`` uses it)."""
+        return self.sent[done:]
+
     def silent_for(self, topic: str, key: bytes) -> bool:
         count = self.partitions
         return topic == "ev" and bool(count) and zlib.crc32(key) % (count or 1) in self.silent

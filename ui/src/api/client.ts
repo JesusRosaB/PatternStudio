@@ -62,6 +62,16 @@ const position = {
   },
 };
 
+/** After a stale answer, fresh ones clear the notice only after this long: behind one address a
+ * stale and a fresh instance can answer in turn, and the notice would come and go. */
+export const STALE_HOLD_MS = 10_000;
+let staleAt = -Infinity;
+
+function noteStale(stale: boolean): void {
+  if (stale) staleAt = Date.now();
+  if (stale || Date.now() - staleAt >= STALE_HOLD_MS) session.stale(stale);
+}
+
 function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve) => {
     const done = () => {
@@ -71,6 +81,7 @@ function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
     };
     const timer = setTimeout(done, ms);
     signal?.addEventListener("abort", done);
+    if (signal?.aborted) done(); // its event has fired already
   });
 }
 
@@ -109,10 +120,7 @@ async function send<T>(
     }
     session.online(true);
     position.note(response.headers.get(POSITION));
-    if (configRead) {
-      const stale = Number(response.headers.get("PatternStudio-Stale") ?? NaN);
-      session.stale(Number.isFinite(stale) && stale >= 0 ? stale : null);
-    }
+    if (configRead) noteStale(response.headers.has("PatternStudio-Stale"));
 
     let parsed: unknown;
     let readable = true;
@@ -134,7 +142,9 @@ async function send<T>(
           continue;
         }
         // No instance reaches it: the config topic was created again, or this tab knew another
-        // deployment. The next request starts without it.
+        // deployment. The next request starts without it. Behind one address both tries can also
+        // have reached one instance that only lags: then the next read there can show what was
+        // there before the change (docs/api.md, "The web console with several instances").
         position.drop(sent);
       }
       throw error;

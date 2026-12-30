@@ -149,6 +149,7 @@ Send = Callable[[Message], Awaitable[None]]
 App = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 INSTANCE_HEADER = b"patternstudio-demo-instance"
+FRAMES_PATH = "/demo/alert-frames"  # what the alert streams sent, for the browser tests
 NAMES = ("a", "b")
 
 
@@ -162,6 +163,8 @@ class Sides:
         self._apps = apps
         self._every_s = every_s
         self._start = start
+        self.alerts_sent: list[str] = []
+        """The ``match_id`` of each alert frame that reached a client, repeats included."""
 
     def _side(self) -> int:
         return int(time.monotonic() / self._every_s) % len(self._apps)
@@ -173,6 +176,9 @@ class Sides:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             await self._lifespan(receive, send)
+            return
+        if scope["type"] == "http" and scope["path"] == FRAMES_PATH:
+            await self._frames(send)
             return
         side = self._side()
         app = self._apps[side]
@@ -188,6 +194,17 @@ class Sides:
         else:
             await app(scope, receive, named)
 
+    async def _frames(self, send: Send) -> None:
+        body = json.dumps({"alerts": self.alerts_sent}).encode()
+        headers = [(b"content-type", b"application/json"), (b"cache-control", b"no-store")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    def _count(self, body: bytes) -> None:
+        # the frames of the server are whole in each piece, and their data is one line of JSON
+        for data in re.findall(rb"^event: alert\ndata: (.*)$", body, re.MULTILINE):
+            self.alerts_sent.append(json.loads(data)["match_id"])
+
     async def _stream(self, app: App, scope: Scope, receive: Receive, send: Send) -> None:
         lock = asyncio.Lock()
         left = asyncio.Event()
@@ -199,8 +216,9 @@ class Sides:
                 if state["ended"]:
                     return
                 state["started"] = True
-                if message["type"] == "http.response.body" and not message.get("more_body"):
-                    state["ended"] = True
+                if message["type"] == "http.response.body":
+                    self._count(message.get("body", b""))
+                    state["ended"] = not message.get("more_body")
                 await send(message)
 
         async def from_client() -> Message:
@@ -285,7 +303,9 @@ async def call(app: App, method: str, path: str, body: object) -> None:
         raise RuntimeError(f"{method} {path} answered {status}")
 
 
-def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
+def replicated_app(switch_s: float, nl: DemoProvider | None) -> Sides:
+    """The two instances behind one address. Their lifespan (which the server runs) starts them,
+    adds the example rules and streams, and starts the stand-in worker."""
     from patternstudio.api.config_records import FORMAT, Meta
     from patternstudio.api.kafka_backend import KafkaBackend
     from tests.unit.api import fake_kafka
@@ -298,6 +318,7 @@ def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
     log.create(RULES)
     events = fake_kafka.Cluster()
     alerts = AlertTopic(partitions=3)
+    count, count_lock = [0], threading.Lock()
     meta = Meta(FORMAT, (), "ev", RULES, "default", True, None)
     settings = Settings(tokens=(TOKEN,), ai_rate_per_min=600, ai_burst=100)
     apps = []
@@ -321,16 +342,18 @@ def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
         """Each event that was sent becomes an alert, on the partitions in turn."""
         done = 0
         while True:
-            batch = events.sent[done:]
+            batch = events.sent_after(done)
             done += len(batch)
             for value in (value for topic, _, value in batch if topic == "ev"):
                 event = json.loads(value or b"{}")
                 now = int(time.time() * 1000)
                 ts = event.get("timestamp", now)
-                with alerts.lock:
-                    alerts.count += 1
-                    doc = {
-                        "match_id": f"demo-{alerts.count}",
+                with count_lock:
+                    count[0] += 1
+                    match_id = f"demo-{count[0]}"
+                alerts.write(
+                    {
+                        "match_id": match_id,
                         "rule_id": LOGINS["id"],
                         "rule_name": LOGINS["name"],
                         "severity": LOGINS["severity"],
@@ -341,7 +364,7 @@ def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
                         "event_ts": {"failed": [ts]},
                         "details": {},
                     }
-                    alerts.logs[alerts.count % len(alerts.logs)].append(json.dumps(doc).encode())
+                )
             time.sleep(0.02)
 
     async def seed() -> None:
@@ -352,7 +375,11 @@ def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
             await call(apps[0], "PUT", f"/v2/streams/{name}", body)
         threading.Thread(target=worker, name="demo-worker", daemon=True).start()
 
-    app = Sides(apps, args.switch_s, seed)
+    return Sides(apps, switch_s, seed)
+
+
+def replicated(args: argparse.Namespace, nl: DemoProvider | None) -> None:
+    app = replicated_app(args.switch_s, nl)
     config = uvicorn.Config(app, host=HOST, port=args.port, http="h11", log_level="warning")
     address = f"http://{HOST}:{args.port}/ui/"
     print(f"PatternStudio console, two instances: {address}  token: {TOKEN}", flush=True)

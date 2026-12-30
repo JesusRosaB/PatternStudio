@@ -13,8 +13,8 @@ export interface SseEvent {
 }
 
 /** Feed it text in pieces of any size; it returns the events that are complete, and the frames
- * that only set an id. */
-export function sseParser(): (chunk: string) => SseEvent[] {
+ * that only set an id. `onComment` gets the text of each comment line, without the colon. */
+export function sseParser(onComment?: (text: string) => void): (chunk: string) => SseEvent[] {
   let buffer = "";
   let scanned = 0; // no line break before this position
   let event = "";
@@ -32,7 +32,10 @@ export function sseParser(): (chunk: string) => SseEvent[] {
       return;
     }
     const colon = text.indexOf(":");
-    if (colon === 0) return; // a comment, such as the heartbeat
+    if (colon === 0) {
+      onComment?.(text.slice(1)); // a comment, such as the heartbeat
+      return;
+    }
     const field = colon < 0 ? text : text.slice(0, colon);
     const value = colon < 0 ? "" : text.slice(colon + 1).replace(/^ /, "");
     if (field === "event") event = value;
@@ -82,8 +85,11 @@ export interface StreamOptions<A> {
 }
 
 /** The comment that the server sends first, so that `fetch` resolves at once in every browser. It
- * says nothing about how long the connection lasts, so the back-off does not start again on it. */
-const OPENING = ": open\n\n";
+ * says nothing about how long the connection lasts, so it is not counted as a frame. */
+const OPENING = " open";
+/** What `fetch` can send as `Last-Event-ID` unchanged: Latin-1 without control characters, and
+ * no space at either end (it would be cut off). The cursors of the server are ASCII. */
+const SENDABLE = /^(?:[!-~\x80-\xff](?:[ -~\x80-\xff]*[!-~\x80-\xff])?)?$/;
 const FIRST_WAIT_MS = 1_000;
 const MAX_WAIT_MS = 30_000;
 /** A connection that is silent for this long is replaced: after the computer slept it can be dead
@@ -131,14 +137,29 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
     guard(() => opts.onState(next));
   };
 
+  /** True when a frame showed that the connection works: then the back-off starts again. */
+  let progressed = false;
+  /** An id that cannot be sent back is no position: the stream goes on with new alerts. */
+  const moveTo = (id: string) => {
+    if (SENDABLE.test(id)) {
+      lastId = id;
+    } else if (lastId !== "") {
+      lastId = "";
+      guard(() => opts.onGap?.());
+    }
+  };
+
   const handle = ({ event, data, id }: SseEvent) => {
     if (event === "alert" || event === "") {
-      if (id !== null) lastId = id; // first: an alert that fails is not asked for again
+      // an id frame that repeats the position, as at the opening, shows nothing yet
+      if (event === "alert" || (id !== null && id !== lastId)) progressed = true;
+      if (id !== null) moveTo(id); // first: an alert that fails is not asked for again
       if (event === "alert") opts.onAlert(parseJson(data) as A);
     } else if (event === "gap") {
+      progressed = true;
       const { cursor, oldest_seq } = parseJson(data) as { cursor?: unknown; oldest_seq?: unknown };
       if (typeof cursor === "string" && cursor !== "") {
-        lastId = cursor; // with a config topic: go on from there, on any instance
+        moveTo(cursor); // with a config topic: go on from there, on any instance
       } else if (Number.isSafeInteger(oldest_seq)) {
         // After a restart the numbers start again at 1: our old id would skip new alerts.
         lastId = String((oldest_seq as number) - 1);
@@ -190,17 +211,25 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
         report("open");
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        const parse = sseParser();
+        // As in the SDK, the back-off starts again on an alert, a gap or an id that moved, or on
+        // any frame after the first one of the connection, such as a heartbeat. A stream that is
+        // ended right after its first frame keeps backing off.
+        let frames = 0;
+        const parse = sseParser((comment) => {
+          if (comment !== OPENING && ++frames > 1) failures = 0;
+        });
         for (;;) {
           const part = await reader.read().catch(() => null);
           if (stop.aborted) return;
           if (part === null || part.done) break;
           const text = decoder.decode(part.value, { stream: true });
-          if (text !== OPENING) failures = 0;
           clearTimeout(silence);
           silence = setTimeout(cutSilent, silenceMs);
           for (const event of parse(text)) {
+            progressed = false;
             guard(() => handle(event));
+            frames++;
+            if (progressed || frames > 1) failures = 0;
             if (stop.aborted) return; // stopped by the callback
           }
         }

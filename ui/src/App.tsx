@@ -157,9 +157,7 @@ export function App() {
             </Notice>
           )
         )}
-        {online && stale !== null && (
-          <Notice tone="warning">{t("banner.stale", { s: stale })}</Notice>
-        )}
+        {online && stale && <Notice tone="warning">{t("banner.stale")}</Notice>}
         <Page route={route} />
       </main>
       {prompt && <TokenDialog />}

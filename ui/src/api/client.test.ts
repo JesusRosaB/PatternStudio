@@ -180,7 +180,8 @@ test("a position that the server does not reach is dropped after the second try"
   expect(next[0]!.headers.get(POSITION)).toBeNull();
 });
 
-test("a stale answer is noted in the session, and a fresh one clears it", async () => {
+test("a stale answer is noted in the session, and fresh ones clear it after a hold", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
   const stale = (status = 200) => {
     const response = json(status === 200 ? { rules: [] } : { error: { code: "not_found", message: "x" } }, status);
     response.headers.set("PatternStudio-Stale", "42");
@@ -188,14 +189,34 @@ test("a stale answer is noted in the session, and a fresh one clears it", async 
   };
   stubServer(() => stale());
   await api.get("/v2/rules");
-  expect(session.get().stale).toBe(42);
+  expect(session.get().stale).toBe(true);
   stubServer(() => json({ status: "ok" }));
   await api.get("/v2/health"); // says nothing about the state of the rules
-  expect(session.get().stale).toBe(42);
+  expect(session.get().stale).toBe(true);
+  // behind one address a fresh instance can answer between two stale ones: no flicker
+  vi.advanceTimersByTime(9_000);
   stubServer(() => json({ streams: [] }));
   await api.get("/v2/streams");
-  expect(session.get().stale).toBeNull();
+  expect(session.get().stale).toBe(true);
+  vi.advanceTimersByTime(1_000);
+  await api.get("/v2/streams");
+  expect(session.get().stale).toBe(false);
   stubServer(() => stale(404));
   await caught(api.get("/v2/webhooks/none"));
-  expect(session.get().stale).toBe(42);
+  expect(session.get().stale).toBe(true);
+});
+
+test("a caller that gives up during the wait before the second try is not kept waiting", async () => {
+  vi.useFakeTimers();
+  stubServer(() => at("4"));
+  await api.get("/v2/rules");
+  const abort = new AbortController();
+  const calls = stubServer(() => {
+    abort.abort(); // while the first answer is on its way
+    return notCaughtUp();
+  });
+  const read = caught(api.get("/v2/rules", { signal: abort.signal }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect((await read).name).toBe("AbortError");
+  expect(calls).toHaveLength(1);
 });

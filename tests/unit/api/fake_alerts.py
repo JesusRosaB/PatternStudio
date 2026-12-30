@@ -69,6 +69,15 @@ class AlertTopic:
             self.logs[p].append(json.dumps(doc | extra).encode())
             return name
 
+    def write(self, doc: dict[str, Any]) -> int:
+        """An alert as it is, on the partitions in turn (``scripts/console_demo.py`` uses it); its
+        partition."""
+        with self.lock:
+            self.count += 1
+            p = self.count % len(self.logs)
+            self.logs[p].append(json.dumps(doc).encode())
+            return p
+
     def fill(self, n: int) -> list[str]:
         """``n`` alerts, one partition after the other."""
         return [self.add(i % len(self.logs)) for i in range(n)]

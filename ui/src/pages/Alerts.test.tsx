@@ -243,6 +243,24 @@ test("alerts of the same time stay newest first", async () => {
   expect(rows().map((r) => /Older|Newer/.exec(r.textContent ?? "")?.[0])).toEqual(["Newer", "Older"]);
 });
 
+test("a late alert older than all those kept of its severity is not cut in silence", async () => {
+  const { live } = await open(Array.from({ length: 500 }, (_, i) => alert(i + 10)));
+  await screen.findByText("Live");
+  live.open[0]!.send(sse(alert(1, { ts_ms: 1 })));
+  await screen.findByText("Alerts that came but are not in the list, as they are older than all those kept here: 1.");
+  expect(times()).toBe(500);
+}, 30_000);
+
+test("during a pause, an alert that is shown already is not counted as new", async () => {
+  const { user, live } = await open([alert(1)]);
+  await screen.findByText("Live");
+  await user.click(button("Pause"));
+  live.open[0]!.send(sse(alert(1), alert(2)));
+  await screen.findByText("New: 1");
+  await user.click(button("Resume"));
+  await waitFor(() => expect(times()).toBe(2));
+});
+
 test("a gap of the alerts topic is told, in both languages", async () => {
   const { live } = await open([alert(1)]);
   await screen.findByText("Live");

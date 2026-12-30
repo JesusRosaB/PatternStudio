@@ -171,7 +171,8 @@ test("the back-off grows to 30 s and starts again after data arrived", async () 
   const start = Date.now();
   follow((n) => {
     times.push((Date.now() - start) / 1000);
-    return n === 9 ? stream([": keepalive\n\n"]) : new TypeError("failed");
+    // the second frame of a connection shows that it worked
+    return n === 9 ? stream([": open\n\n: keepalive\n\n: keepalive\n\n"]) : new TypeError("failed");
   });
   await pass(200_000);
   const waits = times.slice(1).map((t, i) => t - times[i]!);
@@ -187,6 +188,42 @@ test("the comment that opens a stream does not restart the back-off", async () =
   });
   await pass(31_000);
   expect(times).toEqual([0, 1, 3, 7, 15, 31]);
+});
+
+test("an id frame that repeats the position at the opening does not restart the back-off", async () => {
+  // a proxy that ends each stream right after its first bytes
+  const times: number[] = [];
+  const start = Date.now();
+  follow(() => {
+    times.push((Date.now() - start) / 1000);
+    return stream([`: open\n\nid: ${CURSOR}\n\n`]);
+  }, { after: CURSOR });
+  await pass(8_000);
+  expect(times).toEqual([0, 1, 3, 7]);
+});
+
+test("an id frame that moves the position restarts the back-off", async () => {
+  const times: number[] = [];
+  const start = Date.now();
+  follow((n) => {
+    times.push((Date.now() - start) / 1000);
+    return stream([`: open\n\nid: v1.a.${n}\n\n`]);
+  }, { after: "v1.a.0" });
+  await pass(4_000);
+  expect(times).toEqual([0, 1, 2, 3, 4]);
+});
+
+test("an id that fetch cannot send is dropped: new alerts only, and a gap", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const { calls, alerts, onGap } = follow((n) =>
+    n === 1 ? stream([`id: v1.\u20ac\nevent: alert\ndata: {"match_id": "m1"}\n\n`]) : stream([], false),
+  );
+  await pass(1000);
+  expect(alerts).toEqual([{ match_id: "m1" }]);
+  expect(onGap).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.headers.has("Last-Event-ID")).toBe(false);
+  expect(log).not.toHaveBeenCalled();
 });
 
 test("waits as long as the server asks, at most 30 s", async () => {
