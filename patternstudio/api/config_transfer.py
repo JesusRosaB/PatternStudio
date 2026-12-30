@@ -229,8 +229,8 @@ def _read(path: Path, max_text_len: int = MAX_STRING_LEN) -> _File:
 
 def _safe(unit: _Unit, max_text_len: int, unsafe: list[str]) -> _Unit:
     """``unit``, or a rule with an unsafe regex switched off, so that nothing publishes it."""
-    if not isinstance(unit, _Head) or unit.refused:
-        return unit  # a refused rule cannot be read here, nor by the workers
+    if not isinstance(unit, _Head) or unit.refused or not unit.head.enabled:
+        return unit  # refused: unreadable here and by the workers. Off: it stays so, unpublished
     try:
         rule = readable_rule(unit.head).rule
     except UnreadableRule:
