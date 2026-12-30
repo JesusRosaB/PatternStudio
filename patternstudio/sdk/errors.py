@@ -66,8 +66,15 @@ class IngestError(_SdkError):
     ``accepted``: events the server accepted in the chunks that succeeded before the failure.
     ``rejected``: their rejections (``index`` relative to the whole input).
     ``failed_from``: index of the first event of the failing chunk. Events before it were
-    delivered; from it on nothing is confirmed. When the cause is a connection error or a 5xx
-    the failing chunk may still have been accepted: ingestion is never retried automatically.
+    delivered or rejected; from it on nothing is confirmed. When the cause is a connection error
+    or a 5xx the failing chunk may still have been accepted. With ``retry_events=True`` an earlier
+    try of the failing chunk may have stored some of its events: they are counted in
+    ``accepted``, so do not send all of them again.
+    ``failed``: indexes of valid events that the server says it did not store, before the
+    failing chunk (from its 202 answers) and in it (from ``details.failed`` of a 503): these are
+    safe to send again. After a 503 that names them, the other events of that chunk are in
+    ``rejected`` with a reason that says the server gave none. Events of ``failed`` of an earlier
+    202 whose next try then failed without a list are in neither list: their fate is unknown.
     """
 
     def __init__(
@@ -77,6 +84,7 @@ class IngestError(_SdkError):
         accepted: int,
         rejected: list[dict[str, Any]],
         failed_from: int,
+        failed: list[int] | None = None,
     ) -> None:
         super().__init__(
             f"ingest failed at event {failed_from} after {accepted} accepted: {cause.message}"
@@ -85,3 +93,4 @@ class IngestError(_SdkError):
         self.accepted = accepted
         self.rejected = rejected
         self.failed_from = failed_from
+        self.failed = [] if failed is None else failed

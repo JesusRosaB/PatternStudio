@@ -217,7 +217,7 @@ def test_ingest_roundtrip_and_alert_query() -> None:
     app = create_app(Settings(tokens=(TOKEN,)), backend=backend)
     with Client("http://testserver", TOKEN, http=TestClient(app)) as c:
         out = c.ingest([{"t": 50}, {"t": 1}, {"t": 70}])
-        assert out == {"accepted": 3, "rejected": []}
+        assert out == {"accepted": 3, "rejected": [], "failed": [], "warnings": []}
         assert [a["rule_id"] for a in c.alerts()["alerts"]] == ["hot", "hot"]
 
 
@@ -242,7 +242,7 @@ def test_ingest_splits_batches(sleeps: Sleeps) -> None:
         seen.clear()
         out = c.ingest([{"t": i} for i in range(10)])
         assert seen == [4, 4, 2] and out["accepted"] == 10
-        assert c.ingest([]) == {"accepted": 0, "rejected": []}
+        assert c.ingest([]) == {"accepted": 0, "rejected": [], "failed": [], "warnings": []}
         health_calls = len(seen)
         c.ingest([{"t": 1}])
         assert len(seen) == health_calls + 1  # the limits were read once and cached
@@ -857,3 +857,643 @@ print("ok")
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "ok"
+
+
+# ------------------------------------------------------------------ several addresses
+HOSTS = ("a.test", "b.test", "c.test")
+RULE_PATH = "/v2/rules/r1"
+
+
+def multi_client(
+    handler: Handler, sleeps: Sleeps, hosts: tuple[str, ...] = HOSTS, **kw: Any
+) -> Client:
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    return Client([f"http://{h}" for h in hosts], TOKEN, http=http, sleep=sleeps, **kw)
+
+
+def health_or(request: httpx.Request) -> httpx.Response | None:
+    if request.url.path == "/v2/health":
+        limits = {"max_ingest_batch": 1000, "max_body_bytes": 1_000_000}
+        return json_response(200, {"status": "ok", "version": "x", "limits": limits})
+    return None
+
+
+def ok_answer(request: httpx.Request) -> httpx.Response:
+    """What a working instance answers to the calls of these tests."""
+    health = health_or(request)
+    if health is not None:
+        return health
+    if request.url.path == "/v2/events":
+        n = len(json.loads(request.content)["events"])
+        return json_response(202, {"accepted": n, "rejected": [], "failed": [], "warnings": []})
+    if request.url.path == "/v2/alerts/stream":
+        return sse(alert_frame(1))
+    if request.method == "DELETE":
+        return httpx.Response(204)
+    return json_response(200, {"rule": {"id": "r1"}, "version": 1, "rules": [], "next_after": None})
+
+
+CALLS: dict[str, Callable[[Client], Any]] = {
+    "GET": lambda c: c.rules.get("r1"),
+    "PUT": lambda c: c.rules.replace(v2("r1")),
+    "DELETE": lambda c: c.rules.delete("r1"),
+    "POST rule": lambda c: c.rules.create(v2("r1")),
+    "POST ai": lambda c: c.ai_generate("x"),
+    "POST events": lambda c: c.ingest([{"t": 1}]),
+    "stream": lambda c: next(c.stream_alerts(reconnect=False)),
+    "POST dry-run": lambda c: c.dry_run(v2("r1"), [{"t": 1}]),
+    "POST enable": lambda c: c.rules.enable("r1"),
+    "POST disable": lambda c: c.rules.disable("r1"),
+    "POST webhook": lambda c: c.webhooks.create("https://hooks.example.com/x"),
+    "PUT stream": lambda c: c.streams.put("s1", {"t": "number"}),
+}
+
+
+def test_a_client_stays_on_one_address_while_it_works(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return ok_answer(request)
+
+    with multi_client(handler, sleeps) as c:
+        for call in CALLS.values():
+            call(c)
+        assert c.base_url == "http://a.test"
+    assert set(hosts) == {"a.test"} and sleeps.calls == []
+
+
+@pytest.mark.parametrize("name", list(CALLS))
+def test_a_refused_connection_goes_to_the_next_address_for_every_method(
+    name: str, sleeps: Sleeps
+) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "a.test":
+            raise httpx.ConnectError("refused", request=request)
+        return ok_answer(request)
+
+    with multi_client(handler, sleeps) as c:
+        CALLS[name](c)
+        assert c.base_url == "http://b.test"
+        hosts.clear()
+        CALLS[name](c)
+    assert set(hosts) == {"b.test"} and sleeps.calls == []  # it stays on the one that works
+
+
+def test_every_address_refused_is_a_connection_error(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        raise httpx.ConnectError("refused", request=request)
+
+    with multi_client(handler, sleeps) as c:
+        with pytest.raises(ApiConnectionError):
+            c.rules.create(v2("r1"))
+        assert hosts == list(HOSTS)  # each once: nothing was sent
+        hosts.clear()
+        with pytest.raises(ApiConnectionError):
+            c.rules.get("r1")
+    assert len(hosts) == 9 and len(sleeps.calls) == 2  # 3 rounds, a pause between rounds
+
+
+def failing(kind: str) -> Handler:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "a.test" and health_or(request) is None:
+            if kind == "timeout":
+                raise httpx.ReadTimeout("slow", request=request)
+            return json_response(int(kind), err_body("backend_unavailable"))
+        return ok_answer(request)
+
+    return handler
+
+
+@pytest.mark.parametrize("kind", ["timeout", "502", "503"])
+@pytest.mark.parametrize("name", list(CALLS))
+def test_timeout_502_and_503_go_to_the_next_address_only_for_get_put_delete(
+    name: str, kind: str, sleeps: Sleeps
+) -> None:
+    hosts: list[tuple[str, str]] = []
+    inner = failing(kind)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v2/health":
+            hosts.append((request.method, request.url.host))
+        return inner(request)
+
+    with multi_client(handler, sleeps) as c:
+        if name in ("GET", "PUT", "DELETE", "stream", "PUT stream"):
+            CALLS[name](c)
+            assert [h for _, h in hosts] == ["a.test", "b.test"]
+        else:
+            with pytest.raises((ApiClientError, IngestError)):
+                CALLS[name](c)
+            assert [h for _, h in hosts] == ["a.test"]  # sent once: it may have been done
+    assert sleeps.calls == []
+
+
+def events_answer(
+    accepted: int, rejected: list[dict[str, Any]], failed: list[int]
+) -> httpx.Response:
+    return json_response(
+        202, {"accepted": accepted, "rejected": rejected, "failed": failed, "warnings": []}
+    )
+
+
+def late(*indexes: int) -> list[dict[str, Any]]:
+    return [{"index": i, "reason": "not confirmed by the broker in time"} for i in indexes]
+
+
+def test_events_are_sent_again_only_with_retry_events_and_only_the_failed_ones(
+    sleeps: Sleeps,
+) -> None:
+    sent: list[tuple[str, list[int]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        events = [e["n"] for e in json.loads(request.content)["events"]]
+        sent.append((request.url.host, events))
+        if len(events) == 5:
+            bad = [{"index": 4, "reason": "invalid"}]
+            return events_answer(2, sorted(late(1, 3) + bad, key=lambda r: r["index"]), [1, 3])
+        return events_answer(len(events), [], [])
+
+    events = [{"n": n} for n in range(5)]
+    with multi_client(handler, sleeps) as c:
+        out = c.ingest(events)
+        assert sent == [("a.test", [0, 1, 2, 3, 4])]
+        assert out["failed"] == [1, 3] and [r["index"] for r in out["rejected"]] == [1, 3, 4]
+        assert out["accepted"] == 2 and out["warnings"] == []
+        sent.clear()
+        out = c.ingest(events, retry_events=True)
+    assert sent == [("a.test", [0, 1, 2, 3, 4]), ("a.test", [1, 3])]  # a 202: it stays
+    assert out == {
+        "accepted": 4,
+        "rejected": [{"index": 4, "reason": "invalid"}],
+        "failed": [],
+        "warnings": [],
+    }
+
+
+def test_retry_events_after_a_503_sends_the_failed_ones_and_after_a_timeout_all(
+    sleeps: Sleeps,
+) -> None:
+    sent: list[tuple[str, list[int]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        events = [e["n"] for e in json.loads(request.content)["events"]]
+        sent.append((request.url.host, events))
+        if request.url.host == "a.test":
+            body = {
+                "error": {
+                    "code": "backend_unavailable",
+                    "message": "m",
+                    "details": {"failed": [0, 2]},
+                }
+            }
+            return json_response(503, body)
+        if request.url.host == "b.test" and len(events) == 2:
+            raise httpx.ReadTimeout("slow", request=request)
+        return events_answer(len(events), [], [])
+
+    with multi_client(handler, sleeps) as c:
+        out = c.ingest([{"n": n} for n in range(3)], retry_events=True)
+    assert sent == [("a.test", [0, 1, 2]), ("b.test", [0, 2]), ("c.test", [0, 2])]
+    assert out["accepted"] == 2 and out["failed"] == []
+    assert [r["index"] for r in out["rejected"]] == [1]  # the 503 gave no reason for it
+
+
+def test_ingest_error_lists_the_failed_positions(sleeps: Sleeps) -> None:
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        if request.url.path == "/v2/health":
+            limits = {"max_ingest_batch": 3, "max_body_bytes": 1_000_000}
+            return json_response(200, {"status": "ok", "version": "x", "limits": limits})
+        posts += 1
+        if posts == 1:
+            return events_answer(2, late(1), [1])
+        body = {
+            "error": {"code": "backend_unavailable", "message": "m", "details": {"failed": [0, 2]}}
+        }
+        return json_response(503, body)
+
+    with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
+        c.ingest([{"t": i} for i in range(6)])
+    e = exc.value
+    assert (e.accepted, e.failed_from, e.failed, posts) == (2, 3, [1, 3, 5], 2)
+    assert e.cause.status == 503
+
+
+def test_ingest_returns_the_warnings(sleeps: Sleeps) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        body = {
+            "accepted": 1,
+            "rejected": [],
+            "failed": [],
+            "warnings": ["stream 'x' is not registered"],
+        }
+        return json_response(202, body)
+
+    with mock_client(handler, sleeps) as c:
+        out = c.ingest([{"t": 1}], stream="x")
+    assert out["warnings"] == ["stream 'x' is not registered"]
+
+
+def conflict_on_retry(stored: dict[str, Any], seen: list[tuple[str, str]]) -> Handler:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.host))
+        if request.method == "PUT" and request.url.host == "a.test":
+            raise httpx.ReadTimeout("slow", request=request)  # it was applied, the answer lost
+        if request.method == "PUT":
+            body = {
+                "error": {"code": "version_conflict", "message": "m", "details": {"version": 2}}
+            }
+            return json_response(409, body)
+        return json_response(200, {"rule": stored, "version": 2, "updated_at_ms": 5})
+
+    return handler
+
+
+def test_a_retried_put_with_expected_version_that_meets_its_own_change_is_a_success(
+    sleeps: Sleeps,
+) -> None:
+    seen: list[tuple[str, str]] = []
+    stored = Rule.model_validate(v2("r1", name="new")).model_dump(mode="json")  # with defaults
+    with multi_client(conflict_on_retry(stored, seen), sleeps) as c:
+        out = c.rules.replace(v2("r1", name="new"), expected_version=1)
+    assert out["version"] == 2 and out["rule"]["name"] == "new"
+    assert seen == [("PUT", "a.test"), ("PUT", "b.test"), ("GET", "b.test")]
+
+
+def test_a_retried_put_that_meets_another_change_is_the_conflict(sleeps: Sleeps) -> None:
+    seen: list[tuple[str, str]] = []
+    other = Rule.model_validate(v2("r1", name="other")).model_dump(mode="json")
+    with (
+        multi_client(conflict_on_retry(other, seen), sleeps) as c,
+        pytest.raises(ApiClientError) as exc,
+    ):
+        c.rules.replace(v2("r1", name="new"), expected_version=1)
+    assert (exc.value.status, exc.value.code) == (409, "version_conflict")
+
+
+def test_a_conflict_on_the_first_try_is_never_compared(sleeps: Sleeps) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.method)
+        return json_response(409, err_body("version_conflict"))
+
+    with multi_client(handler, sleeps) as c, pytest.raises(ApiClientError):
+        c.rules.replace(v2("r1"), expected_version=1)
+    assert seen == ["PUT"]
+
+
+def test_the_highest_config_position_is_sent_and_never_lowered(sleeps: Sleeps) -> None:
+    sent: list[str | None] = []
+    answers = iter(["7", "5", None, "abc", "9"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("patternstudio-config-position"))
+        position = next(answers, None)
+        headers = {} if position is None else {"PatternStudio-Config-Position": position}
+        return httpx.Response(200, json={"rule": {"id": "r1"}}, headers=headers)
+
+    with multi_client(handler, sleeps) as c:
+        assert c.config_position is None
+        for _ in range(6):
+            c.rules.get("r1")
+        assert c.config_position == 9
+    assert sent == [None, "7", "7", "7", "7", "9"]
+
+
+def test_not_caught_up_goes_to_the_next_address(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "a.test":
+            return json_response(503, err_body("not_caught_up"), **{"Retry-After": "1"})
+        return json_response(200, {"rule": {"id": "r1"}})
+
+    with multi_client(handler, sleeps) as c:
+        assert c.rules.get("r1")["rule"]["id"] == "r1"
+    assert hosts == ["a.test", "b.test"] and sleeps.calls == []
+
+
+def test_a_fresh_instance_is_preferred_to_a_stale_one(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+    stale = {"a.test": "40", "b.test": "35", "c.test": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        age = stale[request.url.host]
+        headers = {} if age is None else {"PatternStudio-Stale": age}
+        return httpx.Response(200, json={"rule": {"host": request.url.host}}, headers=headers)
+
+    with multi_client(handler, sleeps) as c:
+        assert c.rules.get("r1")["rule"]["host"] == "c.test"
+        assert c.stale_s is None and c.base_url == "http://c.test"
+        stale["c.test"] = "50"
+        hosts.clear()
+        assert c.rules.get("r1")["rule"]["host"] == "b.test"  # all stale: the freshest answer
+        assert c.stale_s == 35 and hosts == ["c.test", "a.test", "b.test"]
+    with mock_client(handler, sleeps) as one:
+        stale["api.test"] = "12"
+        assert one.rules.get("r1")["rule"]["host"] == "api.test"
+        assert one.stale_s == 12
+
+
+def test_id_only_frames_move_the_position_and_count_as_progress(sleeps: Sleeps) -> None:
+    seen: list[str | None] = []
+    ids = iter([f"v1.x.{n}" for n in range(1, 6)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("last-event-id"))
+        nxt = next(ids, None)
+        if nxt is None:
+            return sse(f"id: {seen[-1]}\n\n")  # the same id again: no progress
+        return sse(f"id: {nxt}\n\n")
+
+    with (
+        multi_client(handler, sleeps, hosts=("a.test",)) as c,
+        pytest.raises(ApiConnectionError),
+    ):
+        list(c.stream_alerts(last_event_id="v1.x.0", max_reconnects=1))
+    assert seen == ["v1.x.0", "v1.x.1", "v1.x.2", "v1.x.3", "v1.x.4", "v1.x.5", "v1.x.5"]
+
+
+def test_an_id_frame_after_the_first_one_of_a_connection_is_progress(sleeps: Sleeps) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 4:
+            return sse("id: 3\n\n")
+        return sse("id: 3\n\n", "id: 3\n\n")  # the heartbeat of a connection that stayed open
+
+    with mock_client(handler, sleeps) as c, pytest.raises(ApiConnectionError):
+        list(c.stream_alerts(last_event_id=3, max_reconnects=1))
+    assert calls == 6
+
+
+@pytest.mark.parametrize(("given", "header"), [("v1.x.1-2", "v1.x.1-2"), (5, "5"), ("7", "7")])
+def test_last_event_id_is_sent_as_text(given: int | str, header: str, sleeps: Sleeps) -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("last-event-id"))
+        return sse(alert_frame(1))
+
+    with mock_client(handler, sleeps) as c:
+        next(c.stream_alerts(last_event_id=given, reconnect=False))
+    assert seen == [header]
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "a\rb", "", "é", "a\0b", True])
+def test_a_last_event_id_that_cannot_be_a_header_is_refused(bad: Any, sleeps: Sleeps) -> None:
+    with mock_client(lambda r: sse(), sleeps) as c, pytest.raises(ValueError):
+        next(c.stream_alerts(last_event_id=bad))
+
+
+def test_a_gap_with_a_cursor_is_yielded(sleeps: Sleeps) -> None:
+    body = 'event: gap\ndata: {"cursor": "v1.x.9"}\n\nid: v1.x.9\n\n' + alert_frame(10)
+    with mock_client(lambda r: sse(body), sleeps) as c:
+        got = list(c.stream_alerts(reconnect=False))
+    assert got == [{"event": "gap", "cursor": "v1.x.9"}, {"seq": 10, "rule_id": "r"}]
+
+
+def test_the_stream_goes_on_at_the_next_address_with_its_cursor(sleeps: Sleeps) -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    class Cut(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b'id: v1.x.1\nevent: alert\ndata: {"seq": 1}\n\n'
+            raise httpx.ReadError("killed")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.headers.get("last-event-id")))
+        if request.url.host == "a.test":
+            return httpx.Response(200, stream=Cut())
+        if request.url.host == "b.test":
+            raise httpx.ConnectError("refused", request=request)
+        return sse('id: v1.x.2\nevent: alert\ndata: {"seq": 2}\n\n')
+
+    with multi_client(handler, sleeps) as c, closing(c.stream_alerts()) as stream:
+        assert [next(stream)["seq"] for _ in range(2)] == [1, 2]
+    assert seen == [("a.test", None), ("b.test", "v1.x.1"), ("c.test", "v1.x.1")]
+    assert len(sleeps.calls) == 1  # after the cut; the refused address is passed at once
+
+
+@pytest.mark.parametrize(
+    "bases",
+    [
+        [],
+        ["http://a.test", "https://b.test"],
+        ["http://a.test", "http://user:pw@b.test"],
+        ["http://a.test", "ftp://b.test"],
+    ],
+)
+def test_a_list_of_addresses_is_checked(bases: list[Any]) -> None:
+    with pytest.raises(ValueError) as exc:
+        Client(bases, TOKEN)
+    assert "pw" not in str(exc.value)
+
+
+def test_addresses_may_be_any_sequence_and_one_address_is_as_before() -> None:
+    for bad in (["http://a.test", 5], None, {"http://a.test"}):
+        with pytest.raises(TypeError):
+            Client(bad, TOKEN)  # type: ignore[arg-type]
+    with Client(("https://a.test", "https://b.test/"), TOKEN) as c:
+        assert c.base_url == "https://a.test" and "b.test" in repr(c)
+    with Client("http://a.test/", TOKEN) as one:
+        assert one.base_url == "http://a.test" and repr(one) == "Client(base_url='http://a.test')"
+
+
+def test_a_private_ca_can_be_trusted() -> None:
+    import ssl
+
+    context = ssl.create_default_context()
+    with Client("https://a.test", TOKEN, verify=context) as c:
+        assert c._http._transport._pool._ssl_context is context  # type: ignore[attr-defined]
+    with pytest.warns(UserWarning), Client("https://a.test", TOKEN, verify=False):
+        pass
+    own = httpx.Client()
+    with pytest.raises(ValueError, match="verify"):
+        Client("https://a.test", TOKEN, http=own, verify=False)
+    own.close()
+
+
+def test_the_default_timeout_is_longer_than_the_servers_ingest_timeout() -> None:
+    import inspect
+
+    default = inspect.signature(Client).parameters["timeout_s"].default
+    assert default > Settings().ingest_timeout_s
+
+
+def test_a_client_can_be_shared_between_threads(sleeps: Sleeps) -> None:
+    import threading
+
+    counter = iter(range(1, 10_000))
+    lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        with lock:
+            n = next(counter)
+        if n % 7 == 0:
+            raise httpx.ConnectError("refused", request=request)
+        headers = {"PatternStudio-Config-Position": str(n)}
+        return httpx.Response(200, json={"rule": {}}, headers=headers)
+
+    with multi_client(handler, sleeps) as c:
+        threads = [
+            threading.Thread(target=lambda: [c.rules.get("r1") for _ in range(50)])
+            for _ in range(8)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        highest = c.config_position
+    assert highest is not None and highest >= 390
+
+
+# ------------------------------------------------------------------ review fixes
+def not_caught_up(request: httpx.Request) -> httpx.Response:
+    return json_response(503, err_body("not_caught_up"), **{"Retry-After": "1"})
+
+
+def test_a_position_above_the_servers_limit_is_ignored(sleeps: Sleeps) -> None:
+    sent: list[str | None] = []
+    answers = iter(["9999999999999999999", str(2**63 - 1), str(2**63)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("patternstudio-config-position"))
+        headers = {"PatternStudio-Config-Position": next(answers, "1")}
+        return httpx.Response(200, json={"rule": {}}, headers=headers)
+
+    with mock_client(handler, sleeps) as c:
+        for _ in range(4):
+            c.rules.get("r1")
+    assert sent == [None, None, str(2**63 - 1), str(2**63 - 1)]
+
+
+def test_a_position_that_no_instance_reaches_is_dropped(sleeps: Sleeps) -> None:
+    sent: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        position = request.headers.get("patternstudio-config-position")
+        sent.append(position)
+        if request.method == "PUT":
+            return httpx.Response(
+                200, json={"rule": {}}, headers={"PatternStudio-Config-Position": "500"}
+            )
+        if position is not None:
+            return not_caught_up(request)
+        return json_response(200, {"rule": {"id": "r1"}})
+
+    with multi_client(handler, sleeps) as c:
+        c.rules.replace(v2("r1"))
+        assert c.config_position == 500
+        with pytest.raises(ApiClientError) as exc:
+            c.rules.get("r1")
+        assert (exc.value.status, exc.value.code) == (503, "not_caught_up")
+        assert sent[1:] == ["500"] * 3 and sleeps.calls == []  # one round, then given up
+        assert c.config_position is None
+        assert c.rules.get("r1")["rule"]["id"] == "r1"  # the next call starts clean
+        c.rules.replace(v2("r1"))
+        c.reset_config_position()
+        assert c.config_position is None
+
+
+def test_a_malformed_202_is_an_ingest_error(sleeps: Sleeps) -> None:
+    bodies = [
+        {"accepted": 0, "rejected": [{"index": 5, "reason": "x"}], "failed": []},
+        {"accepted": 0, "rejected": [{"reason": "x"}], "failed": []},
+        {"accepted": 0, "rejected": [], "failed": [7]},
+        {"accepted": 0, "rejected": [], "failed": ["a"]},
+        {"accepted": "many", "rejected": [], "failed": []},
+        ["not", "a", "dict"],
+    ]
+    for body in bodies:
+
+        def handler(request: httpx.Request, body: Any = body) -> httpx.Response:
+            return health_or(request) or json_response(202, body)
+
+        with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
+            c.ingest([{"t": 1}], retry_events=True)
+        assert exc.value.cause.code == "invalid_response", body
+
+
+def test_all_stale_asks_at_most_two_others(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+    names = ("a.test", "b.test", "c.test", "d.test", "e.test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={"rule": {}}, headers={"PatternStudio-Stale": "40"})
+
+    with multi_client(handler, sleeps, hosts=names) as c:
+        c.rules.get("r1")
+        assert hosts == ["a.test", "b.test", "c.test"] and c.stale_s == 40
+
+
+def test_a_failing_other_ends_the_search_for_a_fresh_answer(sleeps: Sleeps) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "b.test":
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"rule": {}}, headers={"PatternStudio-Stale": "40"})
+
+    with multi_client(handler, sleeps) as c:
+        c.rules.get("r1")
+    assert hosts == ["a.test", "b.test"] and sleeps.calls == []
+
+
+def test_the_own_client_ignores_proxies_of_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.test:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
+    with Client("http://a.test", TOKEN) as c:
+        assert c._http._mounts == {}  # type: ignore[attr-defined]
+        assert c._http.trust_env is False
+
+
+def test_verify_false_warns_and_verify_with_http_only_is_refused() -> None:
+    with (
+        pytest.warns(UserWarning, match="verify=False"),
+        Client("https://a.test", TOKEN, verify=False),
+    ):
+        pass
+    with pytest.raises(ValueError, match="verify"):
+        Client(["http://a.test", "http://b.test"], TOKEN, verify="ca.pem")
+
+
+def test_a_failing_read_in_the_409_compare_raises_the_409(sleeps: Sleeps) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT" and request.url.host == "a.test":
+            raise httpx.ReadTimeout("slow", request=request)
+        if request.method == "PUT":
+            return json_response(409, err_body("version_conflict"))
+        return json_response(404, err_body("rule_not_found"))
+
+    with multi_client(handler, sleeps) as c, pytest.raises(ApiClientError) as exc:
+        c.rules.replace(v2("r1"), expected_version=1)
+    assert (exc.value.status, exc.value.code) == (409, "version_conflict")
+    assert isinstance(exc.value.__cause__, ApiClientError) and exc.value.__cause__.status == 404

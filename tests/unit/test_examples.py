@@ -132,6 +132,22 @@ def test_api_quickstart_example(tmp_path: Path) -> None:
     assert token not in done.stdout + done.stderr + log
 
 
+def test_api_quickstart_takes_several_addresses(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("httpx")
+    token = secrets.token_hex(16)
+    with socket.create_server(("127.0.0.1", 0)) as closed:
+        nobody = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    with _embedded_server(tmp_path, token) as url:
+        urls = f"{nobody}, {url}"
+        done = _run(
+            "api_quickstart.py", tmp_path, PATTERNSTUDIO_URL=urls, PATTERNSTUDIO_TOKEN=token
+        )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"answered by {url}" in done.stdout and "rule deleted" in done.stdout, done.stdout
+
+
 def test_api_quickstart_without_a_token_says_what_to_set(tmp_path: Path) -> None:
     pytest.importorskip("httpx")
     done = _run("api_quickstart.py", tmp_path)

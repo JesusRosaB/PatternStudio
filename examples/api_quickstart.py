@@ -11,8 +11,10 @@ and run this in another one, with the same token::
     python examples/api_quickstart.py
 
 (PowerShell: ``$env:PATTERNSTUDIO_API_TOKENS = "dev-token"`` and so on.)
-``PATTERNSTUDIO_URL`` names another server (default ``http://127.0.0.1:8000``). The rule gets a
-random id, so existing rules are not touched, and it is deleted at the end.
+``PATTERNSTUDIO_URL`` names another server (default ``http://127.0.0.1:8000``), or several instances
+of one, separated by commas: the client goes on at the next one when one fails.
+``PATTERNSTUDIO_CA``: the CA file to trust for ``https`` addresses of a private CA. The rule gets
+a random id, so existing rules are not touched, and it is deleted at the end.
 """
 
 from __future__ import annotations
@@ -93,6 +95,10 @@ def tour(client: Client) -> int:
         time.sleep(1)  # with Kafka, the workers get the rule a moment later than the API answers
         result = client.ingest(events)
         print(f"events: {result['accepted']} accepted, {len(result['rejected'])} rejected")
+        if result["failed"]:  # valid, but not stored: these may be sent again
+            print(f"not stored, to send again: {result['failed']}")
+        for warning in result["warnings"]:
+            print(f"warning: {warning}")
         alert = wait_for_alert(client, rule_id)
         if alert is None:
             print("no alert arrived", file=sys.stderr)
@@ -102,6 +108,7 @@ def tour(client: Client) -> int:
     finally:
         client.rules.delete(rule_id)
     print("rule deleted")
+    print(f"answered by {client.base_url}")
     return 0
 
 
@@ -110,9 +117,11 @@ def main() -> int:
     if not token:
         print("set PATTERNSTUDIO_TOKEN to one of the server's tokens", file=sys.stderr)
         return 2
-    url = os.environ.get("PATTERNSTUDIO_URL", "http://127.0.0.1:8000")
+    urls = os.environ.get("PATTERNSTUDIO_URL", "http://127.0.0.1:8000")
+    addresses = [url.strip() for url in urls.split(",") if url.strip()]
+    ca = os.environ.get("PATTERNSTUDIO_CA") or None
     try:
-        with Client(url, token) as client:
+        with Client(addresses, token, verify=ca) as client:
             return tour(client)
     except (ApiClientError, IngestError) as exc:
         print(f"error: {exc}", file=sys.stderr)

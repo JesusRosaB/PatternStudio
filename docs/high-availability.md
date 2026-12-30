@@ -378,6 +378,11 @@ docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.worker
 More workers than partitions of the events topic leave some idle. [Workers on several machines](runtime.md#workers-on-several-machines) has a table of what the log says
 when a worker cannot connect.
 
+## Clients of the API
+
+The Python SDK takes the addresses of the three APIs, stays on one and goes on at another when it fails, without a load
+balancer: [The SDK with several instances](api.md#the-sdk-with-several-instances).
+
 ## Producers that write to Kafka
 
 They log in as `producer`, with `ca.pem` and the three addresses, and may only write to `patternstudio.events`:
@@ -501,16 +506,15 @@ HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the f
 **Clients** trust `ca.pem`, or the CA of the load balancer's certificate. With the SDK:
 
 ```python
-import ssl
-
-import httpx
-
 from patternstudio.sdk import Client
 
-trust = ssl.create_default_context(cafile="/etc/patternstudio/certs/ca.pem")
-with Client("https://api.example.org:8443", token, http=httpx.Client(verify=trust, timeout=10)) as client:
+with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem") as client:
     print(client.health())
 ```
+
+Its timeout is 15 s, longer than the API's `INGEST_TIMEOUT_S` (10 s); with your own `http=httpx.Client(...)` keep its timeout above
+that too, or the client gives up before it learns which events were stored. Without a load balancer, give the SDK the three addresses
+instead: [The SDK with several instances](api.md#the-sdk-with-several-instances).
 
 **When an API goes away.** A process that is stopped or killed refuses connections at once:
 
@@ -521,7 +525,8 @@ A machine that is off, or cut from the network, refuses nothing: connections to 
 waits 2 s), and a request already sent to it waits the connect timeout, 2 s, before it goes to another API. nginx gives 502 after those 2 s,
 until its check has taken the machine out, 2 to 4 s. So with a machine that is off, expect up to about 4 s of slow or failed requests.
 
-The SDK tries a `GET`, `PUT` or `DELETE` again after a connection error, a 502 or a 503. A `POST` is not tried again: send it again yourself.
+The SDK tries a `GET`, `PUT` or `DELETE` again after a connection error, a timeout, a 502 or a 503. A `POST` is tried again only when
+the connection was refused, so that nothing was sent, and events only with `ingest(..., retry_events=True)`; otherwise send it again yourself.
 
 **When no API is ready**, the two differ. HAProxy answers its own 503, an HTML page without the API's error format. nginx sends the
 requests to all three, so the clients get the APIs' own 503 `not_ready`, or an answer from one that is ready again before the next check.
