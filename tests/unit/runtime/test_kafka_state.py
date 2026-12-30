@@ -453,6 +453,26 @@ def test_damaged_data_counts_as_corrupt_and_gives_nothing(
     assert _store(state).load("t", 0) == _doc(2)
 
 
+def test_a_snapshot_that_unpacks_beyond_the_limit_counts_as_corrupt() -> None:
+    """A small record that unpacks to gigabytes (a zlib bomb, from anybody who may write the topic) is
+    refused while it is unpacked, before it fills the worker's memory."""
+    state = _State(partitions=1)
+    big = {"next_offset": 1, "engine": "a" * 200_000}  # packs to a few hundred bytes
+    _store(state).save("t", 0, big)
+    assert _store(state).load("t", 0) == big
+    store = _store(state, max_snapshot_bytes=100_000)
+    assert store.load("t", 0) is None and store.corrupt_count == 1
+
+
+def test_a_snapshot_beyond_the_limit_is_not_saved() -> None:
+    """Saving it would lose the state at the next load, so the checkpoint fails and commits nothing."""
+    state = _State(partitions=1)
+    store = _store(state, max_snapshot_bytes=100_000)
+    with pytest.raises(SnapshotNotSavedError, match="100000"):
+        store.save("t", 0, {"next_offset": 1, "engine": "a" * 200_000})
+    assert not state.logs.get(0) and store.metrics()["save_failures"] == 1
+
+
 def test_headers_that_cannot_be_read_count_as_corrupt(monkeypatch: pytest.MonkeyPatch) -> None:
     state = _State(partitions=1)
     _store(state).save("t", 0, _doc(1))
