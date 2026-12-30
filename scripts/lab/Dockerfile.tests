@@ -1,0 +1,16 @@
+# The integration tests on a lab machine (scripts/lab/remote.py test). Only for tests.
+# The source is mounted at run time on the path it has on the machine, so that the Compose files
+# that the tests start find their files; the docker CLI here talks to the machine's daemon.
+FROM docker:29-cli AS docker
+
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE ./
+COPY patternstudio ./patternstudio
+RUN pip install --no-cache-dir ".[dev,kafka,api,sdk,ai]" "confluent-kafka==2.15.1"
