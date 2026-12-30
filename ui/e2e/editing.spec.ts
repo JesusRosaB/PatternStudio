@@ -106,7 +106,17 @@ test.describe("when the server goes away", () => {
 test("a token that stops working keeps the changes", async ({ page, demo }) => {
   await open(page, demo, "/rules/new");
   await page.getByRole("button", { name: /^High temperature/ }).click();
-  await page.getByLabel("Name", { exact: true }).fill("Kept");
+  // The editor checks a change a moment later. Those checks must be answered before the token
+  // stops working: one answered after the unroute below would close the dialog again.
+  const checked = (path: string) =>
+    page.waitForResponse(
+      (r) => new URL(r.url()).pathname === path && (r.request().postData() ?? "").includes('"Kept"'),
+    );
+  await Promise.all([
+    checked("/v2/rules/validate"),
+    checked("/v2/explain"),
+    page.getByLabel("Name", { exact: true }).fill("Kept"),
+  ]);
   // every request is refused, as with a real token that stops working: an answer to another one
   // would close the dialog again
   await page.route("**/v2/**", (route) =>
