@@ -143,6 +143,9 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   sent (`Server disconnected without sending a response`), because that call has no `Idempotency-Key` and a second
   send could store the events twice. Reads, `PUT`, `DELETE` and streams do retry. Use `retry_events=True` if
   duplicates are acceptable.
+- **Webhook deliveries are not signed** (no HMAC of the body and time). A receiver can check only a header registered
+  with the webhook, and a captured request can be replayed. `http://` webhooks are still taken, with a warning in the
+  log, and send that header in clear text: use `https://`.
 - [What is not verified](docs/runtime.md#what-is-not-verified) lists what has not been run yet, the runs on the lab
   machines among them.
 

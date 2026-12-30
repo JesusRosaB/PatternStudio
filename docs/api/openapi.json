@@ -4052,7 +4052,7 @@
         ]
       },
       "post": {
-        "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nOn a single server: best effort, in memory, registrations are lost when it restarts. With a\nconfig topic: kept, and every alert is sent at least once, with its ``match_id`` in the\nheader ``Idempotency-Key``. Header values and the URL path are never returned.",
+        "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nOn a single server: best effort, in memory, registrations are lost when it restarts. With a\nconfig topic: kept, and every alert is sent at least once, with its ``match_id`` in the\nheader ``Idempotency-Key``. Header values and the URL path are never returned.\n\nDeliveries are not signed. Over ``http://`` the alerts and the header values travel\nunencrypted, so the API logs a warning: use ``https://``.",
         "operationId": "create_webhook_v2_webhooks_post",
         "requestBody": {
           "content": {

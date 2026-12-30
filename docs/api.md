@@ -514,6 +514,12 @@ non-public addresses are refused, and the address is checked again before each a
 `ALLOW_PRIVATE_WEBHOOKS` lifts this for internal receivers. `WEBHOOK_USE_ENV_PROXY` weakens it,
 because the proxy resolves the host name again.
 
+**Deliveries are not signed.** A receiver cannot prove that a request came from PatternStudio, or when; the only proof
+is a header that you register with the webhook, such as a token, and it is the same in every request. Whoever sees one
+request (a log, a proxy) can send it again as often as they like. Use `https://`: an `http://` webhook is taken, but its
+alerts and header values travel unencrypted, and the API logs a warning that names the webhook when it is registered.
+Receivers that must not count an alert twice remove repeats by `match_id` (`Idempotency-Key`).
+
 ### Webhooks of several instances
 
 With `--config-topic` webhooks survive a restart, and every alert is sent **at least once**.
