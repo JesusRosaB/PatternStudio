@@ -830,6 +830,9 @@ class _AlertsAgain(threading.Thread):
         self.dead = dead
         self.cut_s = 0.0
         self.seen: dict[int, float] = {}
+        self.owners: dict[
+            str, dict[int, set[int]]
+        ] = {}  # the workers of each partition, at the cut and at its alert
         self.errors: list[BaseException] = []
         self._numbers = iter(range(10**6))
 
@@ -850,8 +853,15 @@ class _AlertsAgain(threading.Thread):
                 120,
             )
 
+    def _owners(self, when: str, partitions: set[int]) -> None:
+        lags = _lags(self.stack)
+        found = self.owners.setdefault(when, {})
+        for p in partitions:
+            found.setdefault(p, {n for n, mine in lags.items() if p in mine})
+
     def start_at(self, cut_s: float) -> None:
         self.cut_s = cut_s
+        self._owners("cut", self.dead)
         self.start()
 
     def run(self) -> None:
@@ -886,6 +896,9 @@ class _AlertsAgain(threading.Thread):
                     for sensor, partition in sent.items():
                         if partition not in self.seen and sensor in answer.text:
                             self.seen[partition] = time.time() - self.cut_s
+                # who read it: the same worker, or another one after a rebalance
+                if set(self.seen) != set(self.owners.get("alert", {})):
+                    self._owners("alert", set(self.seen))
                 time.sleep(2)
         except BaseException as exc:  # noqa: BLE001 - told by check()
             self.errors.append(exc)
@@ -893,17 +906,19 @@ class _AlertsAgain(threading.Thread):
             for client in clients.values():
                 client.close()
 
-    def check(self) -> None:
+    def check(self, required: bool) -> None:
+        """Prints the times; with ``required`` each must be within L1_S."""
         self.join(timeout=60)
         assert self.errors == [], self.errors
         said = {
             p: f"{self.seen[p]:.1f} s" if p in self.seen else "never" for p in sorted(self.dead)
         }
         print(
-            f"partitions of the cut leader alert again after the cut: {said}; reconnects {_reconnects(self.stack)}"
+            f"partitions of the cut leader alert again after the cut: {said}; their workers {self.owners}; "
+            f"reconnects {_reconnects(self.stack)}"
         )
         late = {p: said[p] for p in self.dead if self.seen.get(p, float("inf")) > L1_S}
-        assert not late, (
+        assert not (required and late), (
             f"partitions of the leader that was cut off alerted after more than {L1_S:.0f} s: {late}"
         )
 
@@ -961,25 +976,24 @@ CUTS = [
 @pytest.mark.parametrize("topic, node", CUTS, ids=[f"{t}-{n or 'its-leader'}" for t, n in CUTS])
 def test_broker_cut_off(run: Run, topic: str, node: int) -> None:
     """A broker that leads a partition of the topic is cut off from the other brokers for 60 s; the cases cut
-    each broker once at least. During the cut of the leader of the rules a rule is made."""
+    each broker once at least. During the cut of the leader of the rules a rule is made. In every case the time
+    until the partitions of the cut broker alert again is printed; in that of the rules it must be within L1_S."""
     stack = run.stack
     leaders = _leaders(stack, TOPICS[topic])
     node = node or leaders[0]
     assert node in leaders.values(), f"broker {node} leads no partition of {topic}: {leaders}"
     dead = {p for p, leader in _leaders(stack, EVENTS).items() if leader == node}
     peers = [other for other in NODES if other != node]
-    again = None
-    if topic == "rules":
-        assert dead, f"broker {node} leads the rules but no partition of the events"
-        again = _AlertsAgain(run, node, dead, time.time() + 600)
-        again.deploy()
+    # measured in every case, required in that of the rules (Task 44)
+    assert dead, f"broker {node} leads no partition of the events"
+    again = _AlertsAgain(run, node, dead, time.time() + 600)
+    again.deploy()
     with run.traffic() as traffic:
         time.sleep(20)
         cut(stack, node)
         cut_s = time.time()
-        if again is not None:
-            again.until_s = cut_s + 150
-            again.start_at(cut_s)
+        again.until_s = cut_s + 150
+        again.start_at(cut_s)
         assert all(not _reaches(stack, _name(stack, other, "kafka"), node) for other in peers), (
             "peers reach it"
         )
@@ -1000,8 +1014,7 @@ def test_broker_cut_off(run: Run, topic: str, node: int) -> None:
         time.sleep(20)
     if topic == "rules":
         print(f"rule change: {_change_after(run, change, status)}")
-        assert again is not None
-        again.check()
+    again.check(required=topic == "rules")
     traffic.check()
     check_ingestion(traffic, dead, cut_s)
     compare(stack, traffic, run.rules)
