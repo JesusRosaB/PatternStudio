@@ -11,6 +11,9 @@ that join events (a sequence), count them (a window) and wait for one that does 
 ``scripts/compare_alerts.py`` compares the events topic with the journal of ``scripts/event_generator.py`` and the
 alerts with a replay: nothing may be missing, false or lost. The rules of other tests and of other files only
 have to carry their names (``version_only``): a test disables its rules at the end, and never deletes them.
+
+The cut needs the image ``alpine:latest`` on the computer already (``docker pull alpine:latest``): it is run with
+``--pull=never``. A CI job for this file (Task 43) must pull it first.
 """
 
 from __future__ import annotations
@@ -45,15 +48,26 @@ RATE = 20.0  # events a second through each of the three APIs: 60 in all
 KEYS = 60
 DAY_S = 86_400.0  # the generator runs until the traffic stops
 REQUESTS = 21  # to each API for each partition at once: 63, and the API lets 64 wait
-BACK_S = 30.0  # partitions of a lost leader take events again within this time
+# the time that the APIs give the broker for the events of a request (docker-compose.ha.yml); their producer gives
+# a message up after 0.8 of it (message.timeout.ms, patternstudio/api/kafka_backend.py)
+[_INGEST] = re.findall(r"PATTERNSTUDIO_API_INGEST_TIMEOUT_S: (\d+)", COMPOSE.read_text("utf-8"))
+INGEST_TIMEOUT_S = float(_INGEST)
+GIVE_UP_S = 0.8 * INGEST_TIMEOUT_S
+# partitions of a lost leader take events again within this time (the ruling): requests sent to the old leader
+# just before the new one is known get no answer before their producer gives up, so their partition stores
+# nothing new until GIVE_UP_S after the fault (24 s; the cut cases first stored after 15 to 25 s)
+BACK_S = 30.0
+assert BACK_S >= GIVE_UP_S + 5, (BACK_S, INGEST_TIMEOUT_S)
 EARLY_S = 2.0  # an event sent this long before a fault may still be waiting for its broker
+# the others take a lost broker out of every ISR within this time: 8.5 to 17 s measured, polled every 3 s or so.
+# Until then the partitions whose leader stayed wait for it too (acks=all), so OTHERS_S may not be shorter: a
+# fence of 26 s fails in _gone, with its own message, before check_ingestion would blame an answer
+FENCE_S = 25.0
 OTHERS_S = (
-    20.0  # an answer of a partition whose leader stayed (13.1 s measured): see check_ingestion
+    25.0  # an answer of a partition whose leader stayed (13.3 s measured): see check_ingestion
 )
-FENCE_S = (
-    40.0  # the others take a lost broker out of every ISR (11 to 26 s seen, polled every 3 s or so)
-)
-ANSWER_S = 35.0  # INGEST_TIMEOUT_S of docker-compose.ha.yml (30 s) and 5 s
+assert OTHERS_S >= FENCE_S
+ANSWER_S = INGEST_TIMEOUT_S + 5  # no answer to POST /v2/events takes longer
 RESTART_REFUSALS = 60  # answers not 202 in 15 restarts, a second of requests (none seen)
 RESTART_S = 5.0  # the slowest answer while brokers restart in turn (1.3 s measured)
 RECOVER_S = 90.0  # from the start of a broker that gives back the majority (24 and 29 s measured)
@@ -226,30 +240,36 @@ def _address(stack: HaStack, node: int) -> str:
     return str(networks[stack.name]["IPAddress"])
 
 
-def _routes(stack: HaStack, node: int, command: str) -> None:
-    """``ip route`` in the network namespace of the broker, from a container that may change it. The broker
-    itself has no capabilities, and needs none for this."""
+def _routes(stack: HaStack, node: int, add: bool) -> None:
+    """Adds or removes the routes of :func:`cut` with ``ip route`` in the network namespace of the broker, from a
+    container that may change it (the broker itself has no capabilities, and needs none for this). Raises if
+    any route could not be added, or if one is left after removing them."""
     peers = [_address(stack, other) for other in NODES if other != node]
-    script = " ; ".join(f"ip route {command} blackhole {peer}/32" for peer in peers)
+    if add:
+        script = "set -e; " + "; ".join(f"ip route replace blackhole {peer}/32" for peer in peers)
+    else:
+        script = "; ".join(f"ip route del blackhole {peer}/32 2>/dev/null" for peer in peers)
+        script += "; ! ip route show | grep -q blackhole"
     docker("run", "--rm", "--pull=never", "--network", f"container:{_name(stack, node, 'kafka')}",
-           "--cap-add", "NET_ADMIN", ROUTES_IMAGE, "sh", "-c", script, check=command == "add")  # fmt: skip
+           "--cap-add", "NET_ADMIN", ROUTES_IMAGE, "sh", "-c", script)  # fmt: skip
 
 
 def cut(stack: HaStack, node: int) -> None:
     """The broker drops every packet to the other two brokers, so neither side reaches the other. Its address and
     its connections to clients stay as they are: a client connected to it can stay with a leader that is cut
     off (L1 of Task 3)."""
-    _routes(stack, node, "add")
-    CUT_OFF.add(node)
+    CUT_OFF.add(node)  # first: heal removes what was added even if the second route failed
+    _routes(stack, node, add=True)
 
 
 def heal(stack: HaStack) -> None:
-    """Undo every fault of this file."""
+    """Undo every fault of this file. A broker whose routes cannot be removed stays in CUT_OFF and the error
+    is raised: the next heal tries again, and no later test waits for a cluster that stays cut."""
     for node in NODES:
         running = stack.container(node, "kafka")["State"]["Running"]
         if node in CUT_OFF and running:
-            _routes(stack, node, "del")
-        CUT_OFF.discard(node)
+            _routes(stack, node, add=False)
+        CUT_OFF.discard(node)  # a stopped broker gets a new network namespace, without the routes
         if not running:
             docker("start", _name(stack, node, "kafka"))
 
@@ -551,20 +571,30 @@ def check_ingestion(
 
 
 # ------------------------------------------------------------ the comparison
-def _caught_up(stack: HaStack) -> bool:
-    """Every partition of the events topic was read to its end by the worker that has it."""
+def _lags(stack: HaStack) -> dict[int, dict[int, float]]:
+    """For each worker, the lag of each partition of the events topic that it has (its metrics)."""
     code = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
-    lag: dict[str, float] = {}
+    lags: dict[int, dict[int, float]] = {}
     for node in NODES:
         metrics = docker(
             "exec", _name(stack, node, "worker"), "python", "-c", code, check=False
         ).stdout
+        mine = lags.setdefault(node, {})
         for labels, value in re.findall(
             r"^patternstudio_partition_lag\{(.*?)\} (\S+)$", metrics, re.MULTILINE
         ):
             if f'topic="{EVENTS}"' in labels:
                 [partition] = re.findall(r'partition="(\d+)"', labels)
-                lag[partition] = max(lag.get(partition, 0.0), float(value))
+                mine[int(partition)] = float(value)
+    return lags
+
+
+def _caught_up(stack: HaStack) -> bool:
+    """Every partition of the events topic was read to its end by the worker that has it."""
+    lag: dict[int, float] = {}
+    for mine in _lags(stack).values():
+        for partition, value in mine.items():
+            lag[partition] = max(lag.get(partition, 0.0), value)
     return len(lag) == EVENT_PARTITIONS and not any(lag.values())
 
 
@@ -746,8 +776,10 @@ def _change(run: Run, node: int, cut_s: float, until_s: float) -> tuple[dict[str
                 break
             assert answer.status_code == 503, answer.text
             refused.append(answer.json()["error"]["code"])
-            if time.time() > until_s - 30:
-                return rule, 503, f"refused during the whole cut: {refused}"
+            # a change that is never taken cannot be missed: the case then has not tested L1, and says so
+            assert time.time() < until_s - 30, (
+                f"L1 not tested: the rule change was refused during the whole cut ({refused}); run the case again"
+            )
             time.sleep(2)
         print(
             f"rule change taken {time.time() - cut_s:.0f} s after the cut, refused before: {refused}"
@@ -756,15 +788,12 @@ def _change(run: Run, node: int, cut_s: float, until_s: float) -> tuple[dict[str
         while time.time() < until_s:
             if _alerted(http, rule["id"], sensors):
                 return rule, 201, "the change alerted on every partition during the cut"
-            health = [_healthz(stack, other) for other in NODES]
+            health = {other: _healthz(stack, other) for other in NODES}
             missing = {_partition(s) for s in sensors}
-            if all(any(code == 503 and (text.startswith("rules:") or f"{EVENTS}[{p}]" in text)
-                       for code, text in health) for p in missing):  # fmt: skip
-                return (
-                    rule,
-                    201,
-                    f"the change alerted except on {sorted(missing)}, of which a worker said {health}",
-                )
+            owners = {p: {n for n, mine in _lags(stack).items() if p in mine} for p in missing}
+            if all(_excused(p, owners[p], health) for p in missing):
+                return rule, 201, (f"the change alerted except on {sorted(missing)}, whose workers "
+                                   f"{owners} said {health}")  # fmt: skip
             time.sleep(2)
     seen = {}  # what each API shows: its alerts consumer may be the one that is stuck
     for other in NODES:
@@ -776,6 +805,16 @@ def _change(run: Run, node: int, cut_s: float, until_s: float) -> tuple[dict[str
                          f"{len(sensors)} sensors without alert at API {node % len(NODES) + 1}, of partitions "
                          f"{sorted({_partition(s) for s in sensors})}; those partitions seen by each API {seen}; "
                          f"workers {health}")  # fmt: skip
+
+
+def _excused(partition: int, owners: set[int], health: dict[int, tuple[int, str]]) -> bool:
+    """Whether every worker that has the partition says on /healthz that its rules may be old or that it reads
+    nothing of the partition. Without a known owner every worker must say so."""
+    return all(
+        health[n][0] == 503
+        and (health[n][1].startswith("rules:") or f"{EVENTS}[{partition}]" in health[n][1])
+        for n in owners or NODES
+    )
 
 
 def _change_after(run: Run, rule: dict[str, Any], status: int) -> str:
