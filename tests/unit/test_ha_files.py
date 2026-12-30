@@ -177,7 +177,7 @@ def test_the_api_outlasts_a_change_of_leader_and_has_time_to_stop() -> None:
 
 
 def test_the_bodies_that_the_api_holds_fit_in_its_memory() -> None:
-    """Each byte of an ingestion request takes about 6 to 10 while it waits for Kafka (docs/api.md):
+    """Each byte of an ingestion request took up to 6.2 in memory while it waited for Kafka (docs/api.md):
     with ten, those in flight together take at most half of the memory of the container."""
     held = int(_settings("api")["PATTERNSTUDIO_API_MAX_INGEST_BYTES"])
     assert 1_048_576 <= held and 10 * held <= _limit("api") * 1024 * 1024 // 2

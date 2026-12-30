@@ -389,8 +389,9 @@ rejections**; always check them.
   holds for the embedded mode too.
 - **Their bodies have a limit too**: `MAX_INGEST_BYTES` (64 MiB) for all ingestion requests together, counted by their
   `Content-Length` from before the body is read until the answer is sent. A request that does not fit gets the same 503
-  `ingest_busy` at once. Each byte of a body takes several bytes of memory while it waits: parsed, it holds about 6 to
-  10 times its size, and its records wait in the queue of the producer, which holds at most twice `MAX_INGEST_BYTES`
+  `ingest_busy` at once. Each byte of a body takes several bytes of memory while it waits: parsed and queued for the
+  broker, a body of 1 MiB took 3.4 MiB (events with text) to 6.2 MiB (arrays of numbers) in a test with 100 such
+  requests at once, of which 64 were let in. The queue of the producer holds at most twice `MAX_INGEST_BYTES`
   (`queue.buffering.max.kbytes`, which `--kafka-config-file` can change). Lower `MAX_INGEST_BYTES` where an API has
   little memory: `docker-compose.ha.yml` sets 32 MiB for its 640 MiB.
 
