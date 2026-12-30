@@ -732,6 +732,47 @@ def test_advance_to_needs_broker_time() -> None:
         PartitionRuntime(TOPIC, PART, {}, None).advance_to(1)
 
 
+def _advance_by_watermark(rt: PartitionRuntime, append_ms: int) -> tuple[int, list[Match]]:
+    """What :meth:`PartitionRuntime.advance_to` did before it moved the watermark itself."""
+    assert rt.clock is not None
+    before = rt.clock.time_ms
+    now = rt.clock.read(append_ms)
+    first, rt._first_advance = rt._first_advance, False
+    if now == before and not first:
+        return now, []
+    if rt.watermark is None or now - 1 > rt.watermark:
+        return now, rt.advance_watermark(now - 1, every_event=True)
+    return now, rt.engine.on_watermark(rt.watermark, evict=False)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    ttl=st.sampled_from([None, 700, 5000]),
+    records=st.lists(
+        st.tuples(st.integers(-3000, 4000), st.sampled_from("AB-"), st.sampled_from("xy")),
+        max_size=40,
+    ),
+)
+def test_advance_to_moves_time_as_the_watermark_did(
+    ttl: int | None, records: list[tuple[int, str, str]]
+) -> None:
+    """Same matches, state, evictions and snapshots, also for steps back and repeated times."""
+    rules = {**_all_rules(), **_count_rule()}
+    fast, slow = _brokered(rules, ttl), _brokered(rules, ttl)
+    at = 10_000
+    for step, t, key in records:
+        at = max(0, at + step)
+        got = []
+        for rt, advance in ((fast, PartitionRuntime.advance_to), (slow, _advance_by_watermark)):
+            now, out = advance(rt, at)
+            event = {"t": t, "k": key, "v": 1}
+            out = out + rt.engine.on_event(event, now, event_id=f"e{rt.next_offset}", now_ms=now)
+            rt.next_offset += 1
+            got.append((now, _view(out), rt.watermark, rt.engine.state_size()))
+        assert got[0] == got[1]
+    assert fast.snapshot(0) == slow.snapshot(0)
+
+
 def test_snapshot_without_broker_time_has_the_keys_of_2_0() -> None:
     saved = json.loads(Path(__file__).with_name("snapshot_2_0_0.json").read_text("utf-8"))
     rt = PartitionRuntime(TOPIC, PART, _all_rules(), None)

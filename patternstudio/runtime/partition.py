@@ -266,17 +266,30 @@ class PartitionRuntime:
         """Partition time at a record appended at ``append_ms``, and the matches that were due
         before it. Offer its event to the engine afterwards, at that time: an event exactly at the
         limit still cancels an absence. ``RuntimeError`` outside broker time."""
-        if self.clock is None:
+        clock = self.clock
+        if clock is None:
             raise RuntimeError("advance_to needs broker time (enter_broker_time)")
-        before = self.clock.time_ms
-        now = self.clock.read(append_ms)
-        first, self._first_advance = self._first_advance, False
-        if now == before and not first:
-            return now, []
-        if self.watermark is None or now - 1 > self.watermark:
-            return now, self.advance_watermark(now - 1, every_event=True)
-        # runs that ``start_timers`` moved back can be due although time stands still
-        return now, self.engine.on_watermark(self.watermark, evict=False)
+        before = clock.time_ms
+        now = clock.read(append_ms)
+        if now == before and not self._first_advance:
+            return now, []  # the records of one batch share their append time
+        self._first_advance = False
+        previous = self.watermark
+        if previous is not None and now - 1 <= previous:
+            # runs that ``start_timers`` moved back can be due although time stands still
+            return now, self.engine.on_watermark(previous, evict=False)
+        # ``advance_watermark(now - 1, every_event=True)``, without a call: this runs before
+        # every event whose append time is new
+        wm = now - 1
+        if type(wm) is not int or not _MIN_INT64 <= wm <= _MAX_INT64:  # ``is_watermark``
+            raise ValueError(f"watermark must be an int in the int64 range, got {wm!r}")
+        self.watermark = wm
+        ttl = self.engine.state_ttl_ms
+        evict = True
+        if ttl is not None and previous is not None:
+            part = max(1, ttl // 10)
+            evict = wm // part > previous // part
+        return now, self.engine.on_watermark(wm, evict=evict)
 
     def stopped_since(self, now_ms: int) -> int:
         """The wall time from which to count downtime if this runtime is dropped at ``now_ms`` and
