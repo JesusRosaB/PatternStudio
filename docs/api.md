@@ -702,6 +702,9 @@ Every response has an `X-Request-ID`; a valid one sent by the client is kept.
 `sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change, and `topics_not_durable`, how
 many topics at least [do not survive a lost broker](runtime.md#topics-and-a-lost-broker) (absent if none is known to be weak and some could not be read). In Kafka mode also `certificate_days_left{file}` for the certificate files of the connection, below 0 once expired, and `certificate_unreadable{file}`; below 30 days the log warns at the start and once a day. With `--config-topic` also
 `config_foreign_rule_records_total`: alert on any increase, and `config_reader_up{topic="config"|"rules"}`: alert on 0.
+Also `config_records_unknown_total`, records of a kind that this release does not know (written by a newer release:
+upgrade this instance), and `config_records_unreadable_total`, records that cannot be read (the log names the
+offset). Both are skipped; alert on any increase.
 Then this instance no longer knows what is new in that topic, for example because the topic was made again: with
 `config` it refuses changes, with `rules` it no longer finds foreign records. The log says why.
 The instance that delivers a webhook also has `webhook_oldest_undelivered_seconds{webhook}`, `webhook_dropped_total{webhook}` and

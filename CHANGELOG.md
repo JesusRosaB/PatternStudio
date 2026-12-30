@@ -89,7 +89,8 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   for it. `PATTERNSTUDIO_API_INGEST_TIMEOUT_S` (10 s) bounds the wait.
 - Metrics of the workers: `append_time_steps_back`, `time_markers_written`, `time_marker_errors`,
   `events_without_rule`, `foreign_stream_events`, `partitions_broker_time`, `broker_clock_difference_ms`. Metrics of the API:
-  `config_foreign_rule_records_total`, `config_reader_up`, `topics_not_durable`, `certificate_days_left`,
+  `config_foreign_rule_records_total`, `config_records_unknown_total`, `config_records_unreadable_total`,
+  `config_reader_up`, `topics_not_durable`, `certificate_days_left`,
   `certificate_unreadable`, `webhook_delivery_up` and the three of webhook delivery above.
 - A start-up check of replication: `topics_not_durable` counts the topics that would not survive a lost broker.
 

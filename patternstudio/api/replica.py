@@ -390,6 +390,8 @@ class Replica:
         return {
             "rules_position": self._rules_reader.state.position,
             "foreign_rule_records": self._foreign.count,
+            "config_records_unknown": self.state.unknown_records,
+            "config_records_unreadable": self.state.bad_records,
             "config_readers": {
                 f.kind: f.problem() is None for f in (self._reader, self._rules_reader)
             },
