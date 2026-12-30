@@ -5,6 +5,7 @@ on:
   pull_request:
   schedule:
     - cron: "30 2 * * *"  # UTC; only for the integration jobs
+  workflow_dispatch:  # by hand: the quick jobs and ha-faults
 
 permissions:
   contents: read
@@ -100,6 +101,7 @@ jobs:
   producer-examples:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 20  # a few minutes; without a limit, a hung broker would hold the runner for six hours
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -154,13 +156,14 @@ jobs:
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      # test_ha_stack.py starts brokers of its own: job integration-tls; the upgrade too: job upgrade; the move
-      # to three brokers too: job move. test_ha_faults.py starts them too and takes about an hour: it runs only
-      # in the lab or by hand (PATTERNSTUDIO_HA=1), not in any job of this file
+      # test_ha_stack.py and test_certificate_renewal.py start brokers of their own: job integration-tls; the
+      # upgrade too: job upgrade; the move to three brokers too: job move; test_ha_faults.py too: job ha-faults.
+      # tests/unit/test_ci.py checks that each file of tests/integration runs in one of these jobs
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_ha_faults.py
-          --ignore=tests/integration/test_move_to_three_brokers.py --durations=20
+          --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_ha_faults.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py
+          --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
         if: failure() || cancelled()
@@ -188,17 +191,82 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
-      # the renewal last: it leaves the stack with a new CA. Not test_ha_faults.py: about an hour, more than the
-      # limit of this job; it runs only in the lab or by hand
+      # the renewal last: it leaves the stack with a new CA. About 30 min on one computer (6 and 21), so the limit
+      # leaves room for a slower runner. Not test_ha_faults.py: more than an hour, job ha-faults
       - run: >-
           python -m pytest -m integration tests/integration/test_ha_stack.py
           tests/integration/test_certificate_renewal.py --durations=20
         timeout-minutes: 70  # less than the job, so that the logs are still written
+      # The test writes the logs when its stack stops; if the time limit kills it, its containers are left behind
+      # (prefix ps-ha), and their logs are taken here
+      - if: failure() || cancelled()
+        run: |
+          mkdir -p ha-logs
+          for c in $(docker ps -a --filter name=ps-ha --format '{{.Names}}'); do
+            docker logs --timestamps "$c" > "ha-logs/$c.at-the-end.log" 2>&1 || true
+          done
       - uses: actions/upload-artifact@v4
         if: failure() || cancelled()
         with:
           name: ha-logs
           path: ha-logs
+
+  # The faults of tests/integration/test_ha_faults.py on three nodes of docker-compose.ha.yml: brokers killed, cut
+  # off, restarted in turn, two lost, a full disk, ten minutes without a fault. About 45 min on one computer, and
+  # about 4 more for each of its stacks
+  ha-faults:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      PATTERNSTUDIO_HA: "1"
+      PATTERNSTUDIO_HA_LOGS: ha-faults-logs
+      PATTERNSTUDIO_NO_SKIPS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      # the cut runs "ip" in this image with --pull=never, so it must be here first. Not pinned by a digest: none
+      # was recorded, and any recent alpine has the "ip" of busybox
+      - run: docker pull alpine:latest
+      - run: python -m pytest -m integration tests/integration/test_ha_faults.py --durations=20
+        timeout-minutes: 140  # less than the job, so that the logs are still collected
+      - if: failure() || cancelled()
+        run: |
+          mkdir -p ha-faults-logs
+          for c in $(docker ps -a --filter name=ps-ha --format '{{.Names}}'); do
+            docker logs --timestamps "$c" > "ha-faults-logs/$c.at-the-end.log" 2>&1 || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: ha-faults-logs
+          path: ha-faults-logs
+
+  # The two images for both platforms of the lab and of most servers. arm64 is built under QEMU, which is slow;
+  # each image is started once with --help on its platform. Nothing is pushed
+  images:
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - run: |
+          for platform in linux/amd64 linux/arm64; do
+            for image in runtime api; do
+              tag="patternstudio-$image:ci-${platform#linux/}"
+              docker buildx build --platform "$platform" -f "Dockerfile.$image" -t "$tag" --load .
+              docker run --rm --platform "$platform" "$tag" --help
+            done
+          done
 
   # The same as "integration" with Kafka 4. Its result is reported, but it does not fail the workflow.
   integration-kafka4:
@@ -222,13 +290,14 @@ jobs:
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      # test_ha_stack.py starts brokers of its own: job integration-tls; the upgrade too: job upgrade; the move
-      # to three brokers too: job move. test_ha_faults.py starts them too and takes about an hour: it runs only
-      # in the lab or by hand (PATTERNSTUDIO_HA=1), not in any job of this file
+      # test_ha_stack.py and test_certificate_renewal.py start brokers of their own: job integration-tls; the
+      # upgrade too: job upgrade; the move to three brokers too: job move; test_ha_faults.py too: job ha-faults.
+      # tests/unit/test_ci.py checks that each file of tests/integration runs in one of these jobs
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_ha_faults.py
-          --ignore=tests/integration/test_move_to_three_brokers.py --durations=20
+          --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_ha_faults.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py
+          --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
         if: failure() || cancelled()

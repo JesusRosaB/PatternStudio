@@ -31,6 +31,7 @@ dependencies = ["pydantic>=2.8"]
 dev = [
     "pytest",
     "hypothesis",
+    "pyyaml",  # tests/unit/test_ci.py reads the workflow of CI
     "ruff>=0.17,<0.18",
     "mypy>=2.4,<3",
     "psutil",

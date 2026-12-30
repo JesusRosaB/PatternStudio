@@ -13,7 +13,7 @@ alerts with a replay: nothing may be missing, false or lost. The rules of other 
 have to carry their names (``version_only``): a test disables its rules at the end, and never deletes them.
 
 The cut needs the image ``alpine:latest`` on the computer already (``docker pull alpine:latest``): it is run with
-``--pull=never``. A CI job for this file (Task 43) must pull it first.
+``--pull=never``. The job ``ha-faults`` of CI pulls it first.
 """
 
 from __future__ import annotations
