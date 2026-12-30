@@ -14,20 +14,44 @@ const MAX_ALERTS = 500;
 /** Alerts that arrive together are shown together, so that many of them do not block the page. */
 const REFRESH_MS = 200;
 
-const keyOf = (a: Alert) => `${String(a.seq)} ${a.match_id}`;
+/** The same alert can come twice, from a worker that restarted or from two instances of the API,
+ * always with its `match_id`. */
+const keyOf = (a: Alert) => a.match_id;
+/** Instances can send the alerts of different partitions in a different order. */
+const timeOf = (a: Alert) => {
+  const time = Number(String(a.ts_ms));
+  return Number.isFinite(time) ? time : 0;
+};
 
-/** Newest first, without repetitions, at most `MAX_ALERTS` of each severity: many of one do not push
- * out the few of another. */
+/** Newest first by `ts_ms` (those of the same time in the order of arrival), without repetitions,
+ * at most `MAX_ALERTS` of each severity: many of one do not push out the few of another. */
 function merge(fresh: Alert[], old: Alert[]): Alert[] {
   const seen = new Set<string>();
   const counts = new Map<string, number>();
-  return [...fresh, ...old].filter((a) => {
+  return [...fresh, ...old].sort((a, b) => timeOf(b) - timeOf(a)).filter((a) => {
     const count = counts.get(a.severity) ?? 0;
     if (count >= MAX_ALERTS || seen.has(keyOf(a))) return false;
     seen.add(keyOf(a));
     counts.set(a.severity, count + 1);
     return true;
   });
+}
+
+interface Lists {
+  alerts: Alert[];
+  /** Those that came during a pause. */
+  waiting: Alert[];
+  /** New alerts that were older than all those kept of their severity, so not kept: told. */
+  cut: number;
+}
+
+/** `fresh` into the list `into`; a new alert that does not stay is counted in `cut`. */
+function add(lists: Lists, into: "alerts" | "waiting", fresh: Alert[]): Lists {
+  const known = new Set([...lists.alerts, ...lists.waiting].map(keyOf));
+  const next = merge(fresh, lists[into]);
+  const kept = new Set(next.map(keyOf));
+  const cut = new Set(fresh.map(keyOf).filter((key) => !known.has(key) && !kept.has(key))).size;
+  return { ...lists, [into]: next, cut: lists.cut + cut };
 }
 
 type Connection = StreamState | "connecting";
@@ -44,21 +68,24 @@ function useAlerts(ruleId: string | null, paused: boolean) {
   const [start, setStart] = useState<Schema<"AlertsOut"> | null>(null);
   // Once: after that the stream continues by itself, also with another token.
   const load = useLoad<Schema<"AlertsOut">>(start ? null : `/v2/alerts?limit=${MAX_ALERTS}${query}`);
-  /** `waiting`: those that came during a pause. Together, so that none gets lost between the two. */
-  const [{ alerts, waiting }, setLists] = useState<{ alerts: Alert[]; waiting: Alert[] }>({ alerts: [], waiting: [] });
+  // together, so that none gets lost between the two lists
+  const [{ alerts, waiting, cut }, setLists] = useState<Lists>({ alerts: [], waiting: [], cut: 0 });
   const [connection, setConnection] = useState<Connection>("connecting");
   const [gap, setGap] = useState(false);
 
   if (load.data && !start) {
     setStart(load.data);
-    setLists({ alerts: ((load.data.alerts ?? []) as unknown as Alert[]).toReversed(), waiting: [] });
+    // oldest first in the answer: those of the same time stay in that order, newest first
+    setLists({ alerts: merge(((load.data.alerts ?? []) as unknown as Alert[]).toReversed(), []), waiting: [], cut: 0 });
   }
 
   const stopped = useRef(paused);
   useEffect(() => {
     stopped.current = paused;
     if (paused) return;
-    setLists((old) => (old.waiting.length > 0 ? { alerts: merge(old.waiting, old.alerts), waiting: [] } : old));
+    setLists((old) =>
+      old.waiting.length > 0 ? { ...add({ ...old, waiting: [] }, "alerts", old.waiting), waiting: [] } : old,
+    );
   }, [paused]);
 
   useEffect(() => {
@@ -70,10 +97,10 @@ function useAlerts(ruleId: string | null, paused: boolean) {
       const batch = fresh.reverse();
       fresh = [];
       const list = stopped.current ? "waiting" : "alerts";
-      setLists((old) => ({ ...old, [list]: merge(batch, old[list]) }));
+      setLists((old) => add(old, list, batch));
     };
     const stop = streamAlerts<Alert>({
-      after: Number(start.latest_seq ?? 0),
+      after: start.latest_cursor,
       ...(ruleId === null ? {} : { ruleId }),
       onAlert(alert) {
         fresh.push(alert);
@@ -90,7 +117,10 @@ function useAlerts(ruleId: string | null, paused: boolean) {
 
   /** The server may keep alerts from before those of the first answer. */
   const older = (start?.alerts?.length ?? 0) >= MAX_ALERTS;
-  return { ready: start !== null, older, load, alerts, waiting: waiting.length, connection, gap };
+  // a repeat of an alert that is shown already is not new
+  const shownKeys = useMemo(() => new Set(alerts.map(keyOf)), [alerts]);
+  const news = waiting.filter((a) => !shownKeys.has(keyOf(a))).length;
+  return { ready: start !== null, older, load, alerts, waiting: news, cut, connection, gap };
 }
 
 function Feed({
@@ -109,7 +139,7 @@ function Feed({
   onClear(): void;
 }) {
   const t = useT();
-  const { ready, older, load, alerts, waiting, connection, gap } = useAlerts(ruleId, paused);
+  const { ready, older, load, alerts, waiting, cut, connection, gap } = useAlerts(ruleId, paused);
   const shown = useMemo(
     () => (severity === null ? alerts : alerts.filter((a) => a.severity === severity)).slice(0, MAX_ALERTS),
     [alerts, severity],
@@ -167,6 +197,7 @@ function Feed({
         </EmptyState>
       )}
       {shown.length >= MAX_ALERTS && <p className="muted small">{t("alerts.kept", { max: MAX_ALERTS })}</p>}
+      {cut > 0 && <p className="muted small">{t("alerts.cut", { n: cut })}</p>}
       {severity !== null && older && shown.length < MAX_ALERTS && (
         <p className="muted small">{t("alerts.older", { max: MAX_ALERTS })}</p>
       )}

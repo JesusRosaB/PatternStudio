@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, expect, test, vi } from "vitest";
 import { parseJson } from "../api/json";
 import { button, freshTab, openApp, reply, RULE, type Routes, storedOut } from "../editor/test-app";
+import { setLang } from "../i18n";
 import { session } from "../state/session";
 import type { Call } from "../test-server";
 
@@ -42,7 +43,7 @@ async function open(recent: { seq: number }[], routes: Routes = {}, latest = rec
   const live = streams();
   const app = await openApp("#/alerts", {
     ...RULES,
-    [RECENT]: () => reply({ alerts: recent, latest_seq: latest }),
+    [RECENT]: () => reply({ alerts: recent, latest_seq: latest, latest_cursor: String(latest) }),
     [STREAM]: live.route,
     ...routes,
   });
@@ -117,7 +118,7 @@ test("an alert that the server cut still shows", async () => {
 test("filters by severity here and by rule at the server", async () => {
   const cold = streams();
   const { user, live } = await open([alert(1), alert(2, { severity: "critical" })], {
-    [`${RECENT}&rule_id=cold`]: () => reply({ alerts: [], latest_seq: 2 }),
+    [`${RECENT}&rule_id=cold`]: () => reply({ alerts: [], latest_seq: 2, latest_cursor: "2" }),
     [`${STREAM}?rule_id=cold`]: cold.route,
   });
   await screen.findByText("Live");
@@ -208,6 +209,65 @@ test("nothing yet: the way to send events, or to a first rule", async () => {
   await open([], { "GET /v2/rules?limit=1000": () => reply({ rules: [], next_after: null }) });
   await screen.findByText(/There are no rules yet/);
   expect(within(screen.getByRole("main")).getByRole("link", { name: "Create the first rule" })).toBeTruthy();
+});
+
+/** As an instance with a config topic answers: cursors, and no `seq`. */
+const replicated = (n: number, ts: number, more = {}) => {
+  const { seq: _, ...rest } = alert(n, { ts_ms: ts, rule_name: `Alert ${n}`, ...more });
+  return { ...rest, cursor: `v1.t.${n}-0` };
+};
+const cursorSse = (...alerts: { match_id: string; cursor: string }[]) =>
+  alerts.map(({ cursor, ...a }) => `id: ${cursor}\nevent: alert\ndata: ${JSON.stringify(a)}\n\n`).join("");
+
+test("alerts without seq: from the latest cursor, told apart by match_id, by their time", async () => {
+  const live = streams();
+  const recent = [replicated(1, 1_700_000_001_000), replicated(2, 1_700_000_003_000)];
+  await openApp("#/alerts", {
+    ...RULES,
+    [RECENT]: () => reply({ alerts: recent, latest_cursor: "v1.t.2-0" }),
+    [STREAM]: live.route,
+  });
+  await screen.findByText("Live");
+  expect(live.open[0]!.call.headers.get("Last-Event-ID")).toBe("v1.t.2-0");
+  expect(rows().map((r) => r.textContent)).toEqual([expect.stringContaining("Alert 2"), expect.stringContaining("Alert 1")]);
+  // another instance sends its partitions in another order: one again, and an older one
+  live.open[0]!.send(cursorSse(replicated(2, 1_700_000_003_000), replicated(3, 1_700_000_002_000), replicated(4, 1_700_000_004_000)));
+  await screen.findByText("Alert 4");
+  const names = rows().map((r) => /Alert \d/.exec(r.textContent ?? "")?.[0]);
+  expect(names).toEqual(["Alert 4", "Alert 2", "Alert 3", "Alert 1"]);
+});
+
+test("alerts of the same time stay newest first", async () => {
+  await open([alert(1, { ts_ms: 5, rule_name: "Older" }), alert(2, { ts_ms: 5, rule_name: "Newer" })]);
+  await screen.findByText("Live");
+  expect(rows().map((r) => /Older|Newer/.exec(r.textContent ?? "")?.[0])).toEqual(["Newer", "Older"]);
+});
+
+test("a late alert older than all those kept of its severity is not cut in silence", async () => {
+  const { live } = await open(Array.from({ length: 500 }, (_, i) => alert(i + 10)));
+  await screen.findByText("Live");
+  live.open[0]!.send(sse(alert(1, { ts_ms: 1 })));
+  await screen.findByText("Alerts that came but are not in the list, as they are older than all those kept here: 1.");
+  expect(times()).toBe(500);
+}, 30_000);
+
+test("during a pause, an alert that is shown already is not counted as new", async () => {
+  const { user, live } = await open([alert(1)]);
+  await screen.findByText("Live");
+  await user.click(button("Pause"));
+  live.open[0]!.send(sse(alert(1), alert(2)));
+  await screen.findByText("New: 1");
+  await user.click(button("Resume"));
+  await waitFor(() => expect(times()).toBe(2));
+});
+
+test("a gap of the alerts topic is told, in both languages", async () => {
+  const { live } = await open([alert(1)]);
+  await screen.findByText("Live");
+  live.open[0]!.send('event: gap\ndata: {"cursor": "v1.u.0"}\n\nid: v1.u.0\n\n');
+  await screen.findByText(/removed by retention, or the topic was created again/);
+  act(() => setLang("es"));
+  await screen.findByText(/borradas por la retención, o el topic se creó de nuevo/);
 });
 
 test("leaving the page ends the stream", async () => {

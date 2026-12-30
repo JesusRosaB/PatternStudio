@@ -13,11 +13,14 @@ export interface Session {
   readonly online: boolean;
   /** Whether the token dialog is open. */
   readonly prompt: boolean;
+  /** A read of rules, streams or webhooks was answered by an instance that could not confirm its
+   * state with Kafka (`PatternStudio-Stale`), lately: see `STALE_HOLD_MS` of the client. */
+  readonly stale: boolean;
 }
 
 function initial(): Session {
   const token = readStorage("sessionStorage", KEY);
-  return { token, version: 0, access: "unknown", online: true, prompt: false };
+  return { token, version: 0, access: "unknown", online: true, prompt: false, stale: false };
 }
 
 const store = createStore<Session>(initial());
@@ -62,6 +65,7 @@ export const session = {
     if (store.get().access === "unknown") update({ access: "failed" });
   },
   online: (online: boolean) => update({ online }),
+  stale: (stale: boolean) => update({ stale }),
 
   /** For tests: start as a new tab does. */
   reset: () => store.set(initial()),

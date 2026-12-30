@@ -24,6 +24,10 @@ test.each(["\n", "\r\n", "\r"])("events split anywhere, with line ends %j", (end
   }
 });
 
+test("a frame with only an id is reported, a comment is not", () => {
+  expect(sseParser()(": keepalive\n\nid: v1.a.5\n\n: x\n\n")).toEqual([{ event: "", data: "", id: "v1.a.5" }]);
+});
+
 test("an event that was cut off is not reported", () => {
   expect(sseParser()('id: 1\ndata: {"a"')).toEqual([]);
 });
@@ -64,7 +68,7 @@ function follow(
     return answer(calls.push(call));
   });
   stop = streamAlerts({
-    after: 0,
+    after: "0",
     onAlert: (a) => alerts.push(a),
     onState: (s) => states.push(s),
     onGap,
@@ -86,7 +90,7 @@ const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
 test("sends the token as a header and the rule in the query", async () => {
   session.accept("s3cret");
-  const { calls, states } = follow(() => stream([], false), { ruleId: "a:b", after: 5 });
+  const { calls, states } = follow(() => stream([], false), { ruleId: "a:b", after: "5" });
   await pass(0);
   expect(calls[0]!.path).toBe("/v2/alerts/stream?rule_id=a%3Ab");
   expect(calls[0]!.headers.get("Authorization")).toBe("Bearer s3cret");
@@ -114,10 +118,48 @@ test("reconnects with the id of the last alert", async () => {
   expect(states).toEqual(["open", "retrying", "open"]);
 });
 
+const CURSOR = "v1.cQ9H6A9px00.120-88-301";
+
+test("a cursor is sent as it is, as text", async () => {
+  const { calls } = follow(() => stream([], false), { after: CURSOR });
+  await pass(0);
+  expect(calls[0]!.headers.get("Last-Event-ID")).toBe(CURSOR);
+});
+
+test("a frame with only an id moves the position", async () => {
+  const { calls, alerts } = follow((n) =>
+    n === 1 ? stream([`id: ${CURSOR}\n\n`]) : stream([], false),
+  );
+  await pass(1000);
+  expect(alerts).toEqual([]);
+  expect(calls.map((c) => c.headers.get("Last-Event-ID"))).toEqual(["0", CURSOR]);
+});
+
+test("cursors of alerts move the position", async () => {
+  const frame = (id: string, n: number) => `id: ${id}\nevent: alert\ndata: {"match_id": "m${n}"}\n\n`;
+  const { calls, alerts } = follow((n) =>
+    n === 1 ? stream([frame("v1.a.1-0", 1), frame("v1.a.1-1", 2)]) : stream([], false),
+  );
+  await pass(1000);
+  expect(alerts).toEqual([{ match_id: "m1" }, { match_id: "m2" }]);
+  expect(calls[1]!.headers.get("Last-Event-ID")).toBe("v1.a.1-1");
+});
+
+test("a gap with a cursor goes on from that cursor", async () => {
+  // the frame with the id that follows the gap may be lost with the connection
+  const gap = 'event: gap\ndata: {"cursor": "v1.new.0-0"}\n\n';
+  const { calls, onGap } = follow((n) => (n === 1 ? stream([gap]) : stream([], false)), {
+    after: CURSOR,
+  });
+  await pass(1000);
+  expect(onGap).toHaveBeenCalledOnce();
+  expect(calls.map((c) => c.headers.get("Last-Event-ID"))).toEqual([CURSOR, "v1.new.0-0"]);
+});
+
 test("after a restart of the server, the old id is not used again", async () => {
   const gap = 'event: gap\ndata: {"oldest_seq": 1}\n\n';
   const { calls, onGap } = follow((n) => (n === 1 ? stream([gap]) : stream([], false)), {
-    after: 100,
+    after: "100",
   });
   await pass(1000);
   expect(onGap).toHaveBeenCalledOnce();
@@ -129,7 +171,8 @@ test("the back-off grows to 30 s and starts again after data arrived", async () 
   const start = Date.now();
   follow((n) => {
     times.push((Date.now() - start) / 1000);
-    return n === 9 ? stream([": keepalive\n\n"]) : new TypeError("failed");
+    // the second frame of a connection shows that it worked
+    return n === 9 ? stream([": open\n\n: keepalive\n\n: keepalive\n\n"]) : new TypeError("failed");
   });
   await pass(200_000);
   const waits = times.slice(1).map((t, i) => t - times[i]!);
@@ -145,6 +188,42 @@ test("the comment that opens a stream does not restart the back-off", async () =
   });
   await pass(31_000);
   expect(times).toEqual([0, 1, 3, 7, 15, 31]);
+});
+
+test("an id frame that repeats the position at the opening does not restart the back-off", async () => {
+  // a proxy that ends each stream right after its first bytes
+  const times: number[] = [];
+  const start = Date.now();
+  follow(() => {
+    times.push((Date.now() - start) / 1000);
+    return stream([`: open\n\nid: ${CURSOR}\n\n`]);
+  }, { after: CURSOR });
+  await pass(8_000);
+  expect(times).toEqual([0, 1, 3, 7]);
+});
+
+test("an id frame that moves the position restarts the back-off", async () => {
+  const times: number[] = [];
+  const start = Date.now();
+  follow((n) => {
+    times.push((Date.now() - start) / 1000);
+    return stream([`: open\n\nid: v1.a.${n}\n\n`]);
+  }, { after: "v1.a.0" });
+  await pass(4_000);
+  expect(times).toEqual([0, 1, 2, 3, 4]);
+});
+
+test("an id that fetch cannot send is dropped: new alerts only, and a gap", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const { calls, alerts, onGap } = follow((n) =>
+    n === 1 ? stream([`id: v1.\u20ac\nevent: alert\ndata: {"match_id": "m1"}\n\n`]) : stream([], false),
+  );
+  await pass(1000);
+  expect(alerts).toEqual([{ match_id: "m1" }]);
+  expect(onGap).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.headers.has("Last-Event-ID")).toBe(false);
+  expect(log).not.toHaveBeenCalled();
 });
 
 test("waits as long as the server asks, at most 30 s", async () => {

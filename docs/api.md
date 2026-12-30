@@ -834,6 +834,22 @@ Known limitations:
   `failed` nor `rejected` of the error. Their fate is unknown: send the batch from `failed_from` again if repeats
   are acceptable, or read the alerts to see what arrived.
 
+### The web console with several instances
+
+The console in `/ui/` has one address, the one it was loaded from, normally a load balancer.
+
+- It keeps the highest `PatternStudio-Config-Position` of the tab (also over a reload) and sends it with every
+  request. A 503 `not_caught_up` is tried again once, after `Retry-After`; then the position is dropped and the
+  error shown, so that a position that no instance reaches does not stay.
+- **Behind one address that is a single round of two tries, on whichever instances the load balancer picks.**
+  If both reach an instance that lags more than about 5 s (but less than the 30 s after which it says it is
+  stale), the read shows the error, and the next read on that instance goes without a position and can show a
+  rule as it was before the change. Reloading after a few seconds shows it.
+- A read answered with `PatternStudio-Stale` shows a notice; it stays for 10 s after the last such answer, so
+  that a stale and a fresh instance answering in turn do not make it come and go.
+- Alerts are followed by cursor, told apart by `match_id` and shown newest first by `ts_ms`. A `gap` (also
+  after retention, or a topic created again) shows a notice.
+
 ## What is NOT verified
 
 **What ran for this guide** (2026-12-25, Windows 11, Python 3.12, no broker):
