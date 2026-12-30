@@ -839,9 +839,10 @@ with Client(addresses, token, verify="ca.pem", timeout_s=40) as client:  # above
 
 Known limitations:
 
-- `rules.delete` that was retried (an answer lost, or `outcome_unknown`) and then gets `rule_not_found` returns as
-  if it had deleted the rule, because the first try may have done it; another client's delete in the meantime
-  looks the same. Other DELETEs (streams, webhooks) can still raise their not-found error after a retry. A retried PUT without
+- `rules.delete` that was retried after a try whose answer was lost once sent, or after 503 `outcome_unknown`, and
+  then gets `rule_not_found` returns as if it had deleted the rule, because that try may have done it; another
+  client's delete in the meantime looks the same. After answers that say nothing was done (`not_caught_up`, a 502
+  of a load balancer and other 502 or 503 answers) `rule_not_found` is raised, so a misspelled id is noticed. Other DELETEs (streams, webhooks) can still raise their not-found error after a retry. A retried PUT without
   `expected_version` cannot tell its own earlier try from another change: it just writes the rule again,
   which adds no version when it is the same.
 - Inside `ingest`, an auth or rate limit error arrives as `IngestError.cause`.

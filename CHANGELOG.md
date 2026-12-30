@@ -113,7 +113,8 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   joins again after a minute.
 - `--import-db` checks the regexes of every rule as the API does: a rule with an unsafe regex is imported switched off
   and not published.
-- The SDK's `rules.delete`, when retried after a lost answer or `outcome_unknown`, takes `rule_not_found` as done.
+- The SDK's `rules.delete`, when retried after a lost answer or 503 `outcome_unknown` (not after other 502 or 503
+  answers), takes `rule_not_found` as done.
 
 ### Fixed
 
