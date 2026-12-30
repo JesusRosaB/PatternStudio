@@ -18,6 +18,10 @@ from patternstudio.runtime.decode import DecodeError
 
 STREAM_HEADER = "patternstudio-stream"
 STREAM_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+MAX_KNOWN_NAMES = 1024
+_known: dict[bytes, str] = {}
+"""Values of the header that were valid names, and the names: most records have one header, and
+a topic has few streams. Filled up to ``MAX_KNOWN_NAMES``, never emptied."""
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,12 @@ def record_stream(
     """
     if unreadable:
         raise DecodeError(f"the headers are unreadable, so header {STREAM_HEADER!r} is unknown")
+    if len(headers) == 1:  # the usual record: no other header, and a name seen before
+        header, raw = headers[0]
+        if header == STREAM_HEADER and raw is not None:
+            known = _known.get(raw)
+            if known is not None:
+                return known
     values = {value for name, value in headers if name == STREAM_HEADER}
     if values:
         if len(values) > 1:
@@ -58,7 +68,10 @@ def record_stream(
             name = raw.decode("utf-8")
         except UnicodeDecodeError:
             raise DecodeError(f"header {STREAM_HEADER!r} is not UTF-8") from None
-        return _checked(name, f"header {STREAM_HEADER!r}")
+        name = _checked(name, f"header {STREAM_HEADER!r}")
+        if len(_known) < MAX_KNOWN_NAMES:
+            _known[raw] = name
+        return name
     if shared.field is None or shared.field not in event:
         return shared.default
     value = event[shared.field]
