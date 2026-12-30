@@ -1,6 +1,6 @@
 # PatternStudio v2 runtime guide
 
-Status: 2.0.1.
+Status: 2.1.0.
 
 The runtime (`patternstudio/runtime/`) runs the v2 engine over a partitioned event log: a
 `worker` consumes events, applies rules deployed through a compacted topic, snapshots its state,
@@ -13,6 +13,49 @@ commits offsets after the snapshot and emits matches to a sink. Design backgroun
 first, where nothing listens: connections then time out, not every time.
 
 ## What is NOT verified
+
+### 2.1.0
+
+Everything below ran on **one computer** (Windows 11, Docker Desktop, amd64), by hand, between 2026-12-26 and 2026-12-30.
+Three "machines" were three sets of containers on it. Each test file ran on the branch of the change that it tests, and again
+where a later change touched it; the whole integration suite has not run in one go on the final commit.
+
+- **One broker and three brokers in containers** (`tests/integration/docker-compose.three.yml`, with network cuts): broker time
+  and time markers, the switch of the events topic to append times with open sequences and windows, several streams in one
+  topic, ingestion while a partition has no leader, the config topic (fencing of its writer, readers, a recreated topic,
+  import and export), alert cursors, webhooks of several instances, a consumer that gets no partition, and the check of
+  replication at the start. Missing and false alerts were counted against a replay of the events topic, and were 0.
+- **Three nodes of `docker-compose.ha.yml`** with TLS, passwords and permissions (`test_ha_stack.py`, 24 tests): the start in the
+  order of the guide, alerts from one node to another, the permissions, what the log says about a wrong password, address or key,
+  a killed node and one that comes back empty. `test_certificate_renewal.py`: the renewal while 20 events a second arrive, and
+  certificates that had expired already.
+- **Faults on those three nodes** (`test_ha_faults.py`), under load, a fresh stack for each group: brokers killed (every request
+  journal 6 000 of 6 000 stored), cut off from the others with their clients still connected (4 cases), restarted in turn
+  (14 400 of 14 400 stored), two of three lost (the rest waited, and was back 24 s after a broker started), a full disk (the broker
+  left 9 s after the disk was full and was back 11 s after space was freed), and a run without faults (5 274 health answers and
+  18 000 ingestion answers, all good). No accepted event was lost and no alert was false.
+- **The upgrade from 2.0.0** (`test_upgrade_from_2_0.py`, [Upgrade from 2.0](high-availability.md#upgrade-from-20)): the six steps
+  against the stack of 2.0.0 with 20 events a second, workers of 2.0 and 2.1 mixed for 5 minutes, back to 2.0 once and forward
+  again; after each step the alerts equal a replay. One broker.
+- **The move from one broker to three** and the side-by-side run (`test_move_to_three_brokers.py`).
+- **Load balancers**: HAProxy and nginx of `deploy/ha` in Docker, in front of APIs with TLS (`test_load_balancers.py`).
+- **The cost of broker time** against 2.0.0 ([Capacity](#capacity)), on that computer only.
+
+**Not verified yet.** These runs are planned and have not been done; this list changes when they are:
+
+- **Real machines.** Nothing of 2.1 has run on the three physical machines of the lab (arm64): not the loss of a machine by a power
+  cut or a network cut, not the soak of 24 hours at 200 events a second with 50 rules, rule changes every minute, 5 webhooks and 5
+  streams, and not the load that small machines can take. The memory limits of `docker-compose.ha.yml` are estimates.
+- **arm64**: the images, the benchmark and the upgrade.
+- **The mixed upgrade for 60 minutes** (`PATTERNSTUDIO_UPGRADE_MIXED_S=3600`): only 5 minutes ran.
+- **The replicated API under faults for 100 rounds with 200 changes** (about 2.3 hours), and its property tests with
+  `HYPOTHESIS_PROFILE=random`.
+- **CI on GitHub** has never run the workflow of 2.1. Every run above was by hand.
+- A real power cut of all three machines, load balancers on a real network, keepalived, and DNS with three addresses.
+- The events consumer of a worker after its partition leader was cut off reads nothing until the cut ends ([When a broker is
+  cut off](#when-a-broker-is-cut-off)). *Task 44, in progress: its result goes here.*
+
+### Runs of 2.0
 
 **Verified against one real broker (2026-12-25), not soaked.** On a Windows host with Docker Desktop
 29.10.2, `apache/kafka:3.8.0` single node (KRaft) and `confluent-kafka` 2.15.1, with the state in a Kafka topic:
@@ -1195,7 +1238,7 @@ Without these steps no port is open to other machines. With them, one is: 9094, 
 without authentication (29092, the API, the metrics) stay on `127.0.0.1`.
 
 Each machine needs Docker (28 or newer) and a copy of this repository, of the same version
-(`git clone --branch v2.0.1 https://github.com/JesusRosaB/PatternStudio.git`). In the examples the first machine
+(`git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git`). In the examples the first machine
 has the address 192.168.1.10. The variables last until you close the terminal.
 
 **1. On the first machine**, start the stack. Use its address as the others see it (IPv4, or a name that they can resolve).

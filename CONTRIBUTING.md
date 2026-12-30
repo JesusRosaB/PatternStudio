@@ -8,7 +8,7 @@ For anything larger than a small fix, open an
 Python 3.12 or later.
 
 ```bash
-git clone --branch v2.0.1 https://github.com/JesusRosaB/PatternStudio.git
+git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python -m venv .venv
 source .venv/bin/activate        # PowerShell: .venv\Scripts\Activate.ps1
@@ -20,7 +20,7 @@ pip install -e ".[dev,kafka]"
 These are the checks that CI runs. They must pass:
 
 ```bash
-ruff check patternstudio scripts examples tests/unit
+ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py
 ruff format --check patternstudio scripts examples tests/unit
 mypy patternstudio
 pytest tests/unit
@@ -49,6 +49,17 @@ pytest tests/unit
   ```
 
   `PATTERNSTUDIO_NO_SKIPS=1` makes every skipped test a failure, as in CI.
+
+- The tests of the three machines start their own containers, need Docker with about 5 GB of memory and no broker, and
+  are skipped without their variable. The first line of each file says how to run it:
+
+  ```bash
+  PATTERNSTUDIO_HA=1 python -m pytest -m integration tests/integration/test_ha_stack.py
+  PATTERNSTUDIO_HA=1 python -m pytest -m integration tests/integration/test_certificate_renewal.py
+  PATTERNSTUDIO_HA=1 python -m pytest -m integration tests/integration/test_ha_faults.py -k killed   # more than an hour without -k
+  PATTERNSTUDIO_UPGRADE=1 python -m pytest -m integration tests/integration/test_upgrade_from_2_0.py -s
+  PATTERNSTUDIO_MOVE=1 python -m pytest -m integration tests/integration/test_move_to_three_brokers.py -s
+  ```
 
 ## Web console
 
@@ -80,8 +91,9 @@ script by hand to look at the console without Kafka, a key or a database.
 - After a change of `patternstudio/ir/models.py`, the templates or the examples of the prompt, run
   `python scripts/export_ui_fixtures.py`, and bring `ui/src/rule/model.ts` in line with the model.
 - Every text is in `ui/src/i18n/en.ts` and `es.ts`. Colours are in `ui/src/styles/tokens.css`.
-- `ui/screenshots.mjs` takes the pictures of the README again; its first lines say how. Look at each one before
-  you commit it: it must show example data only.
+- `ui/screenshots.mjs` takes the pictures of the README again, against `scripts/console_demo.py`, and
+  `scripts/readme_gifs.py` makes the animations from its frames; the first lines of the script say how. Look at each
+  picture before you commit it: it must show example data only.
 - The console loads nothing from other hosts, and its content security policy blocks inline scripts.
 
 ## Changes

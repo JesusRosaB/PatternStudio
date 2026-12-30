@@ -1,5 +1,139 @@
 # Changelog
 
+## 2.1.0 (not released yet)
+
+PatternStudio for production: it keeps working, and loses nothing that it confirmed, when one of three machines
+fails. It stays as light as 2.0: the same two images and nothing besides Kafka. Four things are new:
+
+- **Three machines** without a single point of failure: `docker-compose.ha.yml`, with three Kafka brokers, TLS,
+  passwords and permissions. The guide is [docs/high-availability.md](docs/high-availability.md).
+- **Several API instances** that share rules, versions, streams and webhooks through a Kafka topic
+  (`--config-topic`), behind a load balancer or a client with several addresses.
+- **Broker time.** In processing time, the moment at which Kafka stored an event replaces the moment at which
+  a worker read it.
+- **Several streams in one events topic** (`--shared-events`), so that a rule can join streams on Kafka.
+
+Delivery is still **at least once**: a repeated alert has the same `match_id`.
+
+### Before you upgrade from 2.0
+
+Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has six steps, and each one can wait for days.
+
+- **The order matters, and nothing checks it.** Back up the SQLite file and grant the new permissions first. Then
+  replace **every** worker, also those on other machines, then switch the events topic to broker time, then the API.
+  With Compose, every worker must be 2.1 before any API of 2.1 starts. A worker of 2.0, or one without
+  `--shared-events`, accepts a rule that joins streams which it is not given, and can raise false absences after a
+  partition moves.
+- **Grant `Write` on the events topic to the workers before you replace them**: a worker of 2.1 writes time markers
+  into it, and ends with code 1 if it cannot while the topic has append times. Workers of 2.0 in the same group put
+  those markers into the dead-letter topic, which is harmless. Other programs that read the events topic see records
+  without a value, one when each worker starts and when an absence is due, and must ignore them.
+- **Broker time changes cooldowns and absences after outages.** From step 3 rules count by the time at which Kafka
+  stored the events, not by the time at which a worker read them. After a pause or an outage of the workers, events
+  that waited count in the windows in which they were stored; a cooldown no longer swallows a backlog of an hour, so
+  more alerts come; absences are no longer postponed by the downtime, and all that are due alert at once; a payment
+  stored after the limit of its order no longer cancels the absence, also if the worker was down meanwhile. Users
+  notice. The table in [The time setting of the events topic](docs/runtime.md#the-time-setting-of-the-events-topic)
+  has every construct. There is no way back to 2.0 after that step without losing open sequences and windows. Switch
+  only with the workers running and caught up (no lag); a backlog at the switch still counts partly the old way, once.
+- **A compacted events topic with `LogAppendTime` is refused**: markers have no key.
+- **Topics that delete old records** (`cleanup.policy=delete`) judge age by the time in each record. A producer whose clock
+  is far behind writes records that Kafka can delete soon after a broker restart, long before the retention time.
+  With `LogAppendTime`, which the events topic now has, the broker sets the time.
+- **The alerts topic may have at most 48 partitions**: the cursor of an alert holds a position for each partition.
+- **The webhooks topic** (`--webhooks-topic`, `patternstudio.webhooks`, 12 partitions, compacted) is new, with Read and
+  Write on it and Read on the group `patternstudio-api-webhooks`. **Each deployment needs a webhooks topic of its own.**
+  Webhooks of 2.0 were only in memory: register them again after the import.
+- **Load balancers check `GET`, `HEAD` or `OPTIONS /v2/ready`**, without a token, not `/v2/health`.
+- **Webhook receivers** get the header `Idempotency-Key` with the `match_id`: remove repeats by it. Alert on the three
+  metrics of webhook delivery: `webhook_oldest_undelivered_seconds`, `webhook_dropped_total` and `webhook_lost_total`
+  ([Logs and metrics](docs/api.md#logs-and-metrics)), and on `webhook_delivery_up` of 0.
+- **The Python client no longer uses `HTTP_PROXY` and the other proxy variables** of the environment. Pass your own
+  `httpx.Client` to use a proxy.
+- **A rule such as `any_of(default, "cámara 1")`** works with `--events`, but with a shared topic the stream name is
+  refused, and the rule is marked `failed`.
+- `INGEST_TIMEOUT_S` of 2 s or less turns off the limit for late partitions (below).
+
+### Added
+
+- **Three machines** (`docker-compose.ha.yml`, `deploy/ha/`): scripts for the certificates and passwords, a check of
+  the clock before Kafka starts, permissions for every user, and examples for HAProxy and nginx in front of the APIs.
+  The guide covers the firewall, clocks, power cuts, a lost or replaced machine and the renewal of certificates.
+- **A move from one broker to three** ([From one broker to three](docs/high-availability.md#from-one-broker-to-three)),
+  with a way to run both clusters side by side so that open sequences and windows are not lost.
+- **API options:** `serve --config-topic`, `--webhooks-topic`, `--shared-events-topic`, `--import-db`,
+  `--import-allow-removals`, `--tls-cert` and `--tls-key` (HTTPS, TLS 1.2 at least), and the command `export-db`
+  with `--bootstrap`, `--config-topic` and `--kafka-config-file`.
+- **Worker options:** `--shared-events` (several streams in one topic, named by the header `patternstudio-stream`),
+  `--stream-field` (the stream from a field of the event) and `--certificate` (days left of a certificate file).
+- **The replicated API.** Any instance takes changes, in one order and without lost updates (`expected_version`).
+  Answers of changes carry `PatternStudio-Config-Position`; a client that sends it back reads its own changes on
+  any instance (503 `not_caught_up` while that one lags). `/v2/ready` says whether an instance may get requests, and
+  `PatternStudio-Stale` marks an answer that an instance could not confirm for some seconds. A change that Kafka did
+  not confirm in time answers 503 `outcome_unknown`.
+- **Import and export.** `--import-db FILE` brings the rules, versions and streams of a 2.0 database into the config
+  topic; `export-db` writes a SQLite file back, which 2.0 also opens.
+- **Alerts on any instance.** With `--config-topic` the stream ids are cursors, valid on every instance; what is no
+  longer in memory is read from the alerts topic.
+- **Webhooks that survive a restart**, delivered by one instance at a time, at least once, with retries for an hour.
+- **Alerts carry `emitted_at_ms`**, the moment when the worker sent them, next to `ts_ms`.
+- **The answer of `POST /v2/events` has `failed`**, the events that are worth sending again, and **`warnings`**, for
+  example for a stream name that is not registered.
+- **The Python client takes several addresses** and goes on at the next one; `ingest(..., retry_events=True)` sends
+  events again that were not stored; it sends the highest config position with each request; `verify=` for a
+  private CA.
+- **The web console with several instances**: it keeps the config position of the tab, says when an answer is stale,
+  and follows alerts by cursor across instances.
+- **Ingestion per partition**: while a partition has no leader, events of the other partitions are still stored.
+  A partition is late when an event has waited 2 s and it confirmed nothing for 2 s; then at most 64 requests wait
+  for it. `PATTERNSTUDIO_API_INGEST_TIMEOUT_S` (10 s) bounds the wait.
+- Metrics of the workers: `append_time_steps_back`, `time_markers_written`, `time_marker_errors`,
+  `events_without_rule`, `foreign_stream_events`, `partitions_broker_time`, `broker_clock_difference_ms`. Metrics of the API:
+  `config_foreign_rule_records_total`, `config_reader_up`, `topics_not_durable`, `certificate_days_left`,
+  `certificate_unreadable`, `webhook_delivery_up` and the three of webhook delivery above.
+- A start-up check of replication: `topics_not_durable` counts the topics that would not survive a lost broker.
+
+### Changed
+
+- **Rules that join streams on Kafka** need a shared events topic. With `--events`, the API answers 409
+  `streams_not_joinable`.
+- **The Compose file of one machine** creates the events topic with `LogAppendTime` and starts workers and API with
+  a shared events topic.
+- A worker compares the `--max-future-skew-ms` of an event with the time at which Kafka stored it, not with its own
+  clock.
+- A rules topic that was deleted and made again takes no change: before each change an instance asks for the id of
+  the topic.
+- A consumer that joins its group and gets no partition, although the topic has some, makes the API not ready, and
+  joins again after a minute.
+
+### Fixed
+
+- On Windows a dry-run that ended at the wrong moment could answer 500 instead of its result.
+- Fixes of 2.0.1 are all in 2.1.
+
+### Limits
+
+- **At least once.** After a failure an alert can come twice, with the same `match_id`, and a client that sends
+  events again after an unknown result can store them twice, so a counting window counts them twice.
+- **Per instance**: the limits of the assistant, of dry-runs, of connections, and the metrics belong to each API
+  instance.
+- **`rate`.** Events that a producer sends together get one append time, so a window that holds a single batch has a
+  length of 0 and a `rate` of 0.0; use `count` for bursts. Without append times (`CreateTime`, or one server) events
+  that waited are read as a burst, and `rate` is far too high after a stall or a takeover.
+- **An outage of Kafka delays events**, and with them their append times: use a `within_ms` of at least 60 s.
+- **Clocks.** Results depend on the clocks of the brokers. One that is ahead makes absences alert early; one that is
+  behind by more than `--max-future-skew-ms` makes the workers refuse good events with a `timestamp`. Kafka of
+  `docker-compose.ha.yml` does not start while the clock is not synchronised, but a clock that goes wrong later is not
+  noticed.
+- **Full loss of power.** Kafka confirms an event when two brokers have it in memory. If all three machines lose power
+  in the same moment, the last confirmed moments can be lost. A UPS for one machine avoids it.
+- **A broker cut off from the others** that keeps its connections to clients can hold up the events of its partitions
+  until the cut ends: the worker of such a partition reads nothing for about 75 s after a new leader exists, and its
+  alerts come late. No event is lost. ([When a broker is cut off](docs/runtime.md#when-a-broker-is-cut-off).)
+  *Task 44, in progress: the result of the reconnection of the events consumer goes here.*
+- [What is not verified](docs/runtime.md#what-is-not-verified) lists what has not been run yet, the runs on the lab
+  machines among them.
+
 ## 2.0.1 (2026-12-28)
 
 Update from 2.0.0 if you run the Kafka workers with rules partitioned by values that keep coming, such as order numbers:

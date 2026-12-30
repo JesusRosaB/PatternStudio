@@ -36,9 +36,10 @@ arrive, and compares the events topic and the alerts with what was sent. It then
 start, or, with the old CA still in its `ca.pem`, that a client refuses the handshake, and it follows [Already expired](#already-expired)
 with certificates that expire while events arrive.
 `tests/integration/test_load_balancers.py` runs the two [load balancers](#load-balancers) of `deploy/ha` in Docker, in front of APIs with
-TLS on one computer and one broker.
+TLS on one computer and one broker. `tests/integration/test_ha_faults.py` kills brokers, cuts them off, restarts them in turn, stops two
+of three and fills a disk, on the same three nodes and under load, and compares the alerts with a replay of the events topic.
 Not tested yet: three real machines, arm64, a power cut, and the load that small machines can take. The memory limits are therefore
-estimates. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
+estimates. [What is not verified](runtime.md#what-is-not-verified) has the full list. Those tests do not use the published ports. The rules for the firewall and for the address below were tried by hand, with three
 nodes in containers that run Docker.
 
 ## What you need
