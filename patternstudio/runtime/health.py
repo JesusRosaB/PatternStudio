@@ -8,7 +8,10 @@ minutes a partition has been more than a minute of work behind and has not caugh
 
 :class:`Monitor` runs in a thread of its own, because the worker may hang. Every ``every_s`` it asks
 the brokers (:mod:`patternstudio.runtime.kafka_probe`), gives the answer to the rule feed, compares
-it with what the event consumer sees, and writes an error when the worker stops being healthy.
+it with what the event consumer sees, and writes an error when the worker stops being healthy. If
+another broker has had records of a partition for ``RECONNECT_S`` that the event consumer does not
+know of, while the partition reads nothing, the worker reads through a new consumer that starts at
+that broker (``Monitor._reconnect``).
 """
 
 from __future__ import annotations
@@ -34,6 +37,16 @@ BEHIND_S = 600.0
 BEHIND_RECORDS = 1000
 """Fewer records than this are never called behind."""
 MEMORY_SHARE = 0.9
+RECONNECT_S = 20.0
+"""How long another broker may have records of a partition past the end that its consumer knows,
+while the partition reads nothing, before the consumer is replaced. librdkafka finds a new leader by
+itself after an error or at the next metadata refresh (``topic.metadata.refresh.interval.ms``,
+10 s), and a fetch that hangs ends after ``socket.timeout.ms`` (10 s): a consumer that can find the
+new leader has found it by then."""
+RECONNECT_EVERY_S = 30.0
+"""The least time between two reconnects. It doubles while they do not help, up to
+``RECONNECT_MAX_S``, and starts again once a reconnect helped for ``RECONNECT_MAX_S``."""
+RECONNECT_MAX_S = 300.0
 
 
 class _Pace:
@@ -117,6 +130,10 @@ class Monitor:
         # partition -> since when it is not read, its position then, and why
         self._unread: dict[TopicPartition, tuple[float, tuple[int, int | None], str]] = {}
         self._last_round = monotonic()
+        self._next_reconnect = float("-inf")
+        self._reconnect_wait = RECONNECT_EVERY_S
+        self._reconnected_at: float | None = None
+        self.reconnects = 0
         self._was: str | None = None
         self._stopping = threading.Event()
         self._hurry = threading.Event()
@@ -160,6 +177,7 @@ class Monitor:
                 if self._feed is not None:
                     self._feed.offer(view)
                 self._compare(positions, view)
+                self._reconnect(view)
         self._check_idle()
         self._last_round = self._monotonic()
         why = self.why()
@@ -211,6 +229,49 @@ class Monitor:
             old = self._unread.get(tp)
             unread[tp] = old if old and old[1] == seen else (now, seen, why)
         self._unread = unread
+
+    def _reconnect(self, view: View) -> None:
+        """Replace the consumer of the events if, for ``RECONNECT_S``, another broker has had
+        records of a partition past the end that the consumer knows, and the partition read nothing:
+        its leader may be cut off from the other brokers, and goes on answering that there is
+        nothing new. Not for a partition that is quiet (the consumer knows its end), slow (it
+        reads), paused, or whose leader does not answer (nobody knows better), nor while the
+        worker hangs."""
+        worker = self.worker
+        again = getattr(worker, "reconnect", None)
+        if worker is None or not callable(again) or self._stuck() is not None:
+            return
+        now = self._monotonic()
+        paused = getattr(worker, "paused_partitions", None)
+        waiting = paused() if callable(paused) else set()
+        late = {
+            tp: f"the topic reaches {view.ends[tp]} at {view.where[tp]}, but the consumer has "
+            f"seen only {fetched} (for {now - since:.0f} s)"
+            for tp, (since, (_, fetched), _) in self._unread.items()
+            if now - since >= RECONNECT_S
+            and tp not in waiting
+            and tp in view.where
+            and fetched is not None
+            and view.ends.get(tp, -1) > fetched
+        }
+        if not late:
+            if self._reconnected_at is not None and now - self._reconnected_at >= RECONNECT_MAX_S:
+                self._reconnect_wait = RECONNECT_EVERY_S  # the last one helped
+            return
+        if now < self._next_reconnect:
+            return
+        address = view.where[min(late)]
+        logger.error(
+            "events: no progress: %s. The broker that the consumer reads from may be cut off "
+            "from the others; connecting again through %s",
+            _named(late),
+            address,
+        )
+        again(address)
+        self.reconnects += 1
+        self._reconnected_at = now
+        self._next_reconnect = now + self._reconnect_wait
+        self._reconnect_wait = min(2 * self._reconnect_wait, RECONNECT_MAX_S)
 
     def why(self) -> str | None:
         """Why the worker is not healthy; ``None`` if it is. For any thread."""
