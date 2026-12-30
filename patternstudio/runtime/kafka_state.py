@@ -446,14 +446,15 @@ class KafkaSnapshotStore:
             "data": dict(data),
         }
         text = _dumps(envelope).encode("utf-8")
-        payload = zlib.compress(text, 1)
         next_offset = data["next_offset"]
         tp = (topic, partition)
+        payload = b""
         try:
-            if len(text) > self.max_snapshot_bytes:  # it could not be loaded again
+            if len(text) > self.max_snapshot_bytes:  # it could not be loaded again: not packed
                 raise SnapshotNotSavedError(
                     f"snapshot of {tp} has {len(text)} bytes, more than {self.max_snapshot_bytes}"
                 )
+            payload = zlib.compress(text, 1)
             owner = self._owner
             member = None if owner is None or tp not in owner.assign() else owner.group_metadata()
             if member is None:

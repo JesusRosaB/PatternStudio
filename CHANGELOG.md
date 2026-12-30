@@ -53,6 +53,9 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
 - **A rule such as `any_of(default, "cámara 1")`** works with `--events`, but with a shared topic the stream name is
   refused, and the rule is marked `failed`.
 - `INGEST_TIMEOUT_S` of 2 s or less turns off the limit for late partitions (below).
+- **A snapshot in a state topic above 256 MiB** (unpacked) is refused: one of 2.0 loads as corrupt, and its partition
+  starts again from the committed offset without its open runs. Only workers whose memory limit was raised well above
+  the default 512 MiB can have such snapshots: start them with a `--max-snapshot-bytes` above the size of their state.
 - **Reload every tab of the web console** that was opened on a 2.0 API before it became 2.1 with `--config-topic`:
   such a tab does not show that alerts were skipped (a `gap`) until it is reloaded.
 
@@ -67,7 +70,8 @@ Read [Upgrade from 2.0](docs/high-availability.md#upgrade-from-20) first. It has
   `--import-allow-removals`, `--tls-cert` and `--tls-key` (HTTPS, TLS 1.2 at least), and the command `export-db`
   with `--bootstrap`, `--config-topic` and `--kafka-config-file`.
 - **Worker options:** `--shared-events` (several streams in one topic, named by the header `patternstudio-stream`),
-  `--stream-field` (the stream from a field of the event) and `--certificate` (days left of a certificate file).
+  `--stream-field` (the stream from a field of the event), `--certificate` (days left of a certificate file) and
+  `--max-snapshot-bytes` (the largest snapshot in a state topic, 256 MiB).
 - **The replicated API.** Any instance takes changes, in one order and without lost updates (`expected_version`).
   Answers of changes carry `PatternStudio-Config-Position`; a client that sends it back reads its own changes on
   any instance (503 `not_caught_up` while that one lags). `/v2/ready` says whether an instance may get requests, and

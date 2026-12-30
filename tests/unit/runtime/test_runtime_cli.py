@@ -195,6 +195,31 @@ def test_cli_the_state_topic_is_not_a_shared_topic(capsys: pytest.CaptureFixture
     assert "--state-topic" in capsys.readouterr().err
 
 
+def test_cli_max_snapshot_bytes_reaches_the_state_topic(monkeypatch: pytest.MonkeyPatch) -> None:
+    from patternstudio.runtime import kafka_state
+    from patternstudio.runtime.kafka_state import MAX_SNAPSHOT_BYTES
+
+    assert _args().max_snapshot_bytes == MAX_SNAPSHOT_BYTES
+    given: dict[str, Any] = {}
+
+    class Stop(Exception):
+        pass
+
+    def store(*args: Any, **kwargs: Any) -> Any:
+        given.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(kafka_state, "KafkaSnapshotStore", store)
+    argv = ["worker", "--bootstrap", "b:1", "--state-topic", "st", "--events", "t=default",
+            "--max-snapshot-bytes", "1000000"]  # fmt: skip
+    cluster = FakeCluster()
+    with pytest.raises(Stop):
+        run(build_parser().parse_args(argv), lambda: True,
+            consumer_factory=lambda conf: FakeConsumer(conf, cluster),
+            producer_factory=FakeProducer)  # fmt: skip
+    assert given["max_snapshot_bytes"] == 1_000_000
+
+
 def test_cli_without_confluent_kafka_exits_3_with_install_hint(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

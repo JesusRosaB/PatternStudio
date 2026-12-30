@@ -339,8 +339,9 @@ kafka-topics.sh --bootstrap-server HOST:PORT --create --topic patternstudio.stat
   `state_saved_bytes`; if it is too much, raise `--snapshot-every-events` and `--snapshot-every-ms`, which
   makes the replay after a crash longer.
 - **Message size.** Snapshots are cut into parts of 500 000 bytes, so the default limit of the brokers is enough.
-- **Largest snapshot.** In a state topic a snapshot may unpack to at most 256 MiB. A larger one is not saved (the
-  checkpoint fails and commits nothing, `state_save_failures`). A record that unpacks to more, for instance one
+- **Largest snapshot.** In a state topic a snapshot may unpack to at most 256 MiB (`--max-snapshot-bytes`). A larger
+  one is not saved, nor packed (the checkpoint fails and commits nothing, `state_save_failures`); give the worker
+  more memory and raise the option. A record that unpacks to more, for instance one
   written to the topic to fill the worker's memory, is refused while it is unpacked and counts as corrupt.
 - Several groups can share one topic: the group is part of the key.
 - **ACLs**, if the cluster has them: see [Permissions](#permissions). Brokers must be 2.5 or newer.
