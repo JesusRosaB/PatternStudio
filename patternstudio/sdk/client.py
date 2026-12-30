@@ -960,7 +960,18 @@ class Rules:
         return out
 
     def delete(self, rule_id: str) -> None:
-        self._c._request("DELETE", f"/v2/rules/{_id(rule_id)}")
+        """Delete a stored rule; ``rule_not_found`` when there is none.
+
+        If a try was retried (its answer was lost, or it was ``outcome_unknown``) and the next
+        one gets ``rule_not_found``, the earlier try may have deleted it: that counts as done,
+        as for :meth:`replace`. Another client's delete in the meantime looks the same."""
+        response, maybe_done = self._c._call("DELETE", f"/v2/rules/{_id(rule_id)}")
+        if response.status_code == 404 and maybe_done:
+            error = self._c._error(response)
+            if error.code == "rule_not_found":
+                return
+            raise error
+        self._c._decode(response)
 
     def enable(self, rule_id: str) -> JsonDict:
         out: JsonDict = self._c._request("POST", f"/v2/rules/{_id(rule_id)}/enable")

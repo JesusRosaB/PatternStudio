@@ -824,7 +824,9 @@ with Client(addresses, token, verify="ca.pem") as client:
 
 Known limitations:
 
-- A retried DELETE can raise `rule_not_found` although the first try worked. A retried PUT without
+- `rules.delete` that was retried (an answer lost, or `outcome_unknown`) and then gets `rule_not_found` returns as
+  if it had deleted the rule, because the first try may have done it; another client's delete in the meantime
+  looks the same. Other DELETEs (streams, webhooks) can still raise their not-found error after a retry. A retried PUT without
   `expected_version` cannot tell its own earlier try from another change: it just writes the rule again,
   which adds no version when it is the same.
 - Inside `ingest`, an auth or rate limit error arrives as `IngestError.cause`.
