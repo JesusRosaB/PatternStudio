@@ -114,10 +114,15 @@ class Monitor:
         monotonic: Callable[[], float] = time.monotonic,
         memory: Callable[[], MemoryUse | None] = read_memory,
         idle: IdleMember | None = None,
+        committed: Callable[[Collection[TopicPartition]], View] | None = None,
     ) -> None:
+        """``committed``: as ``look``, the ends for a read_committed reader (the last stable
+        offsets), which the consumer of the events knows. Asked before a reconnect: the high
+        watermark is past them while a transaction is open."""
         self._feed = feed
         self._idle = idle
         self._look = look
+        self._committed = committed
         self._stuck = stuck
         self._every_s = every_s
         self._unhealthy_s = unhealthy_s
@@ -260,18 +265,29 @@ class Monitor:
             return
         if now < self._next_reconnect:
             return
+        if self._committed is not None:
+            # an open transaction: past the end that the consumer knows, but no record for it yet
+            stable = self._committed(set(late)).ends
+            late = {tp: why for tp, why in late.items() if stable.get(tp, -1) > self._fetched(tp)}
+            if not late:
+                return
         address = view.where[min(late)]
+        if again(address) is False:  # it reads none of them: a reconnect would not help
+            return
         logger.error(
             "events: no progress: %s. The broker that the consumer reads from may be cut off "
             "from the others; connecting again through %s",
             _named(late),
             address,
         )
-        again(address)
         self.reconnects += 1
         self._reconnected_at = now
         self._next_reconnect = now + self._reconnect_wait
         self._reconnect_wait = min(2 * self._reconnect_wait, RECONNECT_MAX_S)
+
+    def _fetched(self, tp: TopicPartition) -> int:
+        fetched = self._unread[tp][1][1]
+        return -1 if fetched is None else fetched
 
     def why(self) -> str | None:
         """Why the worker is not healthy; ``None`` if it is. For any thread."""

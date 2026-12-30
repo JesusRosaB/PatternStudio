@@ -977,23 +977,27 @@ CUTS = [
 def test_broker_cut_off(run: Run, topic: str, node: int) -> None:
     """A broker that leads a partition of the topic is cut off from the other brokers for 60 s; the cases cut
     each broker once at least. During the cut of the leader of the rules a rule is made. In every case the time
-    until the partitions of the cut broker alert again is printed; in that of the rules it must be within L1_S."""
+    until the partitions of the events that the cut broker leads alert again is printed, if it leads any; in that
+    of the rules it must then be within L1_S."""
     stack = run.stack
     leaders = _leaders(stack, TOPICS[topic])
     node = node or leaders[0]
     assert node in leaders.values(), f"broker {node} leads no partition of {topic}: {leaders}"
     dead = {p for p, leader in _leaders(stack, EVENTS).items() if leader == node}
     peers = [other for other in NODES if other != node]
-    # measured in every case, required in that of the rules (Task 44)
-    assert dead, f"broker {node} leads no partition of the events"
-    again = _AlertsAgain(run, node, dead, time.time() + 600)
-    again.deploy()
+    # measured if the broker leads a partition of the events, then required in the case of the rules (Task 44)
+    again = _AlertsAgain(run, node, dead, time.time() + 600) if dead else None
+    if again is None:
+        print(f"broker {node} leads no partition of the events: no time until they alert again")
+    else:
+        again.deploy()
     with run.traffic() as traffic:
         time.sleep(20)
         cut(stack, node)
         cut_s = time.time()
-        again.until_s = cut_s + 150
-        again.start_at(cut_s)
+        if again is not None:
+            again.until_s = cut_s + 150
+            again.start_at(cut_s)
         assert all(not _reaches(stack, _name(stack, other, "kafka"), node) for other in peers), (
             "peers reach it"
         )
@@ -1014,7 +1018,8 @@ def test_broker_cut_off(run: Run, topic: str, node: int) -> None:
         time.sleep(20)
     if topic == "rules":
         print(f"rule change: {_change_after(run, change, status)}")
-    again.check(required=topic == "rules")
+    if again is not None:
+        again.check(required=topic == "rules")
     traffic.check()
     check_ingestion(traffic, dead, cut_s)
     compare(stack, traffic, run.rules)

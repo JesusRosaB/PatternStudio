@@ -426,8 +426,12 @@ plus a fetch that hangs (`socket.timeout.ms`, 10 s). The worker gives up its par
 and commits their offsets through the old consumer, if the brokers still take them, and the group gives them out again, so no event
 is lost; what was read after the last saved state is read again, as after any rebalance, and its alerts have the same
 `match_id`s. A partition that is quiet (the consumer knows its end), one that reads slowly, one that waits for a retry, and one whose
-leader does not answer at all (no broker knows better) do not count, nor a worker that hangs. A reconnect that does not help is
-tried again after 30 s, then after 60 s, and so on up to 5 minutes.
+leader does not answer at all (no broker knows better) do not count, nor a worker that hangs. An open transaction does not count
+either: the consumer reads `read_committed`, so before it connects again the worker asks the brokers for the ends that such a
+reader gets (the last stable offsets), and does nothing unless one of them is still past what the consumer has seen. Nor does a
+worker that no longer owns any partition connect again: that would cost the group a rebalance and help nothing. A reconnect that
+does not help is tried again after 30 s, then after 60 s, and so on up to 5 minutes; once a reconnect has helped for 5 minutes,
+the next one waits 30 s again.
 
 Measured in the cut cases of that test (cuts of 60 and 90 s; the cut broker was out of every ISR after about 16 s). Without the
 reconnect, a partition that stayed with the old leader alerted again only after the cut ended, 62, 64, 93 and 94 s after it (four
@@ -438,6 +442,7 @@ leader (up to 25 s), one look (5 s), the 20 s, the rebalance (session timeout of
 
 What remains. Seen in the test: a worker whose thread waited 15 s for each of several commits, while the group was already
 moving its partition, read nothing meanwhile and connected again too (three runs); that costs one more rebalance, nothing else.
+(Since then a worker whose partitions were all taken away before it connects again does not.)
 The producer of the alerts can also stay with a cut off leader of a partition of `patternstudio.alerts` (once: 86 alerts not
 confirmed within 10 s); the worker then writes those alerts again, and they came in time. Not tested: a worker that stays in the
 group as a cut off coordinator knows it, while its new consumer joins the group as the other brokers know it, would read some

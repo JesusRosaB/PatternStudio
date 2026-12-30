@@ -624,6 +624,7 @@ class KafkaSource:
         self._factory = factory
         self._again = threading.Event()
         self._move_to: str | None = None  # set by any thread, taken by the one that polls
+        self._move_lock = threading.Lock()
         self.reconnects = 0
         self._consumer = self._subscribed()
 
@@ -661,15 +662,30 @@ class KafkaSource:
             target=_close_quietly, args=(old,), name="consumer-close", daemon=True
         ).start()
 
-    def reconnect(self, address: str) -> None:
+    def reconnect(self, address: str) -> bool:
         """Read through a new consumer that starts at the broker ``address``: the leader of a
         partition may be cut off from the other brokers (see the module doc). Any thread may call
-        it; the thread that polls does it."""
-        self._move_to = address
+        it; the thread that polls does it. False if the consumer owns no partition: nothing to
+        read, and a new member costs the group a rebalance."""
+        if not self._owned:
+            logger.debug(
+                "consumer of group %r owns no partition: no reconnect", self.config["group.id"]
+            )
+            return False
+        with self._move_lock:
+            self._move_to = address
+        return True
 
     def _move(self) -> None:
-        address, self._move_to = self._move_to, None
+        # under the lock: a request that the monitor makes meanwhile is neither lost nor taken twice
+        with self._move_lock:
+            address, self._move_to = self._move_to, None
         if address is None or self._closed:
+            return
+        if not self._owned:  # the group took them away since the request
+            logger.debug(
+                "consumer of group %r owns no partition: no reconnect", self.config["group.id"]
+            )
             return
         try:
             # not to every broker: the client could choose the one that is cut off again

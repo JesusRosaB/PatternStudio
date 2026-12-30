@@ -53,6 +53,7 @@ class _Reading:
         self.at: dict[tuple[str, int], tuple[int, int | None]] = {TP: (5, 5), OTHER: (3, 9)}
         self.paused: set[tuple[str, int]] = set()
         self.moved: list[str] = []
+        self.refuse = False
 
     def positions(self) -> dict[tuple[str, int], tuple[int, int | None]]:
         return dict(self.at)
@@ -63,21 +64,36 @@ class _Reading:
     def paused_partitions(self) -> set[tuple[str, int]]:
         return set(self.paused)
 
-    def reconnect(self, address: str) -> None:
+    def reconnect(self, address: str) -> bool:
+        if self.refuse:
+            return False
         self.moved.append(address)
+        return True
 
 
 def _monitor(
-    ends: dict[tuple[str, int], int], stuck: list[str | None] | None = None
+    ends: dict[tuple[str, int], int],
+    stuck: list[str | None] | None = None,
+    stable: dict[tuple[str, int], int] | None = None,
 ) -> tuple[Monitor, _Reading, _Time]:
+    """``ends``: the high watermarks; ``stable``: the ends for a read_committed reader (the last
+    stable offsets), the same as ``ends`` unless given."""
     time, reading = _Time(), _Reading()
     hangs = stuck if stuck is not None else [None]
 
-    def look(parts: Any) -> View:
-        where = {tp: GOOD for tp in ends}
-        return View(time.now, True, dict(ends), where, proven=frozenset(ends))
+    def view(of: dict[tuple[str, int], int]) -> View:
+        where = {tp: GOOD for tp in of}
+        return View(time.now, True, dict(of), where, proven=frozenset(of))
 
-    monitor = Monitor(None, look, lambda: hangs[0], monotonic=time)
+    def look(parts: Any) -> View:
+        return view(ends)
+
+    def committed(parts: Any) -> View:
+        return view(
+            {tp: end for tp, end in (ends if stable is None else stable).items() if tp in parts}
+        )
+
+    monitor = Monitor(None, look, lambda: hangs[0], monotonic=time, committed=committed)
     monitor.worker = reading
     return monitor, reading, time
 
@@ -189,6 +205,60 @@ def test_after_a_reconnect_that_helped_the_next_one_comes_soon_again() -> None:
     assert len(reading.moved) == 2
 
 
+def test_once_the_waits_reached_their_longest_a_reconnect_that_helped_brings_them_back() -> None:
+    ends = {TP: 40, OTHER: 9}
+    monitor, reading, time = _monitor(ends)
+    moved_at: list[float] = []
+
+    def rounds(seconds: float) -> None:
+        for _ in range(int(seconds // 5)):
+            before = len(reading.moved)
+            monitor.round()
+            if len(reading.moved) > before:
+                moved_at.append(time.now)
+            time.now += 5
+
+    rounds(1200)
+    assert moved_at[-1] - moved_at[-2] >= RECONNECT_MAX_S  # the longest wait
+    reading.at[TP] = (40, 40)  # the last one helped
+    rounds(RECONNECT_MAX_S + 10)
+    ends[TP] = 80  # cut off again
+    count = len(moved_at)
+    rounds(RECONNECT_S + 2 * RECONNECT_EVERY_S)
+    first, second = moved_at[count : count + 2]
+    assert second - first <= RECONNECT_EVERY_S + 5  # not RECONNECT_MAX_S
+
+
+def test_a_reconnect_that_the_worker_refuses_is_neither_counted_nor_makes_the_next_wait(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The source owns no partition (the group gave them to others): nothing to do, and the wait for
+    a later reconnect does not grow."""
+    ends = {TP: 40, OTHER: 9}
+    monitor, reading, time = _monitor(ends)
+    reading.refuse = True
+    _rounds(monitor, time, 300)
+    assert monitor.reconnects == 0 and reading.moved == []
+    assert "connecting again" not in caplog.text  # only unhealthy, as without the reconnect
+    reading.refuse = False
+    _rounds(monitor, time, 5)
+    _rounds(monitor, time, RECONNECT_EVERY_S + 5)
+    assert len(reading.moved) == 2  # the first wait, not a longer one
+
+
+def test_an_open_transaction_is_not_a_leader_that_is_cut_off() -> None:
+    """The consumer reads read_committed: the end that it knows is the last stable offset, below the
+    high watermark while a transaction is open. Only a stable offset past it is a cut."""
+    ends = {TP: 40, OTHER: 9}
+    stable = {TP: 5, OTHER: 9}  # an open transaction from 5 to 40
+    monitor, reading, time = _monitor(ends, stable=stable)
+    _rounds(monitor, time, 120)
+    assert reading.moved == [] and monitor.reconnects == 0
+    stable[TP] = 30  # committed past what the consumer has seen, and it reads nothing
+    _rounds(monitor, time, 30)
+    assert reading.moved == [GOOD]
+
+
 def test_a_worker_without_reconnect_is_only_unhealthy() -> None:
     ends = {TP: 40, OTHER: 9}
     monitor, reading, time = _monitor(ends)
@@ -284,6 +354,48 @@ def test_the_source_keeps_its_consumer_if_no_new_one_can_be_made(
     assert source.metrics()["reconnects"] == 0
 
 
+def test_a_source_that_owns_nothing_does_not_reconnect(caplog: pytest.LogCaptureFixture) -> None:
+    """Nothing to read through a new consumer, and a new member costs the group a rebalance."""
+    cluster = FakeCluster()
+    consumers = _Consumers(cluster)
+    source = KafkaSource("k1:9092", "g", ["t"], consumer_factory=consumers)
+    caplog.set_level(logging.DEBUG, logger="patternstudio.runtime.kafka")
+    assert source.reconnect(GOOD) is False  # the monitor neither counts it nor waits longer
+    source.poll()
+    assert len(consumers.made) == 1 and source.metrics()["reconnects"] == 0
+    assert "owns no partition" in caplog.text
+    old = consumers.made[0]
+    old.rebalance("assign", [TP])
+    source.poll()
+    assert source.reconnect(GOOD) is True
+    source._move_to = None
+    old.rebalance("revoke", [TP])
+    source.poll()
+    source._move_to = GOOD  # asked while that poll gave the partition up
+    source.poll()
+    assert len(consumers.made) == 1 and source.metrics()["reconnects"] == 0
+    old.rebalance("assign", [TP])
+    source.poll()  # the request was dropped, not kept for later
+    assert len(consumers.made) == 1
+
+
+def test_a_request_to_reconnect_is_taken_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The monitor asks from its own thread; the thread that polls takes the request under a lock, so
+    that one made while it is taken is not lost nor taken twice."""
+    cluster = FakeCluster()
+    consumers = _Consumers(cluster)
+    source = KafkaSource("k1:9092", "g", ["t"], consumer_factory=consumers)
+    consumers.made[0].rebalance("assign", [TP])
+    source.poll()
+    with source._move_lock:  # the monitor holds the lock: the poll waits for its request
+        done = threading.Event()
+        threading.Thread(target=lambda: (source.poll(), done.set()), daemon=True).start()
+        assert not done.wait(0.2)
+        source._move_to = GOOD
+    assert done.wait(5)
+    assert len(consumers.made) == 2 and source._move_to is None
+
+
 def test_a_closed_source_does_not_reconnect() -> None:
     cluster = FakeCluster()
     consumers = _Consumers(cluster)
@@ -298,6 +410,8 @@ def test_the_old_consumer_is_closed_off_the_thread_that_polls() -> None:
     cluster = FakeCluster()
     consumers = _Consumers(cluster)
     source = KafkaSource("k1:9092", "g", ["t"], consumer_factory=consumers)
+    consumers.made[0].rebalance("assign", [TP])
+    source.poll()
     release = threading.Event()
     consumers.made[0].close = lambda: release.wait(30)  # type: ignore[method-assign]
     try:

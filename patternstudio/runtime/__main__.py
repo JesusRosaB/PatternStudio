@@ -647,15 +647,20 @@ def run(
         return EXIT_USAGE
     store: SnapshotStore = FileSnapshotStore(args.state_dir) if state is None else state
     look = None
+    committed = None
     idle = None
     if consumer_factory is None:
         # as the rules consumer: what it needs to connect, the brokers need too
         ask = ask_broker(rules_config, args.rules_topic, PROBE_TIMEOUT_S)
         look = KafkaProbe(args.bootstrap, ask).look
+        # the ends that the consumer of the events knows if it reads read_committed (the default)
+        if consumer_config.get("isolation.level", "read_committed") == "read_committed":
+            stable = ask_broker(rules_config, args.rules_topic, PROBE_TIMEOUT_S, committed=True)
+            committed = KafkaProbe(args.bootstrap, stable).look
         topics = list(config.events_topics)
         group = ask_group(args.bootstrap, consumer_config, args.group, topics, PROBE_TIMEOUT_S)
         idle = IdleMember("events consumer", topics, args.group, group)
-    monitor = Monitor(feed, look, stuck, idle=idle)
+    monitor = Monitor(feed, look, stuck, idle=idle, committed=committed)
     if look is not None:
         feed.check_with(monitor.hurry)
     source: Any = None
