@@ -33,7 +33,8 @@ source .venv/bin/activate
 pip install -e ".[api,sdk]"
 ```
 
-En Windows, con PowerShell:
+En Windows, con PowerShell. Con Python 3.12, `pip install -e` no funciona en una carpeta cuya ruta tenga letras como
+`ú`; ahí usa Python 3.13 o posterior, u otra carpeta:
 
 ```powershell
 git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git

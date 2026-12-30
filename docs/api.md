@@ -854,19 +854,21 @@ The console in `/ui/` has one address, the one it was loaded from, normally a lo
 
 ## What is NOT verified
 
-**What ran for this guide** (@@DATE@@, Windows 11, Python 3.12, no broker):
+**What ran for this guide** (2026-12-30, Windows 11, Python 3.12, no broker):
 
 | Command | Result |
 |---|---|
-| `pytest tests/unit` | `@@UNIT@@` |
-| `mypy patternstudio` | `@@MYPY@@` |
+| `pytest tests/unit` | `3913 passed, 8 skipped, 26 xfailed in 727.90s` |
+| `mypy patternstudio` | `Success: no issues found in 116 source files` |
 | `ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py` | `All checks passed!` |
-| `ruff format --check patternstudio scripts examples tests/unit` | `@@FORMAT@@` |
+| `ruff format --check patternstudio scripts examples tests/unit` | `276 files already formatted` |
 
 The Kafka integration tests are not in this table, because they need a broker; what they cover, and what ran on three
 brokers, is in [runtime.md](runtime.md#what-is-not-verified). The suite includes `tests/unit/test_examples.py`, which runs
 both scripts of `examples/`, the API one against a real embedded server process. The quick start of the README ran in a
-new clone (@@CLONE@@). The ruff commands leave out other directories: v1 code and some tests have older errors.
+new clone on 2026-12-30 (of the local repository: the tag is not published yet), with Python 3.14.6: the install,
+the four steps in the console, curl, PowerShell 5.1, the Python client, both examples, both demos, and the Compose
+stack with the alerts topic. The ruff commands leave out other directories: v1 code and some tests have older errors.
 
 **Not verified:**
 
