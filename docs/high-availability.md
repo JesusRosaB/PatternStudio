@@ -743,6 +743,13 @@ most 64 such requests waiting on one API; more are answered without a confirmati
 
 With a [load balancer](#load-balancers) in front of the three APIs, clients need not change anything.
 
+**A machine that is cut off from the other two, while clients still reach it**, is worse: its broker goes on answering as if it
+still led its partitions. The other two choose new leaders after about 15 s. A worker that read a partition from the cut off broker
+notices that another broker has more of it, and after 20 s without progress connects again through that broker; in
+`tests/integration/test_ha_faults.py` the alerts of that partition came again 46 to 48 s after the cut, where without this they
+came only when the cut ended (62 to 94 s). The log of that worker says `events: no progress: ... connecting again through`. The
+rules are read the same way: [When a broker is cut off](runtime.md#when-a-broker-is-cut-off).
+
 A load balancer in front of the three APIs checks `/v2/ready` on each, with `GET`, `HEAD` or `OPTIONS` and no token: 200 means
 the API may get requests, 503 `not_ready` that it is starting, stopping, cannot confirm its state with Kafka, waits for an
 import, or finds that the rules topic was deleted or made again (the log says what to do). `/v2/health` only says that the process lives; do not use it for this.
