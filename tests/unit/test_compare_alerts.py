@@ -390,6 +390,51 @@ def _expected(events: list, rule: Rule | None = None) -> dict:
     return next(iter(cmp.replay(changes(rule or single()), events).values()))
 
 
+def _upgrade_log() -> list:
+    """CreateTime first, as under 2.0, then append times after the switch of the topic."""
+    order2 = ORDER | {"number": 3}
+    return [
+        record(0, ORDER, T0, append_time=False),
+        record(1, PAY, T0 + 10, append_time=False),
+        record(2, order2, T0 + 20),
+    ]
+
+
+def test_by_event_ids_judges_a_log_that_began_with_create_time(tmp_path) -> None:
+    events = _upgrade_log()
+    with pytest.raises(cmp.CompareError, match="--by-event-ids"):
+        cmp.replay(changes(single()), events)  # no append time: no verdict without the option
+    # a worker timed the events by its own clock: other ts_ms, other match_id, same records
+    got = []
+    for alert in cmp.replay(changes(single()), events, create_time=True).values():
+        got.append(alert | {"match_id": "clock-" + alert["match_id"], "ts_ms": T0 + 5_000})
+    assert len(got) == 2
+    code, report = _run(tmp_path, events, got, "--by-event-ids", now_ms=T0 + 30)
+    assert code == 0, report
+    assert report["sources"]["alerts"]["missing"] == []
+    assert report["sources"]["alerts"]["late"] is None
+    assert report["expected"] == 2
+
+
+def test_by_event_ids_names_the_rule_and_the_records(tmp_path) -> None:
+    events = _upgrade_log()
+    [first, second] = cmp.replay(changes(single()), events, create_time=True).values()
+    other = first | {"event_ids": ["events:0:1"]}  # the pay, which the rule does not take
+    code, report = _run(tmp_path, events, [first, other], "--by-event-ids", now_ms=T0 + 30)
+    assert code == 1
+    found = report["sources"]["alerts"]
+    assert found["missing"] == [json.dumps(["single", second["event_ids"]])]
+    assert found["false"] == [json.dumps(["single", ["events:0:1"]])]
+    assert cmp.by_event_ids({"match_id": "m", "rule_id": "r"})["match_id"] == "m"
+
+
+def test_by_event_ids_keeps_the_match_id_of_the_alert() -> None:
+    alert = {"match_id": "m-1", "rule_id": "r", "event_ids": ["events:0:4"]}
+    kept = cmp.by_event_ids(alert)
+    assert kept["match_id"] == json.dumps(["r", ["events:0:4"]])
+    assert kept["raw_match_id"] == "m-1"  # tells a copy (same) from a second alert (other)
+
+
 def test_exit_code_and_report(tmp_path) -> None:
     events = [record(0, ORDER, T0)]
     alert = next(iter(cmp.replay(changes(single()), events).values()))

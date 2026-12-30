@@ -154,8 +154,10 @@ jobs:
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      # test_ha_stack.py starts brokers of its own: job integration-tls
-      - run: python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py --durations=20
+      # test_ha_stack.py starts brokers of its own: job integration-tls; the upgrade too: job upgrade
+      - run: >-
+          python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
         if: failure() || cancelled()
@@ -216,8 +218,10 @@ jobs:
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      # test_ha_stack.py starts brokers of its own: job integration-tls
-      - run: python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py --durations=20
+      # test_ha_stack.py starts brokers of its own: job integration-tls; the upgrade too: job upgrade
+      - run: >-
+          python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
         if: failure() || cancelled()
@@ -227,3 +231,39 @@ jobs:
         with:
           name: kafka4-log
           path: kafka.log
+
+  # The upgrade from 2.0.0 on the same Kafka cluster, step by step, as docs/high-availability.md describes it: the
+  # Compose file of the tag v2.0.0 with images built from the tag (scripts/upgrade_images.sh), 2.0 and 2.1 mixed
+  # for 5 minutes (60 in the lab)
+  upgrade:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PATTERNSTUDIO_UPGRADE: "1"
+      PATTERNSTUDIO_UPGRADE_MIXED_S: "300"
+      PATTERNSTUDIO_UPGRADE_LOGS: upgrade-logs
+      PATTERNSTUDIO_NO_SKIPS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the tag v2.0.0: its Compose file and the source of its images
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      - run: python -m pytest -m integration tests/integration/test_upgrade_from_2_0.py -s --durations=5
+        timeout-minutes: 50  # less than the job, so that the logs are still collected
+      # The test writes the logs when it ends and its report after each step; if the time limit kills
+      # it, its containers are left behind (prefix t38-), and their logs are taken here
+      - if: failure() || cancelled()
+        run: |
+          mkdir -p upgrade-logs
+          for c in $(docker ps -a --filter name=t38- --format '{{.Names}}'); do
+            docker logs --timestamps "$c" > "upgrade-logs/$c.at-the-end.log" 2>&1 || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: upgrade-logs
+          path: upgrade-logs
