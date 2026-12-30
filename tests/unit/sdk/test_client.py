@@ -965,17 +965,24 @@ def failing(kind: str) -> Handler:
         if request.url.host == "a.test" and health_or(request) is None:
             if kind == "timeout":
                 raise httpx.ReadTimeout("slow", request=request)
+            if kind == "disconnected":  # the API closed the idle connection as the request went out
+                raise httpx.RemoteProtocolError(
+                    "Server disconnected without sending a response.", request=request
+                )
             return json_response(int(kind), err_body("backend_unavailable"))
         return ok_answer(request)
 
     return handler
 
 
-@pytest.mark.parametrize("kind", ["timeout", "502", "503"])
+@pytest.mark.parametrize("kind", ["timeout", "disconnected", "502", "503"])
 @pytest.mark.parametrize("name", list(CALLS))
 def test_timeout_502_and_503_go_to_the_next_address_only_for_get_put_delete(
     name: str, kind: str, sleeps: Sleeps
 ) -> None:
+    """Task 44: "Server disconnected without sending a response" (both sides keep an idle connection
+    for 5 s) is no proof that nothing was done, so a POST, events included, is not sent again: POST
+    /v2/events has no idempotency key. ``retry_events=True`` sends events again (test below)."""
     hosts: list[tuple[str, str]] = []
     inner = failing(kind)
 
