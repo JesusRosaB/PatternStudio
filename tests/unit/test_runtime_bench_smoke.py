@@ -56,3 +56,24 @@ def test_runtime_bench_rejects_unknown(tmp_path: Path) -> None:
         runtime_bench.main(["--scenarios", "zzz", "--out", str(tmp_path / "x.csv")])
     with pytest.raises(SystemExit):
         runtime_bench.main(["--variants", "zzz", "--out", str(tmp_path / "x.csv")])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--time", "append"], ["--shared"], ["--time", "append", "--append-batch", "7", "--shared"]],
+)
+def test_runtime_bench_times_and_shared_topic(tmp_path: Path, extra: list[str]) -> None:
+    """Records with append times, or in a shared topic, give the matches of the plain run."""
+    rows = {}
+    for name, options in (("plain", []), ("other", extra)):
+        out = tmp_path / f"{name}.csv"
+        runtime_bench.main(
+            ["--rules", "5", "--events", "200", "--repeat", "1", "--variants", "dedup_mem",
+             "--out", str(out), *options]
+        )  # fmt: skip
+        with out.open(newline="", encoding="utf-8") as fh:
+            rows[name] = {r["scenario"]: r["matches"] for r in csv.DictReader(fh)}
+    assert rows["other"] == rows["plain"]
+    env = json.loads((tmp_path / "other.env.json").read_text(encoding="utf-8"))
+    assert env["time"] == ("append" if "append" in extra else "create")
+    assert env["shared"] == ("--shared" in extra)

@@ -25,6 +25,16 @@ Variants (one fresh broker/worker/store per run):
   nodedup_nosnap plain counting sink, ``MemorySnapshotStore``, no periodic snapshot (only the
                 final checkpoint of ``stop``): the engine-through-worker floor
 
+Time (``--time``): ``create`` produces the records with ``CreateTime`` (as in 2.0, the worker
+times events by its clock, which stands still here); ``append`` gives them ``LogAppendTime``, so
+every partition is in broker time (design 4.2: the watermark is advanced before each event whose
+append time is new). ``--append-batch N`` records in a row, in produce order, share one append
+time, as the records of one producer batch do in Kafka; the next ``N`` get one millisecond more.
+With the default of 1, time moves at every record of every partition: the worst case.
+``--shared`` makes the topic a shared one (``WorkerConfig.shared_topics``) whose records name
+their stream in the header ``patternstudio-stream``. Neither option exists in 2.0.0, whose runs
+equal ``--time create`` without ``--shared``.
+
 Snapshots every ``--snapshot-every`` events per partition (default 1000; the time trigger is
 disabled: the clock is a ``ManualClock``). The timed region covers the rule catch-up, every
 step and the final ``stop`` (flush, save, commit per partition). Runs alternate between the
@@ -62,6 +72,7 @@ from patternstudio.runtime.contracts import RuleUpdate
 from patternstudio.runtime.memory import MemoryBroker, MemoryRuleFeed
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, MemorySnapshotStore, SnapshotStore
+from patternstudio.runtime.streams import STREAM_HEADER, SharedTopic
 from patternstudio.runtime.worker import Worker, WorkerConfig
 from tests.benchmarks import engine_bench
 
@@ -86,6 +97,17 @@ STREAM = "default"
 GROUP = "bench"
 PARTITIONS = 4
 NEVER = 10**9
+TIMES = ("create", "append")
+APPEND_T0_MS = 1_700_000_000_000  # append time of the first record
+
+
+@dataclass(frozen=True)
+class Timing:
+    """``--time``, ``--shared`` and ``--append-batch``."""
+
+    kind: str = "create"
+    shared: bool = False
+    append_batch: int = 1
 
 
 class CountingSink:
@@ -130,13 +152,17 @@ def run_once(
     variant: str,
     snapshot_every: int,
     profile: cProfile.Profile | None = None,
+    timing: Timing = Timing(),
 ) -> Result:
     """One run of ``variant``: fresh broker, worker, sink and store; returns events/s."""
     broker = MemoryBroker({TOPIC: PARTITIONS})
     for i, rule in enumerate(rules):
         broker.publish_rule(RuleUpdate(rule.id, rule, i))
-    for key, value in encoded:
-        broker.produce(TOPIC, key, value, 0)
+    append, shared = timing.kind == "append", timing.shared
+    headers = ((STREAM_HEADER, STREAM.encode()),) if shared else ()
+    for i, (key, value) in enumerate(encoded):
+        ts_ms = APPEND_T0_MS + i // timing.append_batch if append else 0
+        broker.produce(TOPIC, key, value, ts_ms, append_time=append, headers=headers)
     counting = CountingSink()
     dedup = variant.startswith("dedup")
     sink: Any = DedupSink(counting) if dedup else counting
@@ -147,7 +173,8 @@ def run_once(
             FileSnapshotStore(Path(tmp.name)) if tmp is not None else MemorySnapshotStore()
         )
         config = WorkerConfig(
-            topics={TOPIC: STREAM},
+            topics={} if shared else {TOPIC: STREAM},
+            shared_topics={TOPIC: SharedTopic()} if shared else {},
             snapshot_every_events=NEVER if nosnap else snapshot_every,
             snapshot_every_ms=NEVER,
         )
@@ -191,17 +218,18 @@ def environment() -> dict[str, str]:
 def run_all(
     n_rules: int, n_events: int, repeat: int, sensors: int, seed: int,
     scenarios: Sequence[str], variants: Sequence[str], snapshot_every: int,
+    timing: Timing = Timing(),
 ) -> list[dict[str, Any]]:  # fmt: skip
     encoded = encode_events(n_events, sensors, seed)
     rules = {s: build_rules(s, n_rules) for s in scenarios}
     samples: dict[tuple[str, str], list[Result]] = {(s, v): [] for s in scenarios for v in variants}
     warm = encoded[: min(500, n_events)]
     for s in scenarios:  # warm-up: imports, caches, first-use costs (not measured)
-        run_once(rules[s], warm, variants[0], snapshot_every)
+        run_once(rules[s], warm, variants[0], snapshot_every, None, timing)
     for rep in range(repeat):  # alternate variants (and scenarios) inside every repetition
         for s in scenarios:
             for v in variants:
-                r = run_once(rules[s], encoded, v, snapshot_every)
+                r = run_once(rules[s], encoded, v, snapshot_every, None, timing)
                 samples[(s, v)].append(r)
                 print(
                     f"  rep {rep + 1}/{repeat} {s:3s} {v:14s} {r.events_per_s:>10.0f} ev/s  "
@@ -232,13 +260,14 @@ def run_all(
 
 def profile_scenario(
     scenario: str, n_rules: int, n_events: int, sensors: int, seed: int, variant: str,
-    snapshot_every: int, top: int,
+    snapshot_every: int, top: int, timing: Timing = Timing(),
 ) -> None:  # fmt: skip
     encoded = encode_events(n_events, sensors, seed)
     prof = cProfile.Profile()
-    run_once(build_rules(scenario, n_rules), encoded, variant, snapshot_every, prof)
+    run_once(build_rules(scenario, n_rules), encoded, variant, snapshot_every, prof, timing)
     print(
-        f"\ncProfile, worker {variant}, scenario {scenario}, {n_rules} rules, {n_events} events "
+        f"\ncProfile, worker {variant}, scenario {scenario}, {n_rules} rules, {n_events} events, "
+        f"{timing} "
         "(sorted by tottime; profiler overhead inflates times)"
     )
     pstats.Stats(prof).sort_stats("tottime").print_stats(top)
@@ -254,6 +283,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--sensors", type=int, default=20)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--snapshot-every", type=int, default=1000, help="events per partition")
+    p.add_argument("--time", choices=TIMES, default="create", help="timestamp type of the records")
+    p.add_argument(
+        "--append-batch", type=int, default=1, help="records with one append time (--time append)"
+    )
+    p.add_argument("--shared", action="store_true", help="the events topic is a shared one")
+    p.add_argument("--top", type=int, default=8, help="rows printed by --profile")
     p.add_argument("--out", default=str(Path(__file__).parent / "results" / "runtime_bench.csv"))
     p.add_argument(
         "--profile",
@@ -275,11 +310,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     scenarios = _subset(args.scenarios, SCENARIOS, "scenarios")
     variants = _subset(args.variants, VARIANTS, "variants")
+    if args.append_batch < 1:
+        raise SystemExit("--append-batch must be at least 1")
+    timing = Timing(args.time, args.shared, args.append_batch)
     if args.profile:
         _subset(args.profile, SCENARIOS, "scenario")
         profile_scenario(
             args.profile, args.rules, args.events, args.sensors, args.seed, "dedup_mem",
-            args.snapshot_every, 8,
+            args.snapshot_every, args.top, timing,
         )  # fmt: skip
         return 0
     env = environment()
@@ -288,11 +326,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"  {k}: {v}")
     print(
         f"  rules={args.rules} events={args.events} partitions={PARTITIONS} repeat={args.repeat} "
-        f"snapshot_every={args.snapshot_every} seed={args.seed}\n"
+        f"snapshot_every={args.snapshot_every} seed={args.seed} time={args.time} "
+        f"shared={args.shared} append_batch={args.append_batch}\n"
     )
     rows = run_all(
         args.rules, args.events, args.repeat, args.sensors, args.seed,
-        scenarios, variants, args.snapshot_every,
+        scenarios, variants, args.snapshot_every, timing,
     )  # fmt: skip
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -313,6 +352,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "snapshot_every_events": args.snapshot_every,
                 "scenarios": scenarios,
                 "variants": variants,
+                "time": args.time,
+                "shared": args.shared,
+                "append_batch": args.append_batch,
                 "warmup": "one untimed run of 500 events per scenario",
                 "clock": "ManualClock (time based checkpoint and watermark tick never fire)",
             },
