@@ -51,7 +51,7 @@ export function App() {
   const lang = useLang();
   const route = useRoute();
   const current = useSession();
-  const { online, access, prompt, version } = current;
+  const { online, access, prompt, version, stale } = current;
   const main = useRef<HTMLElement>(null);
   const heading = title(t, route);
   const page = href(route);
@@ -157,6 +157,7 @@ export function App() {
             </Notice>
           )
         )}
+        {online && stale && <Notice tone="warning">{t("banner.stale")}</Notice>}
         <Page route={route} />
       </main>
       {prompt && <TokenDialog />}

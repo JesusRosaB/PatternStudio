@@ -15,7 +15,10 @@ export interface Alert {
   rule_name: string;
   severity: string;
   ts_ms: unknown;
+  /** Of one server only; with a config topic there is none, and `match_id` tells alerts apart. */
   seq?: unknown;
+  /** Where the stream goes on after it, in the answer of `GET /v2/alerts`. */
+  cursor?: unknown;
   partition_key?: unknown[];
   events?: Record<string, unknown[]>;
   event_ts?: Record<string, unknown[]>;

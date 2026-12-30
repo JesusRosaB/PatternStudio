@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
+import { api } from "./api/client";
 import { App } from "./App";
 import { openApp } from "./editor/test-app";
 import { setLang } from "./i18n";
@@ -105,6 +106,32 @@ test("a check that fails is shown as such and repeated", async () => {
     expect(screen.getAllByText("Connected").length).toBeGreaterThan(0);
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(calls).toHaveLength(count + 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an instance that could not confirm its state says so, in both languages", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    let stale = true;
+    stubServer((c) => {
+      const response = json(c.path === "/v2/health" ? HEALTH : { rules: [], next_after: null });
+      if (stale && c.path.startsWith("/v2/rules")) response.headers.set("PatternStudio-Stale", "75");
+      return response;
+    });
+    window.location.hash = "#/rules";
+    render(<App />);
+    const banner = await screen.findByText(/could not confirm its state with Kafka/);
+    // the text of a live region does not change with each read, so it is not read out again
+    expect(banner.textContent).not.toMatch(/\d/);
+    act(() => setLang("es"));
+    expect(await screen.findByText(/no ha podido confirmar su estado con Kafka/)).toBeTruthy();
+    stale = false;
+    act(() => setLang("en"));
+    vi.advanceTimersByTime(10_000);
+    await act(() => api.get("/v2/rules"));
+    await waitFor(() => expect(screen.queryByText(/could not confirm/)).toBeNull());
   } finally {
     vi.useRealTimers();
   }

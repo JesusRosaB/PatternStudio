@@ -4,34 +4,46 @@ import { api, authHeaders } from "./client";
 import { parseJson } from "./json";
 
 export interface SseEvent {
+  /** "" for a frame with only an id, which moves the position: the stream of a server with a
+   * config topic sends one when it opens and in place of heartbeats. */
   event: string;
   data: string;
   /** The last id seen, which an event without one keeps. */
   id: string | null;
 }
 
-/** Feed it text in pieces of any size; it returns the events that are complete. */
-export function sseParser(): (chunk: string) => SseEvent[] {
+/** Feed it text in pieces of any size; it returns the events that are complete, and the frames
+ * that only set an id. `onComment` gets the text of each comment line, without the colon. */
+export function sseParser(onComment?: (text: string) => void): (chunk: string) => SseEvent[] {
   let buffer = "";
   let scanned = 0; // no line break before this position
   let event = "";
   let data: string[] = [];
   let id: string | null = null;
+  let idSet = false; // in this frame
 
   function line(text: string, out: SseEvent[]): void {
     if (text === "") {
       if (data.length > 0) out.push({ event: event || "message", data: data.join("\n"), id });
+      else if (idSet) out.push({ event: "", data: "", id });
       event = "";
       data = [];
+      idSet = false;
       return;
     }
     const colon = text.indexOf(":");
-    if (colon === 0) return; // a comment, such as the heartbeat
+    if (colon === 0) {
+      onComment?.(text.slice(1)); // a comment, such as the heartbeat
+      return;
+    }
     const field = colon < 0 ? text : text.slice(0, colon);
     const value = colon < 0 ? "" : text.slice(colon + 1).replace(/^ /, "");
     if (field === "event") event = value;
     else if (field === "data") data.push(value);
-    else if (field === "id" && !value.includes("\0")) id = value;
+    else if (field === "id" && !value.includes("\0")) {
+      id = value;
+      idSet = true;
+    }
   }
 
   return (chunk) => {
@@ -60,18 +72,24 @@ export type StreamState = "open" | "retrying" | "denied";
 
 export interface StreamOptions<A> {
   ruleId?: string;
-  /** Start after this alert: `latest_seq` of `GET /v2/alerts`, or 0 for all that are kept. Needed,
-   * as without a position the alerts of an interruption before the first one would be lost. */
-  after: number;
+  /** Start after this alert: `latest_cursor` of `GET /v2/alerts`, sent as it is. Needed, as
+   * without a position the alerts of an interruption before the first one would be lost. With a
+   * config topic it is a cursor that means the same on every instance, else a number of the one
+   * server ("0" for all that it keeps). */
+  after: string;
   onAlert(alert: A): void;
   onState(state: StreamState): void;
-  /** Alerts between the last one received and the next one are lost, or the server restarted. */
+  /** Alerts between the last one received and the next one are lost: the server restarted, or
+   * retention removed them from the alerts topic, or that topic was created again. */
   onGap?(): void;
 }
 
 /** The comment that the server sends first, so that `fetch` resolves at once in every browser. It
- * says nothing about how long the connection lasts, so the back-off does not start again on it. */
-const OPENING = ": open\n\n";
+ * says nothing about how long the connection lasts, so it is not counted as a frame. */
+const OPENING = " open";
+/** What `fetch` can send as `Last-Event-ID` unchanged: Latin-1 without control characters, and
+ * no space at either end (it would be cut off). The cursors of the server are ASCII. */
+const SENDABLE = /^(?:[!-~\x80-\xff](?:[ -~\x80-\xff]*[!-~\x80-\xff])?)?$/;
 const FIRST_WAIT_MS = 1_000;
 const MAX_WAIT_MS = 30_000;
 /** A connection that is silent for this long is replaced: after the computer slept it can be dead
@@ -109,7 +127,7 @@ function guard(action: () => void): void {
 
 async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> {
   const query = opts.ruleId === undefined ? "" : `?rule_id=${encodeURIComponent(opts.ruleId)}`;
-  let lastId = String(opts.after);
+  let lastId = opts.after;
   let failures = 0;
   let silenceMs = FIRST_SILENCE_MS;
   let state: StreamState | null = null;
@@ -119,15 +137,35 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
     guard(() => opts.onState(next));
   };
 
+  /** True when a frame showed that the connection works: then the back-off starts again. */
+  let progressed = false;
+  /** An id that cannot be sent back is no position: the stream goes on with new alerts. */
+  const moveTo = (id: string) => {
+    if (SENDABLE.test(id)) {
+      lastId = id;
+    } else if (lastId !== "") {
+      lastId = "";
+      guard(() => opts.onGap?.());
+    }
+  };
+
   const handle = ({ event, data, id }: SseEvent) => {
-    if (event === "alert") {
-      if (id !== null) lastId = id; // first: an alert that fails is not asked for again
-      opts.onAlert(parseJson(data) as A);
+    if (event === "alert" || event === "") {
+      // an id frame that repeats the position, as at the opening, shows nothing yet
+      if (event === "alert" || (id !== null && id !== lastId)) progressed = true;
+      if (id !== null) moveTo(id); // first: an alert that fails is not asked for again
+      if (event === "alert") opts.onAlert(parseJson(data) as A);
     } else if (event === "gap") {
-      // After a restart the numbers start again at 1: our old id would skip new alerts.
-      const { oldest_seq } = parseJson(data) as { oldest_seq: unknown };
-      if (!Number.isSafeInteger(oldest_seq)) throw new Error("a gap without a position");
-      lastId = String((oldest_seq as number) - 1);
+      progressed = true;
+      const { cursor, oldest_seq } = parseJson(data) as { cursor?: unknown; oldest_seq?: unknown };
+      if (typeof cursor === "string" && cursor !== "") {
+        moveTo(cursor); // with a config topic: go on from there, on any instance
+      } else if (Number.isSafeInteger(oldest_seq)) {
+        // After a restart the numbers start again at 1: our old id would skip new alerts.
+        lastId = String((oldest_seq as number) - 1);
+      } else {
+        throw new Error("a gap without a position");
+      }
       opts.onGap?.();
     }
   };
@@ -150,7 +188,12 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
     let refused = false;
     try {
       const response = await fetch(`/v2/alerts/stream${query}`, {
-        headers: { Accept: "text/event-stream", "Last-Event-ID": lastId, ...authHeaders(token) },
+        // an empty id means none, as in the standard: the stream then starts with new alerts
+        headers: {
+          Accept: "text/event-stream",
+          ...(lastId === "" ? {} : { "Last-Event-ID": lastId }),
+          ...authHeaders(token),
+        },
         cache: "no-store",
         signal: connection.signal,
       }).catch(() => null);
@@ -168,17 +211,25 @@ async function run<A>(opts: StreamOptions<A>, stop: AbortSignal): Promise<void> 
         report("open");
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        const parse = sseParser();
+        // As in the SDK, the back-off starts again on an alert, a gap or an id that moved, or on
+        // any frame after the first one of the connection, such as a heartbeat. A stream that is
+        // ended right after its first frame keeps backing off.
+        let frames = 0;
+        const parse = sseParser((comment) => {
+          if (comment !== OPENING && ++frames > 1) failures = 0;
+        });
         for (;;) {
           const part = await reader.read().catch(() => null);
           if (stop.aborted) return;
           if (part === null || part.done) break;
           const text = decoder.decode(part.value, { stream: true });
-          if (text !== OPENING) failures = 0;
           clearTimeout(silence);
           silence = setTimeout(cutSilent, silenceMs);
           for (const event of parse(text)) {
+            progressed = false;
             guard(() => handle(event));
+            frames++;
+            if (progressed || frames > 1) failures = 0;
             if (stop.aborted) return; // stopped by the callback
           }
         }

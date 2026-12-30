@@ -22,3 +22,13 @@ test("t fills parameters as text and follows the language", () => {
   expect(errorText(result.current, { code: "network", message: "x" })).toBe(es["error.network"]);
   expect(errorText(result.current, { code: "other", message: "x" })).toBe("x");
 });
+
+test("a read that an instance could not answer yet is explained, in both languages", () => {
+  setLang("en");
+  const { result } = renderHook(useT);
+  const error = { code: "not_caught_up", message: "this instance has not read that far" };
+  expect(errorText(result.current, error)).toMatch(/has not read the latest changes yet/);
+  act(() => setLang("es"));
+  expect(errorText(result.current, error)).toMatch(/aún no ha leído los últimos cambios/);
+  act(() => setLang("en"));
+});
