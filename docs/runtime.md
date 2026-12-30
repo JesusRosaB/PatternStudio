@@ -407,6 +407,13 @@ rules, so it uses the old ones for the partitions that it still can read: up to 
 503 after 30 s and the log has the error, and about 5 s after the cut the worker had every change. End such a worker if
 old rules do more harm than a missing worker; its partitions go to the others.
 
+**What remains too: the events of a partition whose leader is cut off.** The consumer of the events can stay with the old
+leader as well. In `tests/integration/test_ha_faults.py` the leader of the rules, which also led a partition of `patternstudio.events`,
+was cut off from the other brokers for 90 s. They chose a new leader after about 15 s, but in three of four runs that partition
+gave no alerts until the cut ended. In the two runs with logs, the worker that read it read nothing of it for that time, and
+`/healthz` answered 503 `events: no progress` after 61 and 62 s. No event was lost: the worker read on once the cut ended, and the alerts of that partition
+came that much later.
+
 ## Watermarks and timers
 
 `WorkerConfig.watermark` is a policy prototype (a private deep copy per owned partition); after each
