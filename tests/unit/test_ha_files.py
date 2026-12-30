@@ -148,8 +148,9 @@ def test_workers_and_apis_share_one_events_topic() -> None:
     options = re.findall(r"^      - (--[\w-]*events[\w-]*=.*?)(?:  #.*)?$", COMPOSE, re.MULTILINE)
     events = "patternstudio.events=default"
     assert options == [f"--shared-events={events}", f"--shared-events-topic={events}"]
-    assert f"      - --shared-events={events}\n" in _service("worker")
-    assert f"      - --shared-events-topic={events}\n" in _service("api")
+    for service, option in (("worker", "--shared-events"), ("api", "--shared-events-topic")):
+        line = rf"^      - {option}={re.escape(events)}(?:  #.*)?$"
+        assert re.search(line, _service(service), re.MULTILINE), service
     assert '  echo "patternstudio.events $EVENT_PARTITIONS ' in INIT
     assert "allow worker Read,Write,DescribeConfigs --topic $topic.events " in INIT
     assert "allow api Write,DescribeConfigs --topic $topic.events\n" in INIT
