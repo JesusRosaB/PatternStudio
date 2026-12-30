@@ -148,7 +148,11 @@ class _Timed(_Run):
         return self.changes(), self.dump(), alerts
 
     def wait_orders(self, rule_id: str, orders: list[int], timeout: float = 120) -> None:
-        _wait(lambda: self.orders(rule_id) == orders, f"{rule_id} for {orders}", timeout)
+        try:
+            _wait(lambda: self.orders(rule_id) == orders, f"{rule_id} for {orders}", timeout)
+        except AssertionError as exc:  # what came instead, of every rule
+            found = {rule["id"]: self.orders(rule["id"]) for rule in self.rules}
+            raise AssertionError(f"{exc}; the alerts are for {found}") from None
 
 
 @pytest.fixture
@@ -386,6 +390,10 @@ def test_two_owners_for_a_moment(timed: _Timed) -> None:
     timed.wait_metric(first, "partitions_owned", 1)
     timed.events("A", range(5))
     timed.wait_metric(first, "records", 5)
+    # Not in the middle of a save: a transaction that the paused worker left open hides the
+    # snapshots from the second one until the broker ends it, 25 s at most (kafka_state.py), and
+    # the B events would then come after the limit of their A events
+    timed.wait_saved()
     timed.pause(first)
     second = timed.start(None, *QUICK_REBALANCE)
     timed.wait_metric(second, "partitions_owned", 1)
