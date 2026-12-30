@@ -130,3 +130,87 @@ def test_the_limit_holds_at_least_one_body(env: dict[str, str], message: str) ->
 def test_the_default_is_64_mib() -> None:
     assert Settings().max_ingest_bytes == 64 * 1024 * 1024
     assert Settings.from_env({}).max_ingest_bytes == 64 * 1024 * 1024
+
+
+def exact(size: int) -> bytes:
+    """A batch of one small event whose body has exactly ``size`` bytes (JSON may end in spaces)."""
+    body = json.dumps({"events": [{"t": 1}]}).encode()
+    return body + b" " * (size - len(body))
+
+
+def test_a_request_that_fills_the_budget_exactly_is_let_in() -> None:
+    cluster = Cluster()
+    settings = Settings(
+        tokens=(TOKEN,), max_body_bytes=BODY, max_event_bytes=BODY, max_ingest_bytes=BUDGET
+    )
+    app = create_app(settings, backend=_backend(cluster))
+    answers: list[Any] = []
+    post = {"headers": {**H, "Content-Type": "application/json"}}
+    with TestClient(app, headers=H) as c:
+        cluster.stuck = True
+        try:
+            waiting = [
+                spawn(lambda: answers.append(c.post("/v2/events", content=batch(15_000), **post)))
+                for _ in range(3)
+            ]
+            until(lambda: len(cluster.producers[1].queue) == 3 * EVENTS)
+            left = BUDGET - 3 * len(batch(15_000))
+            r = c.post("/v2/events", content=exact(left + 1), **post)
+            assert (r.status_code, r.json()["error"]["code"]) == (503, "ingest_busy")
+            body = exact(left)
+            waiting.append(
+                spawn(lambda: answers.append(c.post("/v2/events", content=body, **post)))
+            )
+            until(lambda: len(cluster.producers[1].queue) == 3 * EVENTS + 1)
+        finally:
+            cluster.stuck = False
+        for t in waiting:
+            t.join(30)
+        assert [r.status_code for r in answers] == [202] * 4
+
+
+def test_a_request_that_fails_gives_its_bytes_back() -> None:
+    """Bad JSON (422) with a body that fills the whole budget, and then the same budget again."""
+    settings = Settings(tokens=(TOKEN,), max_body_bytes=BODY, max_ingest_bytes=BODY)
+    app = create_app(settings, backend=_backend(Cluster()))
+    post = {"headers": {**H, "Content-Type": "application/json"}}
+    with TestClient(app, headers=H) as c:
+        for _ in range(3):
+            r = c.post("/v2/events", content=b"{" + b" " * (BODY - 1), **post)
+            assert r.status_code == 422, r.text
+        assert c.post("/v2/events", content=exact(BODY), **post).status_code == 202
+
+
+@pytest.mark.parametrize("how", ["raises", "disconnects"])
+def test_the_bytes_come_back_when_the_request_ends_badly(how: str) -> None:
+    """A client that goes away during its body, or an error inside: the bytes are given back."""
+    import asyncio
+
+    from patternstudio.api.app import IngestBytesMiddleware
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        message = await receive()
+        if how == "raises" or message["type"] == "http.disconnect":
+            raise RuntimeError("gone")
+
+    middleware = IngestBytesMiddleware(inner, max_bytes=BODY, max_body_bytes=BODY)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v2/events",
+        "headers": [(b"content-length", str(BODY).encode())],
+    }
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.disconnect"} if how == "disconnects" else {"type": "http.request"}
+
+    async def send(message: Any) -> None:
+        pass
+
+    async def twice() -> None:
+        for _ in range(2):
+            with pytest.raises(RuntimeError):
+                await middleware(scope, receive, send)
+            assert middleware.in_flight == 0
+
+    asyncio.run(twice())
