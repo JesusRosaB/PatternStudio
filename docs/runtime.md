@@ -45,7 +45,8 @@ where a later change touched it; the whole integration suite has not run in one 
 
 - **Real machines.** Nothing of 2.1 has run on the three physical machines of the lab (arm64): not the loss of a machine by a power
   cut or a network cut, not the soak of 24 hours at 200 events a second with 50 rules, rule changes every minute, 5 webhooks and 5
-  streams, and not the load that small machines can take. The memory limits of `docker-compose.ha.yml` are estimates.
+  streams, and not the load that small machines can take. The memory limits of `docker-compose.ha.yml` are estimates, and so
+  are its limits of processes (`pids_limit`, threads included): the real numbers of threads at a peak are still to be counted.
 - **arm64**: the images, the benchmark and the upgrade.
 - **The mixed upgrade for 60 minutes** (`PATTERNSTUDIO_UPGRADE_MIXED_S=3600`): only 5 minutes ran.
 - **The replicated API under faults for 100 rounds with 200 changes** (about 2.3 hours), and its property tests with
@@ -1229,7 +1230,7 @@ most, and closes any further one.
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
-  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, and a growing `partition_lag` (the worker falls behind). On `process_memory_bytes` near `process_memory_limit_bytes`. Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
+  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, `state_hung_calls` (each Kafka client left behind keeps its threads, which count against the `pids_limit` of `docker-compose.ha.yml`: restart the worker if it grows), and a growing `partition_lag` (the worker falls behind). On `process_memory_bytes` near `process_memory_limit_bytes`. Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
   a minute, and on `patternstudio_rules_position` of the API above `patternstudio_rule_feed_position` of a worker for more than a minute.
 
 ## Docker compose

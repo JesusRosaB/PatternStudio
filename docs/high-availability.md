@@ -45,7 +45,9 @@ nodes in containers that run Docker.
 ## What you need
 
 - **Three machines** in one private network, each with a fixed IPv4 address or a name that the others can resolve, at least 4 GB of memory, and a
-  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The three services have memory limits of 2 GB in all.
+  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The three services have memory limits of 2 GB in all,
+  and limits of processes, threads included (`pids_limit`: Kafka 1024, a worker 1024, the API 2048). These are estimates of a few
+  times the peak (about 500 threads for the API during a change of leader), not yet measured on real machines.
 - **An SSD, NVMe or eMMC for Kafka**, not an SD card: those are slow, and Kafka writes all the time, which wears them out. Kafka logs a warning
   if its data is on one.
 - **A clock that NTP keeps right** on every machine ([Clocks](#clocks)).

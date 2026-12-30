@@ -54,7 +54,7 @@ services:
       - /tmp:exec,size=64m  # Java unpacks its libraries for compression there. It counts as memory of the container
       - /opt/kafka/config:uid=10001,mode=0700  # the settings with the passwords, only in memory
     mem_limit: 896m
-    pids_limit: 1024  # threads count too; a broker uses a few hundred
+    pids_limit: 1024  # threads count too: a broker uses about 100-250 (an estimate; to be measured on the lab machines)
     logging: *logging
     # the check runs at every start, also after a power cut, when Docker starts the container without Compose
     entrypoint: ["/bin/sh", "/ha/check-node.sh"]
@@ -171,7 +171,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true  # only /tmp can be written
     tmpfs: [/tmp]
-    pids_limit: 512  # threads count too, those of librdkafka as well
+    pids_limit: 1024  # threads count too: about 9 for each Kafka client, also for those left behind after a hang (state_hung_calls)
     mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
     logging: *logging
     # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
@@ -222,7 +222,7 @@ services:
     read_only: true  # only /tmp can be written; its state is in Kafka
     tmpfs: [/tmp]
     mem_limit: 640m  # dry-runs, in processes of their own, count too
-    pids_limit: 512  # threads and dry-run processes: a fork bomb in a dry-run ends here
+    pids_limit: 2048  # threads count too, about 500 at a peak (estimated: docs/high-availability.md); a fork bomb in a dry-run ends here
     logging: *logging
     # /v2/ready, not /v2/health: "docker compose ps" names an instance that load balancers leave out, for
     # instance one that cannot confirm its state for 30 s. Docker does not restart it for that. The certificate

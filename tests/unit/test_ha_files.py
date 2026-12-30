@@ -209,13 +209,16 @@ def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "most"), [("kafka", 1024), ("init", 1024), ("worker", 512), ("api", 512)]
+    ("name", "limit"), [("kafka", 1024), ("init", 1024), ("worker", 1024), ("api", 2048)]
 )
-def test_a_service_has_a_limit_of_processes(name: str, most: int) -> None:
-    """A fork bomb, for instance in a dry-run child of the API, ends at the limit instead of filling memory."""
+def test_a_service_has_a_limit_of_processes(name: str, limit: int) -> None:
+    """A fork bomb, for instance in a dry-run child of the API, ends at the limit instead of filling memory.
+    Every thread counts, so the limit is several times what a service needs at its peak: the API, during a change of
+    leader, has up to 128 ingestion threads, 100 alert streams, 40 in its pool, 20 webhook runners and about 20 Kafka
+    clients of about 9 threads each, about 500 in all."""
     found = re.search(r"^    pids_limit: (\d+)\b", _service(name), re.MULTILINE)
     assert found, name
-    assert 64 <= int(found[1]) <= most
+    assert int(found[1]) == limit
 
 
 def test_passwords_have_no_default() -> None:
