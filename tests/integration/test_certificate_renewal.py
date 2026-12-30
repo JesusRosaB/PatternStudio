@@ -220,6 +220,10 @@ def _compare(stack: HaStack) -> dict[str, Any]:
 # ------------------------------------------------------------ the test
 def test_new_certificates_while_events_arrive(ha_stack: HaStack) -> None:
     stack = ha_stack
+    # a test before that failed may have left a node that is still starting
+    for node in NODES:
+        _is_back(stack, node)
+    wait(stack.all_serve, "every API answers", 180)
     stack.volumes += [f"{stack.name}-pki", f"{stack.name}-expired"]  # removed with the stack
     docker("exec", stack.client, "mkdir", "-p", TOOLS)
     docker("cp", str(REPO / "scripts"), f"{stack.client}:{TOOLS}/scripts")
