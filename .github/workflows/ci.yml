@@ -289,7 +289,15 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
       - run: python -m pytest -m integration tests/integration/test_move_to_three_brokers.py -s --durations=5
-        timeout-minutes: 50  # less than the job, so that the logs are still written
+        timeout-minutes: 50  # less than the job, so that the logs are still collected
+      # The test writes the logs when a test ends; if the time limit kills it, its containers are left behind
+      # (prefix t39-), and their logs are taken here
+      - if: failure() || cancelled()
+        run: |
+          mkdir -p move-logs
+          for c in $(docker ps -a --filter name=t39- --format '{{.Names}}'); do
+            docker logs --timestamps "$c" > "move-logs/$c.at-the-end.log" 2>&1 || true
+          done
       - uses: actions/upload-artifact@v4
         if: failure() || cancelled()
         with:

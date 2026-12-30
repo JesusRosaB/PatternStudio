@@ -556,10 +556,12 @@ old exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server loc
 ```
 
 `LAG` must be 0 on every partition of `patternstudio.events`. Alerts are written together with the progress of a worker, so from now on
-nothing new comes into `patternstudio.alerts` of the old cluster. Programs that read that topic, or the alerts of the old API, should
-read to its end now.
+no alert of an event comes into `patternstudio.alerts` of the old cluster. Absences are different: the workers fire them by the time
+markers that they write themselves, so an absence that falls due later still gives an alert there while the workers run. Programs
+that read that topic, or the alerts of the old API, should read to its end now, and again before step 4.
 
-**3. The rules, as a file.** A copy of the SQLite file, which SQLite makes while the API runs, then the API stops:
+**3. The rules, as a file.** A copy of the SQLite file, which SQLite makes while the API runs; then the API stops, and the copy comes
+out of its stopped container:
 
 ```bash
 old exec -T api python -c "import sqlite3; sqlite3.connect('/data/rules.db').backup(sqlite3.connect('/data/rules-move.db'))"
@@ -581,14 +583,20 @@ with `ha run -d --no-deps --name ...` and removes it after that line.) Everythin
 their versions, those that are switched off, streams; webhooks are not in the file and must be registered again.
 
 **If the one broker already has a config topic** (you did step 4 of [Upgrade from 2.0](#upgrade-from-20) on it), the file comes from
-`export-db` instead, with the API of 2.1 stopped (**not run by this test**; `export-db` and the import of what it writes are tested in
-`tests/integration/test_replicated_api.py`). `$net` and the image are those of [Upgrade from 2.0](#upgrade-from-20), and user 10001
-must be able to write the directory:
+`export-db` instead of the three lines of step 3 (**not run by this test**; `export-db` and the import of what it writes are tested
+in `tests/integration/test_replicated_api.py`). Its APIs and workers of 2.1 were started with `docker run`, so `old stop` does not
+stop them: stop them by name. `$net` and the image are those of [Upgrade from 2.0](#upgrade-from-20), and user 10001 must be able to
+write the directory:
 
 ```bash
+docker stop api21-1 api21-2 api21-3            # every API of 2.1 that you started
+mkdir -m 777 move
 docker run --rm --network $net -v $PWD/move:/backup patternstudio-api:2.1 export-db --bootstrap=kafka:9092 \
   --config-topic=patternstudio.config /backup/rules.db
+cp move/rules.db ./rules.db                     # the file that the lines above copy to the first machine
 ```
+
+In step 4, stop its workers by name as well (`docker stop worker21-1 worker21-2`) next to `old stop`.
 
 **4. Start the rest of the new cluster**, and stop the old one:
 
@@ -608,19 +616,28 @@ cluster never sees its end, and the new one never saw its beginning. In the test
 `tick`s for each of three sensors, begun before the move and ended after it, gave no alert in either cluster, as expected. Rules with
 short windows lose little; for long ones, use the other way.
 
+**Absences were not tested.** One that is waiting at step 2 can still fire in the old cluster while its workers run, also when the
+event that would have ended it goes to the new cluster; the new cluster never saw its beginning.
+
 ### Side by side
 
 Steps 1 and 3 as above, but the old API keeps running: take the copy of the SQLite file with the `exec` line of step 3 and leave out
 `old stop api`. **Change no rule from the copy until the old cluster stops**, or make each change in both clusters. Then:
 
-1. `ha up -d --build` on the three machines, and import as above. The old cluster goes on as before.
+1. Import as above (step 3, on the first machine), then `ha up -d --build` on the three machines. Not the other way round: an API
+   that writes into the config topic before the import leaves no room for it. The old cluster goes on as before.
 2. Every producer writes each event to **both** clusters, for longer than the longest `within_ms` or `size_ms` of your rules. The test
    uses 45 s and writes to both for 60 s.
 3. The producers stop writing to the old cluster. When `LAG` is 0 there (step 2 above), stop it: `old stop`.
 
 A sequence or window that began before the producers wrote to both ends in the old cluster, because it gets every event until it
 stops; one that ends after the old cluster stops began while the new one already got every event. The test checks both, and that a
-sequence that was older than its `within_ms` when it ended gives no alert in either.
+sequence whose end came more than its `within_ms` after its beginning, with both events in both clusters, gives no alert in either. Together the two
+clusters gave the alerts that a replay of every event sent, as one cluster, gives.
+
+**Absences were not tested here either.** After the producers stop writing to the old cluster, its workers go on until `old stop`,
+and can fire an absence whose ending event went only to the new cluster: a false alert. Stop the old cluster soon after its `LAG` is
+0, and do not trust its absence alerts after step 3.
 
 **Every alert of the events that went to both comes twice**, once from each cluster, through webhooks, the alert stream and the alerts
 topic, for as long as both get the same events. The two have the same rule, key and events, but **other `match_id`s**: the

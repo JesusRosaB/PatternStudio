@@ -31,6 +31,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -417,13 +418,17 @@ class Producer:
         self.number = 0
         self.to: list[Any] = []
         self.sent: dict[str, dict[str, list[int]]] = {}  # sensor -> type -> numbers
+        self.log: list[tuple[dict[str, Any], int]] = []  # every event, with the time it was sent
+        self.at: dict[int, float] = {}  # number -> time.monotonic() when it was sent
 
     def send(self, sensor: str, kind: str, temp: int = 20) -> int:
         self.number += 1
         event = {"sensor_id": sensor, "type": kind, "temp": temp, "n": self.number}
         assert self.to
+        self.at[self.number] = time.monotonic()
         for api in self.to:
             _ok(api.post("/v2/events", json={"events": [event]}), 202)
+        self.log.append((event, int(time.time() * 1000)))
         self.sent.setdefault(sensor, {}).setdefault(kind, []).append(self.number)
         return self.number
 
@@ -432,6 +437,35 @@ class Producer:
 
     def first(self, sensor: str, kind: str) -> int:
         return self.sent[sensor][kind][0]
+
+    def one_cluster(self, rules: list[dict[str, Any]]) -> set[Identity]:
+        """What one cluster would give for every event sent: a replay of them in the order and at the time of
+        sending, in one partition."""
+        replay = cmp.Replay(cmp.read_rules(json.dumps(rules)))
+        for offset, (event, ts_ms) in enumerate(self.log):
+            value = json.dumps(event).encode()
+            replay.feed(cmp.DumpRecord("one-cluster", 0, offset, None, value, ts_ms, True))
+        return {_identity(alert) for alert in replay.expected.values()}
+
+
+def _numbers_in(records: list[cmp.DumpRecord]) -> set[int]:
+    """The ``n`` of the events of an events topic."""
+    found = set()
+    for record in records:
+        with suppress(ValueError, KeyError, TypeError):
+            found.add(int(json.loads(record.value)["n"]))
+    return found
+
+
+def _within_the_window(producer: Producer, sensor: str) -> float:
+    """Seconds from the first event of a sequence to its last: under the window, or the test cannot judge."""
+    numbers = sorted(n for kinds in producer.sent[sensor].values() for n in kinds)
+    gap = producer.at[numbers[-1]] - producer.at[numbers[0]]
+    assert gap < WINDOW_MS / 1000 - 5, (
+        f"{sensor}: {gap:.1f} s from its first event to its last, the window is {WINDOW_MS / 1000} s: "
+        "this computer was too slow for the test, which says nothing about the move"
+    )
+    return gap
 
 
 def _probe(
@@ -480,10 +514,14 @@ def _copied(api: Any, rules: list[dict[str, Any]]) -> None:
     assert [s["name"] for s in _ok(api.get("/v2/streams"))["streams"]] == ["plant"]
 
 
-def _copy_the_file(old: OneBroker, directory: Path) -> None:
-    """The commands of the guide: a copy of the SQLite file, taken by SQLite while the API runs."""
+def _backup(old: OneBroker) -> None:
+    """The command of the guide: a copy of the SQLite file, taken by SQLite while the API runs."""
     backup = "import sqlite3; sqlite3.connect('/data/rules.db').backup(sqlite3.connect('/data/rules-move.db'))"
     old.compose("exec", "-T", "api", "python", "-c", backup)
+
+
+def _copy_the_file(old: OneBroker, directory: Path) -> None:
+    """``old cp``, from the container of the API, running or stopped."""
     directory.mkdir()
     old.compose("cp", "api:/data/rules-move.db", str(directory / "rules.db"))
     directory.chmod(0o755)  # read by user 10001 of the container
@@ -556,9 +594,11 @@ def test_move(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None:
     producer.to = []
     _settled(old, want_old, "the one broker")
     # nothing false and nothing missing in each cluster, by a replay of its own events
-    before = _judge("one broker", old.dump(EVENTS), old.dump(ALERTS), rules)
-    _copy_the_file(old, tmp_path / "import")
+    old_events = old.dump(EVENTS)
+    before = _judge("one broker", old_events, old.dump(ALERTS), rules)
+    _backup(old)
     old.compose("stop", "api")
+    _copy_the_file(old, tmp_path / "import")  # from the stopped container
     log = new.import_rules(tmp_path / "import")
     assert "rules.db was imported into config topic 'patternstudio.config'" in log, log
     old.compose("stop")
@@ -586,15 +626,20 @@ def test_move(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None:
         lost.add(("three-ticks", open_, (producer.sent[open_]["tick"][2],)))
     _settled(new, want_new, "the three brokers")
 
-    after = _judge("three brokers", new.dump(EVENTS), new.dump(ALERTS), rules)
+    new_events = new.dump(EVENTS)
+    after = _judge("three brokers", new_events, new.dump(ALERTS), rules)
     assert set(before.identities) == want_old, set(before.identities) ^ want_old
     assert set(after.identities) == want_new, set(after.identities) ^ want_new
-    # the documented loss: what was open at the move gives no alert
-    assert lost.isdisjoint(set(before.identities) | set(after.identities))
-    assert not any(
-        key.startswith("open-") for _, key, _ in set(before.identities) | set(after.identities)
-    )
+    # the beginnings of the open ones are in the old cluster, their ends in the new one
+    for i in range(KEYS):
+        sent = producer.sent[f"open-{i}"]
+        assert {sent["open"][0], *sent["tick"][:2]} <= _numbers_in(old_events), i
+        assert {sent["close"][0], sent["tick"][2]} <= _numbers_in(new_events), i
+    # the documented loss: what was open at the move gives no alert, and only that is missing
+    got = set(before.identities) | set(after.identities)
     assert len(lost) == 2 * KEYS
+    assert producer.one_cluster(rules) - got == lost
+    assert not any(key.startswith("open-") for _, key, _ in got)
 
 
 def test_side_by_side(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None:
@@ -605,7 +650,6 @@ def test_side_by_side(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None
     producer.to = [old.http]
     want_old = {_probe(producer, "probe-old", old.dump)}
     want_new: set[Identity] = set()
-    never: set[Identity] = set()  # with one cluster as well as with two
 
     def ended(sensor: str) -> Identity:
         return (
@@ -616,7 +660,7 @@ def test_side_by_side(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None
 
     # 1. the old cluster alone
     for i in range(KEYS):
-        early, spanning, expired = f"early-{i}", f"spanning-{i}", f"expired-{i}"
+        early = f"early-{i}"
         for kind in ("open", "tick", "tick", "tick", "close"):
             producer.send(early, kind)
         want_old |= {
@@ -624,23 +668,26 @@ def test_side_by_side(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None
             ("three-ticks", early, (producer.sent[early]["tick"][2],)),
             producer.hot(early),
         }
-        producer.send(spanning, "open")
-        producer.send(expired, "open")
 
     # 2. the new cluster, with the rules of the old one, which goes on; then every event to both
-    _copy_the_file(old, tmp_path / "import")
+    _backup(old)
+    _copy_the_file(old, tmp_path / "import")  # from the running container
     log = new.import_rules(tmp_path / "import")
     assert "rules.db was imported into config topic 'patternstudio.config'" in log, log
     new.stack.up("worker", "api")
     _copied(new.http, rules)
     producer.to = [new.http]
     want_new.add(_probe(producer, "probe-new", new.dump))
+    producer.to = [old.http]
+    for i in range(KEYS):  # begun before the producers write to both
+        producer.send(f"spanning-{i}", "open")
     producer.to = [old.http, new.http]
     both_since = time.monotonic()
     for i in range(KEYS):
-        spanning, both = f"spanning-{i}", f"both-{i}"
+        spanning, both, expired = f"spanning-{i}", f"both-{i}", f"expired-{i}"
         producer.send(spanning, "close")  # the old cluster has its beginning, and ends it
         want_old.add(ended(spanning))
+        producer.send(expired, "open")
         for kind in ("open", "tick", "tick", "tick", "close"):
             producer.send(both, kind)
         twice = {
@@ -655,22 +702,42 @@ def test_side_by_side(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None
         want_old |= twice
         want_new |= twice
         time.sleep(5)
-    for i in range(KEYS):  # open in both, ended in the new one only
+    for i in range(KEYS):
+        # in both clusters, more than the window after its beginning: an alert in neither
+        producer.send(f"expired-{i}", "close")
+        # begun in both at the very end, ended in the new one only
         for kind in ("open", "tick", "tick"):
             producer.send(f"late-{i}", kind)
 
-    # 3. the old cluster stops when its workers have read everything; the new one alone
+    # 3. the producers write to the new cluster only; the old one stops when its workers have read everything
     producer.to = [new.http]
-    _settled(old, want_old, "the old cluster")
-    before = _judge("old cluster", old.dump(EVENTS), old.dump(ALERTS), rules)
-    old.compose("stop")
     for i in range(KEYS):
-        late, expired = f"late-{i}", f"expired-{i}"
+        late = f"late-{i}"
         producer.send(late, "close")
         producer.send(late, "tick")
         want_new |= {ended(late), ("three-ticks", late, (producer.sent[late]["tick"][2],))}
-        producer.send(expired, "close")  # more than the window after its beginning
-        never.add(ended(expired))
+    # before any check of the alerts: each sequence that must give an alert lasted less than the window (how
+    # much less is the margin), and each expired one more
+    gaps = {
+        sensor: _within_the_window(producer, sensor)
+        for sensor in [f"{kind}-{i}" for kind in ("spanning", "both", "late") for i in range(KEYS)]
+    }
+    expired = [
+        producer.at[producer.sent[f"expired-{i}"]["close"][0]]
+        - producer.at[producer.first(f"expired-{i}", "open")]
+        for i in range(KEYS)
+    ]
+    assert min(expired) > WINDOW_MS / 1000 + 5, expired
+    print(
+        f"side by side: window {WINDOW_MS / 1000:.0f} s; longest sequence that must alert "
+        f"{max(gaps.values()):.1f} s ({max(gaps, key=lambda k: gaps[k])}); shortest expired one "
+        f"{min(expired):.1f} s"
+    )
+    _settled(old, want_old, "the old cluster")
+    old_events = old.dump(EVENTS)
+    before = _judge("old cluster", old_events, old.dump(ALERTS), rules)
+    old.compose("stop")
+    for i in range(KEYS):
         after = f"after-{i}"
         producer.send(after, "open")
         producer.send(after, "close")
@@ -678,13 +745,19 @@ def test_side_by_side(clusters: tuple[OneBroker, Three], tmp_path: Path) -> None
     want_new.add(producer.hot("steady"))
     _settled(new, want_new, "the new cluster")
 
-    after_ = _judge("new cluster", new.dump(EVENTS), new.dump(ALERTS), rules)
+    new_events = new.dump(EVENTS)
+    after_ = _judge("new cluster", new_events, new.dump(ALERTS), rules)
     got_old, got_new = set(before.identities), set(after_.identities)
     assert got_old == want_old, got_old ^ want_old
     assert got_new == want_new, got_new ^ want_new
-    # nothing missing: what one cluster would have given, both give together
-    assert got_old | got_new == want_old | want_new
-    assert never.isdisjoint(got_old | got_new)
+    # the spanning ones began in the old cluster only
+    assert {producer.first(f"spanning-{i}", "open") for i in range(KEYS)} <= _numbers_in(old_events)
+    assert not {producer.first(f"spanning-{i}", "open") for i in range(KEYS)} & _numbers_in(
+        new_events
+    )
+    # nothing missing and nothing more: both together give what one cluster would have given
+    assert got_old | got_new == producer.one_cluster(rules)
+    assert not any(key.startswith("expired-") for _, key, _ in got_old | got_new)
     # repeats: same rule, key and events, other match_ids
     repeated = got_old & got_new
     assert len(repeated) >= 3 * KEYS + 1, repeated
