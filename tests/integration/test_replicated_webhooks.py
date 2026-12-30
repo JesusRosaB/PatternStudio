@@ -204,7 +204,10 @@ class Proxy:
         self.to = _address(to)
         self.cut = cut
         self.closed = threading.Event()
-        self.server = socket.create_server(_address(listen))
+        try:
+            self.server = socket.create_server(_address(listen))
+        except OSError as exc:
+            raise OSError(f"{exc}; {_holders(listen)}") from None
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self) -> None:
@@ -234,6 +237,22 @@ class Proxy:
 def _address(text: str) -> tuple[str, int]:
     host, _, port = text.rpartition(":")
     return host, int(port)
+
+
+def _holders(listen: str) -> str:
+    """The sockets that have the port of ``listen``, where ``ss`` tells them."""
+    port = _address(listen)[1]
+    try:
+        done = subprocess.run(
+            ["ss", "-Htanp", f"( sport = :{port} )"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "who has it is not known"
+    return f"sockets with port {port}: {done.stdout.strip() or done.stderr.strip() or 'none'}"
 
 
 def test_the_owner_is_killed(three_apis: ThreeApis, receiver: Receiver) -> None:

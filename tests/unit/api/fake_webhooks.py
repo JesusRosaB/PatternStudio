@@ -47,6 +47,7 @@ class WebhookTopic:
         self.producers: list[Producer] = []
         self.denied = False  # nobody may write
         self.blind = 0  # so many new members are never given a partition
+        self.calls_in_callbacks: list[str] = []  # that the real client does not survive
         self.lock = threading.RLock()
 
     def write(
@@ -124,10 +125,16 @@ class Member:
         self.answers: deque[tuple[Any, list[Any]]] = deque()
         self.unanswered: list[list[Any]] = []
         self.closed = False
+        self.in_callback = False
         self.blind = topic.blind > 0
         topic.blind -= self.blind
 
     def list_topics(self, topic: str, timeout: float) -> Any:
+        # confluent-kafka forgets the poll that runs the callback: its next callback in that poll
+        # (a log line, an error, a commit) finds no call state, and the process aborts
+        if self.in_callback:
+            self.topic.calls_in_callbacks.append("list_topics")
+            raise RuntimeError("list_topics in a callback of the same client")
         found = SimpleNamespace(partitions=dict.fromkeys(range(len(self.topic.logs))), error=None)
         return SimpleNamespace(topics={topic: found} if self.topic.logs else {})
 
@@ -170,16 +177,23 @@ class Member:
             time.sleep(min(timeout, 0.005))
         return msg
 
+    def _call(self, callback: Callable[..., None], *args: Any) -> None:
+        self.in_callback = True
+        try:
+            callback(*args)
+        finally:
+            self.in_callback = False
+
     def _give_up(self, how: str) -> None:
         if self.owned is not None:
             parts = [_TopicPartition(TOPIC, p) for p in self.owned]
             self.owned = None
-            self.callbacks[how](self, parts)
+            self._call(self.callbacks[how], self, parts)
         self.at = {}
 
     def _next(self) -> Any:
         if self.answers:
-            self.conf["on_commit"](*self.answers.popleft())
+            self._call(self.conf["on_commit"], *self.answers.popleft())
         if self.lost:
             self._give_up("on_lost")
             self.lost = False
@@ -192,7 +206,9 @@ class Member:
             self.topic.share_out()
         if self.offered is not None:
             parts, self.offered, self.owned = self.offered, None, list(self.offered)
-            self.callbacks["on_assign"](self, [_TopicPartition(TOPIC, p) for p in parts])
+            self._call(
+                self.callbacks["on_assign"], self, [_TopicPartition(TOPIC, p) for p in parts]
+            )
         with self.topic.lock:
             for p in sorted(self.at):
                 log = self.topic.logs[p]

@@ -526,16 +526,19 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     if not args.embedded:
         start_durability_check(args, app.state.metrics, stopped)
     certificates = start_certificate_watch(args, app.state.metrics)
+    # A start that a signal ended is a clean stop. When a start fails, newer versions of uvicorn
+    # raise SystemExit with codes of their own (its 3 is not ours); older ones, like 0.30, return
+    ended = False
     try:
         server.run()
-    except SystemExit:  # uvicorn's own codes for a failed bind or startup; its 3 is not ours
-        cancelled = replica is not None and replica.cancelled  # by a signal, during the start
-        return EXIT_OK if cancelled else EXIT_FAILURE
+    except SystemExit:
+        ended = True
     finally:
         stopped.set()
         if certificates is not None:
             certificates.stop()
-    return EXIT_OK if server.started else EXIT_FAILURE
+    cancelled = replica is not None and replica.cancelled  # by a signal, during the start
+    return EXIT_OK if cancelled or (server.started and not ended) else EXIT_FAILURE
 
 
 def export(args: argparse.Namespace) -> int:
