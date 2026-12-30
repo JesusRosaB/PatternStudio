@@ -259,9 +259,6 @@ def test_the_logs_of_the_services_that_stay_up_have_a_size_limit() -> None:
     assert all("logging: *logging" in v for v in stay.values())
 
 
-_BETA = re.compile(r"\bb[e]ta\b", re.IGNORECASE)  # [e]: so that this line does not match
-
-
 def _tracked() -> list[str]:
     done = subprocess.run(
         ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True, timeout=60
@@ -269,24 +266,12 @@ def _tracked() -> list[str]:
     return [name for name in done.stdout.decode("utf-8").split("\0") if name]
 
 
-def test_nothing_says_beta() -> None:
-    """2.1 is the stable version: the classifier says so, and no file says the contrary (the plans of docs/superpowers
-    tell the history, and lock files name the versions of other packages)."""
+def test_status_is_beta_until_the_boards_have_run() -> None:
+    """2.1.0 is published as Beta; the classifier goes to Production/Stable when version 3.0 has passed the lab programme
+    on the physical machines. Both READMEs say the same as the classifier."""
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     status = [c for c in project["classifiers"] if c.startswith("Development Status ::")]
-    assert status == ["Development Status :: 5 - Production/Stable"]
-    found = []
-    for name in _tracked():
-        if name.startswith("docs/superpowers/") or name.endswith(("-lock.json", ".lock")):
-            continue
-        path = ROOT / name
-        if not path.is_file():  # deleted, but not yet committed
-            continue
-        data = path.read_bytes()
-        if b"\0" in data:  # pictures and other binary files
-            continue
-        text = data.decode("utf-8", errors="replace")
-        found += [
-            f"{name}:{n}" for n, line in enumerate(text.splitlines(), 1) if _BETA.search(line)
-        ]
-    assert found == []
+    assert status == ["Development Status :: 4 - Beta"]
+    assert "Beta" in (ROOT / "README.md").read_text(encoding="utf-8").split("\n## ")[0]
+    assert "Beta" in (ROOT / "README.es.md").read_text(encoding="utf-8").split("\n## ")[0]
+

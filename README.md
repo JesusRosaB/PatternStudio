@@ -10,9 +10,10 @@ over Kafka on three machines, of which any one can fail.
 
 ![From a sentence to a rule, its diagram and a test with example events, in the web console](docs/images/first-rule.gif)
 
-> **Status: 2.1.0.** The tests of the three machines ran in containers on one computer; the runs on real machines, and
-> the long ones, have not been done yet. Read [what is not verified](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#what-is-not-verified)
-> before using it in production.
+> **Status: 2.1.0, Beta.** The three-node setup, the upgrade from 2.0 and the loss of a broker are covered by automated
+> unit, integration and fault tests that run in CI. Version 3.0 adds the long runs on physical machines and will mark
+> PatternStudio as stable. What is checked and what is still to do:
+> [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#what-is-not-verified).
 
 **Contents:** [Quick start](#quick-start-in-60-seconds) · [The web console](#the-web-console) ·
 [What a rule can say](#what-a-rule-can-say) · [Modes of use](#modes-of-use) ·

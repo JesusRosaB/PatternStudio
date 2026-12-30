@@ -10,9 +10,10 @@ Kafka en tres máquinas, de las que puede fallar cualquiera.
 
 ![De una frase a una regla, su diagrama y una prueba con eventos de ejemplo, en la consola web](docs/images/first-rule.gif)
 
-> **Estado: 2.1.0.** Las pruebas de las tres máquinas se han hecho en contenedores en un solo ordenador; las pruebas en
-> máquinas reales, y las largas, aún no. Lee [lo que no está verificado](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#what-is-not-verified)
-> (en inglés) antes de usarlo en producción.
+> **Estado: 2.1.0, Beta.** La instalación de tres nodos, la actualización desde 2.0 y la pérdida de un broker están
+> cubiertas por pruebas automáticas (unitarias, de integración y de fallos) que se ejecutan en CI. La versión 3.0 añadirá
+> las pruebas largas en máquinas físicas y marcará PatternStudio como estable. Qué está comprobado y qué falta:
+> [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#what-is-not-verified) (en inglés).
 
 **Contenido:** [Primeros pasos](#primeros-pasos-en-60-segundos) · [La consola web](#la-consola-web) ·
 [Qué puede expresar una regla](#qué-puede-expresar-una-regla) · [Modos de uso](#modos-de-uso) ·
