@@ -3,7 +3,7 @@
 Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server; see ``replicated.py``. The instance
 that is cut off reaches each broker through a proxy of this test, at the address that the broker
 advertises on a listener of its own. ``docker-compose.three.yml`` has these listeners. For another
-broker: ``PATTERNSTUDIO_PROXIED=ADVERTISED=REAL``, for example ``127.0.0.1:33094=127.0.0.1:33095``
+broker: ``PATTERNSTUDIO_PROXIED=ADVERTISED=REAL``, for example ``127.0.0.1:28195=127.0.0.1:28095``
 (more, with commas). Without either that test is skipped.
 """
 

@@ -312,7 +312,7 @@ def _test_script(test_file: str, extra: Mapping[str, str] | None = None) -> str:
     """``extra``: more of the environment, such as ``PATTERNSTUDIO_HA=1`` of another job of CI."""
     environment = {
         "PATTERNSTUDIO_CLUSTER": "1",
-        "PATTERNSTUDIO_KAFKA": "127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094",
+        "PATTERNSTUDIO_KAFKA": "127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094",
         "PATTERNSTUDIO_NO_SKIPS": "1",
         "PATTERNSTUDIO_TEST_KAFKA_RESTART": "docker restart patternstudio-three-kafka2-1",
         "PATTERNSTUDIO_LAB": "1",  # what the tests start carries the label (scripts/lab/labels.py)

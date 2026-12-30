@@ -143,7 +143,7 @@ jobs:
     timeout-minutes: 90
     env:
       PATTERNSTUDIO_CLUSTER: "1"
-      PATTERNSTUDIO_KAFKA: 127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
+      PATTERNSTUDIO_KAFKA: 127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094
       PATTERNSTUDIO_NO_SKIPS: "1"
       PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
     steps:
@@ -277,7 +277,7 @@ jobs:
     env:
       KAFKA_IMAGE: apache/kafka:4.1.0@sha256:bff074a5d0051dbc0bbbcd25b045bb1fe84833ec0d3c7c965d1797dd289ec88f
       PATTERNSTUDIO_CLUSTER: "1"
-      PATTERNSTUDIO_KAFKA: 127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094
+      PATTERNSTUDIO_KAFKA: 127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094
       PATTERNSTUDIO_NO_SKIPS: "1"
       PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
     steps:

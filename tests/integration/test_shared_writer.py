@@ -388,7 +388,7 @@ def forgetful() -> Iterator[str]:
         return
     if shutil.which("docker") is None:
         pytest.skip("needs docker, or PATTERNSTUDIO_KAFKA_FORGETFUL")
-    name, port = f"ps-sw-{uuid.uuid4().hex[:8]}", "39192"
+    name, port = f"ps-sw-{uuid.uuid4().hex[:8]}", "27192"
     settings = {
         "NODE_ID": "1",
         "PROCESS_ROLES": "broker,controller",

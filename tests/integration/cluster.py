@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import time
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -30,6 +31,7 @@ BROKERS = (1, 2, 3)
 ANSWER_S = 5.0  # limit of one answer of a broker
 AGREE_S = 20.0  # limit for brokers to know the same
 DOCKER_S = 60.0  # limit of one docker command
+HEAL_S = 120.0  # limit for brokers to be in sync again after the faults are undone
 METADATA, LIST_OFFSETS, CREATE_TOPICS = (3, 1), (2, 1), (19, 2)  # requests and their versions
 LABEL = "patternstudio-lab"
 TOOLS = "/opt/kafka/bin"
@@ -93,7 +95,7 @@ def _docker(*args: str, stdin: str | None = None) -> str:
 class Cluster:
     """Brokers are named by their ids, 1 to 3."""
 
-    bootstrap = "127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094"
+    bootstrap = "127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094"
 
     # what brokers say
 
@@ -195,7 +197,11 @@ class Cluster:
 
     def heal_all(self) -> None:
         """Undo every fault, whoever made it, and wait until the brokers are in sync and take
-        requests for the controller again. If one cannot be healed, the others still are."""
+        requests for the controller again. If one cannot be healed, the others still are.
+
+        A broker that stops by itself while the others take it back is started once more, with a
+        warning: Kafka 4.1 can end its own process some seconds after a pause ("Unexpected error
+        in raft IO thread", an IllegalStateException), and nothing else would start it."""
         errors = []
         for broker in BROKERS:
             try:
@@ -208,7 +214,24 @@ class Cluster:
                 errors.append(exc)
         if errors:
             raise ExceptionGroup("brokers could not be healed", errors)
-        self.wait_in_sync(120)
+        started: set[int] = set()
+        deadline = time.monotonic() + HEAL_S
+        while problem := self._problem({}):
+            for broker in self._stopped():
+                assert broker not in started, f"broker {broker} stopped again: {problem}"
+                code = self._inspect(broker)["State"].get("ExitCode")
+                with warnings.catch_warnings():  # in the summary of pytest, not an error
+                    warnings.simplefilter("default")
+                    warnings.warn(
+                        f"broker {broker} stopped by itself while it was healed (exit code {code});"
+                        " it is started again",
+                        stacklevel=2,
+                    )
+                self.start(broker)
+                started.add(broker)
+                deadline = time.monotonic() + HEAL_S
+            assert time.monotonic() < deadline, f"not in sync after {HEAL_S} s: {problem}"
+            time.sleep(0.5)
         self.wait_forwarding()
 
     def wait_forwarding(self, timeout_s: float = 90) -> None:
@@ -251,6 +274,9 @@ class Cluster:
         answer.text()
         error = answer.number("h")
         return f"error {error}: {answer.text()}" if error else ""
+
+    def _stopped(self) -> list[int]:
+        return [broker for broker in BROKERS if not self._inspect(broker)["State"]["Running"]]
 
     def _connected(self, container: Any) -> bool:
         return NETWORK in container["NetworkSettings"]["Networks"]
@@ -330,10 +356,11 @@ class Cluster:
     def _problem(self, topics: Mapping[str, int]) -> str:
         """Why the cluster is not in sync, or an empty string."""
         leaders = []
-        for broker in BROKERS:
-            # after a fault it takes the others some seconds to notice
+        for broker in BROKERS:  # first, so that one that is down is named, not what others miss
             if fault := self._fault(broker):
                 return f"broker {broker} {fault}"
+        for broker in BROKERS:
+            # after a fault it takes the others some seconds to notice
             try:
                 view = self._view(broker)
             except OSError as exc:
