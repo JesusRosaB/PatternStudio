@@ -311,7 +311,7 @@ def replicated_app(switch_s: float, nl: DemoProvider | None) -> Sides:
     from tests.unit.api import fake_kafka
     from tests.unit.api.fake_alerts import AlertTopic
     from tests.unit.api.fake_log import FakeLog
-    from tests.unit.api.kafka_changes import CONFIG, RULES, replica
+    from tests.unit.api.kafka_changes import CONFIG, META, RULES, replica
 
     log = FakeLog()
     log.create(CONFIG)
@@ -319,7 +319,7 @@ def replicated_app(switch_s: float, nl: DemoProvider | None) -> Sides:
     events = fake_kafka.Cluster()
     alerts = AlertTopic(partitions=3)
     count, count_lock = [0], threading.Lock()
-    meta = Meta(FORMAT, (), "ev", RULES, "default", True, None)
+    meta = Meta(FORMAT, (), "ev", RULES, "default", True, None, secret_key_id=META.secret_key_id)
     settings = Settings(tokens=(TOKEN,), ai_rate_per_min=600, ai_burst=100)
     apps = []
     for _ in NAMES:

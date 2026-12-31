@@ -484,3 +484,51 @@ def test_the_sdk_loses_nothing_while_the_instance_in_use_is_killed(
             worker.wait(60)
         except subprocess.TimeoutExpired:
             worker.kill()
+
+
+def test_the_config_topic_holds_no_secret_and_another_key_is_refused(
+    three_apis: ThreeApis, tmp_path: Path
+) -> None:
+    """R18: a dump of the config topic, aborted records too, holds no secret of a webhook; an
+    instance with another secret key ends with code 1, names both key ids and writes nothing."""
+    from replicated import SECRET_KEY
+
+    from patternstudio.api.secret_box import key_id
+
+    one, two, _ = three_apis
+    created = one.http.post(
+        "/v2/webhooks",
+        json={
+            "url": "http://127.0.0.1:9/hooks/T0PSECRETPATH",
+            "headers": {"Authorization": "Bearer S3CRET-123"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    secret = created.json()["secret"]
+    wait(lambda: len(documents(two.http.get("/v2/webhooks"))["webhooks"]) == 1, "the webhook")
+    topic = three_apis.topics["config"]
+    sw.wait_until_settled(BOOTSTRAP, topic)
+    end = sw.high_watermark(BOOTSTRAP, topic)
+    records = sw.read_all(BOOTSTRAP, topic, "read_uncommitted", upto=end)[0]
+    assert records
+    for record in records:
+        for part in record:
+            for found in (b"S3CRET-123", secret.encode(), b"T0PSECRETPATH"):
+                assert found not in (part or b"")
+
+    other_key = tmp_path / "other.key"
+    other_key.write_bytes(bytes(range(100, 132)))
+    other = Api(
+        "other", three_apis.topics, tmp_path, PATTERNSTUDIO_API_SECRET_KEY_FILE=str(other_key)
+    )
+    other.start()
+    assert other.process is not None
+    try:
+        assert other.process.wait(60) == 1
+    finally:
+        other.kill()
+        other.http.close()
+    log = other.logged()
+    assert key_id(SECRET_KEY) in log and key_id(other_key.read_bytes()) in log, log
+    assert "Traceback" not in log
+    assert sw.high_watermark(BOOTSTRAP, topic) == end  # not even a barrier

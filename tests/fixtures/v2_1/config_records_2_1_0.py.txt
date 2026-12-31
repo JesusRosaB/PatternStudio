@@ -1,0 +1,550 @@
+"""The records of the config topic (design 6.2) and the state that they give, held in memory.
+
+Keys are compact JSON lists, values JSON objects, a tombstone has no value. Each key stands for
+itself, so a compacted log gives the same state as the whole one. Of the old versions of a rule
+only the offsets are kept.
+
+An operation id is carried by every version record and rule record. A change that writes neither
+(a stream, a webhook, a deletion) is found by the id in its barrier record.
+
+Error messages and log lines never show a value: webhooks hold secrets.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import logging
+import threading
+from collections.abc import Collection
+from dataclasses import dataclass, field
+from typing import Any
+
+from patternstudio.api.cursor import Cursor
+from patternstudio.api.store import (
+    InvalidRule,
+    InvalidVersion,
+    RuleVersion,
+    StoredRule,
+    UnreadableRule,
+    _document,
+    _parse_rule,
+)
+from patternstudio.api.streams import StreamSchema
+
+log = logging.getLogger(__name__)
+
+# An older release skips the kinds and ignores the fields that it does not know. So a new kind or
+# field that must survive a change made by an older release, or that it must obey, raises this.
+FORMAT = 1
+MAX_OPERATIONS = 1000
+
+Key = tuple[str | int, ...]
+
+_KEY_PARTS: dict[str, tuple[type, ...]] = {
+    "meta": (),
+    "rule": (str,),
+    "version": (str, int),
+    "webhook": (str,),
+    "stream": (str,),
+    "barrier": (),
+}
+
+
+class ConfigRecordError(Exception):
+    """A record of the config topic that cannot be read."""
+
+
+class NewerFormatError(ConfigRecordError):
+    """The topic was written by a release with a newer format."""
+
+
+@dataclass(frozen=True)
+class Meta:  # ["meta"]
+    format: int
+    event_key_fields: tuple[str, ...]
+    events_topic: str
+    rules_topic: str
+    default_stream: str
+    shared: bool
+    imported: str | None
+    """When the import of a database ended, and the file; ``None``: no import was completed."""
+    importing: str | None = None
+    """An import that began and has not ended: when, and the file. Left out of the record when
+    ``None``, so a topic without an import has the record of before."""
+
+
+@dataclass(frozen=True)
+class RuleHead:  # ["rule", id]
+    """The current rule."""
+
+    rule_id: str
+    name: str
+    enabled: bool
+    version: int
+    created_at_ms: int
+    updated_at_ms: int
+    generation: int
+    rules_offset: int | None
+    document: dict[str, Any]
+    operation: str
+
+
+@dataclass(frozen=True)
+class RuleStamp:
+    """What tells one state of a rule from another. Every change of a rule has its own operation."""
+
+    operation: str
+    enabled: bool
+    rules_offset: int | None
+
+
+@dataclass(frozen=True)
+class VersionRecord:  # ["version", id, n]
+    rule_id: str
+    version: int
+    created_at_ms: int
+    note: str
+    document: dict[str, Any]
+    operation: str
+
+
+@dataclass(frozen=True)
+class WebhookDefinition:  # ["webhook", id]
+    id: str
+    url: str = field(repr=False)  # often the secret, like the headers
+    headers: dict[str, str] = field(repr=False)
+    rule_ids: tuple[str, ...]
+    description: str
+    created_at_ms: int
+    start: Cursor | None = None
+    """The end of the alerts topic when it was made: it gets what follows. ``None``: not known."""
+
+
+@dataclass(frozen=True)
+class Barrier:  # ["barrier"]
+    """First record of a change. ``operation`` may be empty, and so may the whole value."""
+
+    operation: str
+
+
+def encode_key(key: Key) -> bytes:
+    return json.dumps(list(key), ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def encode_value(value: object) -> bytes | None:
+    """The value of a record; ``None`` (a tombstone) stays ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, StreamSchema):
+        data = {"fields": value.fields, "description": value.description}
+    elif isinstance(value, (Meta, RuleHead, VersionRecord, WebhookDefinition, Barrier)):
+        data = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+        # what the key already says
+        if isinstance(value, Meta) and value.importing is None:
+            del data["importing"]
+        elif isinstance(value, RuleHead):
+            del data["rule_id"]
+        elif isinstance(value, VersionRecord):
+            del data["rule_id"], data["version"]
+        elif isinstance(value, WebhookDefinition):
+            del data["id"]
+            if value.start is None:
+                del data["start"]
+            else:
+                data["start"] = dataclasses.asdict(value.start)
+    else:
+        raise TypeError(f"not a config record: {type(value).__name__}")
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def _json(data: bytes, what: str) -> Any:
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        # not chained: the text of the error shows parts of the record
+        raise ConfigRecordError(f"{what} is not JSON") from None
+
+
+def _decode_key(data: bytes) -> Key:
+    parts = _json(data, "the key")
+    if not isinstance(parts, list) or not parts or not isinstance(parts[0], str):
+        raise ConfigRecordError("the key is not a list that starts with a kind")
+    if any(type(p) not in (str, int) for p in parts):
+        raise ConfigRecordError("the key holds something else than texts and whole numbers")
+    expected = _KEY_PARTS.get(parts[0])
+    if expected is not None and tuple(type(p) for p in parts[1:]) != expected:
+        raise ConfigRecordError(f"wrong key of kind {parts[0]!r}")
+    key = tuple(parts)
+    try:
+        canonical = encode_key(key) == data
+    except UnicodeError:
+        canonical = False
+    if not canonical:  # another key for the topic, so compaction keeps both
+        raise ConfigRecordError("the key is not written as this release writes it")
+    return key
+
+
+class _Fields:
+    """Typed access to the fields of a value. Fields that are not asked for are ignored."""
+
+    def __init__(self, data: object, kind: str) -> None:
+        if not isinstance(data, dict):
+            raise ConfigRecordError(f"a {kind} record is not an object")
+        self._data = data
+        self._kind = kind
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._data
+
+    def get(self, name: str, *types: type) -> Any:
+        value = self._data.get(name, ...)
+        if type(value) not in types:  # exact: true is no number
+            raise ConfigRecordError(f"field {name!r} of a {self._kind} record is missing or wrong")
+        return value
+
+    def texts(self, name: str) -> tuple[str, ...]:
+        items = self.get(name, list)
+        if any(type(i) is not str for i in items):
+            raise ConfigRecordError(f"field {name!r} of a {self._kind} record is wrong")
+        return tuple(items)
+
+    def mapping(self, name: str) -> dict[str, str]:
+        items: dict[str, Any] = self.get(name, dict)
+        if any(type(i) is not str for i in items.values()):
+            raise ConfigRecordError(f"field {name!r} of a {self._kind} record is wrong")
+        return items
+
+    def start(self) -> Cursor | None:
+        """Of a webhook; records without it are good."""
+        if "start" not in self._data:
+            return None
+        found = _Fields(self.get("start", dict), "webhook")
+        offsets = found.get("offsets", list)
+        if any(type(o) is not int or o < 0 for o in offsets):
+            raise ConfigRecordError("field 'start' of a webhook record is wrong")
+        return Cursor(found.get("topic_id", str), tuple(offsets))
+
+
+def _decode_value(key: Key, value: bytes) -> Any:
+    kind = str(key[0])
+    if kind == "barrier" and not value:
+        return Barrier("")
+    data = _Fields(_json(value, f"the value of a {kind} record"), kind)
+    none = type(None)
+    if kind == "meta":
+        found = data.get("format", int)
+        if found > FORMAT:  # before the other fields: they may mean something else by then
+            raise NewerFormatError(
+                f"the config topic has format {found}, this release knows up to {FORMAT}"
+            )
+        return Meta(
+            found,
+            data.texts("event_key_fields"),
+            data.get("events_topic", str),
+            data.get("rules_topic", str),
+            data.get("default_stream", str),
+            data.get("shared", bool),
+            data.get("imported", str, none),
+            data.get("importing", str, none) if "importing" in data else None,
+        )
+    if kind == "rule":
+        if data.get("document", dict).get("id") != key[1]:
+            raise ConfigRecordError("the document of a rule record is that of another rule")
+        return RuleHead(
+            str(key[1]),
+            data.get("name", str),
+            data.get("enabled", bool),
+            data.get("version", int),
+            data.get("created_at_ms", int),
+            data.get("updated_at_ms", int),
+            data.get("generation", int),
+            data.get("rules_offset", int, none),
+            data.get("document", dict),
+            data.get("operation", str),
+        )
+    if kind == "version":
+        return VersionRecord(
+            str(key[1]),
+            int(key[2]),
+            data.get("created_at_ms", int),
+            data.get("note", str),
+            data.get("document", dict),
+            data.get("operation", str),
+        )
+    if kind == "webhook":
+        return WebhookDefinition(
+            str(key[1]),
+            data.get("url", str),
+            data.mapping("headers"),
+            data.texts("rule_ids"),
+            data.get("description", str),
+            data.get("created_at_ms", int),
+            data.start(),
+        )
+    if kind == "stream":
+        return StreamSchema(data.mapping("fields"), data.get("description", str))
+    return Barrier(data.get("operation", str))
+
+
+def decode(key: bytes, value: bytes | None) -> tuple[Key, Any]:
+    """Key and value of a record. A tombstone gives ``None``; of a kind that this release does
+    not know the value stays as it is."""
+    found = _decode_key(key)
+    if value is None or found[0] not in _KEY_PARTS:
+        return found, value
+    return found, _decode_value(found, value)
+
+
+def readable_rule(head: RuleHead) -> StoredRule:
+    """``head`` as the rule stores give it; raises :class:`UnreadableRule`. A change in this mode
+    is published in the same transaction, so it is always deployed."""
+    return StoredRule(
+        _parse_rule(json.dumps(head.document, ensure_ascii=False), head.rule_id),
+        head.version,
+        head.created_at_ms,
+        head.updated_at_ms,
+        "deployed",
+        None,
+        head.generation,
+    )
+
+
+def stored_rule(head: RuleHead) -> StoredRule | InvalidRule:
+    """The same for a list, which holds an :class:`InvalidRule` instead of the error."""
+    try:
+        return readable_rule(head)
+    except UnreadableRule as exc:
+        text = json.dumps(head.document, ensure_ascii=False)
+        return InvalidRule(
+            head.rule_id,
+            _document(text, head.rule_id, exc),
+            exc.reason,
+            head.version,
+            head.created_at_ms,
+            head.updated_at_ms,
+            "deployed",
+            None,
+        )
+
+
+def readable_version(record: VersionRecord) -> RuleVersion:
+    """Raises :class:`UnreadableRule`."""
+    rule = _parse_rule(json.dumps(record.document, ensure_ascii=False), record.rule_id)
+    return RuleVersion(record.version, rule, record.created_at_ms, record.note)
+
+
+def stored_version(record: VersionRecord) -> RuleVersion | InvalidVersion:
+    try:
+        return readable_version(record)
+    except UnreadableRule as exc:
+        text = json.dumps(record.document, ensure_ascii=False)
+        document = _document(text, record.rule_id, exc)
+        return InvalidVersion(
+            record.version, document, exc.reason, record.created_at_ms, record.note
+        )
+
+
+class ConfigState:
+    """What the records applied so far say. Thread-safe.
+
+    :meth:`apply` raises for a newer format and for an unreadable ``["meta"]`` record, which must
+    not pass for an empty topic; nothing changes then. Every other unreadable record is logged and
+    counted, and its key holds nothing, as for a reader that finds only that record after
+    compaction. The keys of unreadable rules, versions, webhooks and streams are in
+    :attr:`broken`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._position = 0
+        self._meta: Meta | None = None
+        self._rules: dict[str, RuleHead] = {}
+        self._versions: dict[str, dict[int, int]] = {}
+        self._webhooks: dict[str, WebhookDefinition] = {}
+        self._streams: dict[str, StreamSchema] = {}
+        self._broken: set[Key] = set()
+        self._operations: dict[str, None] = {}  # an ordered set, oldest first
+        self._unknown = 0
+        self._bad = 0
+        self._rules_changed = 0
+
+    @property
+    def position(self) -> int:
+        """The offset of the next record to read."""
+        return self._position
+
+    @property
+    def meta(self) -> Meta | None:
+        return self._meta
+
+    @property
+    def empty(self) -> bool:
+        """Whether there is nothing but perhaps ``["meta"]`` and a barrier. A record that cannot
+        be read counts, whatever its key: the topic may be that of another program."""
+        with self._lock:
+            held = (self._rules, self._versions, self._webhooks, self._streams, self._broken)
+            return not any(held) and not self._unknown and not self._bad
+
+    @property
+    def holds_rules(self) -> bool:
+        """Whether there is a rule or a version of one, readable or not."""
+        with self._lock:
+            broken = any(key[0] in ("rule", "version") for key in self._broken)
+            return bool(self._rules or self._versions) or broken
+
+    @property
+    def rules_changed(self) -> int:
+        """Another number after every change of a rule."""
+        return self._rules_changed
+
+    @property
+    def operations(self) -> Collection[str]:
+        with self._lock:
+            return frozenset(self._operations)
+
+    @property
+    def broken(self) -> frozenset[Key]:
+        """Objects that exist but cannot be read: do not touch them. A rule, version, webhook or
+        stream with such a key is missing from the other answers, but it is not free: do not
+        create over it, delete it or take it away from the workers. The next good record or
+        tombstone of the key clears it."""
+        with self._lock:
+            return frozenset(self._broken)
+
+    @property
+    def unknown_records(self) -> int:
+        return self._unknown
+
+    @property
+    def bad_records(self) -> int:
+        return self._bad
+
+    def advance(self, position: int) -> None:
+        """The topic was read up to ``position``: markers of transactions and aborted records
+        take up offsets but never reach :meth:`apply`."""
+        with self._lock:
+            self._position = max(self._position, position)
+
+    def apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+        found: Key | None = None
+        decoded: Any = None
+        error: ConfigRecordError | None = None
+        try:
+            found = _decode_key(key)
+            if value is not None and found[0] in _KEY_PARTS:
+                decoded = _decode_value(found, value)
+        except ConfigRecordError as exc:
+            if isinstance(exc, NewerFormatError) or found == ("meta",):
+                raise
+            error = exc
+        with self._lock:
+            self._position = max(self._position, offset + 1)
+            if error is not None:
+                self._bad += 1
+                log.warning("config record at offset %d skipped: %s", offset, error)
+            if found is None:
+                return
+            if found[0] not in _KEY_PARTS:
+                self._unknown += 1
+                log.warning("config record of an unknown kind at offset %d skipped", offset)
+                return
+            if error is not None and found[0] != "barrier":
+                self._broken.add(found)
+            else:
+                self._broken.discard(found)
+            self._put(offset, found, decoded)
+
+    def _put(self, offset: int, key: Key, value: Any) -> None:
+        kind, name = key[0], str(key[1]) if len(key) > 1 else ""
+        if isinstance(value, (RuleHead, VersionRecord, Barrier)) and value.operation:
+            self._operations.pop(value.operation, None)
+            self._operations[value.operation] = None
+            if len(self._operations) > MAX_OPERATIONS:
+                del self._operations[next(iter(self._operations))]
+        if kind == "meta":
+            self._meta = value
+        elif kind == "version":
+            if value is None:
+                offsets = self._versions.get(name, {})
+                offsets.pop(int(key[2]), None)
+                if not offsets:
+                    self._versions.pop(name, None)
+            else:
+                self._versions.setdefault(name, {})[int(key[2])] = offset
+        elif kind == "rule":
+            _set(self._rules, name, value)
+            self._rules_changed += 1
+        elif kind == "webhook":
+            _set(self._webhooks, name, value)
+        elif kind == "stream":
+            _set(self._streams, name, value)
+
+    def rule(self, rule_id: str) -> RuleHead | None:
+        """A copy; ``None`` also for a rule in :attr:`broken`."""
+        with self._lock:
+            head = self._rules.get(rule_id)
+        return None if head is None else _copy_head(head)
+
+    def rule_names(self) -> dict[str, str]:
+        """Id to name, without copies of the rules."""
+        with self._lock:
+            return {rule_id: head.name for rule_id, head in self._rules.items()}
+
+    def rule_stamps(self) -> dict[str, RuleStamp]:
+        """By id, without copies of the rules."""
+        with self._lock:
+            return {
+                rule_id: RuleStamp(head.operation, head.enabled, head.rules_offset)
+                for rule_id, head in self._rules.items()
+            }
+
+    def newest_rules_offset(self) -> int:
+        """The highest offset in the rules topic that a current rule names; -1 without one."""
+        with self._lock:
+            offsets = [h.rules_offset for h in self._rules.values() if h.rules_offset is not None]
+        return max(offsets, default=-1)
+
+    def version_offsets(self, rule_id: str) -> dict[int, int]:
+        """Version number to the offset of its record."""
+        with self._lock:
+            return dict(self._versions.get(rule_id, {}))
+
+    def rules(self) -> list[RuleHead]:
+        """Copies, by id."""
+        with self._lock:
+            heads = [self._rules[rule_id] for rule_id in sorted(self._rules)]
+        return [_copy_head(head) for head in heads]  # the state never changes a document
+
+    def has_webhook(self, webhook_id: str) -> bool:
+        """Also one whose record cannot be read."""
+        with self._lock:
+            return webhook_id in self._webhooks or ("webhook", webhook_id) in self._broken
+
+    def webhooks(self) -> list[WebhookDefinition]:
+        """Oldest first."""
+        with self._lock:
+            return [
+                dataclasses.replace(w, headers=dict(w.headers))
+                for w in sorted(self._webhooks.values(), key=lambda w: (w.created_at_ms, w.id))
+            ]
+
+    def streams(self) -> dict[str, StreamSchema]:
+        """By name."""
+        with self._lock:
+            return {
+                name: StreamSchema(dict(s.fields), s.description)
+                for name, s in sorted(self._streams.items())
+            }
+
+
+def _copy_head(head: RuleHead) -> RuleHead:
+    return dataclasses.replace(head, document=copy.deepcopy(head.document))
+
+
+def _set(items: dict[str, Any], name: str, value: Any) -> None:
+    if value is None:
+        items.pop(name, None)
+    else:
+        items[name] = value

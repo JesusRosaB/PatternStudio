@@ -8,6 +8,14 @@ An operation id is carried by every version record and rule record. A change tha
 (a stream, a webhook, a deletion) is found by the id in its barrier record.
 
 Error messages and log lines never show a value: webhooks hold secrets.
+
+**Format 2** (R18) differs from format 1 in two things. ``["meta"]`` names the secret key of the
+topic (``secret_key_id``). The secrets of a webhook (its URL, headers and signing secrets) are in
+one ``sealed`` field, encrypted with that key (:mod:`patternstudio.api.secret_box`); the associated
+data is the key of the record, so a sealed value copied into another webhook cannot be read there.
+A state without a :class:`SecretBox`, or with other keys, cannot read such a record: it is broken.
+A webhook record of format 1 (plain values) is still read, so the first instance of format 2 can
+read the topic that it moves (:func:`patternstudio.api.config_repair.settle_meta`).
 """
 
 from __future__ import annotations
@@ -22,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.api.cursor import Cursor
+from patternstudio.api.secret_box import SecretBox
 from patternstudio.api.store import (
     InvalidRule,
     InvalidVersion,
@@ -38,7 +47,7 @@ log = logging.getLogger(__name__)
 
 # An older release skips the kinds and ignores the fields that it does not know. So a new kind or
 # field that must survive a change made by an older release, or that it must obey, raises this.
-FORMAT = 1
+FORMAT = 2
 MAX_OPERATIONS = 1000
 
 Key = tuple[str | int, ...]
@@ -74,6 +83,9 @@ class Meta:  # ["meta"]
     importing: str | None = None
     """An import that began and has not ended: when, and the file. Left out of the record when
     ``None``, so a topic without an import has the record of before."""
+    secret_key_id: str = ""
+    """Of format 2: the id of the key that seals the secrets (:func:`.secret_box.key_id`). Format 1
+    has none, and its record leaves it out."""
 
 
 @dataclass(frozen=True)
@@ -157,8 +169,13 @@ def encode_key(key: Key) -> bytes:
     return json.dumps(list(key), ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def encode_value(value: object) -> bytes | None:
-    """The value of a record; ``None`` (a tombstone) stays ``None``."""
+SEALED = ("url", "headers", "secret", "previous_secret")
+"""The fields of a webhook that format 2 keeps in its ``sealed`` field."""
+
+
+def encode_value(value: object, box: SecretBox | None = None) -> bytes | None:
+    """The value of a record; ``None`` (a tombstone) stays ``None``. With ``box`` the secrets of a
+    webhook are sealed (format 2); without it they are written as format 1 wrote them."""
     if value is None:
         return None
     if isinstance(value, StreamSchema):
@@ -166,8 +183,11 @@ def encode_value(value: object) -> bytes | None:
     elif isinstance(value, (Meta, RuleHead, VersionRecord, WebhookDefinition, Barrier)):
         data = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
         # what the key already says
-        if isinstance(value, Meta) and value.importing is None:
-            del data["importing"]
+        if isinstance(value, Meta):
+            if value.importing is None:
+                del data["importing"]
+            if value.format < 2:
+                del data["secret_key_id"]
         elif isinstance(value, RuleHead):
             del data["rule_id"]
         elif isinstance(value, VersionRecord):
@@ -181,6 +201,10 @@ def encode_value(value: object) -> bytes | None:
             for name in ("secret", "previous_secret", "previous_valid_until_ms"):
                 if data[name] is None:  # as 2.1 wrote it
                     del data[name]
+            if box is not None:
+                hidden = {name: data.pop(name) for name in SEALED if name in data}
+                text = json.dumps(hidden, ensure_ascii=False, separators=(",", ":"))
+                data["sealed"] = box.seal(text, encode_key(("webhook", value.id)))
     else:
         raise TypeError(f"not a config record: {type(value).__name__}")
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
@@ -258,7 +282,7 @@ class _Fields:
         return Cursor(found.get("topic_id", str), tuple(offsets))
 
 
-def _decode_value(key: Key, value: bytes) -> Any:
+def _decode_value(key: Key, value: bytes, box: SecretBox | None = None) -> Any:
     kind = str(key[0])
     if kind == "barrier" and not value:
         return Barrier("")
@@ -279,6 +303,7 @@ def _decode_value(key: Key, value: bytes) -> Any:
             data.get("shared", bool),
             data.get("imported", str, none),
             data.get("importing", str, none) if "importing" in data else None,
+            data.get("secret_key_id", str) if found >= 2 else "",
         )
     if kind == "rule":
         if data.get("document", dict).get("id") != key[1]:
@@ -305,16 +330,17 @@ def _decode_value(key: Key, value: bytes) -> Any:
             data.get("operation", str),
         )
     if kind == "webhook":
+        hidden = _unsealed(key, data, box) if "sealed" in data else data
         return WebhookDefinition(
             str(key[1]),
-            data.get("url", str),
-            data.mapping("headers"),
+            hidden.get("url", str),
+            hidden.mapping("headers"),
             data.texts("rule_ids"),
             data.get("description", str),
             data.get("created_at_ms", int),
             data.start(),
-            data.optional("secret", str),
-            data.optional("previous_secret", str),
+            hidden.optional("secret", str),
+            hidden.optional("previous_secret", str),
             data.optional("previous_valid_until_ms", int),
         )
     if kind == "stream":
@@ -322,13 +348,29 @@ def _decode_value(key: Key, value: bytes) -> Any:
     return Barrier(data.get("operation", str))
 
 
-def decode(key: bytes, value: bytes | None) -> tuple[Key, Any]:
+def _unsealed(key: Key, data: _Fields, box: SecretBox | None) -> _Fields:
+    """The fields in ``sealed``. The errors name the record and the keys, never a value."""
+    sealed = data.mapping("sealed")
+    if any(name in data for name in SEALED):
+        raise ConfigRecordError("a webhook record holds sealed and plain secrets")
+    if box is None:
+        raise ConfigRecordError(
+            "a webhook record holds sealed secrets, and this instance has no secret key"
+        )
+    try:
+        text = box.open(sealed, encode_key(key))
+    except ValueError as exc:  # SecretKeyMismatch, SecretUnreadable: ids and the key only
+        raise ConfigRecordError(str(exc)) from None
+    return _Fields(_json(text.encode("utf-8"), "the sealed part of a webhook record"), "webhook")
+
+
+def decode(key: bytes, value: bytes | None, box: SecretBox | None = None) -> tuple[Key, Any]:
     """Key and value of a record. A tombstone gives ``None``; of a kind that this release does
-    not know the value stays as it is."""
+    not know the value stays as it is. ``box`` opens the secrets of a webhook of format 2."""
     found = _decode_key(key)
     if value is None or found[0] not in _KEY_PARTS:
         return found, value
-    return found, _decode_value(found, value)
+    return found, _decode_value(found, value, box)
 
 
 def readable_rule(head: RuleHead) -> StoredRule:
@@ -391,7 +433,9 @@ class ConfigState:
     :attr:`broken`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, box: SecretBox | None = None) -> None:
+        self.box = box
+        """Opens the secrets of webhooks of format 2; the writer seals them with it."""
         self._lock = threading.Lock()
         self._position = 0
         self._meta: Meta | None = None
@@ -469,7 +513,7 @@ class ConfigState:
         try:
             found = _decode_key(key)
             if value is not None and found[0] in _KEY_PARTS:
-                decoded = _decode_value(found, value)
+                decoded = _decode_value(found, value, self.box)
         except ConfigRecordError as exc:
             if isinstance(exc, NewerFormatError) or found == ("meta",):
                 raise

@@ -16,7 +16,9 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import logging
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,8 +26,11 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+log = logging.getLogger(__name__)
+
 KEY_BYTES = 32
 NONCE_BYTES = 12
+POSIX = os.name != "nt"
 
 
 class KeyFileError(ValueError):
@@ -70,8 +75,13 @@ def key_id(key: bytes) -> str:
 
 
 def load_key_file(path: Path) -> bytes:
-    """The key in ``path``: 32 raw bytes, or one line of base64 of 32 bytes."""
-    data = path.read_bytes()
+    """The key in ``path``: 32 raw bytes, or one line of base64 of 32 bytes. A file that other users
+    may read gives a warning (POSIX)."""
+    with path.open("rb") as file:
+        data = file.read()
+        mode = os.fstat(file.fileno()).st_mode
+    if POSIX and mode & (stat.S_IRGRP | stat.S_IROTH):
+        log.warning("the secret key file %s can be read by other users: chmod 600 it", path)
     if len(data) == KEY_BYTES:
         return data
     line = data.rstrip(b"\r\n")
@@ -117,6 +127,10 @@ class SecretBox:
             if key is not None and len(key) != KEY_BYTES:
                 raise ValueError(f"a secret key is {KEY_BYTES} bytes, not {len(key)}")
 
+    def key_ids(self) -> tuple[str, ...]:
+        """The ids of the keys that open, the current one first."""
+        return tuple(self._keys())
+
     def _keys(self) -> dict[str, bytes]:
         keys = {key_id(self.current): self.current}
         if self.previous is not None:
@@ -124,7 +138,9 @@ class SecretBox:
         return keys
 
     def seal(self, plaintext: str, aad: bytes) -> dict[str, str]:
-        """``plaintext`` sealed with the current key and a new random nonce, bound to ``aad``."""
+        """``plaintext`` sealed with the current key and a new random nonce, bound to ``aad``,
+        which must not be empty: it names the record that holds the secret."""
+        _check_aad(aad)
         nonce = os.urandom(NONCE_BYTES)
         ciphertext = AESGCM(self.current).encrypt(nonce, plaintext.encode("utf-8"), aad)
         return {
@@ -135,6 +151,7 @@ class SecretBox:
 
     def open(self, sealed: Mapping[str, str], aad: bytes) -> str:
         """The plaintext of ``sealed``; ``aad`` must be the one it was sealed with."""
+        _check_aad(aad)
         keys = self._keys()
         kid = sealed.get("kid")
         key = keys.get(kid) if isinstance(kid, str) else None
@@ -148,3 +165,8 @@ class SecretBox:
             return AESGCM(key).decrypt(nonce, ciphertext, aad).decode("utf-8")
         except (KeyError, TypeError, binascii.Error, InvalidTag, UnicodeDecodeError):
             raise SecretUnreadable(aad) from None
+
+
+def _check_aad(aad: bytes) -> None:
+    if not aad:
+        raise ValueError("a secret is sealed for a record: the associated data must not be empty")

@@ -245,6 +245,7 @@ services:
       PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_API_PASSWORD:?}
       PATTERNSTUDIO_API_TOKENS: ${PATTERNSTUDIO_API_TOKENS:?the same on the three machines}
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}  # the same on the three machines
+      PATTERNSTUDIO_API_SECRET_KEY_FILE: /certs/api-secret.key  # the same file on the three machines
       PATTERNSTUDIO_API_INGEST_TIMEOUT_S: 30  # most requests outlast the change of a partition leader
       # the bodies of the requests that wait for Kafka, together: each byte takes up to about 6 in memory
       PATTERNSTUDIO_API_MAX_INGEST_BYTES: 33554432  # 32 MiB
@@ -273,6 +274,11 @@ services:
       - type: bind
         source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/api.key
         target: /certs/api.key
+        read_only: true
+      # encrypts the secrets of the webhooks in the config topic (docs/high-availability.md, "Secret key")
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/api-secret.key
+        target: /certs/api-secret.key
         read_only: true
     ports:
       - "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000"

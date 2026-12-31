@@ -203,8 +203,9 @@ ACME for the API, skip the `api` lines and use that one as `api.crt` and `api.ke
   `192.168.1.11,node1.example.org`.
 - **`pki/ca.key` and `api-pki/api-ca.key` stay here**, or better on a medium that you lock away, with a copy. Whoever has `ca.key` can
   pretend to be any broker, and whoever has `api-ca.key` any API. You need them again to renew a certificate or to replace a machine.
-- `env/` holds the passwords, the token of the API, the cluster id, and `metrics.token`, the token that the metrics of the workers ask
-  for. Keep a copy of it in a safe place too. The scripts never overwrite a file.
+- `env/` holds the passwords, the token of the API, the cluster id, `metrics.token`, the token that the metrics of the workers ask
+  for, and `api-secret.key`, the key that encrypts the secrets of the webhooks ([Secret key](#secret-key)). Keep a copy of it in a
+  safe place too. The scripts never overwrite a file.
 - `new-cluster.sh` without arguments prints new values instead, if you prefer to write the env files yourself.
   [`deploy/ha/node.env.example`](../deploy/ha/node.env.example) explains every variable.
 
@@ -216,7 +217,7 @@ Look at the env files now. These values must be the same on the three machines, 
 Then copy to **each machine its own files**, here for the first one:
 
 ```bash
-mkdir -p copy1/api && cp -r pki/node1 copy1/node && cp api-pki/node1/* copy1/api/ && cp env/node1.env env/metrics.token copy1/
+mkdir -p copy1/api && cp -r pki/node1 copy1/node && cp api-pki/node1/* copy1/api/ && cp env/node1.env env/metrics.token env/api-secret.key copy1/
 scp -r copy1 USER@192.168.1.11: && rm -r copy1
 ```
 
@@ -226,15 +227,16 @@ and on that machine:
 sudo install -d -m 755 /etc/patternstudio
 sudo install -d -m 755 /etc/patternstudio/certs
 sudo install -m 644 copy1/node/node.crt copy1/node/ca.pem copy1/api/api.crt /etc/patternstudio/certs/
-sudo install -m 600 -o 10001 copy1/node/node.key copy1/api/api.key copy1/metrics.token /etc/patternstudio/certs/
+sudo install -m 600 -o 10001 copy1/node/node.key copy1/api/api.key copy1/metrics.token copy1/api-secret.key /etc/patternstudio/certs/
 sudo install -m 600 -o "$USER" copy1/node1.env /etc/patternstudio/node.env
 sudo install -m 644 copy1/api/api-ca.pem /etc/patternstudio/       # for curl on this machine; no container uses it
 rm -r copy1
 ```
 
-The containers run as user 10001, so that user must own `node.key`, `api.key` and `metrics.token`. A key that it cannot read is the most common
-mistake: Kafka or the API then ends with a message that names the file and the user. Kafka mounts the whole directory; the API mounts only
-`ca.pem`, `api.crt` and `api.key`, and the workers `ca.pem`, `node.crt` (for its days left) and `metrics.token`.
+The containers run as user 10001, so that user must own `node.key`, `api.key`, `metrics.token` and `api-secret.key`. A key that it cannot
+read is the most common mistake: Kafka or the API then ends with a message that names the file and the user. Kafka mounts the whole
+directory; the API mounts only `ca.pem`, `api.crt`, `api.key` and `api-secret.key`, and the workers `ca.pem`, `node.crt` (for its days
+left) and `metrics.token`.
 
 To put the data of Kafka on a disk of your choice, make a directory there and name it in `/etc/patternstudio/node.env`. Without that, it is in a volume of Docker.
 
@@ -247,18 +249,18 @@ Whoever may use Docker on a machine can read the passwords (`docker inspect`). B
 
 ### From 2.1: the certificates of the APIs
 
-In 2.1 the API served `node.crt` with the key of the broker. 3.0 needs `api.crt`, `api.key` and `metrics.token` in
+In 2.1 the API served `node.crt` with the key of the broker. 3.0 needs `api.crt`, `api.key`, `metrics.token` and `api-secret.key` in
 `/etc/patternstudio/certs` before its Compose file starts, and the API and the workers do not start without them. Make them in step 1
 (prepare) of the upgrade, while 2.1 still runs:
 
 1. On your own computer, with the addresses that the API certificates had (those of the machines): `deploy/ha/make-certs.sh api-ca api-pki`,
-   then `deploy/ha/make-certs.sh api api-pki node1 192.168.1.11` and so on, and `openssl rand -hex 24 > metrics.token`. Or take a
-   certificate of a public CA or of ACME for each API.
+   then `deploy/ha/make-certs.sh api api-pki node1 192.168.1.11` and so on, `openssl rand -hex 24 > metrics.token` and
+   `openssl rand 32 > api-secret.key` (one key for the three machines). Or take a certificate of a public CA or of ACME for each API.
 2. Give every client of the APIs, and your load balancers, a trust file with both CAs, the old `pki/ca.pem` and the new
    `api-pki/api-ca.pem` (`cat` them into one file), and restart those that read it only at their start. A client that trusts only
    `ca.pem` refuses an API of 3.0: `certificate verify failed`.
-3. Install the three files on each machine as above (`api.crt` with mode 644, `api.key` and `metrics.token` of user 10001 with mode
-   600). 2.1 does not read them.
+3. Install the four files on each machine as above (`api.crt` with mode 644, `api.key`, `metrics.token` and `api-secret.key` of user
+   10001 with mode 600). 2.1 does not read them.
 4. Upgrade the workers, then the APIs. Once all APIs serve `api.crt`, remove `pki/ca.pem` from the trust files of the
    clients of the API; Kafka clients keep it.
 
@@ -728,6 +730,52 @@ ha logs -f worker
 - **Disk space:** Kafka keeps events and alerts for 7 days by default. To change it for one topic, with the time in ms:
   `ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.events --add-config retention.ms=259200000`.
 
+## Secret key
+
+The APIs keep the URL, the headers and the signing secrets of each webhook encrypted in the config topic (AES-256-GCM), with the key in
+`/etc/patternstudio/certs/api-secret.key`: 32 random bytes, or one line of their base64. **The three machines need the same file**,
+of user 10001 and mode 600; the API warns at the start about a key file that other users can read. The config topic names the id of
+its key (the first 8 bytes of its SHA-256, in hex). An API with another key ends with code 1, its log names both ids, and it writes
+nothing: `config topic 'patternstudio.config' holds secrets sealed with the key 1a2b... and this instance holds the key 9f8e...`.
+
+**From 2.1.** The first API of 3.0 that starts moves the config topic to format 2 in one transaction: `["meta"]` with the id of the key,
+then each webhook encrypted. APIs of 2.1 stop reading the topic then (they answer reads and refuse changes), so upgrade all of them.
+The records that 2.1 wrote, with the secrets in plain text, stay in the segments of the topic until compaction removes them. To force
+that, after the upgrade:
+
+```bash
+ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.config \
+    --add-config segment.ms=60000,min.cleanable.dirty.ratio=0.01,min.compaction.lag.ms=0
+```
+
+A new segment begins after a minute and the next record; Kafka's cleaner then copies the older segments without the old values,
+usually within minutes (`ls -l` of the data directory of the topic shows new segment files). Then take the settings away again
+with `--delete-config segment.ms,min.cleanable.dirty.ratio,min.compaction.lag.ms`. The secrets have also been in backups and in the
+copies of the brokers' disks: if those may have been seen, rotate the signing secrets of the webhooks
+(`POST /v2/webhooks/{id}/secret`) and change the headers at the receivers.
+
+**Rotating the key**, without stopping:
+
+1. Make a new key, `openssl rand 32 > api-secret.key.new`, and install it on the three machines next to the old one.
+2. On each machine, one after the other, start the API with the new key as `PATTERNSTUDIO_API_SECRET_KEY_FILE` and the old one as
+   `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`. It reads what either key encrypted, and encrypts with the new one. With
+   `docker-compose.ha.yml` that means a bind mount of the old key, for instance at `/certs/api-secret.key.old`, and the variable,
+   in a Compose file of your own that extends the service `api`.
+3. Once all three run so, encrypt everything again with the new key, in one transaction:
+   `python -m patternstudio.api rotate-secret-key --bootstrap ... --config-topic patternstudio.config --new api-secret.key.new`,
+   with the old key in `PATTERNSTUDIO_API_SECRET_KEY_FILE` or `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE` and the options of the
+   connection as for `export-db`. It logs the new key id and the number of webhooks.
+4. Replace `api-secret.key` with the new key on the three machines, and start each API without the previous key.
+
+**Losing the key.** Without the key nothing can decrypt the secrets of the webhooks, and the APIs do not start with the config topic.
+Keep a copy of `env/api-secret.key` with the other secrets. If it is lost all the same, the webhooks must be entered again:
+
+1. Note the webhooks (`GET /v2/webhooks` of an API that still runs, or your own records) and stop the APIs.
+2. `export-db` writes the rules, versions and streams of the config topic into a new database; it needs no key and leaves the
+   webhooks out.
+3. Make a new key, and start the APIs with it on a new, empty config topic, one of them with `--import-db` of that file.
+4. Register the webhooks again. They get new ids and signing secrets: give these to the receivers.
+
 ## Adding workers
 
 **On the three machines:** `ha up -d --scale worker=2`. Every worker may take 512 MB (`PATTERNSTUDIO_WORKER_MEMORY`); count that before you start more.
@@ -967,7 +1015,7 @@ Until the machine is back, the loss of a second one stops everything, so repair 
 A machine whose disk is lost, or a new one in its place. **The two others must be running and in sync**, since the new one gets everything from them. It keeps the number and the address of the old one.
 
 1. Install it as in [What you need](#what-you-need) and [Clocks](#clocks).
-2. Give it the env file, `metrics.token` and the certificates of the old one (`node.*` and `api.*`). If others could have seen the old keys,
+2. Give it the env file, `metrics.token`, `api-secret.key` and the certificates of the old one (`node.*` and `api.*`). If others could have seen the old keys,
    make new certificates with the CA keys: `deploy/ha/make-certs.sh node pki node3-new 192.168.1.13` and
    `deploy/ha/make-certs.sh api api-pki node3-new 192.168.1.13`.
 3. Start only Kafka, with an empty data directory: `ha up -d kafka`.

@@ -1,5 +1,6 @@
 {
  "config_records.jsonl": "patternstudio 2.1.0",
+ "config_records_2_1_0.py.txt": "patternstudio 2.1.0: patternstudio/api/config_records.py of tag v2.1.0, the reader of the config topic",
  "export.sqlite": "patternstudio 2.1.0",
  "note": "The files of 2.1.0 were made before v2.1.0 was tagged: run scripts/make_2_1_fixtures.py again with the tree of tag v2.1.0, and give it as the source.",
  "rules_topic.jsonl": "patternstudio 2.1.0",

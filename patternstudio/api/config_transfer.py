@@ -896,7 +896,9 @@ def _write(path: Path, state: KeepingState) -> ExportReport:
         raise ExportRefused(f"the rules do not fit into a database: {exc}") from None
     finally:
         conn.close()
-    return ExportReport(rules, versions, len(streams), left_out, len(state.webhooks()), broken)
+    # without the secret key the webhooks of format 2 cannot be read: they count all the same
+    webhooks = len(state.webhooks()) + sum(key[0] == "webhook" for key in state.broken)
+    return ExportReport(rules, versions, len(streams), left_out, webhooks, broken)
 
 
 def _upgraded(document: dict[str, Any], name: str, broken: list[tuple[str, str]]) -> dict[str, Any]:

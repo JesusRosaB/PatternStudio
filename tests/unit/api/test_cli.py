@@ -43,7 +43,7 @@ from ..certs import TestCerts, make_test_certs
 from ..envs import clean_env
 from .conftest import TOKEN
 from .fake_log import FakeLog
-from .kafka_changes import replica
+from .kafka_changes import BOX, key_file, replica
 from .live_rules import threshold
 
 # Windows has no SIGTERM to send: Ctrl+Break, which reaches the whole process group
@@ -284,7 +284,7 @@ def test_a_stop_signal_ends_a_start_that_waits_for_kafka(tmp_path: Path) -> None
             [sys.executable, "-m", "patternstudio.api", "serve", *options],
             stdout=out,
             stderr=subprocess.STDOUT,
-            env=env(),
+            env=env(PATTERNSTUDIO_API_SECRET_KEY_FILE=key_file(tmp_path)),
             cwd=tmp_path,
             creationflags=NEW_GROUP,
         )
@@ -369,7 +369,7 @@ def test_kafka_flags_reach_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(("given", "stream"), [("all", "default"), ("all=alarms", "alarms")])
 def test_a_shared_events_topic_reaches_the_backend_and_the_replica(
-    given: str, stream: str, monkeypatch: pytest.MonkeyPatch
+    given: str, stream: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: dict[str, dict[str, Any]] = {}
     for name, where in (
@@ -379,7 +379,7 @@ def test_a_shared_events_topic_reaches_the_backend_and_the_replica(
         monkeypatch.setattr(where, lambda _, name=name, **kw: seen.update({name: kw}))
     args = build_parser().parse_args(["serve", *REPLICATED, "--shared-events-topic", given])
     build_backend(args, Settings())
-    build_replica(args, Settings())
+    build_replica(args, Settings(secret_key_file=key_file(tmp_path)))
     backend, replicated = seen["backend"], seen["replica"]
     assert (backend["events_topic"], backend["stream"], backend["shared"]) == ("all", stream, True)
     assert (replicated["events_topic"], replicated["default_stream"]) == ("all", stream)
@@ -424,9 +424,10 @@ def test_a_config_topic_that_does_not_fit_exits_2(
 
 @pytest.mark.parametrize("db", [None, "", ":memory:"])
 def test_a_config_topic_without_a_database_is_accepted(
-    db: str | None, monkeypatch: pytest.MonkeyPatch
+    db: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[Any] = []
+    monkeypatch.setenv("PATTERNSTUDIO_API_SECRET_KEY_FILE", key_file(tmp_path))
     monkeypatch.setattr("patternstudio.api.__main__.serve", lambda args, _: seen.append(args) or 0)
     monkeypatch.delenv("PATTERNSTUDIO_API_DB", raising=False)
     if db is not None:
@@ -435,7 +436,7 @@ def test_a_config_topic_without_a_database_is_accepted(
     assert (seen[0].config_topic, seen[0].webhooks_topic) == ("cfg", "patternstudio.webhooks")
 
 
-def test_config_flags_reach_the_replica(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_config_flags_reach_the_replica(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
     def connect(bootstrap: str, **kw: Any) -> str:
@@ -444,7 +445,12 @@ def test_config_flags_reach_the_replica(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr("patternstudio.api.replica.connect", connect)
     argv = ["serve", *REPLICATED, "--events-topic", "ev=alarms", "--rules-topic", "ru"]
-    settings = Settings(event_key_fields=("k",), max_rule_versions=7, rule_lock_timeout_s=3)
+    settings = Settings(
+        event_key_fields=("k",),
+        max_rule_versions=7,
+        rule_lock_timeout_s=3,
+        secret_key_file=key_file(tmp_path),
+    )
     assert build_replica(build_parser().parse_args(argv), settings) == "made"
     names = ("bootstrap", "config_topic", "rules_topic", "events_topic", "default_stream")
     assert [seen[n] for n in names] == ["k:9092", "cfg", "ru", "ev", "alarms"]
@@ -453,8 +459,14 @@ def test_config_flags_reach_the_replica(monkeypatch: pytest.MonkeyPatch) -> None
     assert build_replica(build_parser().parse_args(["serve", "--embedded"]), settings) is None
 
 
-def test_webhooks_are_delivered_with_a_config_topic(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = Settings(allow_private_webhooks=True, webhook_use_env_proxy=True)
+def test_webhooks_are_delivered_with_a_config_topic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(
+        allow_private_webhooks=True,
+        webhook_use_env_proxy=True,
+        secret_key_file=key_file(tmp_path),
+    )
     parser = build_parser()
     args = parser.parse_args(["serve", *REPLICATED, "--webhooks-topic", "wh"])
     replica = build_replica(args, settings)
@@ -506,13 +518,14 @@ def test_weak_authentication_is_logged(
 
 
 def test_the_log_names_the_user_of_kafka_and_not_its_password(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     def refuse(*_: Any) -> None:
         raise ValueError("enough")
 
     monkeypatch.setenv("PATTERNSTUDIO_KAFKA_SASL_USERNAME", "api")
     monkeypatch.setenv("PATTERNSTUDIO_KAFKA_SASL_PASSWORD", "hunter2")
+    monkeypatch.setenv("PATTERNSTUDIO_API_SECRET_KEY_FILE", key_file(tmp_path))
     monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
     monkeypatch.setattr("patternstudio.api.__main__.build_replica", refuse)
     with caplog.at_level("INFO"):
@@ -613,6 +626,7 @@ def _served_metrics(
     monkeypatch.setattr("patternstudio.api.server.ApiServer.run", run)
     monkeypatch.setattr("patternstudio.api.__main__._configure_logging", lambda: None)
     monkeypatch.setattr("patternstudio.api.__main__.signal.signal", lambda *_: None)
+    monkeypatch.setattr("patternstudio.api.__main__.secret_box", lambda _: BOX)
     settings = Settings(auth_disabled=True)
     assert serve(build_parser().parse_args(["serve", *argv]), settings) == 0
     return shown[0], asked

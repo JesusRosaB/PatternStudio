@@ -5,7 +5,8 @@
 #   new-cluster.sh DIR HOST1,HOST2,HOST3   writes them, with the addresses of the three machines, to
 #                                       DIR/node1.env, node2.env and node3.env, and to DIR/worker.env for
 #                                       machines with workers only (docker-compose.worker.yml), and the token of
-#                                       the metrics of the workers to DIR/metrics.token. It prints no secret.
+#                                       the metrics of the workers to DIR/metrics.token, and the key that encrypts
+#                                       the secrets of the webhooks to DIR/api-secret.key. It prints no secret.
 #
 # The files get mode 600 and are never overwritten. Run it once: the three machines need the same values.
 set -euo pipefail
@@ -47,7 +48,7 @@ for host in "${hosts[@]}"; do
   [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || fail "not an IPv4 address or a host name: $host"
 done
 mkdir -p "$dir"
-for file in node1.env node2.env node3.env worker.env metrics.token; do
+for file in node1.env node2.env node3.env worker.env metrics.token api-secret.key; do
   [ ! -e "$dir/$file" ] || fail "$dir/$file exists already"
 done
 
@@ -80,4 +81,7 @@ chmod 600 "$dir/worker.env"
 # what Prometheus sends to the workers of every machine (docs/high-availability.md, "Everyday commands")
 password > "$dir/metrics.token"
 chmod 600 "$dir/metrics.token"
-echo "wrote $dir/node1.env, node2.env, node3.env, worker.env and metrics.token; they hold secrets"
+# 32 random bytes: the APIs keep the secrets of the webhooks encrypted with it (docs/high-availability.md, "Secret key")
+openssl rand 32 > "$dir/api-secret.key"
+chmod 600 "$dir/api-secret.key"
+echo "wrote $dir/node1.env, node2.env, node3.env, worker.env, metrics.token and api-secret.key; they hold secrets"

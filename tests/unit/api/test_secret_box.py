@@ -181,3 +181,42 @@ def test_the_settings_read_the_key_files_from_the_environment() -> None:
     default = Settings.from_env({})
     assert default.secret_key_file == ""
     assert default.previous_secret_key_file == ""
+
+
+def test_an_empty_associated_data_is_refused() -> None:
+    box = SecretBox(KEY)
+    with pytest.raises(ValueError, match="associated data"):
+        box.seal("whsec_x", b"")
+    sealed = box.seal("whsec_x", AAD)
+    with pytest.raises(ValueError, match="associated data"):
+        box.open(sealed, b"")
+
+
+def test_key_ids_name_the_current_key_first() -> None:
+    other = bytes(range(1, 33))
+    assert SecretBox(KEY).key_ids() == (key_id(KEY),)
+    assert SecretBox(KEY, other).key_ids() == (key_id(KEY), key_id(other))
+    assert SecretBox(KEY, KEY).key_ids() == (key_id(KEY),)
+
+
+def test_a_key_file_that_others_can_read_gives_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "secret.key"
+    path.write_bytes(KEY)
+    path.chmod(0o644)  # on Windows the mode says readable by all in any case
+    monkeypatch.setattr(secret_box, "POSIX", True)
+    assert load_key_file(path) == KEY
+    assert f"the secret key file {path} can be read by other users" in caplog.text
+    assert KEY.hex() not in caplog.text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_a_key_file_with_mode_600_gives_no_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "secret.key"
+    path.write_bytes(KEY)
+    path.chmod(0o600)
+    assert load_key_file(path) == KEY
+    assert "can be read" not in caplog.text

@@ -28,6 +28,7 @@ from patternstudio.api.config_records import (
     stored_version,
 )
 from patternstudio.api.cursor import Cursor
+from patternstudio.api.secret_box import SecretBox
 from patternstudio.api.store import InvalidRule, InvalidVersion, RuleVersion, StoredRule
 from patternstudio.api.streams import StreamSchema
 
@@ -595,3 +596,57 @@ def test_rotation_of_a_definition() -> None:
     )
     assert HOOK.signing_secrets(0) == []
     assert "whsec" not in repr(twice)
+
+
+# --------------------------------------------------------------------------- format 2 (R18)
+BOX = SecretBox(bytes(range(32)))  # a dummy key
+
+
+def test_format_2_meta_names_its_key_and_format_1_has_none() -> None:
+    meta = dataclasses.replace(META, secret_key_id="0011223344556677")
+    data = json.loads(encode_value(meta) or b"")
+    assert (data["format"], data["secret_key_id"]) == (2, "0011223344556677")
+    assert decode(b'["meta"]', encode_value(meta))[1] == meta
+    old = dataclasses.replace(META, format=1, secret_key_id="")
+    assert "secret_key_id" not in json.loads(encode_value(old) or b"")
+    assert decode(b'["meta"]', encode_value(old))[1] == old
+    without = {k: v for k, v in data.items() if k != "secret_key_id"}
+    with pytest.raises(ConfigRecordError, match="secret_key_id"):
+        decode(b'["meta"]', json.dumps(without).encode())
+
+
+@pytest.mark.parametrize(("key", "value"), [kv for kv in ROUND_TRIPS if kv[0][0] == "webhook"])
+def test_a_sealed_webhook_round_trips_and_shows_no_secret(
+    key: tuple[str | int, ...], value: WebhookDefinition
+) -> None:
+    raw = encode_value(value, BOX)
+    assert raw is not None
+    data = json.loads(raw)
+    assert not set(data) & {"url", "headers", "secret", "previous_secret"}
+    assert set(data["sealed"]) == {"kid", "n", "ct"}
+    for secret in (b"s3cret", b"whsec", b"example.com"):
+        assert secret not in raw
+    assert decode(encode_key(key), raw, BOX) == (key, value)
+
+
+def test_a_sealed_webhook_cannot_be_read_without_its_key_or_in_another_record() -> None:
+    raw = encode_value(HOOK, BOX)
+    with pytest.raises(ConfigRecordError, match="no secret key"):
+        decode(b'["webhook","wh_1"]', raw)
+    with pytest.raises(ConfigRecordError, match="was sealed with the key"):
+        decode(b'["webhook","wh_1"]', raw, SecretBox(bytes(range(1, 33))))
+    with pytest.raises(ConfigRecordError, match="wh_2"):
+        decode(b'["webhook","wh_2"]', raw, BOX)
+    mixed = json.loads(raw or b"") | {"headers": {}}
+    with pytest.raises(ConfigRecordError, match="sealed and plain"):
+        decode(b'["webhook","wh_1"]', json.dumps(mixed).encode(), BOX)
+
+
+def test_a_state_with_a_box_reads_both_formats_of_webhooks() -> None:
+    state = ConfigState(BOX)
+    state.apply(0, b'["webhook","wh_1"]', encode_value(HOOK))
+    state.apply(1, b'["webhook","wh_2"]', encode_value(dataclasses.replace(HOOK, id="wh_2"), BOX))
+    assert [w.id for w in state.webhooks()] == ["wh_1", "wh_2"] and not state.broken
+    blind = ConfigState()
+    blind.apply(0, b'["webhook","wh_2"]', encode_value(dataclasses.replace(HOOK, id="wh_2"), BOX))
+    assert blind.webhooks() == [] and blind.broken == {("webhook", "wh_2")}

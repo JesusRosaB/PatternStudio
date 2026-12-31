@@ -59,17 +59,18 @@ volumes:
 
 # In a container with the scripts at /ha. Sets 1 to 3 belong to the user of the containers; "root" is what
 # somebody gets who makes the files with sudo and copies them. Each set has the files of the broker, of the API (of
-# their own CA) and the token of the metrics; the output is the CA of the brokers, then that of the APIs.
+# their own CA), the token of the metrics and the secret key of the APIs; the output is the CA of the brokers, then that of the APIs.
 MAKE_CERTS = """
 set -e
 {
 /ha/make-certs.sh ca /tmp/ca
 /ha/make-certs.sh api-ca /tmp/api-ca
 openssl rand -hex 24 > /tmp/metrics.token
+openssl rand 32 > /tmp/api-secret.key
 for n in 1 2 3; do
   /ha/make-certs.sh node /tmp/ca node$n node$n.test
   /ha/make-certs.sh api /tmp/api-ca node$n node$n.test
-  cp /tmp/ca/node$n/* /tmp/api-ca/node$n/api.* /tmp/metrics.token /certs$n/
+  cp /tmp/ca/node$n/* /tmp/api-ca/node$n/api.* /tmp/metrics.token /tmp/api-secret.key /certs$n/
   chown -R 10001 /certs$n
 done
 cp /tmp/ca/node1/* /root-certs/

@@ -175,6 +175,18 @@ def test_api_mounts_its_own_certificate() -> None:
     assert "api-ca.key" not in COMPOSE
 
 
+def test_api_mounts_the_secret_key() -> None:
+    """R18: the APIs need the key that encrypts the secrets of the webhooks, the same file on every
+    machine; new-cluster.sh makes it."""
+    api = _service("api")
+    mount = (
+        "certs}/api-secret.key\n        target: /certs/api-secret.key\n        read_only: true\n"
+    )
+    assert mount in api
+    assert "      PATTERNSTUDIO_API_SECRET_KEY_FILE: /certs/api-secret.key" in api
+    assert "api-secret.key" not in _service("worker") + _service("kafka")
+
+
 def test_the_metrics_of_the_workers_need_a_token() -> None:
     """Inside the container they listen on 0.0.0.0, which the worker refuses without a token (R20). The
     health check needs no token: the status code is the same."""
@@ -488,6 +500,8 @@ def test_the_env_files_of_a_new_cluster(tmp_path: Path) -> None:
     assert re.fullmatch(r"[0-9a-f]{48}\n", token) and token.strip() not in done.stdout
     assert token.strip() not in nodes[0].values()
     assert worker["PATTERNSTUDIO_METRICS_TOKEN_FILE"] == "/etc/patternstudio/certs/metrics.token"
+    key = (out / "api-secret.key").read_bytes()  # the secret key of the APIs: 32 raw bytes
+    assert len(key) == 32 and key.hex() not in done.stdout
     if sys.platform != "win32":
         assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o600}
     assert _run("new-cluster.sh", out.as_posix(), hosts).returncode == 1  # not overwritten

@@ -31,6 +31,7 @@ from typing import Any
 
 from patternstudio.api.config_reader import ConfigFollower, TopicFollower
 from patternstudio.api.config_records import (
+    FORMAT,
     ConfigState,
     Key,
     Meta,
@@ -45,6 +46,7 @@ from patternstudio.api.config_writer import (
     RulesBusy,
     WriterUnavailable,
 )
+from patternstudio.api.secret_box import SecretBox, key_id
 from patternstudio.api.store import UnreadableRule
 from patternstudio.ir.upgrade import upgrade
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
@@ -60,6 +62,7 @@ __all__ = [
     "RulesTopic",
     "StartRefused",
     "repair",
+    "rotate_secret_key",
     "settle_meta",
 ]
 
@@ -161,7 +164,9 @@ def settle_meta(
     :class:`LookAgain`, with newer records.
 
     One setting can change, once and in one direction: the events topic becomes a shared one
-    (:func:`check_meta`). The rest of ``["meta"]`` stays as it is.
+    (:func:`check_meta`). The rest of ``["meta"]`` stays as it is, but for the format: a topic of
+    format 1 moves to format 2 in one transaction (:func:`moved`). Its secret key is the current
+    key of the writer's state, which must be the one that ``expected`` names.
 
     If several instances start together, one writes it and the others compare. This is a transaction
     even if there is nothing to write, so it also shows whether this user may make changes. Raises
@@ -171,6 +176,7 @@ def settle_meta(
 
     def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
         nonlocal sharing
+        check_key(writer.config_topic, expected, state.box)  # what this instance would write
         check_settings(writer.config_topic, state, expected)
         check_no_import(writer.config_topic, state)
         live = sorted(rule_id for rule_id, (_, value) in newest_rules.items() if value)
@@ -183,12 +189,15 @@ def settle_meta(
                 "belong to an API with a database? To start without them, use a new config topic "
                 "and a new rules topic, or write a tombstone for each of them into the rules topic"
             )
-        meta = expected
-        if state.meta is not None:
-            if state.meta.shared == expected.shared:
-                return None, None
-            meta, sharing = dataclasses.replace(state.meta, shared=True), True
-        return None, Draft([], lambda _: [(("meta",), meta)])
+        found = state.meta
+        if found is None:
+            return None, Draft([], lambda _: [(("meta",), expected)])
+        meta = found
+        if found.shared != expected.shared:
+            meta, sharing = dataclasses.replace(meta, shared=True), True
+        if found.format < FORMAT:
+            return None, moved(state, meta, expected.secret_key_id)
+        return None, None if meta == found else Draft([], lambda _: [(("meta",), meta)])
 
     _persist(writer, work, time.monotonic() + timeout_s)
     if sharing:
@@ -200,10 +209,60 @@ def settle_meta(
         )
 
 
+def moved(state: ConfigState, meta: Meta, secret_key_id: str) -> Draft:
+    """``["meta"]`` of format 2 with ``secret_key_id``, and every webhook that can be read, sealed
+    with the key of ``state`` by the writer: one transaction. It moves a topic of format 1 to
+    format 2 (R18) and gives it another key (:func:`rotate_secret_key`). ``["meta"]`` comes first,
+    so that a reader of format 1 stops before the first sealed record."""
+    meta = dataclasses.replace(meta, format=FORMAT, secret_key_id=secret_key_id)
+    records: list[tuple[Key, Any]] = [(("meta",), meta)]
+    records += [(("webhook", hook.id), hook) for hook in state.webhooks()]
+    return Draft([], lambda _: records)
+
+
+@dataclass(frozen=True)
+class Rotated:
+    """What :func:`rotate_secret_key` did. ``unreadable``: ids of webhooks whose records could not
+    be read, and so were not sealed again."""
+
+    secret_key_id: str
+    webhooks: int
+    unreadable: list[str]
+
+
+def rotate_secret_key(writer: ConfigWriter, *, timeout_s: float = 60.0) -> Rotated:
+    """Seal every webhook again with the current key of the writer's state, and name that key in
+    ``["meta"]``: one transaction (R18). The state must hold the key of the topic too, as its
+    previous key. Raises :class:`StartRefused` if it does not, or there is no ``["meta"]``, or an
+    import has not ended; nothing is written then."""
+    topic = writer.config_topic
+    done: list[Rotated] = []
+
+    def work(state: ConfigState, operation: str) -> tuple[None, Draft | None]:
+        found, box = state.meta, state.box
+        if found is None:
+            raise StartRefused(
+                f'config topic {topic!r} holds no ["meta"]: there is no key to change'
+            )
+        if box is None:
+            raise StartRefused("a rotation needs the new key and the key of the topic")
+        check_key(topic, found, box)
+        check_no_import(topic, state)
+        new = key_id(box.current)
+        unreadable = sorted(str(key[1]) for key in state.broken if key[0] == "webhook")
+        done[:] = [Rotated(new, len(state.webhooks()), unreadable)]
+        return None, moved(state, found, new)
+
+    writer.run(work, timeout_s)
+    return done[-1]
+
+
 def check_settings(topic: str, state: ConfigState, expected: Meta) -> None:
-    """Raises :class:`StartRefused` if the topic belongs to other instances or to something else."""
+    """Raises :class:`StartRefused` if the topic belongs to other instances or to something else,
+    or its secrets are sealed with a key that ``state`` does not hold."""
     if state.meta is not None:
         check_meta(topic, state.meta, expected)
+        check_key(topic, state.meta, state.box)
     elif not state.empty:
         raise StartRefused(
             f"config topic {topic!r} holds records, but none with the key "
@@ -238,6 +297,22 @@ def check_meta(topic: str, found: Meta, expected: Meta) -> None:
         raise StartRefused(
             f"config topic {topic!r} belongs to instances with other settings: {'; '.join(wrong)}"
         )
+
+
+def check_key(topic: str, found: Meta, box: SecretBox | None) -> None:
+    """Raises :class:`StartRefused` if the topic is of format 2 and ``box`` does not hold its key.
+    The text names both key ids, never a key."""
+    if found.format < 2:
+        return
+    held = () if box is None else box.key_ids()
+    if found.secret_key_id in held:
+        return
+    here = " and ".join(held) or "none"
+    raise StartRefused(
+        f"config topic {topic!r} holds secrets sealed with the key {found.secret_key_id}, and this "
+        f"instance holds the key {here} (PATTERNSTUDIO_API_SECRET_KEY_FILE, and "
+        "--previous-secret-key-file during a rotation): start it with the key file of the others"
+    )
 
 
 def _shown(value: object) -> str:

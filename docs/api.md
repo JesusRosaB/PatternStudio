@@ -140,6 +140,17 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
 
 - The topic must have **one partition** and be compacted. The rules topic must have one partition too.
   `--config-topic` needs `--bootstrap`, and excludes `--db` and `PATTERNSTUDIO_API_DB` (exit code 2).
+- **Secrets at rest.** `--config-topic` needs `PATTERNSTUDIO_API_SECRET_KEY_FILE` (exit code 2 without it): a file
+  with 32 random bytes, or one line of their base64, the same file on every instance, mode 600
+  (`head -c 32 /dev/urandom > secret.key`). The URL, headers and signing secrets of each webhook are stored
+  encrypted with it (AES-256-GCM). The config topic names the id of its key (the first 8 bytes of its SHA-256, in
+  hex): an instance with another key ends with code 1, its log names both ids, and it writes nothing. The first
+  instance of 3.0 moves a topic of 2.1 to the new format in one transaction; instances of 2.1 do not read the topic
+  after that. `python -m patternstudio.api rotate-secret-key --bootstrap ... --config-topic TOPIC --new FILE`
+  encrypts every secret again with a new key, in one transaction. During a rotation the instances run with the
+  new key in `PATTERNSTUDIO_API_SECRET_KEY_FILE` and the old one in `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`
+  (or `serve --previous-secret-key-file FILE`). The steps, the old plain values of 2.1 and the loss of the key:
+  [Secret key](high-availability.md#secret-key). Without `--config-topic` the two variables are not used yet.
 - **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
   writes them into the topic, and they cannot be changed afterwards, with [one exception](#from-one-stream-to-a-shared-topic). One with other settings ends with code 1, and
   its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.
@@ -323,9 +334,9 @@ never lose a match this way.
 
 Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
-`WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP`, `SECRET_KEY_FILE` and `PREVIOUS_SECRET_KEY_FILE` (the
-key that encrypts webhook secrets at rest, and the key before it during a rotation) and the `AI_*` ones below. A malformed value, or a limit below 1, stops
-`serve` with exit code 2.
+`WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP`, `SECRET_KEY_FILE` and `PREVIOUS_SECRET_KEY_FILE` (see
+"Secrets at rest" below) and the `AI_*` ones below. A malformed value, or a limit below 1, stops `serve` with
+exit code 2.
 
 ## Errors
 

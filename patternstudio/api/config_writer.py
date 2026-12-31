@@ -385,7 +385,9 @@ class ConfigWriter:
         records = self._ask(
             change,
             barrier,
-            lambda: [(encode_key(key), encode_value(v)) for key, v in draft.config(by_id)],
+            lambda: [
+                (encode_key(key), encode_value(v, state.box)) for key, v in draft.config(by_id)
+            ],
         )
         last = self._store(change, self.config_topic, records)[-1] if records else barrier
         written = Written(value, last + 1, max(offsets) + 1 if offsets else None)

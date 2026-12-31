@@ -74,6 +74,7 @@ from patternstudio.api.config_writer import (
 )
 from patternstudio.api.errors import ApiError
 from patternstudio.api.limits import MAX_STRING_LEN
+from patternstudio.api.secret_box import SecretBox, key_id
 from patternstudio.api.webhooks import DRAIN_S, WebhookOut, WebhookRegistry, describe
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka import UNCONFIRMED_S, _confluent
@@ -556,16 +557,25 @@ def connect(
     import_from: Path | None = None,
     import_allow_removals: bool = False,
     max_text_len: int = MAX_STRING_LEN,
+    box: SecretBox,
 ) -> Replica:
-    """An instance that is ready to start. ``client_config`` holds connection options."""
+    """An instance that is ready to start. ``client_config`` holds connection options; ``box``
+    seals and opens the secrets of the webhooks, and its current key is that of the topic."""
     config = dict(client_config or {})
-    reader = ConfigFollower(bootstrap, config_topic, ConfigState(), config=config)
+    reader = ConfigFollower(bootstrap, config_topic, ConfigState(box), config=config)
     return Replica(
         reader,
         RulesFollower(bootstrap, rules_topic, RulesTopic(), config=config),
         ConfigWriter(bootstrap, config_topic, rules_topic, reader, client_config=config),
         Meta(
-            FORMAT, tuple(event_key_fields), events_topic, rules_topic, default_stream, shared, None
+            FORMAT,
+            tuple(event_key_fields),
+            events_topic,
+            rules_topic,
+            default_stream,
+            shared,
+            None,
+            secret_key_id=key_id(box.current),
         ),
         max_versions=max_versions,
         timeout_s=timeout_s,

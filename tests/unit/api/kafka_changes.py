@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from patternstudio.api.changes import Change
@@ -17,11 +18,21 @@ from patternstudio.api.config_store import (
 )
 from patternstudio.api.config_writer import ConfigWriter
 from patternstudio.api.replica import Replica
+from patternstudio.api.secret_box import SecretBox, key_id
 
 from .fake_log import BOOTSTRAP, FakeLog
 
 CONFIG, RULES = "cfg", "rules"
-META = Meta(FORMAT, ("k",), "ev", RULES, "default", False, None)
+KEY = bytes(range(32))  # a dummy key of the tests
+BOX = SecretBox(KEY)
+META = Meta(FORMAT, ("k",), "ev", RULES, "default", False, None, secret_key_id=key_id(KEY))
+
+
+def key_file(folder: Path, key: bytes = KEY) -> str:
+    """The path of a new key file with ``key`` in ``folder``, for PATTERNSTUDIO_API_SECRET_KEY_FILE."""
+    path = folder / f"secret-{key[:4].hex()}.key"
+    path.write_bytes(key)
+    return str(path)
 
 
 def follower_options(log: FakeLog) -> dict[str, Any]:
@@ -48,12 +59,14 @@ def replica(
     expected: Meta = META,
     *,
     monotonic: Callable[[], float] | None = None,
+    box: SecretBox | None = BOX,
     **kw: Any,
 ) -> Replica:
-    """One instance, not started. ``monotonic`` is the clock of its config reader."""
+    """One instance, not started. ``monotonic`` is the clock of its config reader; ``box`` holds
+    its secret keys."""
     options = {"max_versions": 100, "timeout_s": 5.0, "load_timeout_s": 3.0, "tend_every_s": 0.01}
     clock = {} if monotonic is None else {"monotonic": monotonic, "look": log.probe(monotonic)}
-    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **(follower_options(log) | clock))
+    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(box), **(follower_options(log) | clock))
     writer = ConfigWriter(BOOTSTRAP, CONFIG, RULES, reader, producer_factory=log.producer)
     return Replica(reader, rules_follower(log), writer, expected, **(options | kw))
 
@@ -66,8 +79,9 @@ class Instance:
         clock: Callable[[], int] | None = None,
         max_versions: int = 100,
         timeout_s: float = 60.0,
+        box: SecretBox | None = BOX,
     ) -> None:
-        self.state = ConfigState()
+        self.state = ConfigState(box)
         self.reader = ConfigFollower(
             *(BOOTSTRAP, CONFIG, self.state),
             **follower_options(log),

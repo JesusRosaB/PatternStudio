@@ -56,7 +56,7 @@ from patternstudio.runtime.kafka import KAFKA_ERROR_CODES
 
 from .conftest import TOKEN
 from .fake_log import BOOTSTRAP, FakeLog, Stop, kafka_error
-from .kafka_changes import CONFIG, META, RULES, follower_options, rules_follower
+from .kafka_changes import BOX, CONFIG, META, RULES, follower_options, rules_follower
 from .live_rules import threshold
 
 POSITION = "PatternStudio-Config-Position"
@@ -175,7 +175,7 @@ class _Reader:
 
 def _client(log: FakeLog, pausing: Pausing) -> TestClient:
     options = follower_options(log) | {"consumer_factory": pausing.consumer}
-    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(), **options)
+    reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(BOX), **options)
     writer = ConfigWriter(
         BOOTSTRAP, CONFIG, RULES, pausing.reader(reader), producer_factory=pausing.producer
     )

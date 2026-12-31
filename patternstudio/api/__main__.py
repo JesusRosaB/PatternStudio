@@ -68,6 +68,16 @@ format 3; a rule that this release refuses is copied as it is stored, and the lo
     python -m patternstudio.api export-db --bootstrap k1:9092 --config-topic patternstudio.config \\
         backup.db
 
+**Secrets at rest.** ``--config-topic`` needs ``PATTERNSTUDIO_API_SECRET_KEY_FILE`` (else exit code
+2): the webhooks are kept encrypted with that key (:mod:`patternstudio.api.secret_box`). During a
+rotation ``--previous-secret-key-file FILE`` (or ``PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE``)
+gives the key before it. ``rotate-secret-key --bootstrap ... --config-topic TOPIC --new FILE``
+encrypts every secret of the config topic again with the key in ``FILE``, in one transaction; it
+takes the old key from those two variables::
+
+    python -m patternstudio.api rotate-secret-key --bootstrap k1:9092 \\
+        --config-topic patternstudio.config --new new.key
+
 Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
 the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
 """
@@ -99,6 +109,7 @@ if TYPE_CHECKING:
     from patternstudio.api.backend import Backend
     from patternstudio.api.metrics import Metrics
     from patternstudio.api.replica import Replica
+    from patternstudio.api.secret_box import SecretBox
     from patternstudio.api.server import ApiServer
     from patternstudio.api.webhook_delivery import WebhookDelivery
     from patternstudio.runtime.certificates import CertificateWatch
@@ -242,6 +253,13 @@ def build_parser() -> argparse.ArgumentParser:
         "hold, instead of refusing the import",
     )
     s.add_argument(
+        "--previous-secret-key-file",
+        type=Path,
+        metavar="FILE",
+        help="with --config-topic, during a rotation of the secret key: the key before the one in "
+        "PATTERNSTUDIO_API_SECRET_KEY_FILE (default: PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE)",
+    )
+    s.add_argument(
         "--tls-cert",
         type=Path,
         metavar="FILE",
@@ -289,6 +307,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="key=value lines with the options to connect to Kafka (TLS, SASL)",
     )
     e.add_argument("file", type=Path, metavar="FILE", help="a file that does not exist yet")
+    r = sub.add_parser(
+        "rotate-secret-key",
+        help="encrypt the secrets of the config topic again with a new key, in one transaction",
+    )
+    r.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
+    r.add_argument("--config-topic", type=_topic, required=True, metavar="TOPIC")
+    r.add_argument(
+        "--kafka-config-file",
+        metavar="FILE",
+        help="key=value lines with the options to connect to Kafka (TLS, SASL)",
+    )
+    r.add_argument(
+        "--new",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help="the new key file; the old key is in PATTERNSTUDIO_API_SECRET_KEY_FILE or "
+        "PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE",
+    )
     return parser
 
 
@@ -370,7 +407,14 @@ def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
         return f"--config-topic and {same[0]} name the same topic"
     webhooks_topic = others.pop("--webhooks-topic")
     same = [option for option, topic in others.items() if topic == webhooks_topic]
-    return f"--webhooks-topic and {same[0]} name the same topic" if same else None
+    if same:
+        return f"--webhooks-topic and {same[0]} name the same topic"
+    if not settings.secret_key_file:
+        return (
+            f"--config-topic needs {KEY_VARIABLE}: a file with the secret key that encrypts the "
+            "secrets of the webhooks, the same on every instance"
+        )
+    return None
 
 
 def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | None:
@@ -381,6 +425,7 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
     from patternstudio.runtime.kafka_config import connection_config
 
     topic, stream, shared = events_source(args)
+    box = secret_box(settings)
     return connect(
         args.bootstrap,
         config_topic=args.config_topic,
@@ -395,7 +440,41 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
         import_from=args.import_db,
         import_allow_removals=args.import_allow_removals,
         max_text_len=settings.max_event_string_len,
+        box=box,
     )
+
+
+KEY_VARIABLE = "PATTERNSTUDIO_API_SECRET_KEY_FILE"
+PREVIOUS_KEY_VARIABLE = "PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE"
+
+
+def read_key(path: str, what: str) -> bytes:
+    """The key in the file ``path``. Raises ``ValueError`` with ``what`` and the path, never a
+    byte of the file."""
+    from patternstudio.api.secret_box import KeyFileError, load_key_file
+
+    try:
+        return load_key_file(Path(path))
+    except KeyFileError as exc:
+        raise ValueError(f"{what}: {exc}") from None
+    except OSError as exc:
+        raise ValueError(
+            f"{what} {path} cannot be read: {exc.strerror or type(exc).__name__}"
+        ) from None
+
+
+def secret_box(settings: Settings) -> SecretBox:
+    """The keys of the secrets at rest. Raises ``ValueError``."""
+    from patternstudio.api.secret_box import SecretBox
+
+    if not settings.secret_key_file:
+        raise ValueError(f"--config-topic needs {KEY_VARIABLE}: the secret key of the webhooks")
+    current = read_key(settings.secret_key_file, KEY_VARIABLE)
+    previous = None
+    if settings.previous_secret_key_file:
+        what = f"{PREVIOUS_KEY_VARIABLE} (or --previous-secret-key-file)"
+        previous = read_key(settings.previous_secret_key_file, what)
+    return SecretBox(current, previous)
 
 
 def build_backend(
@@ -699,6 +778,91 @@ def export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def rotate(args: argparse.Namespace, settings: Settings) -> int:
+    """``rotate-secret-key``; returns the exit code."""
+    from patternstudio.api.config_reader import ConfigFollower
+    from patternstudio.api.config_records import ConfigState
+    from patternstudio.api.config_repair import StartRefused, rotate_secret_key
+    from patternstudio.api.config_writer import (
+        ConfigWriter,
+        OutcomeUnknown,
+        RecordTooLarge,
+        RulesBusy,
+        WriterUnavailable,
+    )
+    from patternstudio.api.secret_box import SecretBox, key_id
+    from patternstudio.runtime.contracts import SourceError
+    from patternstudio.runtime.kafka import KafkaUnavailableError
+    from patternstudio.runtime.kafka_config import connection_config
+
+    _configure_logging()
+    try:
+        new = read_key(str(args.new), "--new")
+        held = [
+            read_key(path, what)
+            for path, what in (
+                (settings.secret_key_file, KEY_VARIABLE),
+                (settings.previous_secret_key_file, PREVIOUS_KEY_VARIABLE),
+            )
+            if path
+        ]
+        config = connection_config(args.kafka_config_file)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    old = [key for key in held if key != new]
+    if not old:
+        print(
+            f"error: the old key is needed in {KEY_VARIABLE} or {PREVIOUS_KEY_VARIABLE}, and it "
+            f"must differ from the new one ({key_id(new)})",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    state = ConfigState(SecretBox(new, old[0]))
+    try:
+        reader = ConfigFollower(args.bootstrap, args.config_topic, state, config=config)
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    writer: ConfigWriter | None = None
+    reader.start()
+    try:
+        if not reader.wait_loaded(ROTATE_TIMEOUT_S):
+            raise StartRefused(
+                reader.problem() or f"config topic {args.config_topic!r} was not read in time"
+            )
+        meta = state.meta
+        rules_topic = "" if meta is None else meta.rules_topic  # no rule is written
+        writer = ConfigWriter(
+            args.bootstrap, args.config_topic, rules_topic, reader, client_config=config
+        )
+        done = rotate_secret_key(writer, timeout_s=ROTATE_TIMEOUT_S)
+    except OutcomeUnknown as exc:
+        log.error("the rotation may or may not have been made; run it again: %s", exc)
+        return EXIT_FAILURE
+    except (StartRefused, SourceError, RulesBusy, WriterUnavailable, RecordTooLarge) as exc:
+        log.error("the secret key was not changed: %s", exc)
+        return EXIT_FAILURE
+    finally:
+        if writer is not None:
+            writer.close()
+        reader.stop()
+    if done.unreadable:
+        log.warning(
+            "webhooks whose records cannot be read keep the key they had (%d): %s",
+            *(len(done.unreadable), ", ".join(done.unreadable)),
+        )
+    log.info(
+        "config topic %r now uses the secret key %s: %d webhooks were encrypted again. Restart "
+        "the instances with it in %s, without a previous key",
+        *(args.config_topic, done.secret_key_id, done.webhooks, KEY_VARIABLE),
+    )
+    return EXIT_OK
+
+
+ROTATE_TIMEOUT_S = 60.0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)  # exits with 2 on invalid arguments
@@ -708,8 +872,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = Settings.from_env()
     except ValueError as exc:  # names the variable, not its value
         parser.error(str(exc))
+    if args.command == "rotate-secret-key":
+        if not settings.secret_key_file and not settings.previous_secret_key_file:
+            parser.error(f"rotate-secret-key needs the old key in {KEY_VARIABLE}")
+        return rotate(args, settings)
     if args.db is not None:
         settings = replace(settings, db_path=args.db)
+    if args.previous_secret_key_file is not None:
+        settings = replace(settings, previous_secret_key_file=str(args.previous_secret_key_file))
     problem = topic_problem(args, settings)
     if problem is not None:
         parser.error(problem)

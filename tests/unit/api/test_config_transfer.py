@@ -45,7 +45,16 @@ from patternstudio.api.store import SqliteRuleStore
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
 
 from .fake_log import BOOTSTRAP, FakeLog
-from .kafka_changes import CONFIG, META, RULES, Cluster, Instance, follower_options, replica
+from .kafka_changes import (
+    CONFIG,
+    META,
+    RULES,
+    Cluster,
+    Instance,
+    follower_options,
+    key_file,
+    replica,
+)
 from .live_rules import rule, threshold
 
 REPO = Path(__file__).resolve().parents[3]
@@ -729,7 +738,9 @@ def test_import_db_needs_a_config_topic(
     assert info.value.code == cli.EXIT_USAGE and "--import-db" in capsys.readouterr().err
 
 
-def test_import_db_reaches_the_replica(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_import_db_reaches_the_replica(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     seen: dict[str, Any] = {}
 
     def connect(bootstrap: str, **kw: Any) -> str:
@@ -738,7 +749,8 @@ def test_import_db_reaches_the_replica(db: Path, monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr("patternstudio.api.replica.connect", connect)
     argv = ["serve", "--bootstrap", "k:9092", "--config-topic", "cfg", "--import-db", str(db)]
-    assert cli.build_replica(cli.build_parser().parse_args(argv), cli.Settings()) == "made"
+    settings = cli.Settings(secret_key_file=key_file(tmp_path))
+    assert cli.build_replica(cli.build_parser().parse_args(argv), settings) == "made"
     assert seen["import_from"] == db
 
 
@@ -1157,16 +1169,18 @@ def test_once_imported_the_file_need_not_exist(
     imported(path, one)
     path.unlink()
     argv = ["serve", "--bootstrap", "k:9092", "--config-topic", "cfg", "--import-db", str(path)]
-    assert cli.topic_problem(cli.build_parser().parse_args(argv), cli.Settings()) is None
+    settings = cli.Settings(secret_key_file=key_file(tmp_path))
+    assert cli.topic_problem(cli.build_parser().parse_args(argv), settings) is None
     report = imported(path, cluster.instance())
     assert report.done_before and "already imported" in caplog.text
 
 
 def test_import_allow_removals_needs_import_db_and_reaches_the_replica(
-    db: Path, monkeypatch: pytest.MonkeyPatch
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    settings = cli.Settings(secret_key_file=key_file(tmp_path))
     argv = ["serve", "--bootstrap", "k:9092", "--config-topic", "cfg", "--import-allow-removals"]
-    problem = cli.topic_problem(cli.build_parser().parse_args(argv), cli.Settings())
+    problem = cli.topic_problem(cli.build_parser().parse_args(argv), settings)
     assert problem is not None and "--import-db" in problem
     seen: dict[str, Any] = {}
 
@@ -1176,5 +1190,5 @@ def test_import_allow_removals_needs_import_db_and_reaches_the_replica(
 
     monkeypatch.setattr("patternstudio.api.replica.connect", connect)
     argv += ["--import-db", str(db)]
-    assert cli.build_replica(cli.build_parser().parse_args(argv), cli.Settings()) == "made"
+    assert cli.build_replica(cli.build_parser().parse_args(argv), settings) == "made"
     assert seen["import_allow_removals"] is True

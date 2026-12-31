@@ -25,6 +25,9 @@ from cluster import CLUSTER, REPLICAS, make_topics
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 REPO = Path(__file__).resolve().parents[2]
 TOKEN = "integration-token-of-three-apis"
+SECRET_KEY = bytes(
+    range(32)
+)  # a dummy key; PATTERNSTUDIO_API_SECRET_KEY_FILE of an Api can name another
 DEADLINE_S = 90.0
 STOP: int = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
 NEW_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -129,6 +132,9 @@ class Api:
         self.process: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
+        key = self.log.parent / "secret.key"  # one for every instance of the test
+        if not key.exists():
+            key.write_bytes(SECRET_KEY)
         command = [
             sys.executable, *self.program, "serve", "--port", str(self.port),
             "--bootstrap", self.bootstrap, "--config-topic", self.topics["config"],
@@ -141,6 +147,7 @@ class Api:
             "PATTERNSTUDIO_API_TOKENS": TOKEN,
             "PATTERNSTUDIO_API_EVENT_KEY_FIELDS": "k",
             "PATTERNSTUDIO_API_ALLOW_PRIVATE_WEBHOOKS": "1",
+            "PATTERNSTUDIO_API_SECRET_KEY_FILE": str(key),
         }
         with self.log.open("ab") as out:
             self.process = subprocess.Popen(
