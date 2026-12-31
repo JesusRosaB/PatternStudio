@@ -269,7 +269,7 @@ token=$(sed -n 's/^PATTERNSTUDIO_API_TOKENS=//p' /etc/patternstudio/node.env)
 api=https://$(sed -n 's/^PATTERNSTUDIO_HOST=//p' /etc/patternstudio/node.env):8000/v2
 alias curl='curl --cacert /etc/patternstudio/certs/ca.pem'
 curl -X POST $api/rules -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
-  -d '{"ir_version": 2, "id": "first-test", "name": "First test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+  -d '{"ir_version": 3, "id": "first-test", "name": "First test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
 sleep 5
 curl -X POST $api/events -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
   -d '{"events": [{"sensor_id": "a", "temp": 95}]}'

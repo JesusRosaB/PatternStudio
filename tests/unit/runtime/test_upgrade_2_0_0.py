@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from patternstudio.ir.models import Rule
+from patternstudio.ir import Rule, upgrade
 from patternstudio.runtime import FileSnapshotStore
 from patternstudio.runtime.partition import PartitionRuntime
 
@@ -58,9 +58,17 @@ PATTERNS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
 
 
 def rules() -> dict[str, Rule]:
+    """The rules as 2.0.0 stored them (format 2), read by this release."""
     return {
-        i: Rule.model_validate(
-            {"id": i, "name": i, "partition_by": ["o"], "pattern": pattern, **extra}
+        i: upgrade(
+            {
+                "ir_version": 2,
+                "id": i,
+                "name": i,
+                "partition_by": ["o"],
+                "pattern": pattern,
+                **extra,
+            }
         )
         for i, (pattern, extra) in PATTERNS.items()
     }

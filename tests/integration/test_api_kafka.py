@@ -46,7 +46,7 @@ SETTLE_S = 5.0
 
 def _rule(rule_id: str, t: str) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rule_id,
         "name": rule_id,
         "partition_by": ["k"],

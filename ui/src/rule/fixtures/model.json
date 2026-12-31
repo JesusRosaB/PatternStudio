@@ -69,6 +69,9 @@
       },
       "until": {
         "default": null
+      },
+      "max_run_events": {
+        "default": null
       }
     },
     "Step": {
@@ -131,6 +134,9 @@
       },
       "value": {
         "required": true
+      },
+      "emit": {
+        "default": "on_close"
       }
     },
     "AllOf": {
@@ -154,7 +160,7 @@
     },
     "Rule": {
       "ir_version": {
-        "default": 2
+        "default": 3
       },
       "id": {
         "required": true
@@ -191,9 +197,6 @@
       },
       "cooldown_ms": {
         "default": 0
-      },
-      "output": {
-        "default": null
       }
     }
   },
@@ -259,6 +262,10 @@
       "ends_with",
       "regex",
       "exists"
+    ],
+    "WindowNode.emit": [
+      "on_close",
+      "every_event"
     ],
     "Rule.severity": [
       "info",

@@ -146,7 +146,7 @@ def test_ai_generate_failures_are_counted_by_fixed_reason() -> None:
 def test_rules_by_deploy_status_and_webhooks_are_exposed() -> None:
     c = mk()
     rule = {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "hot",
         "name": "Hot",
         "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "t", "op": ">", "value": 1}},

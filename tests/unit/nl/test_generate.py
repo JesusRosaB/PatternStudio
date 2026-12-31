@@ -31,7 +31,7 @@ class Scripted:
 
 def rule_dict(**extra: Any) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "hot",
         "name": "Hot",
         "severity": "warning",

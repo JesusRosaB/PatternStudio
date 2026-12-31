@@ -21,7 +21,7 @@ from tests.rules import paper_rules, window
 
 S = Settings()
 V2: dict[str, Any] = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "r1",
     "name": "hot",
     "pattern": {
@@ -43,7 +43,7 @@ def _err(payload: Any, settings: Settings = S) -> ApiError:
 def test_event_and_window_payloads_parse() -> None:
     assert parse_rule_payload(V2, S).id == "r1"
     r = parse_rule_payload(WINDOW, S)
-    assert r.ir_version == 2 and r.partition_by == ["sensor_id"]
+    assert r.ir_version == 3 and r.partition_by == ["sensor_id"]
     r = parse_rule_payload(WINDOW | {"partition_by": ["device"]}, S)
     assert r.partition_by == ["device"]
 
@@ -51,7 +51,7 @@ def test_event_and_window_payloads_parse() -> None:
 def test_unknown_format_and_non_object() -> None:
     e = _err({"id": "x", "name": "n"})
     assert (e.status, e.code) == (422, "unknown_rule_format")
-    assert _err({"ir_version": 3, "id": "x"}).code == "unknown_rule_format"
+    assert _err({"ir_version": 4, "id": "x"}).code == "unknown_rule_format"
     for bad in ([1], "s", 5, None):
         assert _err(bad).status == 422
 

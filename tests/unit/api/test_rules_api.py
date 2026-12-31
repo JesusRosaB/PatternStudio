@@ -59,7 +59,7 @@ def test_create_window_payload_is_stored_as_given(c: TestClient) -> None:
     r = c.post("/v2/rules", json=body)
     assert r.status_code == 201
     rule = r.json()["rule"]
-    assert rule["ir_version"] == 2 and rule["pattern"]["kind"] == "window"
+    assert rule["ir_version"] == 3 and rule["pattern"]["kind"] == "window"
     assert rule["partition_by"] == ["sensor_id"] and rule["severity"] == "warning"
     assert c.get("/v2/rules/old").json()["rule"] == rule
 
@@ -347,12 +347,14 @@ def test_validate_reports_errors_not_exceptions_and_never_stores(c: TestClient) 
     j = r.json()
     assert j["valid"] is True and j["errors"] == [] and j["warnings"] == []
     assert j["rule"] == Rule.model_validate(v2("ok")).model_dump(mode="json")
-    no_value = threshold("f", ">", None, id="v")
+    no_value = threshold("f", ">", None, id="v")  # R10: '>' needs a number
     j = c.post("/v2/rules/validate", json=no_value).json()
-    assert j["valid"] is True and j["rule"]["ir_version"] == 2
+    assert j["valid"] is False and "needs a number" in j["errors"][0]["message"]
+    j = c.post("/v2/rules/validate", json=threshold("f", "exists", None, id="v")).json()
+    assert j["valid"] is True and j["rule"]["ir_version"] == 3
     for bad in (
         {"id": "x"},
-        {"ir_version": 2, "id": "x", "name": "n", "pattern": {"kind": "nope"}},
+        {"ir_version": 3, "id": "x", "name": "n", "pattern": {"kind": "nope"}},
         [1],
         "str",
     ):
@@ -507,7 +509,7 @@ def test_templates_are_valid_v2_rules(c: TestClient) -> None:
     for key, rule in t.items():
         parsed = Rule.model_validate(rule)
         assert parsed.id == f"tpl_{key}"
-        assert rule["ir_version"] == 2
+        assert rule["ir_version"] == 3
         j = c.post("/v2/rules/validate", json=copy.deepcopy(rule)).json()
         assert j["valid"] is True, (key, j)
     assert t["order_payment_join"]["pattern"]["kind"] == "sequence"

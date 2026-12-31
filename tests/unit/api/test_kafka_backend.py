@@ -115,7 +115,7 @@ def test_apply_rule_produces_keyed_json_and_flushes(cluster: Cluster) -> None:
     r = rule(threshold("hot"))
     b.apply_rule(r)
     assert cluster.topic("ru") == [(b"hot", r.model_dump(mode="json"))]
-    assert cluster.topic("ru")[0][1]["ir_version"] == 2
+    assert cluster.topic("ru")[0][1]["ir_version"] == 3
     conf = cluster.producers[0].conf
     assert conf["acks"] == "all" and conf["enable.idempotence"] is True
     # a message the caller was told had failed must not be delivered much later

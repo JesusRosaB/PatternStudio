@@ -81,7 +81,7 @@ def _step(stream: str, mode: str = "match") -> dict[str, Any]:
 
 def _join(rule_id: str, within_ms: int, *steps: dict[str, Any]) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rule_id,
         "name": rule_id,
         "partition_by": ["order_id"],

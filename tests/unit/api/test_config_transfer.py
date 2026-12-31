@@ -51,15 +51,17 @@ from .live_rules import rule, threshold
 REPO = Path(__file__).resolve().parents[3]
 PERSIST = config_transfer._persist
 REFUSED = threshold("bad") | {"pattern": {"kind": "all_of", "items": []}}
-A_OF_2_0 = (
-    b'{"ir_version":2,"id":"a","name":"name-a","description":"third","severity":"info",'
+A_PUBLISHED = (
+    b'{"ir_version":3,"id":"a","name":"name-a","description":"third","severity":"info",'
     b'"enabled":true,"tags":[],"pattern":{"kind":"event","stream":"default","alias":null,'
     b'"where":{"kind":"cmp","field":"t","op":">","value":30}},"partition_by":[],'
     b'"time_semantics":"processing","allowed_lateness_ms":0,"skip":"skip_past_last",'
-    b'"cooldown_ms":0,"output":null}'
+    b'"cooldown_ms":0}'
 )
-"""What the API of 2.0.0 published for rule ``a`` of :func:`database`: stored bytes, so that a
-change of the IR does not change both sides of a comparison."""
+"""What the API publishes for rule ``a`` of :func:`database`: stored bytes, so that a change of the
+IR does not change both sides of a comparison. :func:`database` is written by this release, so its
+rows are in format 3; the bytes that 2.0 published (format 2) are read in the tests of the 2.1
+fixtures (Task 8 of 3.0)."""
 
 
 class Clock:
@@ -180,7 +182,7 @@ def test_rules_versions_streams_and_removals_arrive(
         "sensors": StreamSchema({"temp": "number"}, "of the hall"),
     }
     sent = published(cluster.log)
-    assert sent["a"] == A_OF_2_0
+    assert sent["a"] == A_PUBLISHED
     assert sent["off"] is None and sent["gone"] is None  # the removal is a tombstone
     assert json.loads(sent["bad"] or b"") == REFUSED
     offsets = {k.decode(): i for i, (k, _) in enumerate(cluster.log.committed(RULES)) if k}
@@ -230,8 +232,8 @@ def test_a_directory_that_cannot_be_written(
 def test_a_rule_equal_to_the_rules_topic_is_published_with_equal_content(
     cluster: Cluster, one: Instance, db: Path
 ) -> None:
-    """As 2.0 published it: the workers keep their open runs."""
-    there = A_OF_2_0
+    """As it was published: the workers keep their open runs."""
+    there = A_PUBLISHED
     cluster.log.append(RULES, b"a", there)
     imported(db, one)
     [*_, last] = [v for k, v in cluster.log.committed(RULES) if k == b"a"]
@@ -530,7 +532,7 @@ def test_the_start_imports_before_it_compares_the_topics(
     cluster: Cluster, db: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The upgrade: 2.0 wrote the rules topic, and the config topic is empty."""
-    cluster.log.append(RULES, b"a", A_OF_2_0)
+    cluster.log.append(RULES, b"a", A_PUBLISHED)
     cluster.log.append(RULES, b"stray", b"{}")  # neither in the file nor removed
     made = replica(cluster.log, import_from=db, import_allow_removals=True)
     made.start()
@@ -928,7 +930,7 @@ def test_the_option_takes_the_live_rules_away(cluster: Cluster, one: Instance, d
     report = imported(db, one, live_rules=["stray", "a"], allow_removals=True)
     assert report.removals == 2 and report.rules == 3
     sent = published(cluster.log)
-    assert sent["stray"] is None and sent["a"] == A_OF_2_0
+    assert sent["stray"] is None and sent["a"] == A_PUBLISHED
 
 
 def test_the_start_refuses_an_import_beside_live_rules_the_file_does_not_hold(

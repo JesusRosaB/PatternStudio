@@ -366,9 +366,9 @@ well as transactional producers`. It is harmless: both ways commit only what the
 
 Rules live in a compacted topic (default `patternstudio.rules`) with **exactly one partition**: a worker refuses any
 other number and exits with code 1. Key =
-`rule_id`, value = rule JSON (an IR v2 document with `ir_version` 2; a worker skips any other
-format, a rule of 1.x included); an empty value is a delete tombstone. `kind` is required on every pattern node and
-predicate of an IR v2 document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule without it is rejected. Every worker reads the topic from the beginning
+`rule_id`, value = rule JSON (a document of format 3, `ir_version` 3, or of format 2, which the worker upgrades to 3
+when it reads it; a worker skips any other format, a rule of 1.x included); an empty value is a delete tombstone.
+`kind` is required on every pattern node and predicate of a rule document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule without it is rejected. Every worker reads the topic from the beginning
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
 authoritative and rules restored from a snapshot that the feed does not know ("zombie" rules whose
@@ -1455,7 +1455,7 @@ the answer is 401.
 ```bash
 api=http://127.0.0.1:8000/v2
 curl -X POST $api/rules -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS" -H "Content-Type: application/json" \
-  -d '{"ir_version": 2, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+  -d '{"ir_version": 3, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
 docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
 curl -X POST $api/events -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS" -H "Content-Type: application/json" \
   -d '{"events": [{"sensor_id": "remote", "temp": 95}]}'
@@ -1468,7 +1468,7 @@ curl -X DELETE $api/rules/remote-test -H "Authorization: Bearer $PATTERNSTUDIO_A
 ```powershell
 $api = "http://127.0.0.1:8000/v2"
 $auth = @{ Authorization = "Bearer $env:PATTERNSTUDIO_API_TOKENS" }
-$rule = '{"ir_version": 2, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+$rule = '{"ir_version": 3, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
 Invoke-RestMethod "$api/rules" -Method Post -Headers $auth -ContentType "application/json" -Body $rule
 docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
 $events = '{"events": [{"sensor_id": "remote", "temp": 95}]}'

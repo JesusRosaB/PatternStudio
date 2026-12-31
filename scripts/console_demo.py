@@ -42,7 +42,7 @@ TOKEN = "demo-token"
 MINUTE = 60_000
 
 LOGINS: dict[str, Any] = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "failed-logins",
     "name": "Three failed logins",
     "description": "Someone may be guessing the password of a user.",
@@ -68,7 +68,7 @@ LOGINS: dict[str, Any] = {
 
 EXAMPLES: list[dict[str, Any]] = [
     {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "oven-too-hot",
         "name": "Oven too hot",
         "description": "The average temperature of an oven stays high.",
@@ -87,7 +87,7 @@ EXAMPLES: list[dict[str, Any]] = [
         },
     },
     {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "order-without-payment",
         "name": "Order without payment",
         "description": "Nobody paid the order in half an hour.",

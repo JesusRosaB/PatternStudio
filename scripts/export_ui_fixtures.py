@@ -98,7 +98,6 @@ SEQUENCE: Json = {
     "allowed_lateness_ms": 5000,
     "skip": "no_skip",
     "cooldown_ms": 60000,
-    "output": {},
     "pattern": {
         "kind": "sequence",
         "within_ms": 300000,
@@ -112,6 +111,7 @@ SEQUENCE: Json = {
                     "max": None,
                     "greedy": False,
                     "until": {"kind": "not", "item": _cmp("ip", "==", {"ref": "first.ip"})},
+                    "max_run_events": 500,
                 },
             },
             {"event": _event("auth", _cmp("status", "==", "mfa")), "mode": "not"},
@@ -147,6 +147,7 @@ GROUPS: Json = {
                         {"type": "session", "gap_ms": 60000},
                         stream="d",
                         where=_cmp("x", "exists"),
+                        emit="every_event",
                     ),
                 ],
             },

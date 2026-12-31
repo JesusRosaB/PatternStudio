@@ -165,7 +165,7 @@ def test_validate_in_spanish() -> None:
     assert "needs a list" in c.post("/v2/rules/validate", json=body).json()["errors"][0]["message"]
     r = c.post("/v2/rules/validate", json=body, headers=ES).json()["errors"][0]
     assert "necesita dos números" in r["message"]
-    missing = c.post("/v2/rules/validate", json={"ir_version": 2, "id": "x"}, headers=ES).json()
+    missing = c.post("/v2/rules/validate", json={"ir_version": 3, "id": "x"}, headers=ES).json()
     assert {e["message"] for e in missing["errors"]} == {"Falta este campo."}
 
 
@@ -208,7 +208,7 @@ def test_reasons_of_the_assistant_in_spanish() -> None:
     c, _ = mk_ai(Fake("no json here"), ai_max_attempts=1)
     out = c.post("/v2/ai-generate", json={"text": "hola"}, headers=ES).json()
     assert out["errors"] == ["La respuesta no tiene ningún objeto JSON."]
-    bad = '{"ir_version": 2, "pattern": {"kind": "sequence", "steps": []}}'
+    bad = '{"ir_version": 3, "pattern": {"kind": "sequence", "steps": []}}'
     c, _ = mk_ai(Fake(bad), ai_max_attempts=1)
     out = c.post("/v2/ai-generate", json={"text": "hola"}, headers=ES).json()
     assert out["errors"] == ["$: La secuencia no tiene pasos."]

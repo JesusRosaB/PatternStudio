@@ -128,7 +128,7 @@ This is the order without a payment, as JSON:
 
 ```json
 {
-  "ir_version": 2,
+  "ir_version": 3,
   "id": "unpaid-order",
   "name": "Order without payment",
   "severity": "warning",
@@ -217,7 +217,7 @@ You pass the events and the time; the engine returns the matches. No server, no 
 from patternstudio import Engine, Rule
 
 rule = Rule.model_validate({
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "two-hot",
     "name": "Two hot readings within a minute",
     "partition_by": ["sensor_id"],
@@ -264,7 +264,7 @@ needs none.
 ```bash
 curl -X POST http://127.0.0.1:8000/v2/rules \
   -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
-  -d '{"ir_version": 2, "id": "hot", "name": "Hot sensor", "severity": "critical",
+  -d '{"ir_version": 3, "id": "hot", "name": "Hot sensor", "severity": "critical",
        "partition_by": ["sensor_id"],
        "pattern": {"kind": "event",
                    "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
@@ -283,7 +283,7 @@ $api = "http://127.0.0.1:8000/v2"
 $auth = @{ Authorization = "Bearer dev-token" }
 
 $rule = @'
-{"ir_version": 2, "id": "hot-ps", "name": "Hot sensor (PowerShell)", "severity": "critical",
+{"ir_version": 3, "id": "hot-ps", "name": "Hot sensor (PowerShell)", "severity": "critical",
  "partition_by": ["sensor_id"],
  "pattern": {"kind": "event",
              "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
@@ -306,7 +306,7 @@ import time
 from patternstudio.sdk import Client
 
 rule = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "warm-room",
     "name": "Warm room",
     "partition_by": ["sensor_id"],

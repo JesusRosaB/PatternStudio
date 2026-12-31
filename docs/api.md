@@ -266,9 +266,10 @@ entries. A `validation_error` about the body or a parameter lists at most 20 `{"
 
 ## Rules
 
-A rule is an IR v2 document (`"ir_version": 2`). Any other body, a rule of 1.x (`window_type`, `logic`,
+A rule is a document of format 3 (`"ir_version": 3`). A document of format 2, as 2.x wrote it, is read
+too and upgraded to 3 (`patternstudio.ir.upgrade`). Any other body, a rule of 1.x (`window_type`, `logic`,
 `conditions`) included, gets 422 `unknown_rule_format` with the message
-`unknown rule format: a rule needs ir_version: 2`; `POST /v2/rules/validate` gives the same message in `errors`, and
+`unknown rule format: a rule needs ir_version: 3`; `POST /v2/rules/validate` gives the same message in `errors`, and
 so does the assistant for a reply in another format. `serve --import-db` does not import a row in another format and
 names it in its report with `unknown_rule_format`. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an
 existing rule and does not create one.
@@ -278,13 +279,13 @@ URL.
 **`kind` is required** on every pattern node and every predicate:
 
 ```json
-{"ir_version": 2, "id": "hot", "name": "Hot sensor", "partition_by": ["sensor_id"],
+{"ir_version": 3, "id": "hot", "name": "Hot sensor", "partition_by": ["sensor_id"],
  "pattern": {"kind": "event",
              "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
 ```
 
-The field `output` is reserved for alert templates. Nothing uses it yet, so a rule with a non-empty `output`
-is refused.
+A rule of format 3 has no field `output`: a rule that has one is refused. The upgrade of a format 2 rule drops
+its empty `output`.
 
 **Two people, one rule.** A `PUT` wins over a change that somebody else made in the meantime. To avoid that,
 send back what you read of the stored rule, as `?expected_version=3&expected_updated_at_ms=1766660000000`: if it

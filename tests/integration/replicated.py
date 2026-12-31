@@ -40,7 +40,7 @@ def wait(condition: Callable[[], Any], what: str, limit_s: float = DEADLINE_S) -
 def rule(rule_id: str, t: str, **extra: Any) -> dict[str, Any]:
     """An alert for each event with this ``t``; the events have the key field ``k``."""
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rule_id,
         "name": rule_id,
         "partition_by": ["k"],

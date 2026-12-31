@@ -57,7 +57,7 @@ STATE_TOPIC = {
 def _rule(rule_id: str, t: str) -> bytes:
     return json.dumps(
         {
-            "ir_version": 2,
+            "ir_version": 3,
             "id": rule_id,
             "name": rule_id,
             "pattern": {

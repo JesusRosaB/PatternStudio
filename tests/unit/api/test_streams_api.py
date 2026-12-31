@@ -68,7 +68,7 @@ def test_streams_persist_in_sqlite_file(tmp_path) -> None:  # type: ignore[no-un
     c1.post(
         "/v2/rules",
         json={
-            "ir_version": 2,
+            "ir_version": 3,
             "id": "r",
             "name": "r",
             "pattern": {"kind": "event"},

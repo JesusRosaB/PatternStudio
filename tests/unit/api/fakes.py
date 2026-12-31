@@ -16,7 +16,7 @@ from .conftest import TOKEN
 
 H = {"Authorization": f"Bearer {TOKEN}"}
 GOOD_RULE: dict[str, Any] = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "hot",
     "name": "Hot",
     "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "t", "op": ">", "value": 80}},
@@ -71,7 +71,7 @@ class Fake:
 
 def v2(rid: str = "r1", name: str | None = None, **extra: Any) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rid,
         "name": name or f"name-{rid}",
         "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "t", "op": ">", "value": 1}},
@@ -90,7 +90,7 @@ def seq_rule(rid: str = "seq") -> dict[str, Any]:
         }
 
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rid,
         "name": f"n-{rid}",
         "partition_by": ["k"],

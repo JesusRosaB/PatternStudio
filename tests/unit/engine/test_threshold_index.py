@@ -248,10 +248,8 @@ def _random_rule(rng: random.Random, rule_id: str) -> Rule:
     odd = rng.choice(
         [
             _cmp("temp", "==", 10),
-            _cmp("temp", ">", "50"),  # string target: not indexed
-            _cmp("temp", ">", True),  # bool target: not indexed
+            # a text, boolean or infinite target is refused by validation since 3.0 (R10)
             _cmp("temp", ">", HUGE),  # float() overflows: never matches
-            _cmp("temp", "<", float("inf")),
             _cmp("temp", "between", [0, 50]),
             {"kind": "and", "items": [_cmp("temp", ">", 10), _cmp("hum", "<", 50)]},
             None,

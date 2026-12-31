@@ -38,7 +38,7 @@ class BlockingDeployer:
 
 def body(desc: str) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "a",
         "name": "a",
         "description": desc,

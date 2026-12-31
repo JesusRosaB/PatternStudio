@@ -110,6 +110,7 @@ from patternstudio.engine.predicates import Compiled
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.engine.threshold_index import ThresholdIndex, event_number
 from patternstudio.ir.models import Rule
+from patternstudio.ir.upgrade import upgrade
 
 PartitionKey = tuple[Any, ...]
 HeapEntry = tuple[int, int, PartitionKey]  # (deadline, unique tick, key): keys never compared
@@ -1195,7 +1196,7 @@ def _build_restore(snap: dict[str, Any], ttl_ms: int | None, now_ms: int | None)
         stats[str(name)] = value
     rules: dict[str, Rule] = {}
     for data in snap["rules"]:
-        rule = Rule.model_validate(data)
+        rule = upgrade(data)  # a snapshot of 2.x holds rules of format 2
         if rule.id in rules:
             raise ValueError(f"invalid snapshot: duplicate rule id {rule.id!r}")
         rules[rule.id] = rule

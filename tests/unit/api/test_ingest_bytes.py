@@ -108,7 +108,7 @@ def test_other_routes_do_not_count() -> None:
         try:
             waiting = spawn(lambda: c.post("/v2/events", json=json.loads(batch(15_000))))
             until(lambda: len(cluster.producers[1].queue) == EVENTS)
-            r = c.post("/v2/validate", json={"ir_version": 2, "id": "a", "name": "a"})
+            r = c.post("/v2/validate", json={"ir_version": 3, "id": "a", "name": "a"})
             assert r.status_code != 503
         finally:
             cluster.stuck = False

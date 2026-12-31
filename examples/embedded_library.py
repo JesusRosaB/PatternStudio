@@ -19,7 +19,7 @@ from patternstudio import Engine, Match, Rule
 
 # ``kind`` is required on every pattern and predicate node
 OVERHEATING = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "overheating",
     "name": "Three hot readings in a row",
     "severity": "critical",
@@ -41,7 +41,7 @@ OVERHEATING = {
 }
 
 UNPAID_ORDER = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "unpaid-order",
     "name": "Order without payment in 10 minutes",
     "severity": "warning",

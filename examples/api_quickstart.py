@@ -33,7 +33,7 @@ ALERT_WAIT_S = 10.0
 def overheating_rule(rule_id: str) -> dict[str, Any]:
     """Two readings above 80 of one sensor within a minute."""
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rule_id,
         "name": f"Overheating ({rule_id})",
         "severity": "critical",

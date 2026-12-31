@@ -1,11 +1,11 @@
-"""Semantic validation of IR v2 rules."""
+"""Semantic validation of rules (format 3)."""
 
 from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -32,8 +32,35 @@ MAX_SEQUENCE_EVENTS = 1000
 """Most events the steps of one sequence may name (:func:`named_events`)."""
 
 
+Code = Literal["invalid_rule", "invalid_literal", "regex_unsupported"]
+
+
 class RuleValidationError(ValueError):
-    """Raised when a rule is structurally valid but semantically invalid."""
+    """Raised when a rule is structurally valid but semantically invalid.
+
+    ``code`` names the kind of problem: ``invalid_literal`` for a value that its operator cannot
+    compare (R10), ``regex_unsupported`` for a pattern that :data:`REGEX_CHECK` refuses, and
+    ``invalid_rule`` for anything else. ``path`` is where, as dotted keys and indices of the rule
+    document (``pattern.where.value``), or ``$`` for the whole rule.
+    """
+
+    def __init__(self, message: str, code: Code = "invalid_rule", path: str = "$") -> None:
+        super().__init__(message)
+        self.code: Code = code
+        self.path = path
+
+
+def _no_regex_check(pattern: str) -> None:
+    """Accept every pattern (the engine compiles it and refuses what Python cannot)."""
+
+
+REGEX_CHECK: Callable[[str], None] = _no_regex_check
+"""Called with each ``regex`` literal of a rule; a ``ValueError`` it raises refuses the rule as
+``regex_unsupported`` with its message. A hook: Task 32 of 3.0 sets it to the RE2 check. Assign
+``patternstudio.ir.validate.REGEX_CHECK``; a name imported from here would not see the change."""
+
+NUMERIC_OPS = frozenset({">", ">=", "<", "<="})
+"""Operators that compare numbers: their literal must be a number (``bool`` is not one)."""
 
 
 def _refs(pred: Predicate | None) -> list[str]:
@@ -48,42 +75,68 @@ def _refs(pred: Predicate | None) -> list[str]:
     return []
 
 
-def _number(x: Any) -> float:
-    try:
-        return float(x)
-    except (TypeError, ValueError, OverflowError):
-        return math.nan
+def is_number(x: Any) -> bool:
+    """A JSON number: an ``int`` (not ``bool``) or a finite ``float`` (not NaN or infinite)."""
+    if isinstance(x, bool):
+        return False
+    return isinstance(x, int) or (isinstance(x, float) and math.isfinite(x))
 
 
-def _check_value(op: str, value: Any, where: str) -> None:
-    """Refuse bounds that ``between`` can never match (and that always hold under ``not``).
-
-    The other operators accept any literal: stored rules with a missing or non-numeric value exist.
-    """
+def _check_value(op: str, value: Any, where: str, path: str) -> None:
+    """Refuse literals that their operator cannot compare (R10): numeric operators take a number,
+    ``between`` a list of two numbers, low bound first. ``regex`` goes to :data:`REGEX_CHECK`."""
+    if op in NUMERIC_OPS and not is_number(value):
+        raise RuleValidationError(
+            f"{op!r} in {where} needs a number, not {_kind(value)}", "invalid_literal", path
+        )
     if op == "between":
-        bounds = [_number(x) for x in value] if isinstance(value, list) else []
-        if len(bounds) != 2 or any(math.isnan(b) for b in bounds):
-            raise RuleValidationError(f"'between' in {where} needs a list of two numbers")
-        if bounds[0] > bounds[1]:
-            raise RuleValidationError(f"'between' in {where} needs the low bound first")
+        if not (isinstance(value, list) and len(value) == 2 and all(map(is_number, value))):
+            raise RuleValidationError(
+                f"'between' in {where} needs a list of two numbers", "invalid_literal", path
+            )
+        if value[0] > value[1]:
+            raise RuleValidationError(
+                f"'between' in {where} needs the low bound first", "invalid_literal", path
+            )
+    if op == "regex" and isinstance(value, str):
+        try:
+            REGEX_CHECK(value)
+        except ValueError as exc:
+            raise RuleValidationError(
+                f"regex in {where} is not supported: {exc}", "regex_unsupported", path
+            ) from None
 
 
-def _check_pred(pred: Predicate | None, scope: set[str] | None, where: str) -> None:
-    _check_refs(pred, scope, where)
-    _check_conditions(pred, where)
+def _kind(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, (int, float)):
+        return "a number that is not finite"
+    return "a list" if isinstance(value, list) else "an object"
 
 
-def _check_conditions(pred: Predicate | None, where: str) -> None:
+def _check_pred(pred: Predicate | None, scope: set[str] | None, where: str, path: str) -> None:
+    _check_refs(pred, scope, where, path)
+    _check_conditions(pred, where, path)
+
+
+def _check_conditions(pred: Predicate | None, where: str, path: str) -> None:
     if isinstance(pred, Cmp):
-        if not isinstance(pred.value, Ref):  # a ref may name a list
-            _check_value(pred.op, pred.value, where)
+        if not isinstance(pred.value, Ref):  # a ref may name a list or a number
+            _check_value(pred.op, pred.value, where, f"{path}.value")
     elif isinstance(pred, (And, Or)):
         if not pred.items:
-            raise RuleValidationError(f"{pred.kind!r} in {where} needs at least one condition")
-        for item in pred.items:
-            _check_conditions(item, where)
+            raise RuleValidationError(
+                f"{pred.kind!r} in {where} needs at least one condition", path=f"{path}.items"
+            )
+        for i, item in enumerate(pred.items):
+            _check_conditions(item, where, f"{path}.items.{i}")
     elif isinstance(pred, Not):
-        _check_conditions(pred.item, where)
+        _check_conditions(pred.item, where, f"{path}.item")
 
 
 def refusal(exc: ValidationError) -> str | None:
@@ -99,7 +152,7 @@ def refusal(exc: ValidationError) -> str | None:
 _DEFAULT_ALIAS = re.compile(r"^step_\d+$")
 
 
-def _check_refs(pred: Predicate | None, scope: set[str] | None, where: str) -> None:
+def _check_refs(pred: Predicate | None, scope: set[str] | None, where: str, path: str) -> None:
     """Refs in ``pred`` must name an alias bound earlier in the same sequence.
 
     ``scope`` is None where no bindings exist at evaluation time (an event pattern outside a
@@ -112,45 +165,50 @@ def _check_refs(pred: Predicate | None, scope: set[str] | None, where: str) -> N
     if scope is None:
         raise RuleValidationError(
             f"reference {refs[0]!r} in {where}: Refs are only allowed inside a sequence, "
-            "to an alias bound by an earlier step"
+            "to an alias bound by an earlier step",
+            path=path,
         )
     for ref in refs:
         alias, _, name = ref.partition(".")
         if not name:
-            raise RuleValidationError(f"reference {ref!r} must have the form 'alias.field'")
+            raise RuleValidationError(
+                f"reference {ref!r} must have the form 'alias.field'", path=path
+            )
         if alias not in scope:
-            raise RuleValidationError(f"reference to unknown or later alias: {ref!r}")
+            raise RuleValidationError(f"reference to unknown or later alias: {ref!r}", path=path)
 
 
-def _define(alias: str | None, aliases: set[str]) -> None:
+def _define(alias: str | None, aliases: set[str], path: str) -> None:
     if alias is None:
         return
     if _DEFAULT_ALIAS.match(alias):
         raise RuleValidationError(
-            f"alias {alias!r} is reserved: 'step_<n>' names unaliased sequence steps"
+            f"alias {alias!r} is reserved: 'step_<n>' names unaliased sequence steps", path=path
         )
     if alias in aliases:
-        raise RuleValidationError(f"duplicate alias: {alias!r}")
+        raise RuleValidationError(f"duplicate alias: {alias!r}", path=path)
     aliases.add(alias)
 
 
-def _check_node(node: PatternNode, aliases: set[str]) -> None:
+def _check_node(node: PatternNode, aliases: set[str], path: str) -> None:
     """``aliases``: every alias defined so far in the rule (aliases are unique per rule,
-    because composite matches merge the bindings of their children)."""
+    because composite matches merge the bindings of their children). ``path``: of ``node``."""
     if isinstance(node, EventNode):
-        _check_pred(node.where, None, "an event pattern outside a sequence")
-        _define(node.alias, aliases)
+        _check_pred(node.where, None, "an event pattern outside a sequence", f"{path}.where")
+        _define(node.alias, aliases, f"{path}.alias")
     elif isinstance(node, SequenceNode):
-        _check_sequence(node, aliases)
+        _check_sequence(node, aliases, path)
     elif isinstance(node, WindowNode):
-        _check_window(node)
+        _check_window(node, path)
     elif isinstance(node, (AllOf, AnyOf)):
         if not node.items:
-            raise RuleValidationError("composite pattern must have at least one item")
+            raise RuleValidationError(
+                "composite pattern must have at least one item", path=f"{path}.items"
+            )
         if isinstance(node, AllOf) and node.within_ms is not None and node.within_ms <= 0:
-            raise RuleValidationError("all_of within_ms must be positive")
-        for item in node.items:
-            _check_node(item, aliases)
+            raise RuleValidationError("all_of within_ms must be positive", path=f"{path}.within_ms")
+        for i, item in enumerate(node.items):
+            _check_node(item, aliases, f"{path}.items.{i}")
 
 
 def named_events(steps: Iterable[Step]) -> int:
@@ -164,66 +222,99 @@ def named_events(steps: Iterable[Step]) -> int:
     return total
 
 
-def _check_sequence(node: SequenceNode, aliases: set[str]) -> None:
+def _check_quantifier(q: Quantifier, scope: set[str], path: str) -> None:
+    if q.min < 0:
+        raise RuleValidationError("quantifier min must be >= 0", path=f"{path}.min")
+    if q.max is not None and q.min > q.max:
+        raise RuleValidationError("quantifier min must be <= max", path=f"{path}.min")
+    if q.max is not None and q.max < 1:
+        raise RuleValidationError("quantifier max must be >= 1 (or None)", path=f"{path}.max")
+    if q.max_run_events is not None:
+        if q.max is not None:
+            raise RuleValidationError(
+                "max_run_events bounds a step without max: leave it out when max is set",
+                path=f"{path}.max_run_events",
+            )
+        if q.max_run_events < 1:
+            raise RuleValidationError(
+                "quantifier max_run_events must be >= 1", path=f"{path}.max_run_events"
+            )
+    _check_pred(q.until, scope, "a quantifier 'until'", f"{path}.until")
+
+
+def _check_sequence(node: SequenceNode, aliases: set[str], path: str) -> None:
     if not node.steps:
-        raise RuleValidationError("sequence must have at least one step")
+        raise RuleValidationError("sequence must have at least one step", path=f"{path}.steps")
     if node.within_ms is not None and node.within_ms <= 0:
-        raise RuleValidationError("within_ms must be positive")
+        raise RuleValidationError("within_ms must be positive", path=f"{path}.within_ms")
     if node.steps[0].mode == "not":
-        raise RuleValidationError("a sequence must start with a 'match' step, not a 'not' step")
+        raise RuleValidationError(
+            "a sequence must start with a 'match' step, not a 'not' step", path=f"{path}.steps.0"
+        )
     scope: set[str] = set()  # aliases a Ref may use: earlier steps of THIS sequence
-    for step in node.steps:
+    for i, step in enumerate(node.steps):
+        at = f"{path}.steps.{i}"
         ev = step.event
         if step.mode == "not" and ev.alias is not None:
-            raise RuleValidationError("a 'not' step may not define an alias")
+            raise RuleValidationError("a 'not' step may not define an alias", path=f"{at}.event")
         if step.mode == "not" and step.quantifier not in (None, Quantifier()):
-            raise RuleValidationError("a 'not' step may not have a quantifier")
-        q = step.quantifier
-        if q is not None:
-            if q.min < 0:
-                raise RuleValidationError("quantifier min must be >= 0")
-            if q.max is not None and q.min > q.max:
-                raise RuleValidationError("quantifier min must be <= max")
-            if q.max is not None and q.max < 1:
-                raise RuleValidationError("quantifier max must be >= 1 (or None)")
-            _check_pred(q.until, scope, "a quantifier 'until'")
-        _check_pred(ev.where, scope, "a sequence step")
-        _define(ev.alias, aliases)
+            raise RuleValidationError(
+                "a 'not' step may not have a quantifier", path=f"{at}.quantifier"
+            )
+        if step.quantifier is not None:
+            _check_quantifier(step.quantifier, scope, f"{at}.quantifier")
+        _check_pred(ev.where, scope, "a sequence step", f"{at}.event.where")
+        _define(ev.alias, aliases, f"{at}.event.alias")
         if ev.alias is not None:
             scope.add(ev.alias)
     if named_events(node.steps) > MAX_SEQUENCE_EVENTS:
         raise RuleValidationError(
             f"the quantifiers of a sequence may add up to at most {MAX_SEQUENCE_EVENTS} events "
-            "(count larger numbers with a window)"
+            "(count larger numbers with a window)",
+            path=f"{path}.steps",
         )
     last = node.steps[-1]
     if last.mode == "not" and node.within_ms is None:
-        raise RuleValidationError("a trailing 'not' step requires within_ms")
+        raise RuleValidationError(
+            "a trailing 'not' step requires within_ms", path=f"{path}.within_ms"
+        )
 
 
-def _check_window(node: WindowNode) -> None:
-    _check_pred(node.where, None, "a window 'where'")
+def _check_window(node: WindowNode, path: str) -> None:
+    _check_pred(node.where, None, "a window 'where'", f"{path}.where")
     if isinstance(node.value, Ref) or (isinstance(node.value, dict) and "ref" in node.value):
-        raise RuleValidationError("a window 'value' must be a literal, not a reference")
-    _check_value(node.op, node.value, "a window")
+        raise RuleValidationError(
+            "a window 'value' must be a literal, not a reference", path=f"{path}.value"
+        )
+    _check_value(node.op, node.value, "a window", f"{path}.value")
     w = node.window
     if w.type == "session":
         if w.gap_ms is None or w.gap_ms <= 0:
-            raise RuleValidationError("session window requires positive gap_ms")
+            raise RuleValidationError(
+                "session window requires positive gap_ms", path=f"{path}.window.gap_ms"
+            )
     elif w.size_ms is None or w.size_ms <= 0:
-        raise RuleValidationError(f"{w.type} window requires positive size_ms")
+        raise RuleValidationError(
+            f"{w.type} window requires positive size_ms", path=f"{path}.window.size_ms"
+        )
+    if w.type == "sliding" and node.emit == "on_close":
+        raise RuleValidationError(
+            "a sliding window alerts at every event: 'on_close' is for tumbling and session "
+            "windows",
+            path=f"{path}.emit",
+        )
     if node.agg not in AGGREGATORS:
-        raise RuleValidationError(f"unknown aggregator: {node.agg!r}")
+        raise RuleValidationError(f"unknown aggregator: {node.agg!r}", path=f"{path}.agg")
 
 
 def validate_rule(rule: Rule) -> None:
     """Raise RuleValidationError if the rule is semantically invalid."""
     if rule.cooldown_ms < 0:
-        raise RuleValidationError("cooldown_ms must be >= 0")
+        raise RuleValidationError("cooldown_ms must be >= 0", path="cooldown_ms")
     if rule.allowed_lateness_ms < 0:
-        raise RuleValidationError("allowed_lateness_ms must be >= 0")
+        raise RuleValidationError("allowed_lateness_ms must be >= 0", path="allowed_lateness_ms")
     if len(set(rule.partition_by)) != len(rule.partition_by):
-        raise RuleValidationError(f"duplicate partition_by field in {rule.partition_by!r}")
-    if rule.output:  # accepting it would promise alerts with a content that no part of v2 makes
-        raise RuleValidationError("'output' is reserved and not supported yet: leave it out")
-    _check_node(rule.pattern, set())
+        raise RuleValidationError(
+            f"duplicate partition_by field in {rule.partition_by!r}", path="partition_by"
+        )
+    _check_node(rule.pattern, set(), "pattern")

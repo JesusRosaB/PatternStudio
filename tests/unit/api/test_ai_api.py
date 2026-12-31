@@ -30,7 +30,7 @@ def test_valid_response_shape_and_never_stores_or_deploys() -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["valid"] is True and body["attempts"] == 1 and body["errors"] == []
-    assert body["rule"]["id"] == "hot" and body["rule"]["ir_version"] == 2
+    assert body["rule"]["id"] == "hot" and body["rule"]["ir_version"] == 3
     assert set(body["explanation"]) == {"summary", "steps", "notes"}
     assert c.get("/v2/rules").json()["rules"] == []  # the rule was not stored
     assert deployer.applied == [] and deployer.removed == []

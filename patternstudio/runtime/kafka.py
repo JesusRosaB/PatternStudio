@@ -100,8 +100,8 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     :class:`SourceError`; if the settings cannot be read it warns
     (:func:`check_topic_keeps_everything`). Message key = ``rule_id``
     (UTF-8), empty or ``None`` value = delete tombstone, otherwise the rule JSON: a document with
-    ``ir_version`` 2 (or without ``ir_version`` but with a ``pattern``) is an IR v2 rule; anything
-    else, a rule of 1.x included, is invalid (:func:`parse_rule_document`). JSON is strict
+    ``ir_version`` 3, or 2 (or without ``ir_version`` but with a ``pattern``), upgraded to 3;
+    anything else, a rule of 1.x included, is invalid (:func:`parse_rule_document`). JSON is strict
     (``NaN``/``Infinity`` rejected); duplicate object keys keep the last value. An invalid
     message (no key, bad UTF-8/JSON, invalid rule, key not equal to the rule's ``id``) is
     logged and skipped (``invalid``): the previous version of that rule stays active.
@@ -211,7 +211,8 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from patternstudio.engine.match import Match
-from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule, is_current_ir
+from patternstudio.ir.models import Rule
+from patternstudio.ir.upgrade import upgrade
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.contracts import (
     CommitFailedError,
@@ -1036,11 +1037,12 @@ def _reject_constant(name: str) -> NoReturn:
 
 
 def parse_rule_document(doc: Mapping[str, Any]) -> Rule:
-    """An IR v2 rule from ``doc`` (``ir_version`` 2, or a ``pattern`` without ``ir_version``).
-    Raises ``ValueError`` for anything else, a rule of 1.x included."""
-    if not (is_current_ir(doc) or ("ir_version" not in doc and "pattern" in doc)):
-        raise ValueError(UNKNOWN_RULE_FORMAT)
-    return Rule.model_validate(dict(doc))
+    """The rule of format 3 that ``doc`` says: ``ir_version`` 3, or 2 (upgraded, also when a
+    document with a ``pattern`` has no ``ir_version``). Raises ``ValueError``
+    (:class:`~patternstudio.ir.UpgradeError`) for anything else, a rule of 1.x included."""
+    if "ir_version" not in doc and "pattern" in doc:
+        doc = {**doc, "ir_version": 2}
+    return upgrade(doc)
 
 
 COUNT_CHECK_S = 60.0

@@ -1,4 +1,4 @@
-"""PatternStudio IR v2: rule models and semantic validation."""
+"""PatternStudio rules: models of format 3, semantic validation and the upgrade from format 2."""
 
 from patternstudio.ir.models import (
     AGGREGATORS,
@@ -23,6 +23,7 @@ from patternstudio.ir.models import (
     WindowSpec,
     is_current_ir,
 )
+from patternstudio.ir.upgrade import UpgradeError, upgrade
 from patternstudio.ir.validate import RuleValidationError, validate_rule
 
 __all__ = [
@@ -45,8 +46,10 @@ __all__ = [
     "RuleValidationError",
     "SequenceNode",
     "Step",
+    "UpgradeError",
     "WindowNode",
     "WindowSpec",
     "is_current_ir",
+    "upgrade",
     "validate_rule",
 ]

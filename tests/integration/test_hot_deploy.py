@@ -51,7 +51,7 @@ APPLIED_S = 5.0
 
 
 def _rule(rule_id: str, pattern: dict[str, Any], **extra: Any) -> dict[str, Any]:
-    head = {"ir_version": 2, "id": rule_id, "name": rule_id, "partition_by": ["o"]}
+    head = {"ir_version": 3, "id": rule_id, "name": rule_id, "partition_by": ["o"]}
     return {**head, "pattern": pattern, **extra}
 
 

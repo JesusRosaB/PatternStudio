@@ -43,7 +43,7 @@ def client(store: Any = None) -> TestClient:
 
 
 def rule(pattern: dict[str, Any], rid: str = "r1") -> dict[str, Any]:
-    return {"ir_version": 2, "id": rid, "name": f"n-{rid}", "pattern": pattern}
+    return {"ir_version": 3, "id": rid, "name": f"n-{rid}", "pattern": pattern}
 
 
 def pred_chain(depth: int, leaf: dict[str, Any]) -> dict[str, Any]:
@@ -193,18 +193,18 @@ def test_unknown_shape_raw_depth_and_node_caps() -> None:
 def test_lone_surrogate_nan_and_overflow_are_422() -> None:
     c = client()
     r = c.post(
-        "/v2/rules", content='{"ir_version":2,"id":"s","name":"\\ud800","pattern":{"kind":"event"}}'
+        "/v2/rules", content='{"ir_version":3,"id":"s","name":"\\ud800","pattern":{"kind":"event"}}'
     )
     assert r.status_code == 422
     r = c.post(
         "/v2/rules/validate",
-        content='{"ir_version":2,"id":"s","name":"\\ud800x","pattern":{"kind":"event"}}',
+        content='{"ir_version":3,"id":"s","name":"\\ud800x","pattern":{"kind":"event"}}',
     )
     assert r.status_code == 200 and r.json()["valid"] is False
-    key = '{"ir_version":2,"id":"s","name":"n","pattern":{"kind":"event"},"output":{"\\udc00":1}}'
+    key = '{"ir_version":3,"id":"s","name":"n","pattern":{"kind":"event"},"output":{"\\udc00":1}}'
     assert c.post("/v2/rules", content=key).status_code == 422
     nan = (
-        '{"ir_version":2,"id":"n","name":"n","pattern":{"kind":"event","where":'
+        '{"ir_version":3,"id":"n","name":"n","pattern":{"kind":"event","where":'
         '{"kind":"cmp","field":"f","op":">","value":NaN}}}'
     )
     r = c.post("/v2/rules", content=nan)
@@ -214,7 +214,7 @@ def test_lone_surrogate_nan_and_overflow_are_422() -> None:
     assert r.status_code == 200 and r.json()["valid"] is False
     assert c.put("/v2/rules/n", content=nan.replace("NaN", "-Infinity")).status_code == 422
     window = (
-        '{"ir_version":2,"id":"o","name":"o","pattern":{"kind":"window","field":"f",'
+        '{"ir_version":3,"id":"o","name":"o","pattern":{"kind":"window","field":"f",'
         '"window":{"type":"sliding","size_ms":1e999},"agg":"avg","op":">","value":1}}'
     )
     assert c.post("/v2/rules", content=window).status_code == 422

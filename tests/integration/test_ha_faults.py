@@ -115,7 +115,7 @@ def _when(tag: str, kind: str) -> dict[str, Any]:
 
 def _rules(tag: str) -> list[dict[str, Any]]:
     """A sequence, a window and an absence; the events of the generator have five types."""
-    head = {"ir_version": 2, "partition_by": ["sensor_id"]}
+    head = {"ir_version": 3, "partition_by": ["sensor_id"]}
     pay = {"kind": "sequence", "within_ms": 30_000,
            "steps": [{"event": _when(tag, "login")}, {"event": _when(tag, "pay")}]}  # fmt: skip
     orders = {"kind": "window", "where": _when(tag, "order")["where"],
@@ -132,7 +132,7 @@ def _rules(tag: str) -> list[dict[str, Any]]:
 
 
 PROBE = {
-    "ir_version": 2, "id": PROBE_ID, "name": PROBE_ID, "partition_by": ["sensor_id"],
+    "ir_version": 3, "id": PROBE_ID, "name": PROBE_ID, "partition_by": ["sensor_id"],
     "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}},
 }  # fmt: skip
 

@@ -13,7 +13,7 @@ def cmp(field: str, op: str, value: Any) -> dict[str, Any]:
 
 def threshold(rid: str = "hot", value: Any = 30, op: str = ">", **extra: Any) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rid,
         "name": f"name-{rid}",
         "pattern": {"kind": "event", "where": cmp("t", op, value)},
@@ -24,7 +24,7 @@ def threshold(rid: str = "hot", value: Any = 30, op: str = ">", **extra: Any) ->
 def absence(rid: str = "abs") -> dict[str, Any]:
     """``a`` not followed by ``b`` within 1 s, per ``k``."""
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rid,
         "name": f"name-{rid}",
         "partition_by": ["k"],

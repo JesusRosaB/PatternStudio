@@ -16,7 +16,8 @@ from patternstudio.api.shape import check_payload_shape
 from patternstudio.api.store import InvalidRule, StoredRule
 from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.explain import Lang
-from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule, is_current_ir
+from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
+from patternstudio.ir.upgrade import UpgradeError, upgrade
 from patternstudio.ir.validate import RuleValidationError
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
@@ -100,8 +101,8 @@ _GENERIC = (ValueError, TypeError, OverflowError, RecursionError, AttributeError
 
 
 def parse_rule_payload(payload: object, settings: Settings) -> Rule:
-    """Rule JSON with ``ir_version`` 2 -> validated ``Rule``; raises ``ApiError``. Anything else,
-    a rule of 1.x included, is ``unknown_rule_format``."""
+    """Rule JSON with ``ir_version`` 3, or 2 (upgraded) -> validated ``Rule``; raises ``ApiError``.
+    Anything else, a rule of 1.x included, is ``unknown_rule_format``."""
     if not isinstance(payload, dict):
         raise ApiError(422, "invalid_rule", "rule must be a JSON object")
     check_payload_shape(payload)  # iterative, bounded: must precede anything recursive
@@ -112,11 +113,13 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
     if size > settings.max_rule_bytes:
         raise ApiError(413, "rule_too_large", f"rule JSON exceeds {settings.max_rule_bytes} bytes")
     try:
-        if not is_current_ir(payload):
-            raise ApiError(422, "unknown_rule_format", UNKNOWN_RULE_FORMAT)
-        rule = Rule.model_validate(payload)
-    except ValidationError as exc:
-        raise _invalid(_details(exc)) from None
+        rule = upgrade(payload)
+    except UpgradeError as exc:
+        if exc.reason == "unknown_rule_format":
+            raise ApiError(422, "unknown_rule_format", UNKNOWN_RULE_FORMAT) from None
+        if isinstance(exc.__cause__, ValidationError):
+            raise _invalid(_details(exc.__cause__)) from None
+        raise _invalid([{"path": "$", "message": exc.detail}]) from None
     except RuleValidationError as exc:
         raise _invalid([{"path": "$", "message": str(exc)}]) from None
     except _GENERIC:

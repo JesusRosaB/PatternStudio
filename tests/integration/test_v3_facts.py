@@ -189,7 +189,7 @@ def _read_all(topic: str, partitions: int, expected: int, limit_s: float = 60) -
 def _rule(rule_id: str, t: str) -> bytes:
     return json.dumps(
         {
-            "ir_version": 2,
+            "ir_version": 3,
             "id": rule_id,
             "name": rule_id,
             "pattern": {

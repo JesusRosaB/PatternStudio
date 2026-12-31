@@ -287,13 +287,15 @@ def _database(path: Path) -> Path:
     return path
 
 
-A_OF_2_0 = (
-    b'{"ir_version":2,"id":"a","name":"a","description":"third","severity":"info","enabled":true,'
+A_PUBLISHED = (
+    b'{"ir_version":3,"id":"a","name":"a","description":"third","severity":"info","enabled":true,'
     b'"tags":[],"pattern":{"kind":"event","stream":"default","alias":null,"where":{"kind":"cmp",'
     b'"field":"t","op":"==","value":"A"}},"partition_by":["k"],"time_semantics":"processing",'
-    b'"allowed_lateness_ms":0,"skip":"skip_past_last","cooldown_ms":0,"output":null}'
+    b'"allowed_lateness_ms":0,"skip":"skip_past_last","cooldown_ms":0}'
 )
-"""What the API of 2.0.0 published for rule ``a`` of :func:`_database`, as stored bytes."""
+"""What the API publishes for rule ``a`` of :func:`_database`, as stored bytes. :func:`_database` is
+written by this release (format 3); the bytes that 2.0 published are read in the tests of the 2.1
+fixtures (Task 8 of 3.0)."""
 
 
 def _export(three: ThreeApis, path: Path) -> subprocess.CompletedProcess[str]:
@@ -316,7 +318,7 @@ def test_a_database_of_2_0_is_imported_once_and_exported(
     one, two, _ = three_apis
     db = _database(tmp_path / "rules.db")
     before = db.read_bytes()
-    old = A_OF_2_0
+    old = A_PUBLISHED
     three_apis.stop()
     three_apis.topics.write("rules", "a", old)
     one.extra = ["--import-db", str(db)]

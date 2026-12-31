@@ -40,7 +40,7 @@ def test_valid_sequence_rule_ok() -> None:
             within_ms=1000,
         )
     )
-    assert r.ir_version == 2
+    assert r.ir_version == 3
 
 
 def test_cmp_value_ref_coercion() -> None:
@@ -299,7 +299,7 @@ def test_nested_and_or_depth_30_validates_fast() -> None:
     for i in range(30):
         node = {"kind": "and" if i % 2 else "or", "items": [node]}
     payload = {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "r",
         "name": "r",
         "pattern": {"kind": "event", "where": node},

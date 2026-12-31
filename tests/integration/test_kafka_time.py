@@ -56,7 +56,7 @@ def _event(t: str, **extra: Any) -> dict[str, Any]:
 
 def _rule(rule_id: str, pattern: dict[str, Any]) -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": rule_id,
         "name": rule_id,
         "partition_by": ["o"],

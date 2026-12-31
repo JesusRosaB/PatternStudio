@@ -774,17 +774,19 @@ def test_rule_payload_keeps_its_fields() -> None:
     assert update.rule is not None
     assert update.rule.id == "hot"
     assert update.rule.partition_by == ["device"]
-    assert update.rule.ir_version == 2
+    assert update.rule.ir_version == 3
     with pytest.raises(ValueError, match="ir_version"):
-        parse_rule_document({**doc, "ir_version": 3})
+        parse_rule_document({**doc, "ir_version": 4})
 
 
-def test_v2_rule_with_explicit_ir_version() -> None:
+def test_a_rule_of_format_2_is_upgraded() -> None:
     doc = json.loads(_rule_json("x"))
-    assert doc["ir_version"] == 2
+    assert doc["ir_version"] == 3
     assert parse_rule_document(doc) == _rule("x")
-    del doc["ir_version"]
-    assert parse_rule_document(doc) == _rule("x")
+    two = {**doc, "ir_version": 2, "output": None}  # as 2.1 wrote it
+    assert parse_rule_document(two) == _rule("x")
+    del two["ir_version"]
+    assert parse_rule_document(two) == _rule("x")
 
 
 def test_invalid_rule_messages_are_skipped_and_counted() -> None:

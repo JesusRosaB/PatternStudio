@@ -1,4 +1,4 @@
-"""PatternStudio IR v2 models."""
+"""PatternStudio rule models, format 3 (``ir_version: 3``)."""
 
 from __future__ import annotations
 
@@ -7,16 +7,24 @@ from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-IR_VERSION: Final = 2
-"""The ``ir_version`` that this release reads and writes."""
+IR_VERSION: Final = 3
+"""The ``ir_version`` that this release writes. It reads 2 too, through
+:func:`patternstudio.ir.upgrade`."""
 UNKNOWN_RULE_FORMAT: Final = f"unknown rule format: a rule needs ir_version: {IR_VERSION}"
 """Why a document in another format (a rule of 1.x included) is refused."""
 
 
+READABLE_VERSIONS: Final = (2, IR_VERSION)
+"""The formats this release reads: 2 is upgraded when read (:func:`patternstudio.ir.upgrade`)."""
+DEFAULT_MAX_RUN_EVENTS: Final = 1000
+"""``max_run_events`` of a repeating step without a maximum when the rule does not say it."""
+
+
 def is_current_ir(doc: Mapping[str, Any]) -> bool:
-    """Whether ``doc`` says it is in the format of this release (``ir_version`` 2, not ``true``)."""
+    """Whether ``doc`` says it is in a format this release reads (``ir_version`` 2 or 3, not
+    ``true``)."""
     version = doc.get("ir_version")
-    return version == IR_VERSION and not isinstance(version, bool)
+    return version in READABLE_VERSIONS and not isinstance(version, bool)
 
 
 Op = Literal[
@@ -77,6 +85,15 @@ class Quantifier(_Base):
     max: int | None = 1  # None = unbounded
     greedy: bool = True
     until: Predicate | None = None
+    max_run_events: int | None = None
+    """Most events one run may hold for this step; only for a step without ``max``, where it is
+    filled with :data:`DEFAULT_MAX_RUN_EVENTS` when left out."""
+
+    @model_validator(mode="after")
+    def _default_bound(self) -> Quantifier:
+        if self.max is None and self.max_run_events is None:
+            self.max_run_events = DEFAULT_MAX_RUN_EVENTS
+        return self
 
 
 class Step(_Base):
@@ -107,6 +124,20 @@ class WindowNode(_Base):
     agg: str  # one of AGGREGATORS
     op: Op
     value: Any
+    emit: Literal["on_close", "every_event"] = "on_close"
+    """When the window alerts: once when it closes, or at every event that meets the condition.
+    Left out, ``on_close`` for tumbling and session windows and ``every_event`` for sliding ones
+    (whose only meaning it is)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_emit(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "emit" not in data:
+            spec = data.get("window")
+            kind = spec.get("type") if isinstance(spec, dict) else getattr(spec, "type", None)
+            if kind == "sliding":
+                return {**data, "emit": "every_event"}
+        return data
 
 
 class AllOf(_Base):
@@ -126,7 +157,7 @@ PatternNode = Annotated[
 
 
 class Rule(_Base):
-    ir_version: Literal[2] = 2
+    ir_version: Literal[3] = 3
     id: str
     name: str
     description: str = ""
@@ -139,7 +170,6 @@ class Rule(_Base):
     allowed_lateness_ms: int = 0
     skip: Literal["no_skip", "skip_past_last", "skip_to_next"] = "skip_past_last"
     cooldown_ms: int = 0
-    output: dict[str, Any] | None = None  # reserved for alert templates: only empty is accepted
 
     @model_validator(mode="after")
     def _validate_ir(self) -> Rule:
@@ -149,5 +179,5 @@ class Rule(_Base):
         return self
 
 
-for _m in (And, Or, Not, EventNode, Step, SequenceNode, WindowNode, AllOf, AnyOf, Rule):
+for _m in (And, Or, Not, EventNode, Quantifier, Step, SequenceNode, WindowNode, AllOf, AnyOf, Rule):
     _m.model_rebuild()

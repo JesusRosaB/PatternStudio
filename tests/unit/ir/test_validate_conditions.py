@@ -39,6 +39,8 @@ BAD: list[tuple[str, Any, str]] = [
     ("between", [1, "x"], "two numbers"),
     ("between", [5, 1], "low bound"),
     ("between", None, "two numbers"),
+    ("between", ["1", "5"], "two numbers"),  # R10: text is not a number
+    (">", "80", "needs a number"),
 ]
 
 
@@ -56,9 +58,8 @@ def test_unusable_comparison_values_are_refused(op: str, value: Any, message: st
     "op,value",
     [
         ("between", [1, 5]),
-        ("between", ["1", "5"]),
         ("between", [2, 2]),
-        (">", "80"),
+        (">", 80),
         ("==", "hot"),
         ("==", False),
         ("in", ["a"]),
@@ -99,11 +100,3 @@ def test_an_absent_step_takes_no_quantifier() -> None:
     step = {"event": {"kind": "event"}, "mode": "not", "quantifier": {"min": 3, "max": None}}
     with pytest.raises(ValueError, match="'not' step may not have a quantifier"):
         _parse(_sequence(step))
-
-
-def test_a_filled_output_is_refused_because_nothing_uses_it() -> None:
-    body = {"id": "r", "name": "r", "pattern": {"kind": "event"}}
-    for empty in (None, {}):
-        assert not Rule.model_validate({**body, "output": empty}).output
-    with pytest.raises(ValueError, match="'output' is reserved and not supported yet"):
-        Rule.model_validate({**body, "output": {"text": "too hot"}})

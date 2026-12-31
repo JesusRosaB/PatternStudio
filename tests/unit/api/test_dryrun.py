@@ -31,7 +31,7 @@ def _cmp(field: str, op: str, value: Any) -> dict[str, Any]:
 
 def absence_rule() -> dict[str, Any]:
     return {
-        "ir_version": 2,
+        "ir_version": 3,
         "id": "abs",
         "name": "abs",
         "partition_by": ["k"],

@@ -19,7 +19,8 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from patternstudio.explain import Explanation, explain
-from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule, is_current_ir
+from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
+from patternstudio.ir.upgrade import UpgradeError, upgrade
 from patternstudio.ir.validate import RuleValidationError
 from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import NLProvider, RuleRejected
@@ -160,9 +161,14 @@ def _messages_of(exc: Exception) -> list[str]:
 
 
 def _default_validator(payload: dict[str, Any]) -> Rule:
-    if not is_current_ir(payload):
-        raise RuleRejected([UNKNOWN_RULE_FORMAT])
-    return Rule.model_validate(payload)
+    try:
+        return upgrade(payload)
+    except UpgradeError as exc:
+        if exc.reason == "unknown_rule_format":
+            raise RuleRejected([UNKNOWN_RULE_FORMAT]) from None
+        if isinstance(exc.__cause__, ValidationError):
+            raise exc.__cause__ from None
+        raise RuleRejected([exc.detail]) from None
 
 
 def _user_message(

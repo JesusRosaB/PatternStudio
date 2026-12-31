@@ -24,7 +24,7 @@ HUGE_LOOKBEHIND = "(?<=a{4294967294})"
 def _rule(*patterns: str) -> dict[str, Any]:
     items = [{"kind": "cmp", "field": "msg", "op": "regex", "value": p} for p in patterns]
     where = {"kind": "or", "items": items}
-    return {"ir_version": 2, "id": "r", "name": "r", "pattern": {"kind": "event", "where": where}}
+    return {"ir_version": 3, "id": "r", "name": "r", "pattern": {"kind": "event", "where": where}}
 
 
 def _check(*patterns: str) -> list[str]:

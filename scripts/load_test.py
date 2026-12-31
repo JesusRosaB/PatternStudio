@@ -79,7 +79,7 @@ def _event(alias: str | None, where: dict[str, Any]) -> dict[str, Any]:
 
 def build_rules() -> dict[str, dict[str, Any]]:
     def base(rule_id: str, severity: str, pattern: dict[str, Any]) -> dict[str, Any]:
-        return {"ir_version": 2, "id": rule_id, "name": rule_id, "severity": severity,
+        return {"ir_version": 3, "id": rule_id, "name": rule_id, "severity": severity,
                 "partition_by": ["user"], "pattern": pattern}  # fmt: skip
 
     return {
@@ -743,7 +743,7 @@ class Run:
                 time.sleep(0.5)
             else:
                 raise RuntimeError(f"{m.name} not healthy")
-        canary = {"ir_version": 2, "id": "canary", "name": "canary", "partition_by": ["user"],
+        canary = {"ir_version": 3, "id": "canary", "name": "canary", "partition_by": ["user"],
                   "pattern": _event(None, _cmp("type", "==", "canary"))}  # fmt: skip
         self.client.rules.create(canary)
         time.sleep(5)

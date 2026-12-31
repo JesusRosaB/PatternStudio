@@ -64,6 +64,7 @@ from patternstudio.engine.match import Match
 from patternstudio.engine.matcher import build_matcher
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
 from patternstudio.ir.models import Rule
+from patternstudio.ir.upgrade import UpgradeError, upgrade
 from patternstudio.ir.validate import RuleValidationError, refusal
 from patternstudio.runtime.broker_time import BrokerClock
 from patternstudio.runtime.contracts import RuleUpdate
@@ -115,19 +116,21 @@ def _invalid(msg: str) -> ValueError:
 
 def _refused_rules(engine_snap: dict[str, Any]) -> dict[str, str]:
     """``rule_id -> reason`` of the rules that this release refuses, when they are validated or when
-    their matcher is built (an invalid regex). Anything else wrong with the snapshot is left for
-    ``Engine.restore`` to report."""
+    their matcher is built (an invalid regex). The rules of a snapshot of 2.x are in format 2 and
+    are upgraded (:func:`~patternstudio.ir.upgrade`). Anything else wrong with the snapshot is left
+    for ``Engine.restore`` to report."""
     refused: dict[str, str] = {}
     rules = engine_snap.get("rules")
     for data in rules if isinstance(rules, list) else ():
         try:
-            rule = Rule.model_validate(data)
+            rule = upgrade(data)
             try:
                 build_matcher(rule)
             except RuleValidationError as exc:
                 refused[rule.id] = str(exc)
-        except ValidationError as exc:
-            reason = refusal(exc)
+        except UpgradeError as exc:
+            cause = exc.__cause__
+            reason = refusal(cause) if isinstance(cause, ValidationError) else None
             if reason is not None and isinstance(data, dict) and isinstance(data.get("id"), str):
                 refused[data["id"]] = reason
     return refused
@@ -511,6 +514,6 @@ class PartitionRuntime:
             rt.clock = BrokerClock(start if newest is None else max(start, newest), newest)
             rt.engine.steady_clock = True
             rt._first_advance = True
-        rt._applied = {r["id"]: _rule_json(Rule.model_validate(r)) for r in engine_snap["rules"]}
+        rt._applied = {r["id"]: _rule_json(upgrade(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)
         return rt

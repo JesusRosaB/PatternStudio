@@ -40,7 +40,7 @@ DAY_S = 86_400
 JOURNAL = "/tmp/renewal.jsonl"
 TOOLS = "/tmp/tools"
 RULE = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "renewal",
     "name": "renewal",
     "partition_by": ["sensor_id"],

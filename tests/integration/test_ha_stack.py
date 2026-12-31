@@ -37,7 +37,7 @@ ACL_CASES = [
     ("producer", "config", False),
 ]
 HOT = {
-    "ir_version": 2,
+    "ir_version": 3,
     "id": "hot",
     "name": "hot",
     "partition_by": ["sensor_id"],
