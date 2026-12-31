@@ -448,6 +448,7 @@ def build_delivery(
         config_topic=args.config_topic,
         confirmed_age_s=replica.confirmed_age_s,
         allow_private=settings.allow_private_webhooks,
+        allow_http=settings.webhook_allow_http,
         use_env_proxy=settings.webhook_use_env_proxy,
         client_config=connection_config(args.kafka_config_file),
     )

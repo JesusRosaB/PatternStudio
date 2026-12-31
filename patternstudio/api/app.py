@@ -413,6 +413,7 @@ def create_app(
     if webhooks is None:
         webhooks = WebhookRegistry(
             allow_private=settings.allow_private_webhooks,
+            allow_http=settings.webhook_allow_http,
             use_env_proxy=settings.webhook_use_env_proxy,
         )
     changes: Changes

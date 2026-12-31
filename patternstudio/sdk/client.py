@@ -1069,6 +1069,8 @@ class Webhooks:
         rule_ids: Iterable[str] = (),
         description: str = "",
     ) -> JsonDict:
+        """The webhook, with its signing ``secret``: the only time it is shown (check deliveries
+        with :func:`patternstudio.sdk.verify_webhook`)."""
         out: JsonDict = self._c._request(
             "POST",
             "/v2/webhooks",
@@ -1091,3 +1093,9 @@ class Webhooks:
 
     def delete(self, webhook_id: str) -> None:
         self._c._request("DELETE", f"/v2/webhooks/{_id(webhook_id)}")
+
+    def rotate_secret(self, webhook_id: str) -> JsonDict:
+        """A new signing secret (scope ``admin``): ``{"secret", "previous_valid_until_ms"}``. The
+        old one signs too until then. Sent once, like every POST."""
+        out: JsonDict = self._c._request("POST", f"/v2/webhooks/{_id(webhook_id)}/secret")
+        return out

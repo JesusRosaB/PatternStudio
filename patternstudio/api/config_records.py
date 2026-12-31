@@ -32,6 +32,7 @@ from patternstudio.api.store import (
     _parse_rule,
 )
 from patternstudio.api.streams import StreamSchema
+from patternstudio.runtime.webhook_signing import ROTATION_OVERLAP_MS, active_secrets
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +121,29 @@ class WebhookDefinition:  # ["webhook", id]
     created_at_ms: int
     start: Cursor | None = None
     """The end of the alerts topic when it was made: it gets what follows. ``None``: not known."""
+    secret: str | None = field(default=None, repr=False)
+    """Signs the deliveries (R16). ``None``: a webhook of 2.1, unsigned until it gets one."""
+    previous_secret: str | None = field(default=None, repr=False)
+    previous_valid_until_ms: int | None = None
+    """Until then (included) ``previous_secret`` signs too, after ``secret``."""
+
+    def signing_secrets(self, now_ms: int) -> list[str]:
+        """The secrets that sign a delivery at ``now_ms``, the newest first."""
+        return active_secrets(
+            self.secret, self.previous_secret, self.previous_valid_until_ms, now_ms
+        )
+
+    def rotated(self, secret: str, now_ms: int) -> WebhookDefinition:
+        """With a new ``secret``; the one it had signs for ``ROTATION_OVERLAP_MS`` more. One
+        that was still kept from an earlier rotation is forgotten."""
+        if self.secret is None:
+            return dataclasses.replace(self, secret=secret)
+        return dataclasses.replace(
+            self,
+            secret=secret,
+            previous_secret=self.secret,
+            previous_valid_until_ms=now_ms + ROTATION_OVERLAP_MS,
+        )
 
 
 @dataclass(frozen=True)
@@ -154,6 +178,9 @@ def encode_value(value: object) -> bytes | None:
                 del data["start"]
             else:
                 data["start"] = dataclasses.asdict(value.start)
+            for name in ("secret", "previous_secret", "previous_valid_until_ms"):
+                if data[name] is None:  # as 2.1 wrote it
+                    del data[name]
     else:
         raise TypeError(f"not a config record: {type(value).__name__}")
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
@@ -215,6 +242,10 @@ class _Fields:
         if any(type(i) is not str for i in items.values()):
             raise ConfigRecordError(f"field {name!r} of a {self._kind} record is wrong")
         return items
+
+    def optional(self, name: str, kind: type) -> Any:
+        """``None`` when absent."""
+        return self.get(name, kind) if name in self._data else None
 
     def start(self) -> Cursor | None:
         """Of a webhook; records without it are good."""
@@ -282,6 +313,9 @@ def _decode_value(key: Key, value: bytes) -> Any:
             data.get("description", str),
             data.get("created_at_ms", int),
             data.start(),
+            data.optional("secret", str),
+            data.optional("previous_secret", str),
+            data.optional("previous_valid_until_ms", int),
         )
     if kind == "stream":
         return StreamSchema(data.mapping("fields"), data.get("description", str))
@@ -522,6 +556,12 @@ class ConfigState:
         """Also one whose record cannot be read."""
         with self._lock:
             return webhook_id in self._webhooks or ("webhook", webhook_id) in self._broken
+
+    def webhook(self, webhook_id: str) -> WebhookDefinition | None:
+        """``None`` when it is not known, or its record cannot be read."""
+        with self._lock:
+            found = self._webhooks.get(webhook_id)
+        return None if found is None else dataclasses.replace(found, headers=dict(found.headers))
 
     def webhooks(self) -> list[WebhookDefinition]:
         """Oldest first."""

@@ -32,6 +32,7 @@ def build_metrics_router(ctx: ApiContext) -> APIRouter:
             ),
             delivery=ctx.webhooks.delivery(),
             delivering=ctx.webhooks.delivering(),
+            unsigned_webhooks=ctx.webhooks.unsigned(),
             sse=ctx.alert_streams.stats(),
         )
         return PlainTextResponse(text, media_type=CONTENT_TYPE)

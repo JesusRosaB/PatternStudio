@@ -26,11 +26,11 @@ from patternstudio.api.settings import Settings
 
 LIMITED = tuple(s for s in SCOPES if s != "admin")
 SECRET = {s: f"fake-{s}-only-secret" for s in SCOPES}
-WITHOUT = {s: f"fake-all-but-{s}-secret" for s in LIMITED}
+WITHOUT = {s: f"fake-all-but-{s}-secret" for s in SCOPES}
 BARE = "fake-bare-token-of-2-1"
 ITEMS = (
     *(f"{s}-only:{s}:{SECRET[s]}" for s in SCOPES),
-    *(f"no-{s}:{'+'.join(o for o in LIMITED if o != s)}:{WITHOUT[s]}" for s in LIMITED),
+    *(f"no-{s}:{'+'.join(o for o in LIMITED if o != s)}:{WITHOUT[s]}" for s in SCOPES),
     BARE,
 )
 SAMPLES = {"rule_id": "r1", "version": "1", "name": "s1", "stream": "s1", "webhook_id": "w1"}
@@ -72,8 +72,13 @@ def test_the_table_has_the_scopes_of_the_design() -> None:
     assert ROUTE_SCOPES[("GET", "/v2/metrics")] == "metrics"
     assert ROUTE_SCOPES[("GET", "/v2/templates")] == "read"
     assert ROUTE_SCOPES[("GET", "/v2/whoami")] is None
+    rotation = ("POST", "/v2/webhooks/{webhook_id}/secret")
+    assert ROUTE_SCOPES[rotation] == "admin"  # P12, and the only one
+    assert [key for key, scope in ROUTE_SCOPES.items() if scope == "admin"] == [rotation]
     for method in ("POST", "PUT", "DELETE"):
         for (m, path), scope in ROUTE_SCOPES.items():
+            if (m, path) == rotation:
+                continue
             if m == method and path.startswith(("/v2/rules", "/v2/streams", "/v2/webhooks")):
                 read_only = path in ("/v2/rules/validate",)
                 assert scope == ("read" if read_only else "write"), (m, path)
@@ -81,8 +86,6 @@ def test_the_table_has_the_scopes_of_the_design() -> None:
 
 @pytest.mark.parametrize("method, path, scope", SCOPED_CASES)
 def test_missing_scope_is_403(client: TestClient, method: str, path: str, scope: str) -> None:
-    if scope == "admin":  # no route needs admin alone yet (P12); the others hold the rest
-        pytest.skip("no admin-only route")
     r = _call(client, method, path, WITHOUT[scope])
     error = r.json()["error"]
     assert (r.status_code, error["code"], scope in error["message"]) == (403, "forbidden", True)

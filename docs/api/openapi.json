@@ -1087,6 +1087,24 @@
         "title": "RuleListOut",
         "type": "object"
       },
+      "SecretOut": {
+        "properties": {
+          "previous_valid_until_ms": {
+            "title": "Previous Valid Until Ms",
+            "type": "integer"
+          },
+          "secret": {
+            "title": "Secret",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret",
+          "previous_valid_until_ms"
+        ],
+        "title": "SecretOut",
+        "type": "object"
+      },
       "SequenceNode": {
         "additionalProperties": false,
         "properties": {
@@ -1414,6 +1432,80 @@
         "title": "VersionOut",
         "type": "object"
       },
+      "WebhookCreatedOut": {
+        "properties": {
+          "created_at_ms": {
+            "title": "Created At Ms",
+            "type": "integer"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "header_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Header Names",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "owned": {
+            "title": "Owned",
+            "type": "boolean"
+          },
+          "rule_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Rule Ids",
+            "type": "array"
+          },
+          "secret": {
+            "title": "Secret",
+            "type": "string"
+          },
+          "signed": {
+            "title": "Signed",
+            "type": "boolean"
+          },
+          "stats": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stats"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url",
+          "header_names",
+          "rule_ids",
+          "description",
+          "created_at_ms",
+          "stats",
+          "owned",
+          "signed",
+          "secret"
+        ],
+        "title": "WebhookCreatedOut",
+        "type": "object"
+      },
       "WebhookIn": {
         "additionalProperties": false,
         "properties": {
@@ -1487,6 +1579,10 @@
             "title": "Rule Ids",
             "type": "array"
           },
+          "signed": {
+            "title": "Signed",
+            "type": "boolean"
+          },
           "stats": {
             "anyOf": [
               {
@@ -1514,7 +1610,8 @@
           "description",
           "created_at_ms",
           "stats",
-          "owned"
+          "owned",
+          "signed"
         ],
         "title": "WebhookOut",
         "type": "object"
@@ -5173,7 +5270,7 @@
         "x-patternstudio-scope": "read"
       },
       "post": {
-        "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nOn a single server: best effort, in memory, registrations are lost when it restarts. With a\nconfig topic: kept, and every alert is sent at least once, with its ``match_id`` in the\nheader ``Idempotency-Key``. Header values and the URL path are never returned.\n\nDeliveries are not signed. Over ``http://`` the alerts and the header values travel\nunencrypted, so the API logs a warning: use ``https://``.",
+        "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nOn a single server: best effort, in memory, registrations are lost when it restarts. With a\nconfig topic: kept, and every alert is sent at least once. Each request has the headers\n``PatternStudio-Signature`` (signed with ``secret``), ``PatternStudio-Match-Id``,\n``Idempotency-Key`` (both the ``match_id``) and ``PatternStudio-Delivery-Attempt``.\n``secret`` is in this answer only; header values and the URL path are never returned.\n\n``http://`` is refused beyond loopback (422 ``webhook_http_refused``) unless\n``PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP`` is set; then the alerts and the header values\ntravel unencrypted, and the API logs a warning.",
         "operationId": "create_webhook_v2_webhooks_post",
         "requestBody": {
           "content": {
@@ -5190,7 +5287,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WebhookOut"
+                  "$ref": "#/components/schemas/WebhookCreatedOut"
                 }
               }
             },
@@ -5554,6 +5651,88 @@
           "webhooks"
         ],
         "x-patternstudio-scope": "read"
+      }
+    },
+    "/v2/webhooks/{webhook_id}/secret": {
+      "post": {
+        "description": "A new signing secret, shown in this answer only. Scope ``admin``.\n\nThe deliveries are signed by both secrets, the new one first, until\n``previous_valid_until_ms`` (24 h from now), then by the new one only. Give the receiver\nthe new secret within that time. A webhook that had no secret is signed from now on, and\n``previous_valid_until_ms`` is now. A second rotation within the 24 h forgets the oldest\nsecret at once.",
+        "operationId": "rotate_webhook_secret_v2_webhooks__webhook_id__secret_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "webhook_id",
+            "required": true,
+            "schema": {
+              "title": "Webhook Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Always Bearer.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation error."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal server error."
+          }
+        },
+        "summary": "Rotate Webhook Secret",
+        "tags": [
+          "webhooks"
+        ],
+        "x-patternstudio-scope": "admin"
       }
     },
     "/v2/whoami": {

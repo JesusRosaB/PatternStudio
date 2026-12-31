@@ -34,14 +34,18 @@ s, 2 s and so on up to 5 min, for an hour (:class:`Retry`). Then the alert is dr
 and the next one follows. Any other answer than 2xx drops it at once. After a change of owner the
 hour begins again.
 
-Logs name the webhook by its id, never its address, headers or what a receiver answered.
+**Signatures.** Each attempt is signed again, with its own time stamp, by the secrets that the
+definition in the config topic has at that moment, so a rotation counts from the next attempt
+(:mod:`patternstudio.runtime.webhook_signing`). A webhook without a secret (made by 2.1) is sent
+unsigned, and the log says so each time an instance begins to deliver it.
+
+Logs name the webhook by its id, never its address, headers, secret or what a receiver answered.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import socket
 import threading
 import time
@@ -50,7 +54,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
-from urllib.parse import quote
 
 from patternstudio.api.alert_log import AlertLog, LogStream, bounded
 from patternstudio.api.backend import AlertsNotRead, StreamStep
@@ -84,6 +87,7 @@ from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_config import principal
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.webhook import Blocked, Endpoint, Sender
+from patternstudio.runtime.webhook_signing import delivery_headers, header_key
 
 log = logging.getLogger("patternstudio.api")
 
@@ -117,7 +121,6 @@ _DENIED_FACTOR = 12  # a producer without permission is tried again after a minu
 _READ_S = 0.25
 _BATCH = 500
 _RETRY_4XX = frozenset((408, 425, 429))
-_PLAIN = re.compile(r"[!-~]+")
 
 
 @dataclass(frozen=True)
@@ -224,6 +227,8 @@ class _Tools:
     in_contact: Callable[[], bool]
     clock: Callable[[], float]
     wait: Callable[[threading.Event, float], object]
+    wall: Callable[[], float] = time.time
+    """Unix seconds, for the time stamps of the signatures."""
 
 
 class _Runner:
@@ -403,14 +408,13 @@ class _Runner:
     def _deliver(self, alert: Mapping[str, Any]) -> bool:
         """Try until the alert is settled, and count it. False if the runner was stopped."""
         payload = json.dumps(alert, allow_nan=False, separators=(",", ":")).encode("ascii")
-        match_id = alert["match_id"]
-        key = match_id if _PLAIN.fullmatch(match_id) else quote(match_id, safe="", errors="replace")
+        key = header_key(alert["match_id"])
         failures = 0
         began: float | None = None
         while self._may_send():
             if began is None:
                 began = self._tools.clock()
-            outcome, problem = self._attempt(payload, key)
+            outcome, problem = self._attempt(payload, key, failures + 1)
             if outcome is None:
                 self._close_stream()
                 failures += 1
@@ -441,10 +445,17 @@ class _Runner:
                 self._stopped.wait(0.1)
         return False
 
-    def _attempt(self, payload: bytes, key: str) -> tuple[str | None, str]:
+    def _headers(self, payload: bytes, key: str, attempt: int) -> dict[str, str]:
+        """Signed again for each attempt, by the secrets that the definition has now."""
+        now = self._tools.wall()
+        definition = self._tools.state.webhook(self.id)
+        secrets = [] if definition is None else definition.signing_secrets(int(now * 1000))
+        return delivery_headers(secrets, payload, key, attempt, int(now))
+
+    def _attempt(self, payload: bytes, key: str, attempt: int) -> tuple[str | None, str]:
         """The outcome, or ``None`` if it is worth another try; and the problem."""
         try:
-            status = self._endpoint.post(payload, {"Idempotency-Key": key})
+            status = self._endpoint.post(payload, self._headers(payload, key, attempt))
         except Blocked:
             return "dropped_blocked", "destination not allowed"
         except Exception as exc:  # noqa: BLE001 - whatever it is, it may pass
@@ -500,7 +511,8 @@ class WebhookDelivery:
     ``unfit_s`` see ``UNFIT_S``; ``session_s`` is the session timeout of the group. A member that
     has had no partition for ``empty_s`` while some have no owner joins again
     (:mod:`patternstudio.runtime.assignment`). The factories, ``ask_group``, ``read_config``,
-    ``resolver``, ``sender``, ``clock`` and ``wait`` (between two attempts) are for tests; with
+    ``resolver``, ``sender``, ``clock``, ``wait`` (between two attempts) and ``wall`` (the time of
+    the signatures) are for tests; with
     ``consumer_factory`` and without ``ask_group`` the group is not asked.
     """
 
@@ -514,6 +526,7 @@ class WebhookDelivery:
         config_topic: str,
         confirmed_age_s: Callable[[], float] = lambda: 0.0,
         allow_private: bool = False,
+        allow_http: bool = False,
         use_env_proxy: bool = False,
         client_config: Mapping[str, Any] | None = None,
         retry: Retry | None = None,
@@ -535,6 +548,7 @@ class WebhookDelivery:
         sender: Sender | None = None,
         clock: Callable[[], float] = time.monotonic,
         wait: Callable[[threading.Event, float], object] = threading.Event.wait,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self.topic = webhooks_topic
         self.config_topic = config_topic
@@ -542,7 +556,12 @@ class WebhookDelivery:
         self._state = state
         self._confirmed_age_s = confirmed_age_s
         self._use_env_proxy = use_env_proxy
-        self._resolve = partial(resolve_webhook_url, allow_private=allow_private, resolver=resolver)
+        self._resolve = partial(
+            resolve_webhook_url,
+            allow_private=allow_private,
+            allow_http=allow_http,
+            resolver=resolver,
+        )
         self._sender = sender
         self._session_s = session_s
         self._unfit_s = unfit_s
@@ -597,6 +616,7 @@ class WebhookDelivery:
             self.in_contact,
             clock,
             wait,
+            wall,
         )
         self._calls = BoundedCalls(_GRACE_S)
         self._errors = LogLimit()
@@ -934,6 +954,13 @@ class WebhookDelivery:
             resolve=self._resolve,
             use_env_proxy=self._use_env_proxy,
         )
+        if definition.secret is None:
+            log.warning(
+                "webhook %s has no secret, so its deliveries are not signed: give it one with "
+                "POST /v2/webhooks/%s/secret",
+                definition.id,
+                definition.id,
+            )
         with self._lock:
             if self._closing:
                 return

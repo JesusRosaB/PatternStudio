@@ -208,6 +208,7 @@ ES = {
     "webhook not found": "No existe ese webhook.",
     "too many webhooks; delete one first": "Hay demasiados webhooks; elimina uno antes.",
     "too many registrations at once": "Demasiados webhooks a la vez.",
+    "webhooks may use http:// only to a loopback address: use https://, or set PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true": "Un webhook solo puede usar http:// hacia una dirección de loopback: usa https://, o pon PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true.",
     "provide exactly one of rule or rule_id": "Indica rule o rule_id, y solo uno de los dos.",
     "provide stream or streams, not both": "Indica stream o streams, pero no los dos.",
     "streams must have one name per event": "streams debe tener un nombre por cada evento.",

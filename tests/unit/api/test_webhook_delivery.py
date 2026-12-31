@@ -23,6 +23,8 @@ from patternstudio.api.cursor import Cursor
 from patternstudio.api.webhook_delivery import GROUP, Retry, WebhookDelivery
 from patternstudio.api.webhook_progress import Progress, partition_of
 from patternstudio.runtime.kafka import SourceError
+from patternstudio.runtime.webhook_signing import new_secret
+from patternstudio.sdk import verify_webhook
 
 from .fake_alerts import AlertTopic
 from .fake_webhooks import DEPLOYMENT, TOPIC, WebhookTopic, key_of
@@ -39,6 +41,7 @@ class Receiver:
     def __init__(self) -> None:
         self.got: list[tuple[str, str]] = []  # every request
         self.headers: list[Mapping[str, str]] = []
+        self.raw: list[bytes] = []
         self.answers: dict[str, Callable[[str], int]] = {}
         self.lock = threading.Lock()
 
@@ -47,6 +50,7 @@ class Receiver:
         with self.lock:
             self.got.append((name, match_id))
             self.headers.append(headers)
+            self.raw.append(body)
         return self.answers.get(name, lambda _: 200)(match_id)
 
     def of(self, name: str) -> list[str]:
@@ -98,12 +102,12 @@ class World:
         self.state.apply(self._records, encode_key(("webhook", name)), encode_value(value))
         self._records += 1
 
-    def hook(self, name: str, *rule_ids: str, start: Cursor | None = None) -> None:
+    def hook(self, name: str, *rule_ids: str, start: Cursor | None = None, **secrets: Any) -> None:
         """A webhook made now, unless ``start`` says otherwise."""
         ends = tuple(len(log) for log in self.alerts.logs)
         found = Cursor("topic-A", ends) if start is None else start
         url = f"http://receiver.test/{name}"
-        self._record(name, WebhookDefinition(name, url, {}, rule_ids, "", 1, found))
+        self._record(name, WebhookDefinition(name, url, {}, rule_ids, "", 1, found, **secrets))
 
     def delete(self, name: str) -> None:
         self._record(name, None)
@@ -451,7 +455,7 @@ def test_the_address_is_checked_before_each_attempt(world: World) -> None:
         return [(2, 1, 6, "", (address, 80))]
 
     world.receiver.answers["a"] = lambda _: 500 if len(asked) < 3 else 200
-    one = world.instance(allow_private=False, resolver=resolver)
+    one = world.instance(allow_private=False, allow_http=True, resolver=resolver)
     world.alerts.add()
     world.settled("a")
     assert len(asked) == len(world.receiver.of("a")) == 3
@@ -964,3 +968,69 @@ def test_the_question_to_the_group_has_time_but_never_holds_up_the_group() -> No
 
     assert webhook_delivery.GROUP_CALL_S >= 10.0  # a connection with TLS and SASL
     assert webhook_delivery.GROUP_ASK_S <= webhook_delivery.MAX_POLL_S / 5
+
+
+# ------------------------------------------------------------------------------ signatures (R16)
+def test_every_attempt_signed_with_a_new_t(world: World) -> None:
+    secret = new_secret()
+    world.hook("a", secret=secret)
+    times = iter([100.2, 101.9, 105.0, 106.0])
+    world.receiver.answers["a"] = lambda _: 503 if len(world.receiver.got) < 3 else 200
+    world.instance(wall=lambda: next(times))
+    world.alerts.add()
+    world.settled("a")
+    attempts = [dict(h) for h in world.receiver.headers]
+    assert [h["PatternStudio-Signature"].split(",")[0] for h in attempts] == [
+        "t=100",
+        "t=101",
+        "t=105",
+    ]
+    assert [h["PatternStudio-Delivery-Attempt"] for h in attempts] == ["1", "2", "3"]
+    for now, headers, body in zip((100.2, 101.9, 105.0), attempts, world.receiver.raw, strict=True):
+        assert verify_webhook(secret, headers, body, now=now) == "m1"
+        assert headers["PatternStudio-Match-Id"] == headers["Idempotency-Key"] == "m1"
+
+
+def test_a_rotation_is_taken_by_the_delivering_instance(world: World) -> None:
+    old, new = new_secret(), new_secret()
+    world.hook("a", secret=old)
+    clock = {"now": 1000.0}
+    world.instance(wall=lambda: clock["now"])
+    world.alerts.add()
+    world.settled("a")
+    world.hook("a", secret=new, previous_secret=old, previous_valid_until_ms=1_000_000 + 1)
+    world.alerts.add()
+    world.settled("a")
+    clock["now"] = 1000.005
+    world.alerts.add()
+    world.settled("a")
+    first, during, after = world.receiver.headers
+    bodies = world.receiver.raw
+    assert first["PatternStudio-Signature"].count("sha256=") == 1
+    assert during["PatternStudio-Signature"].count("sha256=") == 2
+    assert verify_webhook(old, during, bodies[1], now=1000) == "m2"
+    assert verify_webhook(new, during, bodies[1], now=1000) == "m2"
+    assert after["PatternStudio-Signature"].count("sha256=") == 1
+    assert verify_webhook(new, after, bodies[2], now=1000) == "m3"
+
+
+def test_a_webhook_without_a_secret_is_not_signed(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.hook("a")
+    world.instance()
+    world.alerts.add()
+    world.settled("a")
+    assert "PatternStudio-Signature" not in world.receiver.headers[0]
+    assert world.receiver.headers[0]["PatternStudio-Delivery-Attempt"] == "1"
+    [line] = [r.getMessage() for r in caplog.records if "not signed" in r.getMessage()]
+    assert "webhook a" in line and "/v2/webhooks/a/secret" in line
+
+
+def test_http_beyond_loopback_is_blocked_at_send(world: World) -> None:
+    world.hook("a")
+    one = world.instance(resolver=lambda *_a, **_kw: [(2, 1, 6, "", ("10.0.0.7", 80))])
+    world.alerts.add()
+    world.settled("a")
+    assert world.receiver.got == []
+    assert one.stats()["a"].counters()["dropped_blocked"] == 1

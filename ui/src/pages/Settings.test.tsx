@@ -9,7 +9,9 @@ const HEALTH: Routes = { "GET /v2/health": () => reply({ status: "ok", version: 
 const HOOK = {
   id: "w1", url: "https://chat.example/...", header_names: ["Authorization"], rule_ids: ["hot"], description: "Night shift",
   created_at_ms: 1, stats: { sent: 3, queue_depth: 1, dropped_overflow: 1, dropped_client_error: 0, dropped_failed: 1, dropped_blocked: 0 },
+  owned: true, signed: true,
 };
+const SECRET = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const card = async (name: string) => within(await screen.findByRole("region", { name }));
 
 test("health and limits in words", async () => {
@@ -82,7 +84,7 @@ test("webhooks: what the server tells, add with a secret that is never shown, de
     "GET /v2/webhooks": () => reply({ webhooks: hooks }),
     "POST /v2/webhooks": () => {
       hooks = [...hooks, { ...HOOK, id: "w2", url: "https://other.example/...", description: "Second", rule_ids: [] }];
-      return reply(hooks[1], 201);
+      return reply({ ...hooks[1], secret: SECRET }, 201);
     },
     "DELETE /v2/webhooks/w1": () => {
       hooks = hooks.slice(1);
@@ -105,17 +107,32 @@ test("webhooks: what the server tells, add with a secret that is never shown, de
   expect(value).toHaveProperty("type", "password");
   await user.type(value, "Bearer t0p");
   await user.click(dialog.getByRole("button", { name: "Add a webhook" }));
+  const shown = within(await screen.findByRole("dialog", { name: "Webhook added" }));
+  expect(shown.getByLabelText("Signing secret")).toHaveProperty("value", SECRET);
+  expect(JSON.stringify([{ ...sessionStorage }, { ...localStorage }])).not.toContain(SECRET);
+  await user.click(shown.getByRole("button", { name: "Close" }));
   await list.findByText("Second");
   expect(bodyOf("POST", "/v2/webhooks")).toEqual({
     url: "https://other.example/s3cret-path", headers: { Authorization: "Bearer t0p" }, rule_ids: [], description: "",
   });
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(container.ownerDocument.documentElement.outerHTML).not.toMatch(/t0p|s3cret/);
-  expect(JSON.stringify([{ ...sessionStorage }, { ...localStorage }])).not.toMatch(/t0p|s3cret/);
+  expect(container.ownerDocument.documentElement.outerHTML).not.toMatch(/t0p|s3cret|whsec_/);
+  expect(JSON.stringify([{ ...sessionStorage }, { ...localStorage }])).not.toMatch(/t0p|s3cret|whsec_/);
+  expect(list.queryByText(/not signed/)).toBeNull();
 
   await user.click(button("Delete Night shift"));
   await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
   await waitFor(() => expect(list.queryByText("Night shift")).toBeNull());
+});
+
+test("a webhook of 2.1 says that it is not signed", async () => {
+  await openApp("#/settings", {
+    ...HEALTH,
+    "GET /v2/webhooks": () => reply({ webhooks: [{ ...HOOK, signed: false }] }),
+  });
+  const list = await card("Webhooks");
+  await list.findByText("Night shift");
+  expect(list.getByText(/^Its requests are not signed/).textContent).toContain("/v2/webhooks/w1/secret");
 });
 
 test("a webhook that another instance delivers has no numbers here", async () => {

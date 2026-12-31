@@ -8,6 +8,7 @@ from patternstudio.sdk.errors import (
     IngestError,
     RateLimited,
 )
+from patternstudio.sdk.webhooks import WebhookVerificationError, verify_webhook
 
 __all__ = [
     "ApiClientError",
@@ -16,4 +17,6 @@ __all__ = [
     "Client",
     "IngestError",
     "RateLimited",
+    "WebhookVerificationError",
+    "verify_webhook",
 ]

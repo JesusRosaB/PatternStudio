@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -399,6 +400,17 @@ def test_webhooks(one: Instance) -> None:
         one.do(lambda c: c.webhooks.remove("wh_3"))
     with pytest.raises(WebhookNotFound):
         one.webhooks.get("wh_3")
+    with pytest.raises(WebhookNotFound):
+        one.do(lambda c: c.webhooks.rotate("wh_3", "whsec_x", 5))
+
+
+def test_a_rotation_is_stored(one: Instance) -> None:
+    one.do(lambda c: c.webhooks.add(dataclasses.replace(hook(), secret="whsec_a")))
+    made = one.do(lambda c: c.webhooks.rotate("wh_1", "whsec_b", 1000))
+    assert one.webhooks.get("wh_1") == made
+    assert (made.secret, made.previous_secret) == ("whsec_b", "whsec_a")
+    assert made.previous_valid_until_ms == 1000 + 86_400_000
+    assert [w.id for w in one.webhooks.list()] == ["wh_1"]
 
 
 # ------------------------------------------------------------------------------ the error answers

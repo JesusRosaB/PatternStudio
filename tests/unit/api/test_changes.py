@@ -374,10 +374,13 @@ def test_every_change_of_the_routes_can_be_repeated(repeating: None) -> None:
     assert status("DELETE", "/v2/streams/s") == (204, None)
     made = c.post("/v2/webhooks", json={"url": URL})
     hook = f"/v2/webhooks/{made.json()['id']}"
-    assert made.status_code == 201 and c.get(hook).json() == made.json()
+    shown = {k: v for k, v in made.json().items() if k != "secret"}
+    assert made.status_code == 201 and c.get(hook).json() == shown
     assert len(c.get("/v2/webhooks").json()["webhooks"]) == 1
+    assert status("POST", f"{hook}/secret") == (200, None)
+    assert status("POST", "/v2/webhooks/wh_0/secret") == (404, "webhook_not_found")
     assert status("DELETE", hook) == (204, None)
-    assert Repeating.discarded == 14
+    assert Repeating.discarded == 16
     assert Watched.touched == []
 
 

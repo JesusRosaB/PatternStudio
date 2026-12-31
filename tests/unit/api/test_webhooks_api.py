@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import threading
 import time
@@ -14,8 +15,10 @@ from fastapi.testclient import TestClient
 
 from patternstudio.api.alerts import AlertBuffer, Subscription
 from patternstudio.api.app import create_app
+from patternstudio.api.config_records import WebhookDefinition
 from patternstudio.api.settings import Settings
 from patternstudio.api.webhooks import MAX_REGISTRATIONS, WebhookRegistry
+from patternstudio.sdk import verify_webhook
 
 from ..timing import within
 from .conftest import TOKEN
@@ -103,21 +106,22 @@ def test_webhook_secret_headers_not_returned(
     wait_until(lambda: c.get(one).json()["stats"]["dropped_client_error"] == 1)
     assert recorder.calls[0][0] == URL and recorder.calls[0][1]["X-Key"] == "secret-value"
     everything = made.text + c.get(one).text + c.get("/v2/webhooks").text + caplog.text
-    assert "secret" not in everything
+    for secret in ("secret-value", "secret-path", "secret-query", doc["secret"]):
+        assert secret not in everything.replace(f'"secret":"{doc["secret"]}"', "", 1)
     assert doc["id"] in caplog.text
 
 
-def test_a_webhook_over_http_is_taken_with_a_warning(
-    c: TestClient, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Its alerts and header values travel unencrypted; deliveries are not signed either."""
+def test_a_webhook_over_http_is_taken_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """Only with the setting beyond loopback (D5): its alerts and header values travel
+    unencrypted."""
     caplog.set_level(logging.WARNING)
-    add(c)  # https
-    assert not [r for r in caplog.records if "http://" in r.getMessage()]
-    plain = c.post(
-        "/v2/webhooks",
-        json={"url": "http://hooks.example.com/in", "headers": {"X-Key": "value-1"}},
-    )
+    with mk(WebhookRegistry(resolver=public, sender=Recorder(), allow_http=True)) as c:
+        add(c)  # https
+        assert not [r for r in caplog.records if "http://" in r.getMessage()]
+        plain = c.post(
+            "/v2/webhooks",
+            json={"url": "http://hooks.example.com/in", "headers": {"X-Key": "value-1"}},
+        )
     assert plain.status_code == 201
     [line] = [r.getMessage() for r in caplog.records if "http://" in r.getMessage()]
     assert plain.json()["id"] in line and "unencrypted" in line
@@ -127,7 +131,7 @@ def test_a_webhook_over_http_is_taken_with_a_warning(
 def test_list_get_delete(c: TestClient) -> None:
     a, b = add(c), add(c)
     assert [w["id"] for w in c.get("/v2/webhooks").json()["webhooks"]] == [a["id"], b["id"]]
-    assert c.get(f"/v2/webhooks/{a['id']}").json() == a
+    assert c.get(f"/v2/webhooks/{a['id']}").json() == {k: v for k, v in a.items() if k != "secret"}
     assert c.delete(f"/v2/webhooks/{a['id']}").status_code == 204
     for r in (c.get(f"/v2/webhooks/{a['id']}"), c.delete(f"/v2/webhooks/{a['id']}")):
         assert r.status_code == 404 and r.json()["error"]["code"] == "webhook_not_found"
@@ -395,3 +399,183 @@ def test_registrations_that_wait_for_dns_leave_room_for_other_requests() -> None
             t.join(30)
     assert statuses == [201] * MAX_REGISTRATIONS
     assert client.post("/v2/webhooks", json={"url": URL}).status_code == 201  # the slots are free
+
+
+# ----------------------------------------------------------------------- signatures (R16, D5)
+
+
+class RawRecorder(Recorder):
+    """Also the bytes of each body, as they were sent."""
+
+    def __init__(self, status: int = 200) -> None:
+        super().__init__(status)
+        self.raw: list[bytes] = []
+
+    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> int:
+        self.raw.append(body)
+        return super().__call__(url, headers, body, timeout)
+
+
+def test_secret_returned_once(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    recorder = RawRecorder()
+    with mk(WebhookRegistry(resolver=public, sender=recorder)) as c:
+        created = add(c)
+        secret = created["secret"]
+        assert re.fullmatch(r"whsec_[A-Za-z0-9_-]{43}", secret)
+        get_one = c.get(f"/v2/webhooks/{created['id']}").json()
+        assert "secret" not in get_one and get_one["signed"] is True
+        listed = c.get("/v2/webhooks").json()["webhooks"]
+        assert [w["id"] for w in listed] == [created["id"]] and "secret" not in listed[0]
+        assert {k: v for k, v in created.items() if k != "secret"} == get_one
+        put_rule(c, threshold())
+        send(c, 50)
+        wait_until(lambda: len(recorder.calls) == 1)
+        _, headers, alert = recorder.calls[0]
+        assert verify_webhook(secret, headers, recorder.raw[0]) == alert["match_id"]
+        assert headers["Idempotency-Key"] == headers["PatternStudio-Match-Id"] == alert["match_id"]
+        assert headers["PatternStudio-Delivery-Attempt"] == "1"
+        assert secret not in c.get("/v2/webhooks").text + c.get("/v2/metrics").text
+    assert secret not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "url, allowed",
+    [
+        ("http://192.0.2.1/x", False),
+        ("http://127.0.0.1:9/x", True),
+        ("https://192.0.2.1/x", True),
+        ("http://[::1]:9/x", True),
+        ("http://localhost:9/x", True),
+        ("http://hooks.example.com/x", False),
+        ("http://10.0.0.1/x", False),
+    ],
+)
+def test_http_targets(url: str, allowed: bool) -> None:
+    def resolver(host: str, port: Any, *args: Any, **kw: Any) -> list[Any]:
+        address = {"localhost": "127.0.0.1"}.get(host, "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    with mk(WebhookRegistry(resolver=resolver, sender=Recorder(), allow_private=True)) as c:
+        r = c.post("/v2/webhooks", json={"url": url})
+        status, code = r.status_code, r.json().get("error", {}).get("code")
+        assert (status == 201) is allowed and (allowed or code == "webhook_http_refused")
+        if not allowed:
+            assert status == 422 and "PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP" in r.text
+            spanish = c.post("/v2/webhooks", json={"url": url}, headers={"Accept-Language": "es"})
+            assert "PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP" in spanish.text
+            assert "http://" in spanish.json()["error"]["message"]
+            assert spanish.json()["error"]["message"] != r.json()["error"]["message"]
+
+
+def test_http_beyond_loopback_with_the_setting() -> None:
+    assert Settings.from_env({}).webhook_allow_http is False
+    env = {"PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP": "true"}
+    assert Settings.from_env(env).webhook_allow_http is True
+    for allowed, status in ((False, 422), (True, 201)):
+        settings = Settings(
+            tokens=(TOKEN,), allow_private_webhooks=True, webhook_allow_http=allowed
+        )
+        with TestClient(create_app(settings), headers=H) as c:
+            assert c.post("/v2/webhooks", json={"url": "http://10.0.0.1/x"}).status_code == status
+
+
+def test_a_name_that_turns_away_from_loopback_is_blocked_at_send() -> None:
+    answers = {"ip": "127.0.0.1"}
+
+    def resolver(host: str, port: Any, *args: Any, **kw: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (answers["ip"], port))]
+
+    recorder = Recorder()
+    registry = WebhookRegistry(resolver=resolver, sender=recorder, allow_private=True)
+    with mk(registry) as c:
+        wid = add(c, url="http://receiver.test:9/in")["id"]
+        put_rule(c, threshold())
+        answers["ip"] = "10.1.2.3"
+        send(c, 50)
+        wait_until(lambda: c.get(f"/v2/webhooks/{wid}").json()["stats"]["dropped_blocked"] == 1)
+    assert recorder.calls == []
+
+
+def metric(c: TestClient, name: str) -> float:
+    [value] = [
+        float(line.split()[-1])
+        for line in c.get("/v2/metrics").text.splitlines()
+        if line.split(" ")[0] == name
+    ]
+    return value
+
+
+def test_webhook_without_secret_is_counted_and_unsigned() -> None:
+    recorder = RawRecorder()
+    registry = WebhookRegistry(resolver=public, sender=recorder)
+    with mk(registry) as c:
+        assert metric(c, "patternstudio_webhooks_unsigned") == 0
+        signed = add(c, url="https://hooks.example.com/signed")
+        unsigned = WebhookDefinition("wh_old", "https://hooks.example.com/old", {}, (), "", 1)
+        registry.register(unsigned)
+        gauge = metric(c, "patternstudio_webhooks_unsigned")
+        assert c.get("/v2/webhooks/wh_old").json()["signed"] is False
+        put_rule(c, threshold())
+        send(c, 50)
+        wait_until(lambda: len(recorder.calls) == 2)
+    delivered = {
+        url.rsplit("/", 1)[1]: (headers, raw)
+        for (url, headers, _), raw in zip(recorder.calls, recorder.raw, strict=True)
+    }
+    delivered_headers, _ = delivered["old"]
+    assert gauge == 1 and "PatternStudio-Signature" not in delivered_headers
+    assert delivered_headers["PatternStudio-Delivery-Attempt"] == "1"
+    assert delivered_headers["Idempotency-Key"]
+    headers, raw = delivered["signed"]
+    assert verify_webhook(signed["secret"], headers, raw)
+
+
+def test_rotation(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    writer = "ops:read+write:a-write-token-of-tests"
+    recorder = RawRecorder()
+    registry = WebhookRegistry(resolver=public, sender=recorder)
+    app = create_app(Settings(tokens=(TOKEN, writer)), webhooks=registry)
+    with TestClient(app, raise_server_exceptions=False, headers=H) as c:
+        created = add(c)
+        old, path = created["secret"], f"/v2/webhooks/{created['id']}/secret"
+        refused = c.post(path, headers={"Authorization": "Bearer a-write-token-of-tests"})
+        assert refused.status_code == 403
+        before = time.time_ns() // 1_000_000
+        r = c.post(path)
+        after = time.time_ns() // 1_000_000
+        assert r.status_code == 200, r.text
+        new = r.json()["secret"]
+        assert set(r.json()) == {"secret", "previous_valid_until_ms"}
+        assert re.fullmatch(r"whsec_[A-Za-z0-9_-]{43}", new) and new != old
+        until = r.json()["previous_valid_until_ms"]
+        assert before + 86_400_000 <= until <= after + 86_400_000
+        assert "secret" not in c.get(f"/v2/webhooks/{created['id']}").json()
+        put_rule(c, threshold())
+        send(c, 50)
+        wait_until(lambda: len(recorder.calls) == 1)
+        headers, raw = recorder.calls[0][1], recorder.raw[0]
+        assert headers["PatternStudio-Signature"].count("sha256=") == 2
+        assert verify_webhook(new, headers, raw) == verify_webhook(old, headers, raw)
+        missing = c.post("/v2/webhooks/wh_000000000000/secret")
+        assert (missing.status_code, missing.json()["error"]["code"]) == (404, "webhook_not_found")
+    assert old not in caplog.text and new not in caplog.text
+
+
+def test_rotation_of_an_unsigned_webhook() -> None:
+    recorder = RawRecorder()
+    registry = WebhookRegistry(resolver=public, sender=recorder)
+    with mk(registry) as c:
+        registry.register(WebhookDefinition("wh_old", URL, {}, (), "", 1))
+        before = time.time_ns() // 1_000_000
+        r = c.post("/v2/webhooks/wh_old/secret")
+        assert r.status_code == 200
+        assert before <= r.json()["previous_valid_until_ms"] <= time.time_ns() // 1_000_000
+        assert metric(c, "patternstudio_webhooks_unsigned") == 0
+        put_rule(c, threshold())
+        send(c, 50)
+        wait_until(lambda: len(recorder.calls) == 1)
+        headers, raw = recorder.calls[0][1], recorder.raw[0]
+        assert headers["PatternStudio-Signature"].count("sha256=") == 1
+        assert verify_webhook(r.json()["secret"], headers, raw)

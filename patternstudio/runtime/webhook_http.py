@@ -31,6 +31,8 @@ _HEADER_VALUE = re.compile(r"[\t\x20-\x7e\xa0-\xff]*")
 _RESERVED = frozenset(
     ("host", "content-type", "content-length", "transfer-encoding", "connection", "expect")
     + ("keep-alive", "te", "trailer", "upgrade", "proxy-authorization", "proxy-connection")
+    # of the signed deliveries (``webhook_signing``)
+    + ("patternstudio-signature", "patternstudio-match-id", "patternstudio-delivery-attempt")
 )
 
 

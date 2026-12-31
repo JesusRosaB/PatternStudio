@@ -471,11 +471,14 @@ export interface paths {
          * @description POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.
          *
          *     On a single server: best effort, in memory, registrations are lost when it restarts. With a
-         *     config topic: kept, and every alert is sent at least once, with its ``match_id`` in the
-         *     header ``Idempotency-Key``. Header values and the URL path are never returned.
+         *     config topic: kept, and every alert is sent at least once. Each request has the headers
+         *     ``PatternStudio-Signature`` (signed with ``secret``), ``PatternStudio-Match-Id``,
+         *     ``Idempotency-Key`` (both the ``match_id``) and ``PatternStudio-Delivery-Attempt``.
+         *     ``secret`` is in this answer only; header values and the URL path are never returned.
          *
-         *     Deliveries are not signed. Over ``http://`` the alerts and the header values travel
-         *     unencrypted, so the API logs a warning: use ``https://``.
+         *     ``http://`` is refused beyond loopback (422 ``webhook_http_refused``) unless
+         *     ``PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP`` is set; then the alerts and the header values
+         *     travel unencrypted, and the API logs a warning.
          */
         post: operations["create_webhook_v2_webhooks_post"];
         delete?: never;
@@ -500,6 +503,32 @@ export interface paths {
          * @description Alerts still queued for the webhook are not sent.
          */
         delete: operations["delete_webhook_v2_webhooks__webhook_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/webhooks/{webhook_id}/secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate Webhook Secret
+         * @description A new signing secret, shown in this answer only. Scope ``admin``.
+         *
+         *     The deliveries are signed by both secrets, the new one first, until
+         *     ``previous_valid_until_ms`` (24 h from now), then by the new one only. Give the receiver
+         *     the new secret within that time. A webhook that had no secret is signed from now on, and
+         *     ``previous_valid_until_ms`` is now. A second rotation within the 24 h forgets the oldest
+         *     secret at once.
+         */
+        post: operations["rotate_webhook_secret_v2_webhooks__webhook_id__secret_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -915,6 +944,13 @@ export interface components {
             /** Rules */
             rules: components["schemas"]["StoredRuleOut"][];
         };
+        /** SecretOut */
+        SecretOut: {
+            /** Previous Valid Until Ms */
+            previous_valid_until_ms: number;
+            /** Secret */
+            secret: string;
+        };
         /** SequenceNode */
         SequenceNode: {
             /**
@@ -1037,6 +1073,31 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** WebhookCreatedOut */
+        WebhookCreatedOut: {
+            /** Created At Ms */
+            created_at_ms: number;
+            /** Description */
+            description: string;
+            /** Header Names */
+            header_names: string[];
+            /** Id */
+            id: string;
+            /** Owned */
+            owned: boolean;
+            /** Rule Ids */
+            rule_ids: string[];
+            /** Secret */
+            secret: string;
+            /** Signed */
+            signed: boolean;
+            /** Stats */
+            stats: {
+                [key: string]: number;
+            } | null;
+            /** Url */
+            url: string;
+        };
         /** WebhookIn */
         WebhookIn: {
             /**
@@ -1067,6 +1128,8 @@ export interface components {
             owned: boolean;
             /** Rule Ids */
             rule_ids: string[];
+            /** Signed */
+            signed: boolean;
             /** Stats */
             stats: {
                 [key: string]: number;
@@ -3507,7 +3570,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WebhookOut"];
+                    "application/json": components["schemas"]["WebhookCreatedOut"];
                 };
             };
             /** @description The body cannot be parsed (extreme nesting, huge integers, not UTF-8). */
@@ -3751,6 +3814,66 @@ export interface operations {
             };
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rotate_webhook_secret_v2_webhooks__webhook_id__secret_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                webhook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretOut"];
+                };
+            };
+            /** @description Missing or invalid bearer token. */
+            401: {
+                headers: {
+                    /** @description Always Bearer. */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal server error. */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

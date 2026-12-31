@@ -9,6 +9,7 @@ import { LoadError } from "./LoadError";
 import { ALL_RULES, identity } from "./rule-paths";
 
 type Webhook = Schema<"WebhookOut">;
+type Created = Schema<"WebhookCreatedOut">;
 const PATH = "/v2/webhooks";
 
 interface Header {
@@ -20,7 +21,7 @@ interface Header {
 let keys = 0;
 
 /** The address and the values of the headers are secrets: they exist only in this form, until it
- * closes. */
+ * closes. So does the signing secret, which the server shows once, after the webhook is added. */
 function WebhookForm({ onSaved, onClose }: { onSaved(): void; onClose(): void }) {
   const t = useT();
   const rules = useLoad<Schema<"RuleListOut">>(ALL_RULES);
@@ -31,6 +32,7 @@ function WebhookForm({ onSaved, onClose }: { onSaved(): void; onClose(): void })
   const [urlError, setUrlError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [secret, setSecret] = useState<string | null>(null);
 
   const change = (key: number, part: Partial<Header>) =>
     setHeaders((now) => now.map((h) => (h.key === key ? { ...h, ...part } : h)));
@@ -51,17 +53,39 @@ function WebhookForm({ onSaved, onClose }: { onSaved(): void; onClose(): void })
     }
     setSaving(true);
     try {
-      await api.post<Webhook>(PATH, {
+      const made = await api.post<Created>(PATH, {
         url: url.trim(),
         headers: Object.fromEntries(used.map((h) => [h.name, h.value])),
         rule_ids: ruleIds,
         description: description.trim(),
       });
-      onSaved();
+      setSecret(made.secret);
     } catch (cause) {
       setError(errorText(t, cause as ApiError, "webhooks"));
       setSaving(false);
     }
+  }
+
+  if (secret !== null) {
+    return (
+      <Dialog title={t("webhooks.secret.title")} onClose={onSaved} wide>
+        <div className="stack">
+          <TextField
+            label={t("webhooks.secret")}
+            hint={t("webhooks.secret.hint")}
+            readOnly
+            spellCheck={false}
+            value={secret}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+          <div className="row end">
+            <Button variant="primary" icon="check" onClick={onSaved}>
+              {t("action.close")}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
+    );
   }
 
   return (
@@ -213,6 +237,9 @@ export function Webhooks() {
                 </p>
                 {webhook.header_names.length > 0 && (
                   <p className="small">{t("webhooks.sends", { names: webhook.header_names.join(", ") })}</p>
+                )}
+                {webhook.signed === false && (
+                  <p className="small">{t("webhooks.unsigned", { id: webhook.id })}</p>
                 )}
                 <p className="muted small">{stats(webhook.stats)}</p>
               </div>

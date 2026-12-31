@@ -177,7 +177,11 @@ def _streams_and_webhooks(api: Client) -> None:
     api.streams.delete("s1")
     assert api.streams.list() == []
     hook = api.webhooks.create("https://hooks.example.com/x", headers={"X-A": "b"})
+    assert hook["secret"].startswith("whsec_") and "secret" not in api.webhooks.get(hook["id"])
     assert api.webhooks.get(hook["id"])["header_names"] == ["X-A"]
+    rotated = api.webhooks.rotate_secret(hook["id"])
+    assert rotated["secret"].startswith("whsec_") and rotated["secret"] != hook["secret"]
+    assert rotated["previous_valid_until_ms"] > hook["created_at_ms"]
     assert [h["id"] for h in api.webhooks.list()] == [hook["id"]]
     api.webhooks.delete(hook["id"])
     assert api.webhooks.list() == []
@@ -455,6 +459,7 @@ def test_ids_that_would_change_the_path_are_refused(bad: str, sleeps: Sleeps) ->
             c.explain,
             c.streams.delete,
             c.webhooks.delete,
+            c.webhooks.rotate_secret,
             lambda rid: c.rules.replace(v2("a"), rule_id=rid),
         ):
             with pytest.raises(ValueError):

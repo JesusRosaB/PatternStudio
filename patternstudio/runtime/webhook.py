@@ -7,6 +7,10 @@ refuses it, when its retries run out and when ``close`` runs out of time. ``Webh
 ``flush``, so a worker checkpoint does not wait for it. A receiver can get a payload twice
 (e.g. when a reply times out) and should deduplicate on ``match_id``.
 
+Each attempt has the headers of :func:`~.webhook_signing.delivery_headers`: the attempt number,
+the ``match_id`` when it was given to :meth:`WebhookSender.submit_bytes`, and a signature with
+its own time stamp when ``secrets`` gives any.
+
 Counters (:meth:`WebhookSender.stats`):
 
 * ``sent``: answered 2xx.
@@ -34,8 +38,17 @@ from patternstudio.engine.match import Match
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.serialize import match_to_json
 from patternstudio.runtime.webhook_http import check_headers, parse_target, post_json
+from patternstudio.runtime.webhook_signing import delivery_headers
 
-__all__ = ["Blocked", "Endpoint", "Resolve", "Sender", "WebhookSender", "WebhookSink"]
+__all__ = [
+    "Blocked",
+    "Endpoint",
+    "Resolve",
+    "Secrets",
+    "Sender",
+    "WebhookSender",
+    "WebhookSink",
+]
 
 log = logging.getLogger("patternstudio.runtime")
 
@@ -45,6 +58,9 @@ Sender = Callable[[str, Mapping[str, str], bytes, float], int]
 Resolve = Callable[[str], Sequence[str]]
 """``url -> addresses to connect to``; ``ValueError`` blocks the delivery, ``OSError`` is
 retried."""
+
+Secrets = Callable[[int], Sequence[str]]
+"""``now_ms -> secrets that sign now``, the newest first; empty: the delivery is not signed."""
 
 MAX_BACKOFF_S = 30.0
 MAX_QUEUE_BYTES = 16 * 1024 * 1024
@@ -98,7 +114,8 @@ class WebhookSender:
     """POSTs JSON payloads to one URL from its own thread (see the module doc).
 
     ``resolve``, ``use_env_proxy`` and ``sender``: see :class:`Endpoint`. ``sleep`` replaces the
-    backoff wait (tests); the default wait ends early when ``close`` gives up.
+    backoff wait (tests); the default wait ends early when ``close`` gives up. ``secrets`` sign
+    each attempt (see the module doc), with the time of ``wall`` (Unix seconds).
     """
 
     def __init__(
@@ -116,6 +133,8 @@ class WebhookSender:
         resolve: Resolve | None = None,
         use_env_proxy: bool = False,
         name: str | None = None,
+        secrets: Secrets | None = None,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s must be a finite number > 0")
@@ -135,10 +154,12 @@ class WebhookSender:
         self._max_queue_bytes = max_queue_bytes
         self._max_retries = max_retries
         self._backoff_s = backoff_s
+        self._secrets = secrets
+        self._wall = wall
         self._abort = threading.Event()  # close() ran out of time: give up at once
         self._sleep = self._abort.wait if sleep is time.sleep else sleep
         self._cond = threading.Condition()  # guards everything below
-        self._queue: deque[bytes] = deque()
+        self._queue: deque[tuple[bytes, str | None]] = deque()
         self._queued_bytes = 0
         self._closing = False
         self._stats = dict.fromkeys(
@@ -169,18 +190,20 @@ class WebhookSender:
         with self._cond:
             return {**self._stats, "queue_depth": len(self._queue)}
 
-    def submit_bytes(self, payload: bytes) -> None:
-        """Queue a JSON document; never waits. Dropped (``dropped_failed``) once closed."""
+    def submit_bytes(self, payload: bytes, match_id: str | None = None) -> None:
+        """Queue a JSON document; never waits. Dropped (``dropped_failed``) once closed.
+        ``match_id`` goes into the headers ``PatternStudio-Match-Id`` and ``Idempotency-Key``; it
+        must be a header value already (:func:`~.webhook_signing.header_key`)."""
         with self._cond:
             if self._closing:
                 self._stats["dropped_failed"] += 1
                 return
-            self._queue.append(payload)
+            self._queue.append((payload, match_id))
             self._queued_bytes += len(payload)
             while len(self._queue) > self._queue_size or (
                 self._queued_bytes > self._max_queue_bytes and len(self._queue) > 1
             ):
-                self._queued_bytes -= len(self._queue.popleft())
+                self._queued_bytes -= len(self._queue.popleft()[0])
                 self._stats["dropped_overflow"] += 1
             self._cond.notify()
 
@@ -212,18 +235,24 @@ class WebhookSender:
                 self._cond.wait_for(lambda: self._queue or self._closing)
                 if not self._queue:
                     return
-                payload = self._queue.popleft()
+                payload, match_id = self._queue.popleft()
                 self._queued_bytes -= len(payload)
-            outcome = self._deliver(payload)
+            outcome = self._deliver(payload, match_id)
             with self._cond:
                 self._stats[outcome] += 1
 
-    def _deliver(self, payload: bytes) -> str:
+    def _headers(self, payload: bytes, match_id: str | None, attempt: int) -> dict[str, str]:
+        """Of one attempt: signed again, with the time of now."""
+        now = self._wall()
+        secrets = () if self._secrets is None else self._secrets(int(now * 1000))
+        return delivery_headers(secrets, payload, match_id, attempt, int(now))
+
+    def _deliver(self, payload: bytes, match_id: str | None = None) -> str:
         """Try ``payload`` until it is settled; the counter to increment."""
         retries = 0
         while True:
             try:
-                status = self._endpoint.post(payload)
+                status = self._endpoint.post(payload, self._headers(payload, match_id, retries + 1))
             except Blocked:
                 log.warning("webhook %s: destination not allowed, payload dropped", self.name)
                 return "dropped_blocked"

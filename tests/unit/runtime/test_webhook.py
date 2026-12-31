@@ -72,7 +72,11 @@ def test_webhook_posts_match_json_with_headers() -> None:
     sink.close()
     [(url, headers, body, timeout)] = fake.calls
     assert url == URL and timeout == 2.5
-    assert headers == {"Content-Type": "application/json", "X-Key": "v"}
+    assert headers == {
+        "Content-Type": "application/json",
+        "X-Key": "v",
+        "PatternStudio-Delivery-Attempt": "1",
+    }
     sent = json.loads(body)
     assert abs(sent.pop("emitted_at_ms") - time.time() * 1000) < 60_000
     assert sent == json.loads(match_to_json(match()))

@@ -2,8 +2,9 @@
 
 The registry lives in memory, per API process: webhooks must be registered again after a
 restart. (With a config topic it only checks new ones, see
-:mod:`patternstudio.api.webhook_delivery`.) Secrets (the URL path and query, header values) are
-kept for sending only; :func:`describe` is the one public view.
+:mod:`patternstudio.api.webhook_delivery`.) Secrets (the URL path and query, header values, the
+signing secret) are kept for sending only; :func:`describe` is the one public view. The signing
+secret is shown once, when the webhook is made or rotated (:mod:`.routes_webhooks`).
 
 The dispatcher subscribes to the alert feed and only appends to the queue of each webhook, so a
 slow endpoint delays neither ingestion nor the other webhooks. If the dispatcher itself falls
@@ -13,13 +14,14 @@ checked again before each delivery attempt (see :mod:`patternstudio.api.ssrf`).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import secrets
 import socket
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
@@ -31,6 +33,7 @@ from patternstudio.api.metrics import WEBHOOK_OUTCOMES
 from patternstudio.api.ssrf import Resolver, resolve_webhook_url, validate_webhook_url
 from patternstudio.runtime.webhook import Sender, WebhookSender
 from patternstudio.runtime.webhook_http import parse_target
+from patternstudio.runtime.webhook_signing import header_key, new_secret
 
 if TYPE_CHECKING:
     from patternstudio.api.webhook_delivery import WebhookStats
@@ -62,6 +65,7 @@ class WebhookOut(TypedDict):
     created_at_ms: int
     stats: dict[str, int] | None
     owned: bool
+    signed: bool
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,7 @@ def describe(definition: WebhookDefinition, stats: dict[str, int] | None) -> Web
         "created_at_ms": definition.created_at_ms,
         "stats": stats,
         "owned": stats is not None,
+        "signed": definition.secret is not None,
     }
 
 
@@ -109,6 +114,10 @@ class Webhooks(Protocol):
     ) -> WebhookDefinition: ...
     def created(self, definition: WebhookDefinition) -> WebhookOut:
         """What the API shows of a webhook that was just added."""
+        ...
+
+    def unsigned(self) -> int:
+        """Webhooks without a secret: their deliveries are not signed."""
         ...
 
     def get(self, webhook_id: str) -> Described: ...
@@ -145,13 +154,17 @@ class WebhookRegistry:
         self,
         *,
         allow_private: bool = False,
+        allow_http: bool = False,
         use_env_proxy: bool = False,
         max_webhooks: int = MAX_WEBHOOKS,
         queue_size: int = 1000,
         resolver: Resolver = socket.getaddrinfo,
         sender: Sender | None = None,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self._allow_private = allow_private
+        self._allow_http = allow_http
+        self._wall = wall
         self._use_env_proxy = use_env_proxy
         self._max_webhooks = max_webhooks
         self._queue_size = queue_size
@@ -184,13 +197,19 @@ class WebhookRegistry:
         rule_ids: Sequence[str] = (),
         description: str = "",
     ) -> WebhookDefinition:
-        """The first, slow half of :meth:`add`: check the URL, choose the id, register nothing."""
+        """The first, slow half of :meth:`add`: check the URL, choose the id and the secret,
+        register nothing."""
         # may wait for DNS: not under the lock, and only a few at a time, because each one holds a
         # thread of the pool that all routes share
         if not self._registering.acquire(blocking=False):
             raise RegistrationsBusy
         try:
-            validate_webhook_url(url, allow_private=self._allow_private, resolver=self._resolver)
+            validate_webhook_url(
+                url,
+                allow_private=self._allow_private,
+                allow_http=self._allow_http,
+                resolver=self._resolver,
+            )
         finally:
             self._registering.release()
         return WebhookDefinition(
@@ -200,6 +219,7 @@ class WebhookRegistry:
             rule_ids=tuple(rule_ids),
             description=description,
             created_at_ms=time.time_ns() // 1_000_000,
+            secret=new_secret(),
         )
 
     def register(self, definition: WebhookDefinition) -> Webhook:
@@ -215,10 +235,13 @@ class WebhookRegistry:
                 resolve=partial(
                     resolve_webhook_url,
                     allow_private=self._allow_private,
+                    allow_http=self._allow_http,
                     resolver=self._resolver,
                 ),
                 use_env_proxy=self._use_env_proxy,
                 name=f"{definition.id}@{parse_target(definition.url).host}",
+                secrets=partial(self._secrets, definition.id),
+                wall=self._wall,
             )
             webhook = Webhook(definition, frozenset(definition.rule_ids), sender)
             self._webhooks[webhook.id] = webhook
@@ -226,6 +249,25 @@ class WebhookRegistry:
 
     def created(self, definition: WebhookDefinition) -> WebhookOut:
         return describe(definition, dict.fromkeys((*WEBHOOK_OUTCOMES, "queue_depth"), 0))
+
+    def unsigned(self) -> int:
+        return sum(w.definition.secret is None for w in self.list())
+
+    def rotate(self, webhook_id: str, secret: str, now_ms: int) -> WebhookDefinition:
+        """Give the webhook a new signing secret; the next attempt uses it."""
+        with self._lock:
+            try:
+                webhook = self._webhooks[webhook_id]
+            except KeyError:
+                raise WebhookNotFound from None
+            definition = webhook.definition.rotated(secret, now_ms)
+            self._webhooks[webhook_id] = dataclasses.replace(webhook, definition=definition)
+        return definition
+
+    def _secrets(self, webhook_id: str, now_ms: int) -> list[str]:
+        with self._lock:
+            webhook = self._webhooks.get(webhook_id)
+        return [] if webhook is None else webhook.definition.signing_secrets(now_ms)
 
     def delivery(self) -> None:
         return None
@@ -260,8 +302,10 @@ class WebhookRegistry:
         targets = [w for w in self.list() if not w.rule_ids or rule_id in w.rule_ids]
         if targets:
             payload = json.dumps(alert, allow_nan=False, separators=(",", ":")).encode("ascii")
+            match_id = alert.get("match_id")
+            key = header_key(match_id) if isinstance(match_id, str) else None
             for webhook in targets:
-                webhook.sender.submit_bytes(payload)
+                webhook.sender.submit_bytes(payload, key)
 
     def start(self, feed: AlertFeed) -> None:
         """Start dispatching the alerts published from now on; no-op when running."""

@@ -97,6 +97,8 @@ class Settings:
     # True: webhooks go through http_proxy/https_proxy of the environment. This weakens the
     # protection against DNS rebinding: the proxy resolves the host again, after our check.
     webhook_use_env_proxy: bool = False
+    # D5: webhooks may use http:// beyond loopback (their alerts and headers travel unencrypted)
+    webhook_allow_http: bool = False
     sse_heartbeat_s: float = 15.0
     sse_send_timeout_s: float = 10.0  # a stream client that takes no data for this long is cut
     # the server started by ``serve``: open connections (alert streams included), and how long a
@@ -246,6 +248,7 @@ class Settings:
             cors_origins=_csv(env.get(p + "CORS", "")),
             allow_private_webhooks=flag("ALLOW_PRIVATE_WEBHOOKS"),
             webhook_use_env_proxy=flag("WEBHOOK_USE_ENV_PROXY"),
+            webhook_allow_http=flag("WEBHOOK_ALLOW_HTTP"),
             sse_heartbeat_s=seconds("SSE_HEARTBEAT_S", d.sse_heartbeat_s),
             sse_send_timeout_s=seconds("SSE_SEND_TIMEOUT_S", d.sse_send_timeout_s),
             max_connections=num("MAX_CONNECTIONS", d.max_connections),

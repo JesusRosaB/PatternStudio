@@ -80,6 +80,7 @@ ROUTE_SCOPES: Mapping[tuple[str, str], Scope | None] = {
     ("GET", "/v2/webhooks"): _READ,
     ("GET", "/v2/webhooks/{webhook_id}"): _READ,
     ("DELETE", "/v2/webhooks/{webhook_id}"): _WRITE,
+    ("POST", "/v2/webhooks/{webhook_id}/secret"): "admin",  # P12
     # events and alerts
     ("POST", "/v2/events"): "ingest",
     ("POST", "/v2/events/{stream}"): "ingest",

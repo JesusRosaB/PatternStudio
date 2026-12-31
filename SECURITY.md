@@ -46,9 +46,11 @@ that show the problem. There is no guaranteed response time.
 - With `--config-topic` the config topic holds the rules and the webhooks, their secrets and headers included, without
   encryption. TLS and the permissions of Kafka protect it: in `docker-compose.ha.yml` only the brokers and the user of the
   APIs may read it. Whoever can read the topic, or a copy of it, has the secrets.
-- Webhook deliveries are not signed: the receiver can only check a header that was registered with the webhook, the same
-  in every request, and a captured request can be sent again. An `http://` webhook sends that header and the alerts
-  unencrypted (the API logs a warning when it is registered). Use `https://` and remove repeats by `match_id`.
+- Webhook deliveries are signed with HMAC-SHA256 and a time stamp ([Signed deliveries](docs/api.md#signed-deliveries)).
+  A receiver that checks the signature, refuses a time stamp more than 300 s away and refuses a `match_id` it accepted
+  before cannot be fooled by a captured request. Webhooks registered with 2.1 have no secret and are delivered unsigned
+  until `POST /v2/webhooks/{id}/secret` gives them one. `http://` is refused beyond loopback unless
+  `PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true`; then the alerts and header values travel unencrypted.
 - `docker-compose.ha.yml` gives each kind of client its own user and only the permissions that it needs
   ([Permissions](docs/runtime.md#permissions)). The env file of each machine holds the passwords; the guide installs it
   with mode 600.

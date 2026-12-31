@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from patternstudio.api.ssrf import resolve_webhook_url, validate_webhook_url
+from patternstudio.api.ssrf import HttpRefused, resolve_webhook_url, validate_webhook_url
 
 
 def resolver(*ips: str) -> Any:
@@ -109,19 +109,22 @@ def test_url_syntax_checked_even_when_private_is_allowed(url: str) -> None:
 def test_public_targets_accepted_and_addresses_returned() -> None:
     validate_webhook_url("https://a.example:8443/x?y", allow_private=False, resolver=PUBLIC)
     both = resolver("93.184.216.34", "2606:2800:220:1::1", "93.184.216.34", "64:ff9b::808:808")
-    assert resolve_webhook_url("http://a.example/", allow_private=False, resolver=both) == [
+    assert resolve_webhook_url("https://a.example/", allow_private=False, resolver=both) == [
         "93.184.216.34",
         "2606:2800:220:1::1",
         "64:ff9b::808:808",
     ]
-    assert resolve_webhook_url("http://8.8.8.8/", allow_private=False, resolver=unused) == [
+    assert resolve_webhook_url("https://8.8.8.8/", allow_private=False, resolver=unused) == [
         "8.8.8.8"
     ]
 
 
 def test_allow_private_skips_the_address_checks_only() -> None:
     validate_webhook_url("http://127.0.0.1:9/", allow_private=True, resolver=unused)
-    validate_webhook_url("http://localhost:9/", allow_private=True, resolver=unused)
+    validate_webhook_url(
+        "http://localhost:9/", allow_private=True, allow_http=True, resolver=unused
+    )
+    validate_webhook_url("https://localhost:9/", allow_private=True, resolver=unused)
     got = resolve_webhook_url(
         "http://localhost/", allow_private=True, resolver=resolver("127.0.0.1")
     )
@@ -147,3 +150,52 @@ def test_unresolvable_name_is_invalid_at_registration_and_transient_at_send() ->
     assert len(set(messages)) == 1  # does not tell which internal names exist
     with pytest.raises(OSError):
         resolve_webhook_url("http://a.example/", allow_private=False, resolver=fail)
+
+
+# ------------------------------------------------------------------------------ plain HTTP (D5)
+@pytest.mark.parametrize(
+    "url, answer, refused",
+    [
+        ("http://127.0.0.1:9/", None, False),
+        ("http://127.8.9.10/", None, False),
+        ("http://[::1]/", None, False),
+        ("http://[::ffff:127.0.0.1]/", None, False),
+        ("http://10.0.0.1/", None, True),
+        ("http://93.184.216.34/", None, True),
+        ("http://localhost/", "127.0.0.1", False),
+        ("http://receiver.test/", "::1", False),
+        ("http://receiver.test/", "10.0.0.1", True),
+        ("https://10.0.0.1/", None, False),
+    ],
+)
+def test_plain_http_only_to_loopback(url: str, answer: str | None, refused: bool) -> None:
+    found = unused if answer is None else resolver(answer)
+    if refused:
+        with pytest.raises(HttpRefused, match="PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP"):
+            validate_webhook_url(url, allow_private=True, resolver=found)
+        with pytest.raises(HttpRefused):
+            resolve_webhook_url(url, allow_private=True, resolver=found)
+        validate_webhook_url(url, allow_private=True, allow_http=True, resolver=unused)
+    else:
+        validate_webhook_url(url, allow_private=True, resolver=found)
+
+
+def test_plain_http_to_a_public_address_needs_the_setting() -> None:
+    with pytest.raises(HttpRefused):
+        validate_webhook_url("http://a.example/", allow_private=False, resolver=PUBLIC)
+    validate_webhook_url("http://a.example/", allow_private=False, allow_http=True, resolver=PUBLIC)
+
+
+def test_a_plain_http_name_that_does_not_resolve_is_refused() -> None:
+    def down(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("no DNS")
+
+    with pytest.raises(HttpRefused):
+        validate_webhook_url("http://receiver.test/", allow_private=True, resolver=down)
+
+
+def test_a_plain_http_name_is_checked_again_at_each_attempt() -> None:
+    with pytest.raises(HttpRefused):
+        resolve_webhook_url(
+            "http://receiver.test/", allow_private=True, resolver=resolver("127.0.0.1", "10.0.0.1")
+        )

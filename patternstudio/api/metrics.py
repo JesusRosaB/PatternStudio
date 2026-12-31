@@ -118,6 +118,7 @@ class Metrics:
         sse: dict[str, int],
         delivery: Mapping[str, WebhookStats] | None = None,
         delivering: bool | None = None,
+        unsigned_webhooks: int = 0,
     ) -> str:
         with self._lock:
             requests = dict(self._requests)
@@ -243,6 +244,9 @@ class Metrics:
             )
         family("patternstudio_webhook_queue_depth", "gauge", "Alerts waiting to be sent.")
         out.append(f"patternstudio_webhook_queue_depth {webhooks.get('queue_depth', 0)}")
+        name = "patternstudio_webhooks_unsigned"
+        family(name, "gauge", "Webhooks whose deliveries are not signed (from 2.1, not rotated).")
+        out.append(f"{name} {unsigned_webhooks}")
         if delivering is not None:
             name = "patternstudio_webhook_delivery_up"
             family(name, "gauge", "0: this instance delivers no webhooks; the log says why.")

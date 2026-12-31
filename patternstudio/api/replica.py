@@ -503,6 +503,10 @@ class StoredWebhooks:
     def created(self, definition: WebhookDefinition) -> WebhookOut:
         return self._of(definition).describe()
 
+    def unsigned(self) -> int:
+        """Of all instances: the config topic holds them."""
+        return sum(found.secret is None for found in self._store.list())
+
     def delivery(self) -> Mapping[str, WebhookStats] | None:
         return None if self._delivery is None else self._delivery.stats()
 

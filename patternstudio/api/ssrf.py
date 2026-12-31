@@ -10,6 +10,10 @@ A name is refused when **any** of its addresses is.
 addresses it checked; the transport connects to those, for http and https, and does not resolve
 the name again. Proxies of the environment are ignored unless ``Settings.webhook_use_env_proxy`` is
 set; such a proxy resolves the name itself, so it must refuse internal destinations.
+
+**Plain HTTP (D5).** An ``http://`` URL is refused (:class:`HttpRefused`) unless every address it
+goes to is a loopback address, or ``Settings.webhook_allow_http`` is set. That is checked on the
+same addresses, before every attempt as well: a name that later points elsewhere is blocked.
 """
 
 from __future__ import annotations
@@ -24,6 +28,19 @@ from patternstudio.runtime.webhook_http import Target, parse_target
 
 # one message for both outcomes: it must not tell which internal names exist
 _UNREACHABLE = "url host does not resolve to an allowed address"
+
+HTTP_REFUSED = (
+    "webhooks may use http:// only to a loopback address: use https://, or set "
+    "PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true"
+)
+
+
+class HttpRefused(ValueError):
+    """An ``http://`` URL beyond loopback without ``webhook_allow_http`` (D5)."""
+
+    def __init__(self) -> None:
+        super().__init__(HTTP_REFUSED)
+
 
 Resolver = Callable[..., Any]
 """``socket.getaddrinfo`` or a stand-in with its signature and result."""
@@ -80,32 +97,80 @@ def _lookup(target: Target, resolver: Resolver) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
+def _is_loopback(address: str) -> bool:
+    """Of an address as the resolver gives it; never asks DNS (unlike ``tls.is_loopback``, which
+    the command line uses for names)."""
+    try:
+        ip = ipaddress.ip_address(address.partition("%")[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def _all_loopback(addresses: list[str]) -> bool:
+    return bool(addresses) and all(_is_loopback(a) for a in addresses)
+
+
+def _check_plain(target: Target) -> bool:
+    """Of an ``http://`` URL: ``HttpRefused`` for an address that is not loopback; true when the
+    host is an address (no DNS needed)."""
+    host = target.host.removesuffix(".")
+    if ":" in host or _NUMERIC_LABEL.fullmatch(host.split(".")[-1]):
+        if not _all_loopback([host]):  # before the address checks: say why
+            raise HttpRefused
+        return True
+    return False
+
+
 def resolve_webhook_url(
-    url: str, *, allow_private: bool, resolver: Resolver = socket.getaddrinfo
+    url: str,
+    *,
+    allow_private: bool,
+    allow_http: bool = False,
+    resolver: Resolver = socket.getaddrinfo,
 ) -> list[str]:
-    """The addresses ``url`` may be sent to; ``ValueError`` when refused, ``OSError`` when its
-    host cannot be resolved right now. ``allow_private`` skips the address checks."""
+    """The addresses ``url`` may be sent to; ``ValueError`` when refused (:class:`HttpRefused`
+    for plain HTTP), ``OSError`` when its host cannot be resolved right now. ``allow_private``
+    skips the address checks, ``allow_http`` the one of plain HTTP."""
     target = parse_target(url)
+    plain = target.scheme == "http" and not allow_http
+    if plain:
+        _check_plain(target)
     if allow_private:
-        return _lookup(target, resolver)
-    if _check_host(target.host):
-        return [target.host.removesuffix(".")]
-    addresses = _lookup(target, resolver)
-    if not addresses or not all(_is_public(a) for a in addresses):
-        raise ValueError(_UNREACHABLE)
+        addresses = _lookup(target, resolver)
+    elif _check_host(target.host):
+        addresses = [target.host.removesuffix(".")]
+    else:
+        addresses = _lookup(target, resolver)
+        if not addresses or not all(_is_public(a) for a in addresses):
+            raise ValueError(_UNREACHABLE)
+    if plain and not _all_loopback(addresses):
+        raise HttpRefused
     return addresses
 
 
 def validate_webhook_url(
-    url: str, *, allow_private: bool, resolver: Resolver = socket.getaddrinfo
+    url: str,
+    *,
+    allow_private: bool,
+    allow_http: bool = False,
+    resolver: Resolver = socket.getaddrinfo,
 ) -> None:
     """Check a URL at registration; ``ValueError(reason)`` never quotes the URL or an address.
 
-    With ``allow_private`` only the syntax is checked and nothing is resolved."""
+    With ``allow_private`` only the syntax is checked and nothing is resolved, except the name of
+    an ``http://`` URL without ``allow_http``: it must be loopback."""
     if allow_private:
-        parse_target(url)
-        return
+        target = parse_target(url)
+        if target.scheme == "https" or allow_http or _check_plain(target):
+            return
     try:
-        resolve_webhook_url(url, allow_private=False, resolver=resolver)
+        resolve_webhook_url(
+            url, allow_private=allow_private, allow_http=allow_http, resolver=resolver
+        )
     except OSError:
+        if allow_private:  # nobody can tell that it is loopback
+            raise HttpRefused from None
         raise ValueError(_UNREACHABLE) from None

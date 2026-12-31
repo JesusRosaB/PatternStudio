@@ -462,6 +462,14 @@ class KafkaWebhookStore:
         self.get(webhook_id)
         self._view.webhooks[webhook_id] = None
 
+    def rotate(self, webhook_id: str, secret: str, now_ms: int) -> WebhookDefinition:
+        self._view.operation()
+        if webhook_id in self._view.broken("webhook"):
+            raise _unreadable()
+        definition = self.get(webhook_id).rotated(secret, now_ms)
+        self._view.webhooks[webhook_id] = definition
+        return definition
+
     def get(self, webhook_id: str) -> WebhookDefinition:
         try:
             return self._view.all_webhooks()[webhook_id]

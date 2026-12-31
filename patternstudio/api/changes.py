@@ -44,6 +44,11 @@ class WebhookStore(Protocol):
         """Raises ``WebhookNotFound``."""
         ...
 
+    def rotate(self, webhook_id: str, secret: str, now_ms: int) -> WebhookDefinition:
+        """Give the webhook ``secret`` (:meth:`WebhookDefinition.rotated`); the new definition.
+        Raises ``WebhookNotFound``."""
+        ...
+
 
 class Change(Protocol):
     """The state that ``work`` sees and changes; not to be used after ``work`` has returned."""
@@ -136,6 +141,9 @@ class _LocalWebhooks:
 
     def remove(self, webhook_id: str) -> None:
         self._registry.remove(webhook_id)
+
+    def rotate(self, webhook_id: str, secret: str, now_ms: int) -> WebhookDefinition:
+        return self._registry.rotate(webhook_id, secret, now_ms)
 
 
 class _LocalChange:

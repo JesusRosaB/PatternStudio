@@ -222,7 +222,7 @@ curl -H "Authorization: Bearer <the secret of feed>" ...
 | `ingest` | `POST /v2/events` and `POST /v2/events/{stream}` |
 | `write` | changes of rules, streams and webhooks; `POST /v2/ai-generate` (it costs money) |
 | `metrics` | `GET /v2/metrics` |
-| `admin` | all of the above, and routes for administration (no route needs `admin` alone yet) |
+| `admin` | all of the above, and routes for administration (today only `POST /v2/webhooks/{id}/secret` needs it) |
 
 - A request whose token lacks the scope of the route gets 403 `forbidden`, with the scope in the
   message and in `details.scope`. The scope is checked before the body is read. The OpenAPI document
@@ -323,7 +323,7 @@ never lose a match this way.
 
 Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
-`WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
+`WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
 `serve` with exit code 2.
 
 ## Errors
@@ -348,7 +348,7 @@ itself.
 | 405 | `method_not_allowed` |
 | 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
-| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `invalid_literal`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
+| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `invalid_literal`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `webhook_http_refused`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
@@ -642,11 +642,112 @@ non-public addresses are refused, and the address is checked again before each a
 `ALLOW_PRIVATE_WEBHOOKS` lifts this for internal receivers. `WEBHOOK_USE_ENV_PROXY` weakens it,
 because the proxy resolves the host name again.
 
-**Deliveries are not signed.** A receiver cannot prove that a request came from PatternStudio, or when; the only proof
-is a header that you register with the webhook, such as a token, and it is the same in every request. Whoever sees one
-request (a log, a proxy) can send it again as often as they like. Use `https://`: an `http://` webhook is taken, but its
-alerts and header values travel unencrypted, and the API logs a warning that names the webhook when it is registered.
-Receivers that must not count an alert twice remove repeats by `match_id` (`Idempotency-Key`).
+**`http://` only to loopback.** An `http://` URL is refused with 422 `webhook_http_refused` unless every address of its host is
+a loopback address (`127.0.0.0/8`, `::1`; loopback also needs `ALLOW_PRIVATE_WEBHOOKS`). The addresses are checked again before
+each attempt, so a name that later points elsewhere is blocked and counted in `dropped_blocked`. `WEBHOOK_ALLOW_HTTP=true` lifts
+this; then the alerts and the header values travel unencrypted, and the API logs a warning that names the webhook when it
+is registered. Use `https://`.
+
+### Signed deliveries
+
+`POST /v2/webhooks` answers with a `secret` (`whsec_` and 43 characters). It is in that answer only: `GET` shows
+`signed: true` and never the secret. Store it in the receiver. Each request of the webhook has these headers:
+
+| Header | Value |
+|---|---|
+| `PatternStudio-Signature` | `t=<unix seconds>,sha256=<hex>`; during a rotation `t=<unix seconds>,sha256=<hex>,sha256=<hex>`, the new secret first |
+| `PatternStudio-Match-Id` | the `match_id` of the alert (percent-encoded if a header cannot hold it) |
+| `Idempotency-Key` | the same |
+| `PatternStudio-Delivery-Attempt` | `1` for the first attempt, then `2`, `3`, ... |
+
+`<hex>` is the HMAC-SHA256 of the text `t`, a dot and the body, with the UTF-8 bytes of the whole secret (`whsec_` included)
+as the key. The body is the exact bytes of the request: check the signature before you parse it. Each attempt is signed
+again with its own `t`.
+
+A receiver accepts a request when:
+
+1. one `sha256` of the header equals the HMAC for one of its secrets (compare in constant time);
+2. `t` is at most 300 s from its clock (`|now - t| <= 300`);
+3. it has not accepted the `match_id` of the body before (keep them for at least 300 s).
+
+A request that fails 1 or 2 gets 4xx and is not used. One that fails 3 is a repeat of an alert that was accepted: answer
+2xx, or the API tries it again, and do nothing else. The `match_id` to check is the one in the signed body; the headers
+are not signed.
+
+Test vector (the API's tests check that this block is right):
+
+<!-- test vector -->
+```text
+secret: whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
+t: 1767225600
+body: {"match_id":"m1"}
+signed: 1767225600.{"match_id":"m1"}
+PatternStudio-Signature: t=1767225600,sha256=2500155f49298b35a44b7502ff4807669d8acc07bbab6a33b7215264473d2901
+```
+
+The secret is the base64url of the bytes 0 to 31. With OpenSSL:
+
+```bash
+printf '%s' '1767225600.{"match_id":"m1"}' \
+  | openssl dgst -sha256 -hmac 'whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8'
+```
+
+A receiver with the SDK (`pip install "patternstudio[sdk]"`), here with the standard library's HTTP server:
+
+```python
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from patternstudio.sdk import WebhookVerificationError, verify_webhook
+
+SECRETS = ["whsec_..."]  # during a rotation: the new one and the old one
+seen: set[str] = set()  # match_ids; in a real receiver, a store that forgets them after a while
+
+
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        try:
+            match_id = verify_webhook(SECRETS, self.headers, body, seen=seen)
+        except WebhookVerificationError as exc:
+            # a repeat was taken before: say so, or the API sends it again
+            self.send_response(200 if exc.reason == "repeat" else 400)
+            self.end_headers()
+            return
+        print("alert", match_id)  # parse and use body here
+        self.send_response(204)
+        self.end_headers()
+
+
+HTTPServer(("127.0.0.1", 8080), Receiver).serve_forever()
+```
+
+`verify_webhook(secrets, headers, body, tolerance_s=300, now=None, seen=None)` returns the `match_id`, or raises
+`WebhookVerificationError` with `reason` `missing` (no signature header), `malformed`, `mismatch`, `expired` or `repeat`.
+It needs only the standard library (`patternstudio.runtime.webhook_signing`). Without the SDK, in Python:
+
+```python
+import hashlib, hmac, json, time
+
+def verify(secret: str, header: str, body: bytes) -> str:
+    parts = [p.split("=", 1) for p in header.split(",")]
+    t = int(next(v for k, v in parts if k == "t"))
+    mac = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    if not any(k == "sha256" and hmac.compare_digest(v, mac) for k, v in parts):
+        raise ValueError("signature")
+    if abs(time.time() - t) > 300:
+        raise ValueError("expired")
+    return json.loads(body)["match_id"]  # then refuse a match_id seen before
+```
+
+**Rotation.** `POST /v2/webhooks/{id}/secret` (scope `admin`) answers `{"secret": "whsec_...", "previous_valid_until_ms": ...}`.
+For 24 h each request carries two signatures, by the new secret and by the old one; then only the new one. Give the
+receiver the new secret within that time and keep the old one until then. A second rotation within the 24 h forgets the
+oldest secret at once. The rotation counts from the next attempt, also for a delivery that is retried.
+
+**Webhooks without a secret.** Webhooks registered with 2.1 have none: they are delivered unsigned until they are rotated.
+`patternstudio_webhooks_unsigned` counts them, `GET` shows `signed: false`, and the instance that delivers one logs a
+warning when it begins. Until 3.0 stores secrets encrypted (design R18), a secret is in the config topic as text, as the
+header values of a webhook are.
 
 ### Webhooks of several instances
 
@@ -665,8 +766,8 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
   no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
   again with a new consumer. To ask the group it needs Describe on it, which Read gives. The question holds up the delivery for 5 s at most; each
   of its calls may take 10 s, for a connection with TLS and SASL, and a later answer counts at the next look.
-- **Repeats.** After a change of the instance an alert can be sent again. Each request has the header `Idempotency-Key` with the `match_id` of
-  the alert: remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
+- **Repeats.** After a change of the instance an alert can be sent again. Each request has the headers `Idempotency-Key` and
+  `PatternStudio-Match-Id` with the `match_id` of the alert, and the signature (see [Signed deliveries](#signed-deliveries)): remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
 - **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic
   yet, `POST /v2/webhooks` answers 503 `alerts_unavailable`.
 - **A receiver that fails.** No answer within 5 s, 5xx, 408, 425 and 429 are repeated after 1 s, 2 s and so on up to 5 min, for one hour.

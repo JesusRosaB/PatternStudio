@@ -106,6 +106,13 @@ ROUND_TRIPS: list[tuple[tuple[str | int, ...], Any]] = [
     (("version", "r1", 7), version(number=7)),
     (("webhook", "wh_1"), HOOK),
     (("webhook", "wh_1"), dataclasses.replace(HOOK, start=Cursor("cQ9H6A9px00", (120, 0, 2**40)))),
+    (("webhook", "wh_1"), dataclasses.replace(HOOK, secret="whsec_new")),
+    (
+        ("webhook", "wh_1"),
+        dataclasses.replace(
+            HOOK, secret="whsec_new", previous_secret="whsec_old", previous_valid_until_ms=9
+        ),
+    ),
     (("stream", "default"), SCHEMA),
     (("barrier",), Barrier("op-1")),
     (("barrier",), Barrier("")),
@@ -552,3 +559,39 @@ def test_compaction_gives_the_same_state(
     assert visible(short) == visible(full)
     if not drop_tombstones:
         assert short.position == full.position
+
+
+def test_a_webhook_without_a_secret_is_written_as_2_1_wrote_it() -> None:
+    data = json.loads(encode_value(HOOK) or b"")
+    assert set(data) == {"url", "headers", "rule_ids", "description", "created_at_ms"}
+    assert decode(b'["webhook","wh_1"]', json.dumps(data).encode())[1].secret is None
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("secret", 5), ("previous_secret", None), ("previous_valid_until_ms", "9")],
+)
+def test_a_webhook_with_a_wrong_secret_field_cannot_be_read(field: str, value: Any) -> None:
+    data = json.loads(encode_value(HOOK) or b"") | {field: value}
+    with pytest.raises(ConfigRecordError, match="webhook record is") as caught:
+        decode(b'["webhook","wh_1"]', json.dumps(data).encode())
+    assert "whsec" not in str(caught.value)
+
+
+def test_rotation_of_a_definition() -> None:
+    signed = dataclasses.replace(HOOK, secret="whsec_a")
+    once = signed.rotated("whsec_b", 1000)
+    assert (once.secret, once.previous_secret) == ("whsec_b", "whsec_a")
+    assert once.previous_valid_until_ms == 1000 + 86_400_000
+    assert once.signing_secrets(1000 + 86_400_000) == ["whsec_b", "whsec_a"]
+    assert once.signing_secrets(1000 + 86_400_001) == ["whsec_b"]
+    twice = once.rotated("whsec_c", 2000)
+    assert twice.signing_secrets(2000) == ["whsec_c", "whsec_b"]
+    first = HOOK.rotated("whsec_a", 1000)
+    assert (first.secret, first.previous_secret, first.previous_valid_until_ms) == (
+        "whsec_a",
+        None,
+        None,
+    )
+    assert HOOK.signing_secrets(0) == []
+    assert "whsec" not in repr(twice)

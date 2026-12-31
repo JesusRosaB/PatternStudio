@@ -38,6 +38,8 @@ from cluster import CLUSTER
 from replicated import Api, ThreeApis, Topics, documents, wait
 from test_alert_cursors import Alerts
 
+from patternstudio.sdk import WebhookVerificationError, verify_webhook
+
 OF_THE_THREE = ",".join(f"127.0.0.1:2819{n}=127.0.0.1:2809{n}" for n in (2, 3, 4))
 PROXIED = os.environ.get("PATTERNSTUDIO_PROXIED") or (OF_THE_THREE if CLUSTER else "")
 GOES_ON_S = 60.0
@@ -49,27 +51,41 @@ AWAY_S = 60.0
 
 
 class Receiver:
-    """Records every request: its arrival, ``match_id`` and ``Idempotency-Key``."""
+    """Records every request: its arrival, ``match_id`` and ``Idempotency-Key``. It verifies the
+    signature of each one with ``secrets`` (R16) and keeps what it refused."""
 
     def __init__(self) -> None:
         self.got: list[tuple[float, str, str]] = []
         self.status = 200
         self.takes_s = 0.0
+        self.secrets: list[str] = []
+        self.refused: list[str] = []
+        self.signatures: list[int] = []  # how many each request had
         self.lock = threading.Lock()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                try:
+                    with outer.lock:
+                        secrets = list(outer.secrets)
+                    match_id = verify_webhook(secrets, dict(self.headers), body)
+                except (WebhookVerificationError, ValueError) as exc:
+                    reason = getattr(exc, "reason", "no secret")
+                    with outer.lock:
+                        outer.refused.append(f"{reason}: {self.headers.get('Idempotency-Key')}")
+                    self.send_response(400)
+                    self.end_headers()
+                    return
                 status = outer.status
                 if status == 200:
-                    entry = (
-                        time.monotonic(),
-                        json.loads(body)["match_id"],
-                        self.headers["Idempotency-Key"],
-                    )
+                    entry = (time.monotonic(), match_id, self.headers["Idempotency-Key"])
+                    assert json.loads(body)["match_id"] == match_id
+                    signed = self.headers["PatternStudio-Signature"].count("sha256=")
                     with outer.lock:
                         outer.got.append(entry)
+                        outer.signatures.append(signed)
                     time.sleep(outer.takes_s)
                 self.send_response(status)
                 self.end_headers()
@@ -99,6 +115,7 @@ class Receiver:
         """Every alert came, and each request names its alert. Repeated are at most those of the
         last second before a fault, whose progress was not written yet, and what was on its way."""
         names = self.names()
+        assert self.refused == []
         assert len(names) - count <= MOST_REPEATS
         assert set(names) == {f"m{n}" for n in range(1, count + 1)}
         assert all(key == match_id for _, match_id, key in self.got)
@@ -147,6 +164,8 @@ def add_webhook(api: Api, receiver: Receiver) -> str:
 
     wait(added, "the webhook is added")
     assert answer[0].status_code == 201, answer[0].text
+    with receiver.lock:
+        receiver.secrets = [answer[0].json()["secret"]]
     return str(answer[0].headers["Location"])
 
 
@@ -421,6 +440,40 @@ def test_a_receiver_that_is_down_for_longer_than_the_memory_reaches(
     receiver.check(count)
     stats = documents(owner.http.get(path))["stats"]
     assert stats["lost"] == stats["dropped_failed"] == 0
+
+
+def test_a_rotation_during_traffic(three_apis: ThreeApis, receiver: Receiver) -> None:
+    """The receiver verifies every request: with the old secret, then with both, then with the new
+    one only, once the requests carry its signature."""
+    path = add_webhook(three_apis[0], receiver)
+    [old] = receiver.secrets
+    owner = settled_owner(path, three_apis)
+    other = next(api for api in three_apis if api is not owner)
+    traffic = Traffic(three_apis.topics)
+    try:
+        wait(lambda: len(receiver.names()) > 50, "alerts arrive")
+        with receiver.lock:
+            rotated = len(receiver.signatures)
+        answer = other.http.post(f"{path}/secret")
+        assert answer.status_code == 200, answer.text
+        new = answer.json()["secret"]
+        assert answer.json()["previous_valid_until_ms"] > time.time() * 1000 + 86_000_000
+        with receiver.lock:
+            receiver.secrets = [new, old]
+        wait(lambda: 2 in receiver.signatures[rotated:], "both secrets sign")
+        with receiver.lock:
+            receiver.secrets = [new]
+            only_new = len(receiver.got)  # names() takes the lock as well
+        wait(lambda: len(receiver.names()) > only_new + 50, "alerts arrive with the new secret")
+    finally:
+        count = traffic.stop()
+    wait(all_there(receiver, count), "every alert arrives")
+    receiver.check(count)
+    assert receiver.signatures[:rotated] == [1] * rotated
+    assert set(receiver.signatures[only_new:]) == {2}  # the old one signs for 24 h
+    assert "secret" not in documents(owner.http.get(path))
+    for api in three_apis:
+        assert old not in api.logged() and new not in api.logged()
 
 
 def test_all_instances_are_restarted(three_apis: ThreeApis, receiver: Receiver) -> None:
