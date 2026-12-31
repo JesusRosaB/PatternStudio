@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from patternstudio.api.app import create_app
 from patternstudio.api.auth import digest
@@ -162,7 +163,9 @@ def test_forbidden_in_spanish(client: TestClient) -> None:
 
 def test_bare_token_is_admin_and_warns_once(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
-        app = create_app(Settings(tokens=(BARE, "fake-other-bare-token", "x:read:fake-x-secret")))
+        app = create_app(
+            Settings(tokens=(BARE, "fake-other-bare-token", "x:read:fake-x-secret-0001"))
+        )
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     r = TestClient(app).get("/v2/whoami", headers={"Authorization": f"Bearer {BARE}"})
     whoami_scopes = r.json()["scopes"]
@@ -176,7 +179,7 @@ def test_bare_token_is_admin_and_warns_once(caplog: pytest.LogCaptureFixture) ->
 
 def test_named_tokens_give_no_warning(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
-        create_app(Settings(tokens=("x:read:fake-x-secret",)))
+        create_app(Settings(tokens=("x:read:fake-x-secret-0001",)))
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
@@ -291,3 +294,91 @@ def test_openapi_lists_403_and_scope() -> None:
                 assert op["x-patternstudio-scope"] == scope
     assert scoped_ops
     assert all("403" in op["responses"] and op["x-patternstudio-scope"] for op in scoped_ops)
+
+
+def _get(c: TestClient, path: str, scope: str) -> Any:
+    return c.get(path, headers={"Authorization": f"Bearer {SECRET[scope]}"})
+
+
+def test_a_router_included_with_a_prefix_needs_admin() -> None:
+    from fastapi import APIRouter
+
+    app = create_app(Settings(tokens=ITEMS))
+    router = APIRouter()
+
+    @router.get("/thing")
+    def thing() -> dict[str, bool]:
+        return {"ok": True}
+
+    app.include_router(router, prefix="/v2/prefixed")
+    c = TestClient(app)
+    for scope in LIMITED:
+        r = _get(c, "/v2/prefixed/thing", scope)
+        assert (r.status_code, r.json()["error"]["code"]) == (403, "forbidden"), scope
+    assert _get(c, "/v2/prefixed/thing", "admin").status_code == 200
+    assert c.get("/v2/prefixed/thing").status_code == 401
+
+
+def test_a_route_added_after_the_start_needs_admin() -> None:
+    app = create_app(Settings(tokens=ITEMS))
+    c = TestClient(app)
+    assert _get(c, "/v2/rules", "read").status_code == 200  # the middleware is built now
+
+    @app.get("/v2/late")
+    def late() -> dict[str, bool]:
+        return {"ok": True}
+
+    r = _get(c, "/v2/late", "read")
+    assert r.status_code == 403 and r.json()["error"]["details"] == {"scope": "admin"}
+    assert _get(c, "/v2/late", "admin").status_code == 200
+
+
+def test_a_websocket_route_without_an_entry_needs_admin() -> None:
+    app = create_app(Settings(tokens=ITEMS))
+
+    @app.websocket("/v2/socket")
+    async def socket(ws: WebSocket) -> None:
+        await ws.accept()
+        await ws.send_text("hello")
+        await ws.close()
+
+    assert ("WEBSOCKET", "/v2/socket") in routes_of(app) - set(ROUTE_SCOPES)
+    c = TestClient(app)
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        c.websocket_connect(
+            "/v2/socket", headers={"Authorization": f"Bearer {SECRET['read']}"}
+        ) as ws,
+    ):
+        ws.receive_text()
+    assert closed.value.code == 1008
+    with c.websocket_connect(
+        "/v2/socket", headers={"Authorization": f"Bearer {SECRET['admin']}"}
+    ) as ws:
+        assert ws.receive_text() == "hello"
+
+
+def test_the_app_has_no_websocket_route() -> None:
+    assert not [k for k in routes_of(create_app(Settings())) if k[0] == "WEBSOCKET"]
+
+
+def test_a_name_may_not_be_the_id_of_a_bare_token() -> None:
+    bare_id = digest(BARE).hex()[:8]
+    for text in (f"{BARE},{bare_id}:read:fake-x-secret", f"{bare_id}:read:fake-x-secret,{BARE}"):
+        with pytest.raises(ValueError, match="id of a token without a name"):
+            parse_tokens(text, source="env")
+
+
+def test_a_short_named_secret_warns_once_without_pieces(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        create_app(Settings(tokens=("x:admin:rest", "y:read+write:abc", "z:read:" + "s" * 16)))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and warnings[0].startswith("2 named token(s)")
+    assert "shorter than 16 characters" in warnings[0] and "upgrade notes" in warnings[0]
+    assert all(piece not in caplog.text for piece in ("rest", "abc", "'x'", "'y'"))
+
+
+def test_parse_errors_name_the_place_of_an_empty_secret() -> None:
+    with pytest.raises(ValueError) as raised:
+        parse_tokens("ok:read:fake-1,named:read:", source="env")
+    assert "item 2" in str(raised.value) and "named" not in str(raised.value)

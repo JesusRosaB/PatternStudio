@@ -9,17 +9,18 @@ over one file would each hold a different runtime state (``uvicorn --workers 1``
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from typing import Any, TypedDict
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import HTTPConnection
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -61,7 +62,7 @@ from patternstudio.api.scopes import (
     flat_routes,
     forbidden,
     tokens_of,
-    warn_of_bare,
+    warn_of_tokens,
 )
 from patternstudio.api.scopes import Scope as TokenScope
 from patternstudio.api.settings import Settings
@@ -76,6 +77,7 @@ from patternstudio.nl.provider import NLProvider
 log = logging.getLogger("patternstudio.api")
 
 MAX_LOC_PARTS = 10  # of the location of one validation error
+WEBSOCKET = "WEBSOCKET"  # the method of a websocket route in ROUTE_SCOPES
 ADMIN = frozenset({"admin"})  # what a request has when auth is disabled
 OPEN = OPEN_ROUTES  # without a token; load balancers check /v2/ready with HEAD or OPTIONS as well
 
@@ -253,15 +255,39 @@ class WhoamiOut(TypedDict):
     scopes: list[TokenScope]
 
 
-def _needed(routes: list[BaseRoute], scope: Scope) -> TokenScope | None:
-    """The scope the route of an HTTP request needs (:data:`ROUTE_SCOPES`; ``admin`` for a route
-    without an entry), or ``None``: none, or no route takes the request (404 or 405 follow)."""
+def _key(scope: Scope, route: Any) -> tuple[str, str]:
+    """The key of :data:`ROUTE_SCOPES` for a request and the route that takes it."""
+    method = scope["method"] if scope["type"] == "http" else WEBSOCKET
+    return method, str(getattr(route, "path_format", ""))
+
+
+def _needed(
+    routes: Iterable[BaseRoute], scope: Scope
+) -> tuple[tuple[str, str] | None, TokenScope | None]:
+    """The key of the route that takes the request, and the scope it needs (:data:`ROUTE_SCOPES`;
+    ``admin`` for a route without an entry). ``(None, None)``: no route matches fully here (404 or
+    405 follow); a route that the router finds anyway is refused by :func:`scope_backstop`."""
     for route in routes:
         match, _ = route.matches(scope)
         if match == Match.FULL:
-            key = (scope["method"], getattr(route, "path_format", ""))
-            return ROUTE_SCOPES.get(key, UNLISTED)
-    return None
+            key = _key(scope, route)
+            return key, ROUTE_SCOPES.get(key, UNLISTED)
+    return None, None
+
+
+def scope_backstop(connection: HTTPConnection) -> None:
+    """App-wide dependency: the route that the router chose must be the one whose scope the auth
+    middleware checked. Otherwise (a router included with a prefix, a matching that differs) only
+    ``admin`` may go on. With auth disabled every request has ``admin``."""
+    scope = connection.scope
+    checked = scope.get("state", {}).get("scope_key")
+    if checked is not None and checked == _key(scope, scope.get("route")):
+        return
+    held = scope.get("state", {}).get("token_scopes")
+    if held is None:
+        raise unauthorized()
+    if not allows(held, UNLISTED):
+        raise forbidden(UNLISTED)
 
 
 class AuthMiddleware:
@@ -277,14 +303,14 @@ class AuthMiddleware:
         settings: Settings,
         cors: bool,
         tokens: tuple[Token, ...],
-        routes: list[BaseRoute],
+        router: Any,
     ) -> None:
         self.app = app
         self.disabled = settings.auth_disabled
         self.known = tokens
         self.cors = cors
         self.console = settings.console
-        self.routes = list(flat_routes(routes))  # built at the first request: every route is in
+        self.router = router  # its routes are read at each request: routes added later count too
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
@@ -300,6 +326,7 @@ class AuthMiddleware:
         if kind == "http":
             method = scope["method"]
             if (method, scope["path"]) in OPEN:
+                scope.setdefault("state", {})["scope_key"] = (method, scope["path"])
                 await self.app(scope, receive, send)
                 return
             if self.console and is_console_request(scope):
@@ -322,13 +349,17 @@ class AuthMiddleware:
         state = scope.setdefault("state", {})
         state.update(token_id=token_id(token.digest), token_name=token.name)
         state["token_scopes"] = token.scopes
-        needed = _needed(self.routes, scope) if kind == "http" else None
+        key, needed = _needed(flat_routes(self.router.routes), scope)
         if needed is not None and not allows(token.scopes, needed):
+            if kind == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
             err = forbidden(needed)
             lang = request_lang(headers.get("accept-language"))
             message = translate(err.message, lang)
             await error_response(err.status, err.code, message, err.details)(scope, receive, send)
             return
+        state["scope_key"] = key
         await self.app(scope, receive, send)
 
 
@@ -442,6 +473,7 @@ def create_app(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        dependencies=[Depends(scope_backstop)],
     )
     app.state.settings = settings
     app.state.backend = backend
@@ -451,7 +483,7 @@ def create_app(
     app.state.readiness = readiness
     tokens = tokens_of(settings.tokens)
     if not settings.auth_disabled:
-        warn_of_bare(tokens)
+        warn_of_tokens(settings.tokens)
 
     @app.exception_handler(ApiError)
     async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
@@ -557,7 +589,7 @@ def create_app(
         settings=settings,
         cors=bool(settings.cors_origins),
         tokens=tokens,
-        routes=app.router.routes,
+        router=app.router,
     )
     if settings.cors_origins:
         app.add_middleware(

@@ -177,11 +177,16 @@ curl -H "Authorization: Bearer <the secret of feed>" ...
   `read` only, the editor shows a rule without saving it, and the Test page has no live sending without
   `ingest`.
 - A token as 2.1 wrote it, without `:`, still works and has `admin`. At start the log says once how
-  many such tokens there are. A 2.1 token that holds `:` is now read as `name:scope+scope:secret`, so
-  the start fails with an error that names the place of the item: write it with a name and scopes.
-- Errors in the tokens stop the start (exit code 2). They name the variable or the file, the place of the
-  item and, once its scopes could be read, the name of the token; never its secret, nor a part that could
-  belong to a 2.1 token with `:`. Two tokens with one name or one secret are refused.
+  many such tokens there are. Its name (in `whoami`) is the first 8 hex digits of its SHA-256 digest;
+  a named token may not take that name.
+- **A 2.1 token that holds `:` changes its meaning.** It is now read as `name:scope+scope:secret`. If the
+  part between the first two `:` is not a list of scopes, the start fails. If it is one (`x:admin:rest`,
+  `x:read+write:rest`), the token silently becomes a token named `x` with those scopes, whose secret is
+  only `rest`: clients that send the whole old token get 401. The start log warns once when named tokens
+  have a secret shorter than 16 characters. Before the upgrade, give such tokens a name and scopes.
+- Errors in the tokens stop the start (exit code 2). They name the variable or the file and the place of
+  the item, never its secret. They may repeat a name or an unknown scope that is written in plain
+  lowercase letters, as given. Two tokens with one name or one secret are refused.
 - On Linux and macOS a token file that the group or others can read gives a warning with its path:
   `chmod 600` it.
 
@@ -205,10 +210,10 @@ curl -H "Authorization: Bearer <the secret of feed>" ...
   included). A reverse proxy with its own timeouts
   and a limit per client address prevents that.
 
-`GET /v2/health` is the only open route of the API. **`HEAD /v2/health` answers 401** (405 with a token), so
-configure load balancer probes to use GET. The open route is matched on the path the server
-receives: a proxy that adds a prefix (`/ps/v2/health`) must strip it, otherwise health answers 401
-too.
+The open routes of the API are `GET /v2/health` and `GET`, `HEAD` and `OPTIONS /v2/ready`.
+**`HEAD /v2/health` answers 401** (405 with a token), so configure load balancer probes of health to use
+GET. The open routes are matched on the path the server receives: a proxy that adds a prefix
+(`/ps/v2/health`) must strip it, otherwise they answer 401 too.
 
 CORS is off until `PATTERNSTUDIO_API_CORS` lists the exact origins. Credentials (cookies) are never
 allowed. A 413 for an oversize body has no CORS headers, so a browser reports it as a CORS failure.

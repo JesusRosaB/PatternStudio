@@ -100,7 +100,6 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_NO_EXTRA = 3
-MIN_TOKEN_CHARS = 16  # shorter ones only give a warning
 DEFAULT_STREAM = "default"
 TOPIC_RE = re.compile(r"[A-Za-z0-9._-]{1,249}")  # what Kafka allows
 TRACEBACK = "Traceback (most recent call last)"
@@ -468,7 +467,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         return EXIT_NO_EXTRA
     import sqlite3
 
-    from patternstudio.api.scopes import short_tokens
+    from patternstudio.api.scopes import MIN_SECRET_CHARS, short_secrets
     from patternstudio.api.store import StoreError
 
     _configure_logging()
@@ -481,16 +480,16 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
             return EXIT_FAILURE
     if not settings.tokens and not settings.auth_disabled:
         log.warning(
-            "PATTERNSTUDIO_API_TOKENS and PATTERNSTUDIO_API_TOKENS_FILE are not set: "
+            "no tokens (PATTERNSTUDIO_API_TOKENS and PATTERNSTUDIO_API_TOKENS_FILE give none): "
             "every request but health gets 401"
         )
     if settings.auth_disabled:
         log.warning("PATTERNSTUDIO_API_AUTH_DISABLED is set: every route is open, without a token")
-    elif short := short_tokens(settings.tokens, MIN_TOKEN_CHARS):
+    elif short := short_secrets(settings.tokens)[0]:  # named ones: create_app warns
         log.warning(
-            "the secret of token(s) %s has less than %d characters: use long random ones",
-            ", ".join(short),
-            MIN_TOKEN_CHARS,
+            "%d token(s) have less than %d characters: use long random ones",
+            short,
+            MIN_SECRET_CHARS,
         )
     if settings.db_path == ":memory:" and args.config_topic is None:
         log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")

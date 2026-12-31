@@ -37,6 +37,7 @@ log = logging.getLogger("patternstudio.api")
 Scope = Literal["read", "ingest", "write", "metrics", "admin"]
 SCOPES: tuple[Scope, ...] = get_args(Scope)
 SYNTAX = "name:scope+scope:secret"
+MIN_SECRET_CHARS = 16  # shorter ones only give a warning
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _SHOWN_SCOPE = re.compile(r"[a-z]{1,20}")  # an unknown scope like this is a typo, not a secret
 
@@ -155,9 +156,8 @@ def _parse_item(item: str, where: str) -> Token:
             shown = repr(part) if _SHOWN_SCOPE.fullmatch(part) else "a scope"
             raise ValueError(f"{where}: unknown scope {shown}; the scopes are {_choices()}")
         scopes.add(part)
-    label = f"{where} ({name!r})"
     if not secret:
-        raise ValueError(f"{label}: the secret is empty")
+        raise ValueError(f"{where}: the secret is empty")
     return Token(name, frozenset(scopes), digest(secret))
 
 
@@ -182,16 +182,20 @@ def check_tokens(tokens: Iterable[Token]) -> tuple[Token, ...]:
     for token in tokens:
         if token.bare and by_digest.get(token.digest) == token:
             continue
-        if not token.bare and token.name in by_name:
+        named = by_name.get(token.name)
+        if named is not None and not (named.bare or token.bare):
             raise ValueError(f"two tokens are named {token.name!r}")
+        if named is not None:  # the name of a token without one is its id
+            raise ValueError(
+                f"the name {token.name!r} is the id of a token without a name: choose another"
+            )
         other = by_digest.get(token.digest)
         if other is not None:
             names = " and ".join(
                 "a token without a name" if t.bare else repr(t.name) for t in (other, token)
             )
             raise ValueError(f"tokens {names} have the same secret")
-        if not token.bare:
-            by_name[token.name] = token
+        by_name[token.name] = token
         by_digest[token.digest] = token
         out.append(token)
     return tuple(out)
@@ -212,15 +216,17 @@ def tokens_of(items: Iterable[str]) -> tuple[Token, ...]:
     return check_tokens(_parse_item(item, f"item {n}") for n, item in enumerate(items, 1))
 
 
-def short_tokens(items: Iterable[str], min_chars: int) -> list[str]:
-    """The names of the tokens whose secret has fewer than ``min_chars`` characters."""
-    out = []
+def short_secrets(items: Iterable[str]) -> tuple[int, int]:
+    """How many tokens without a name, and how many with one, have a secret of fewer than
+    :data:`MIN_SECRET_CHARS` characters."""
+    bare = named = 0
     for n, item in enumerate(items, 1):
         token = _parse_item(item, f"item {n}")
         secret = item if token.bare else item.split(":", 2)[2]
-        if len(secret) < min_chars:
-            out.append(token.name)
-    return out
+        if len(secret) < MIN_SECRET_CHARS:
+            bare += token.bare
+            named += not token.bare
+    return bare, named
 
 
 def read_token_file(path: str, variable: str) -> str:
@@ -236,14 +242,25 @@ def read_token_file(path: str, variable: str) -> str:
     return text
 
 
-def warn_of_bare(tokens: Iterable[Token]) -> None:
-    """One warning at start when some tokens have no name and no scopes (D4)."""
-    bare = sum(1 for t in tokens if t.bare)
+def warn_of_tokens(items: Iterable[str]) -> None:
+    """Warnings at start, each once and without any piece of a token: tokens without a name and
+    scopes (D4), and named tokens with a short secret, which may be 2.1 tokens that held ":" and
+    now read as name, scopes and the rest of the secret."""
+    items = tuple(items)
+    bare = sum(1 for t in tokens_of(items) if t.bare)
     if bare:
         log.warning(
             "%d token(s) without a name and scopes may do everything (admin): give each one a "
             "name and scopes, as name:read+write:token",
             bare,
+        )
+    _, named = short_secrets(items)
+    if named:
+        log.warning(
+            "%d named token(s) have a secret shorter than %d characters: if a token came from 2.1 "
+            "its meaning changed: see the upgrade notes",
+            named,
+            MIN_SECRET_CHARS,
         )
 
 
@@ -261,7 +278,7 @@ def flat_routes(routes: Iterable[BaseRoute]) -> Iterator[BaseRoute]:
 
 def routes_of(app: Any) -> set[tuple[str, str]]:
     """``(method, path template)`` of every route of the app, the console's files included."""
-    from starlette.routing import Mount, Route
+    from starlette.routing import Mount, Route, WebSocketRoute
 
     out: set[tuple[str, str]] = set()
     for route in flat_routes(app.router.routes):
@@ -269,4 +286,8 @@ def routes_of(app: Any) -> set[tuple[str, str]]:
             out.update((m, route.path_format) for m in route.methods or ())
         elif isinstance(route, Mount):
             out.update((m, route.path_format) for m in ("GET", "HEAD"))
+        elif isinstance(route, WebSocketRoute):  # also FastAPI's APIWebSocketRoute
+            out.add(("WEBSOCKET", route.path_format))
+        else:  # a kind of route the table cannot name: the test of the table fails
+            out.add(("?", repr(route)))
     return out

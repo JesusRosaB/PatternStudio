@@ -478,7 +478,10 @@ def test_webhooks_are_delivered_with_a_config_topic(monkeypatch: pytest.MonkeyPa
     ("settings", "warning"),
     [
         (Settings(auth_disabled=True, tokens=("t" * 32,)), "every route is open"),
-        (Settings(tokens=("a:read:" + "t" * 32, "b:read:short-token")), "less than 16 characters"),
+        (
+            Settings(tokens=("a:read:" + "t" * 32, "b:read:short-token")),
+            "shorter than 16 characters",
+        ),
         (Settings(), "every request but health gets 401"),
         (Settings(tokens=("t" * 32,)), "a name and scopes"),  # D4: a token as in 2.1
         (Settings(tokens=("a:read:" + "t" * 32,)), None),
