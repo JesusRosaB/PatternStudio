@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import typing
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,8 +18,8 @@ from patternstudio.explain import (
     Explanation,
     explain,
 )
-from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import AGGREGATORS, Op, PatternNode, Predicate, Rule
+from tests.rules import paper_rules
 
 from . import explain_fixtures as fx
 from .explain_fixtures import rule
@@ -246,16 +244,14 @@ def test_unsupported_lang_raises_value_error() -> None:
         explain(fx.busy_customer(), "fr")  # type: ignore[arg-type]
 
 
-CORPUS = json.loads(
-    (Path(__file__).parent.parent / "benchmarks" / "static_rules_250.json").read_text("utf-8")
-)
+CORPUS = [Rule.model_validate(r) for r in paper_rules()]
 
 
 @pytest.mark.parametrize("lang", LANGS)
 def test_explain_never_raises_on_valid_rules(lang: str) -> None:
     assert len(CORPUS) == 250
     for raw in CORPUS:
-        e = explain(compile_v1(raw), lang)  # type: ignore[arg-type]
+        e = explain(raw, lang)  # type: ignore[arg-type]
         assert e.summary.endswith(".")
         assert e.steps
         assert all("\n" not in s and len(s) <= MAX_LINE for s in (*e.steps, *e.notes))

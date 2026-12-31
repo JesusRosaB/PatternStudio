@@ -23,13 +23,12 @@ Quickstart::
     assert match.event_ids == ("t:0:42",)  # match.match_id is computed on first read
     engine.on_watermark(2_000)  # advance time: fires absences / expiries of sequence rules
 
-v1 rules (``logic`` dicts) are compiled with ``compile_v1(v1_rule)``; the IR node and
-predicate classes live in :mod:`patternstudio.ir`.
+The IR node and predicate classes live in :mod:`patternstudio.ir`.
 """
 
 from patternstudio.engine import Engine, Match
-from patternstudio.ir import Rule, RuleValidationError, compile_v1
+from patternstudio.ir import Rule, RuleValidationError
 
 __version__ = "2.1.0"
 
-__all__ = ["Engine", "Match", "Rule", "RuleValidationError", "__version__", "compile_v1"]
+__all__ = ["Engine", "Match", "Rule", "RuleValidationError", "__version__"]

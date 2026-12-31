@@ -1,16 +1,29 @@
 import patternstudio
 import patternstudio.ir
-from patternstudio import Engine, Match, Rule, compile_v1
+from patternstudio import Engine, Match, Rule
 from patternstudio.ir import Cmp, EventNode
 
 
 def test_top_level_exports() -> None:
     assert patternstudio.__version__ == "2.1.0"
+    assert patternstudio.__all__ == [
+        "Engine",
+        "Match",
+        "Rule",
+        "RuleValidationError",
+        "__version__",
+    ]
     for name in patternstudio.__all__:
         assert hasattr(patternstudio, name), name
     for name in patternstudio.ir.__all__:
         assert hasattr(patternstudio.ir, name), name
-    assert callable(compile_v1)
+
+
+def test_no_v1_exports() -> None:
+    assert "compile_v1" not in patternstudio.__all__ and not hasattr(patternstudio, "compile_v1")
+    assert "compile_v1" not in patternstudio.ir.__all__
+    assert not hasattr(patternstudio.ir, "UnsupportedV1Rule")
+    assert not hasattr(patternstudio.ir, "compile_v1")
 
 
 def test_quickstart_end_to_end() -> None:

@@ -334,12 +334,11 @@ def test_the_join_template_is_refused_with_its_reason(cluster: Cluster) -> None:
 
 def test_the_join_template_fits_a_shared_topic_that_is_keyed_by_the_order(cluster: Cluster) -> None:
     backend = mk(cluster, event_key_fields=("order_id",), shared=True)
-    app = create_app(Settings(tokens=(TOKEN,)), backend=backend)
+    app = create_app(Settings(tokens=(TOKEN,), event_key_fields=("order_id",)), backend=backend)
     with TestClient(app, headers=H) as c:
         template = c.get("/v2/templates").json()["order_payment_join"]
+        assert template["partition_by"] == ["order_id"]  # the key of the server
         r = c.post("/v2/rules", json=template)
-        assert r.json()["error"]["code"] == "partition_key_mismatch"
-        r = c.post("/v2/rules", json=template | {"partition_by": ["order_id"]})
         assert r.status_code == 201, r.text
 
 

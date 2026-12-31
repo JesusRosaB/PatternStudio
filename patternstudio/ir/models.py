@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+IR_VERSION: Final = 2
+"""The ``ir_version`` that this release reads and writes."""
 
 Op = Literal[
     ">", "<", ">=", "<=", "==", "!=", "between", "in", "contains",

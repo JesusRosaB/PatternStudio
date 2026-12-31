@@ -18,7 +18,6 @@ MAX_STRUCT_DEPTH = 32  # nested pattern nodes / nested and-or-not predicates
 
 _PATTERN_KINDS = frozenset({"event", "sequence", "window", "all_of", "any_of"})
 _PRED_KINDS = frozenset({"and", "or", "not"})
-_V1_PRED_TYPES = frozenset({"AND", "OR", "NOT"})
 
 
 def _reject(message: str) -> ApiError:
@@ -54,12 +53,9 @@ def check_payload_shape(payload: object) -> None:
                 stack.extend((v, depth + 1, p, q) for v in node)
                 continue
             kind = node.get("kind")
-            typ = node.get("type")
             if isinstance(kind, str) and kind in _PATTERN_KINDS:
                 p += 1
-            elif (isinstance(kind, str) and kind in _PRED_KINDS) or (
-                isinstance(typ, str) and typ in _V1_PRED_TYPES
-            ):
+            elif isinstance(kind, str) and kind in _PRED_KINDS:
                 q += 1
             if p > MAX_STRUCT_DEPTH or q > MAX_STRUCT_DEPTH:
                 raise _reject("rule nesting too deep")

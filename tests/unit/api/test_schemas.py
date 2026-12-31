@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,8 +16,8 @@ from patternstudio.api.streams import (
     StreamLimitError,
     StreamSchema,
 )
-from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import Rule
+from tests.rules import paper_rules, window
 
 S = Settings()
 V2: dict[str, Any] = {
@@ -30,13 +29,9 @@ V2: dict[str, Any] = {
         "where": {"kind": "cmp", "field": "t", "op": ">", "value": 1},
     },
 }
-V1: dict[str, Any] = {
-    "id": "v1",
-    "name": "v1 rule",
-    "window_type": "simple",
-    "logic": {"field": "t", "operator": ">", "value": 3},
-}
-BENCH = Path(__file__).resolve().parents[2] / "benchmarks" / "static_rules_250.json"
+WINDOW: dict[str, Any] = window(
+    "sliding", "t", "avg", ">", 3, size_ms=60_000, id="w1", partition_by=["sensor_id"]
+)
 
 
 def _err(payload: Any, settings: Settings = S) -> ApiError:
@@ -45,11 +40,11 @@ def _err(payload: Any, settings: Settings = S) -> ApiError:
     return ei.value
 
 
-def test_v2_and_v1_payloads_parse() -> None:
+def test_event_and_window_payloads_parse() -> None:
     assert parse_rule_payload(V2, S).id == "r1"
-    r = parse_rule_payload(V1, S)
+    r = parse_rule_payload(WINDOW, S)
     assert r.ir_version == 2 and r.partition_by == ["sensor_id"]
-    r = parse_rule_payload(V1, Settings(v1_key_field="device"))
+    r = parse_rule_payload(WINDOW | {"partition_by": ["device"]}, S)
     assert r.partition_by == ["device"]
 
 
@@ -104,28 +99,14 @@ def test_semantic_error_has_message() -> None:
     assert "unknown or later alias" in json.dumps(e.details)
 
 
-def test_v1_failures_are_422() -> None:
-    join = {"id": "j", "name": "j", "window_type": "join", "logic": {}}
-    assert _err(join).code == "invalid_rule"
-    assert _err({"window_type": "simple", "logic": {}}).status == 422  # no id/name
-    assert _err({"id": "a", "name": "b", "window_type": "simple", "logic": [1]}).status == 422
-    assert (
-        _err(
-            {
-                "id": "a",
-                "name": "b",
-                "window_type": "sliding",
-                "logic": {
-                    "field": "f",
-                    "window_seconds": "abc",
-                    "aggregator": "avg",
-                    "operator": ">",
-                    "value": 1,
-                },
-            }
-        ).status
-        == 422
-    )
+def test_bad_window_payloads_are_422() -> None:
+    assert _err(WINDOW | {"pattern": {"kind": "join"}}).code == "invalid_rule"
+    assert _err({k: v for k, v in WINDOW.items() if k not in ("id", "name")}).status == 422
+    assert _err(WINDOW | {"pattern": [1]}).status == 422
+    size = WINDOW | {
+        "pattern": WINDOW["pattern"] | {"window": {"type": "sliding", "size_ms": "abc"}}
+    }
+    assert _err(size).status == 422
 
 
 def test_bad_rule_id_rejected() -> None:
@@ -134,7 +115,7 @@ def test_bad_rule_id_rejected() -> None:
     assert parse_rule_payload(V2 | {"id": "A-b_c.d:e"}, S).id == "A-b_c.d:e"
 
 
-@pytest.mark.parametrize("payload", [V2, V1], ids=["v2", "v1"])
+@pytest.mark.parametrize("payload", [V2, WINDOW], ids=["event", "window"])
 @pytest.mark.parametrize("rule_id", [".", ".."])
 def test_rule_id_that_a_url_cannot_hold_is_refused(payload: dict[str, Any], rule_id: str) -> None:
     e = _err(payload | {"id": rule_id})
@@ -156,11 +137,11 @@ def test_deeply_nested_payload_is_422_not_crash() -> None:
 
 
 def test_benchmark_rules_round_trip_losslessly() -> None:
-    rules = json.loads(BENCH.read_text(encoding="utf-8"))
+    rules = paper_rules()
     assert len(rules) == 250
     store = SqliteRuleStore(":memory:")
     for raw in rules:
-        rule = compile_v1(raw, key_field="sensor_id")
+        rule = Rule.model_validate(raw)
         store.create(rule)
         assert store.get(rule.id).rule == rule
         again = Rule.model_validate_json(json.dumps(rule.model_dump(mode="json")))

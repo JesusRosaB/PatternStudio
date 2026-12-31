@@ -13,6 +13,7 @@ from patternstudio.api.store import MemoryRuleStore
 from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.serialize import match_to_dict
+from tests.rules import threshold
 
 from ..timing import join_all
 from .conftest import TOKEN
@@ -211,15 +212,11 @@ def test_safe_regex_allowed(c: TestClient) -> None:
     assert r.status_code == 200 and len(r.json()["matches"]) == 1
 
 
-def test_v1_payload_accepted(c: TestClient) -> None:
-    v1 = {
-        "id": "v1",
-        "name": "old",
-        "window_type": "simple",
-        "logic": {"field": "value", "operator": ">", "value": 10},
-    }
+def test_threshold_payload_with_partition_by(c: TestClient) -> None:
+    rule = threshold("value", ">", 10, id="old", partition_by=["sensor_id"])
     r = c.post(
-        "/v2/dry-run", json={"rule": v1, "events": [{"sensor_id": "s", "value": 11}, {"value": 1}]}
+        "/v2/dry-run",
+        json={"rule": rule, "events": [{"sensor_id": "s", "value": 11}, {"value": 1}]},
     )
     assert r.status_code == 200 and len(r.json()["matches"]) == 1
 

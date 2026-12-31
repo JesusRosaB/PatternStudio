@@ -1,8 +1,5 @@
-"""Match sinks layered over the ``Sink`` contract.
-
-``DeadLetterSink`` lives in :mod:`patternstudio.runtime.deadletter`; it is re-exported here
-for backward compatibility.
-"""
+"""Match sinks layered over the ``Sink`` contract (``DeadLetterSink`` is in
+:mod:`patternstudio.runtime.deadletter`)."""
 
 from __future__ import annotations
 
@@ -10,9 +7,8 @@ from collections import OrderedDict
 
 from patternstudio.engine.match import Match
 from patternstudio.runtime.contracts import Sink
-from patternstudio.runtime.deadletter import DeadLetterSink
 
-__all__ = ["DeadLetterSink", "DedupSink"]
+__all__ = ["DedupSink"]
 
 
 class DedupSink:

@@ -65,7 +65,6 @@ class Settings:
     max_future_skew_ms: int = DEFAULT_MAX_FUTURE_SKEW_MS
     # embedded engine and dry-run: most events one open sequence of a rule without a ``max`` holds
     max_run_events: int = DEFAULT_MAX_RUN_EVENTS
-    v1_key_field: str = "sensor_id"
     # Kafka backend: the event fields that make the message key. A rule runs only if its
     # partition_by contains all of them; () gives every event one constant key (one partition,
     # so one worker does all the matching) and then only rules without partition_by run.
@@ -219,7 +218,6 @@ class Settings:
             state_ttl_ms=ttl,
             max_future_skew_ms=skew,
             max_run_events=num("MAX_RUN_EVENTS", d.max_run_events),
-            v1_key_field=env.get(p + "V1_KEY_FIELD", d.v1_key_field),
             event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),
             cors_origins=_csv(env.get(p + "CORS", "")),

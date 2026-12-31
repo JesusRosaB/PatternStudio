@@ -6,8 +6,9 @@ import pytest
 from patternstudio.engine import sequence
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
-from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import Rule, SequenceNode
+from tests.rules import cmp
+from tests.rules import sequence as sequence_rule
 
 
 def _is(t: str) -> dict[str, Any]:
@@ -419,29 +420,26 @@ def test_streams_union_of_steps() -> None:
     assert e.state_size() == 0  # s3 not offered to the matcher
 
 
-# --------------------------------------------------------------- v1 parity
-_V1_JOURNEY: dict[str, Any] = {
-    "id": "journey",
-    "name": "Complete Customer Journey",
-    "severity": "info",
-    "window_type": "sequence",
-    "logic": {
-        "within_seconds": 300,
-        "steps": [
-            {"field": "action", "operator": "==", "value": "page_view"},
-            {"field": "action", "operator": "==", "value": "add_to_cart"},
-            {"field": "action", "operator": "==", "value": "checkout"},
-        ],
-    },
-}
+# --------------------------------------------------------------- a journey per key
+_JOURNEY: Rule = Rule.model_validate(
+    sequence_rule(
+        cmp("action", "==", "page_view"),
+        cmp("action", "==", "add_to_cart"),
+        cmp("action", "==", "checkout"),
+        within_ms=300_000,
+        id="journey",
+        name="Complete Customer Journey",
+        partition_by=["sensor_id"],
+    )
+)
 
 
 def _actions(e: Engine, items: list[tuple[int, str, str]]) -> list[Match]:
     return [m for ts, u, a in items for m in e.on_event({"sensor_id": u, "action": a}, ts)]
 
 
-def test_v1_sequence_end_to_end() -> None:
-    e = _engine(compile_v1(_V1_JOURNEY))
+def test_sequence_end_to_end() -> None:
+    e = _engine(_JOURNEY)
     out = _actions(
         e,
         [
@@ -454,37 +452,28 @@ def test_v1_sequence_end_to_end() -> None:
             (6000, "u1", "checkout"),
         ],
     )
-    (m,) = out  # v1: first view starts the cursor, completion resets it
+    (m,) = out  # the first view starts the run, completion ends it
     assert m.partition_key == ("u1",)
     assert _ts(m) == [0, 4000, 5000]
     assert m.details == {"duration_ms": 5000}
     assert m.severity == "info"
-    late = _engine(compile_v1(_V1_JOURNEY))
+    late = _engine(_JOURNEY)
     assert (
         _actions(late, [(0, "u", "page_view"), (1, "u", "add_to_cart"), (300_001, "u", "checkout")])
         == []
     )
 
 
-def test_v1_deviation_start_ts_per_run() -> None:
-    """Known intentional deviation: v2 tracks start_ts per run.
-
-    v1 keeps one cursor (started by A@0); B@11 s exceeds 10 s, v1 resets and B fails step 0,
-    so v1 emits nothing. v2 also has a run started by A@8 s and matches A@8 s -> B@11 s.
-    """
-    v1 = {
-        "id": "ab",
-        "name": "AB",
-        "window_type": "sequence",
-        "logic": {
-            "within_seconds": 10,
-            "steps": [
-                {"field": "action", "operator": "==", "value": "A"},
-                {"field": "action", "operator": "==", "value": "B"},
-            ],
-        },
-    }
-    e = _engine(compile_v1(v1))
+def test_start_ts_per_run() -> None:
+    """Each run has its own start: B@11 s is too late for the run of A@0 but not for A@8 s."""
+    rule = sequence_rule(
+        cmp("action", "==", "A"),
+        cmp("action", "==", "B"),
+        within_ms=10_000,
+        id="ab",
+        partition_by=["sensor_id"],
+    )
+    e = _engine(Rule.model_validate(rule))
     (m,) = _actions(e, [(0, "u", "A"), (8000, "u", "A"), (11_000, "u", "B")])
     assert _ts(m) == [8000, 11_000]
 

@@ -13,6 +13,7 @@ from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore, StoredRule, StoreError
 from patternstudio.ir.models import Rule
+from tests.rules import threshold, window
 
 from ..timing import join_all
 from .conftest import TOKEN
@@ -50,21 +51,12 @@ def test_create_v2_rule_201_and_get_equal(c: TestClient) -> None:
     assert g.status_code == 200 and g.json() == body
 
 
-def test_create_v1_payload_is_compiled_and_stored_as_v2(c: TestClient) -> None:
-    v1 = {
-        "id": "old",
-        "name": "old rule",
-        "window_type": "sliding",
-        "severity": "warning",
-        "logic": {
-            "field": "temperature",
-            "window_seconds": 60,
-            "aggregator": "avg",
-            "operator": ">",
-            "value": 75,
-        },
-    }
-    r = c.post("/v2/rules", json=v1)
+def test_create_window_payload_is_stored_as_given(c: TestClient) -> None:
+    body = window(
+        "sliding", "temperature", "avg", ">", 75, size_ms=60_000,
+        id="old", name="old rule", severity="warning", partition_by=["sensor_id"],
+    )  # fmt: skip
+    r = c.post("/v2/rules", json=body)
     assert r.status_code == 201
     rule = r.json()["rule"]
     assert rule["ir_version"] == 2 and rule["pattern"]["kind"] == "window"
@@ -355,8 +347,8 @@ def test_validate_reports_errors_not_exceptions_and_never_stores(c: TestClient) 
     j = r.json()
     assert j["valid"] is True and j["errors"] == [] and j["warnings"] == []
     assert j["rule"] == Rule.model_validate(v2("ok")).model_dump(mode="json")
-    v1 = {"id": "v", "name": "v", "window_type": "simple", "logic": {"field": "f", "operator": ">"}}
-    j = c.post("/v2/rules/validate", json=v1).json()
+    no_value = threshold("f", ">", None, id="v")
+    j = c.post("/v2/rules/validate", json=no_value).json()
     assert j["valid"] is True and j["rule"]["ir_version"] == 2
     for bad in (
         {"id": "x"},

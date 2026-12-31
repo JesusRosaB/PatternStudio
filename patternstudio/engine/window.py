@@ -1,4 +1,4 @@
-"""Window matcher: tumbling / sliding / session aggregations (v1 semantics for ordered input).
+"""Window matcher: tumbling / sliding / session aggregations.
 
 The aggregate is evaluated on **every** event that passes ``stream`` and ``where`` and a match
 is emitted whenever ``op(agg, value)`` holds (not on window close), so the matcher has no
@@ -22,11 +22,11 @@ time of the last event) therefore keeps what is within one window of the last **
 drops the rest, older or newer. One event far ahead costs nothing, and after a correction the
 window fills again from the first event, instead of waiting for time to catch up.
 
-History entries are ``[ts_ms, number | None]``: like v1, every event carrying the field is
-recorded in timestamp order (so ``rate`` spans first to last entry, non-numeric ones included),
-but only entries with a number feed the aggregate. v1 numeric rule: ``float(str(value))``
-succeeds; booleans, lists, dicts and non-numeric strings are ignored. Deviation: non-finite
-results (nan/inf) are ignored too, to keep the state JSON-safe.
+History entries are ``[ts_ms, number | None]``: every event carrying the field is recorded in
+timestamp order (so ``rate`` spans first to last entry, non-numeric ones included), but only
+entries with a number feed the aggregate. A value is a number when ``float(str(value))``
+succeeds; booleans, lists, dicts and non-numeric strings are ignored, and so are non-finite
+results (nan/inf), to keep the state JSON-safe.
 
 An aggregate that cannot be computed on finite inputs (``OverflowError`` in ``fmean`` /
 ``variance`` on values near ``1e308``, ...) or whose result is not finite (``sum`` overflowing

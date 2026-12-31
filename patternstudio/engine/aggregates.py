@@ -1,4 +1,4 @@
-"""Aggregation functions for window patterns (v1 definitions plus first/last/distinct_count)."""
+"""Aggregation functions for window patterns."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import statistics
 
 
 def _percentile(values: list[float], p: float) -> float:
-    """Linear-interpolation percentile, identical to the v1 runtime."""
+    """Linear-interpolation percentile."""
     if not values:
         return 0.0
     ordered = sorted(values)
@@ -25,8 +25,8 @@ _PERCENTILES = {"p90": 90.0, "p95": 95.0, "p99": 99.0}
 def aggregate(name: str, values: list[float], ts_ms: list[int]) -> float:
     """Aggregate ``values``; ``ts_ms`` are the timestamps used by ``rate``.
 
-    ``ts_ms`` may be longer than ``values`` (v1 parity: ``rate`` spans the first to the last
-    history entry, including entries whose value was not numeric).
+    ``ts_ms`` may be longer than ``values``: ``rate`` spans the first to the last history entry,
+    including entries whose value was not numeric.
     """
     if name == "avg":
         return statistics.fmean(values)

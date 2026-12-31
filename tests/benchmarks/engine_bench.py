@@ -8,20 +8,17 @@ in-process Python engine sustains per core, not a pipeline throughput (see
 docs/decisions/2026-engine-benchmark.md for how to read them).
 
 Scenarios
-  a_simple  simple-only rules from static_rules_250.json (the 1.0 paper workload); events follow
-            tests/benchmarks/benchmark.py (value = 10 + i % 50, sensor round robin, same fields).
-            Engines: v2, v1_oracle (tests/legacy/v1_oracle.run as-is) and v1_lean (the real v1
-            ``_evaluate_pattern`` with the oracle's deep copies and JSON round trips removed).
+  a_simple  the threshold rules of the 1.0 paper workload (``tests.rules.paper_rules``); events
+            follow the 1.0 benchmark (value = 10 + i % 50, sensor round robin, same fields).
   b_mixed   50% simple / 20% sliding / 20% sequence / 10% absence, built directly as IR v2 Rule
             objects; value uniform in 10..59 (seeded); ``on_watermark`` every 100 events.
   a2_real   same rule shape and paper events as ``a`` but every simple rule is calibrated to match
             exactly 2 of the 50 values 10..59 (a 2% alert rate per rule evaluation, instead of the
-            ~56% of ``a``). Engines: v2 and v1_lean.
-  c_1000    1000 simple rules (fixed count, ignores --rules), same calibration as a2. Engines: v2
-            and v1_lean.
+            ~56% of ``a``).
+  c_1000    1000 simple rules (fixed count, ignores --rules), same calibration as a2.
   d_distinct_1000
             1000 ``value > t`` rules with 1000 DISTINCT thresholds (2% alerts); makes the numeric
-            threshold index measurable. Fixed count, ignores --rules. Engines: v2 and v1_lean.
+            threshold index measurable. Fixed count, ignores --rules.
 
 Per (scenario, rules, engine) and per repeat, with a fresh engine each time:
   * warm-up: the first WARMUP events go through the same engine and are not measured;
@@ -64,7 +61,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from patternstudio.engine.engine import Engine
-from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import (
     Cmp,
     EventNode,
@@ -75,7 +71,7 @@ from patternstudio.ir.models import (
     WindowNode,
     WindowSpec,
 )
-from tests.legacy import v1_oracle
+from tests.rules import paper_rules, threshold
 
 COLUMNS = [
     "scenario",
@@ -91,7 +87,6 @@ COLUMNS = [
     "alerts",
     "engine",
 ]
-STATIC_RULES = Path(__file__).with_name("static_rules_250.json")
 WARMUP = 500
 WATERMARK_EVERY = 100
 EVENT_STEP_S = 0.05  # 20 events/s overall of synthetic event time
@@ -161,61 +156,46 @@ def build_events(n: int, sensors: int, seed: int, value_mode: str) -> list[dict[
     return events
 
 
-def load_static_rules(n: int) -> list[dict[str, Any]]:
-    rules: list[dict[str, Any]] = json.loads(STATIC_RULES.read_text(encoding="utf-8"))
-    if n > len(rules):
-        raise SystemExit(f"static_rules_250.json has {len(rules)} rules, asked for {n}")
-    return rules[:n]
+def load_static_rules(n: int) -> list[Rule]:
+    """The first ``n`` of the 250 threshold rules of the 1.0 paper workload."""
+    if n > 250:
+        raise SystemExit(f"the paper workload has 250 rules, asked for {n}")
+    return [Rule.model_validate(r) for r in paper_rules(n)]
+
+
+def _simple(prefix: str, i: int, op: str, value: float, description: str) -> Rule:
+    body = threshold(
+        "value", op, value, id=f"{prefix}-{i:04d}", name=f"{prefix}-{i}",
+        description=description, tags=["benchmark", prefix], partition_by=[KEY],
+    )  # fmt: skip
+    return Rule.model_validate(body)
 
 
 A2_ALERT_VALUES = 50  # paper events cycle through 50 distinct values (10..59)
 
 
-def calibrated_rules(n: int, prefix: str) -> list[dict[str, Any]]:
-    """v1 simple rules that each fire on exactly 1 of the 50 paper values (2%).
+def calibrated_rules(n: int, prefix: str) -> list[Rule]:
+    """Threshold rules that each fire on exactly 1 of the 50 paper values (2%).
 
     Operators cycle ``>``, ``<``, ``>=``, ``<=``, ``==`` with thresholds at the extremes of 10..59
     (``== k`` for a rotating k); ``>=`` uses 59 so it also matches a single value. Deterministic.
     """
-    out: list[dict[str, Any]] = []
+    out: list[Rule] = []
     for i in range(n):
         slot = i % 5
         op, val = [(">", 58), ("<", 11), (">=", 59), ("<=", 10), ("==", 10 + (i // 5) % 50)][slot]
-        out.append(
-            {
-                "id": f"{prefix}-{i:04d}",
-                "name": f"{prefix}-{i}",
-                "description": f"Calibrated rule {i}",
-                "severity": "info",
-                "window_type": "simple",
-                "logic": {"field": "value", "operator": op, "value": val},
-                "enabled": True,
-                "tags": ["benchmark", prefix],
-            }
-        )
+        out.append(_simple(prefix, i, op, val, f"Calibrated rule {i}"))
     return out
 
 
-def distinct_threshold_rules(n: int, prefix: str) -> list[dict[str, Any]]:
-    """v1 simple rules ``value > 58 + i/n``: ``n`` DISTINCT thresholds on one field.
+def distinct_threshold_rules(n: int, prefix: str) -> list[Rule]:
+    """Threshold rules ``value > 58 + i/n``: ``n`` DISTINCT thresholds on one field.
 
     Paper values are integers 10..59, so each rule fires only on 59 (2% alert rate), but no two
     rules share a threshold (unlike ``calibrated_rules``, which has 4 distinct ones), which is
     the case the numeric threshold index is built for. Deterministic.
     """
-    return [
-        {
-            "id": f"{prefix}-{i:04d}",
-            "name": f"{prefix}-{i}",
-            "description": f"Distinct threshold rule {i}",
-            "severity": "info",
-            "window_type": "simple",
-            "logic": {"field": "value", "operator": ">", "value": 58 + i / n},
-            "enabled": True,
-            "tags": ["benchmark", prefix],
-        }
-        for i in range(n)
-    ]
+    return [_simple(prefix, i, ">", 58 + i / n, f"Distinct threshold rule {i}") for i in range(n)]
 
 
 def _rule(rid: str, pattern: Any) -> Rule:
@@ -230,10 +210,7 @@ def mixed_rules(n: int) -> list[Rule]:
     for i in range(n):
         slot = i % 10
         if slot < 5:
-            logic = static[i % len(static)]["logic"]
-            node: Any = EventNode(
-                where=Cmp(field=logic["field"], op=logic["operator"], value=logic["value"])
-            )
+            node: Any = static[i % len(static)].pattern
         elif slot < 7:
             agg, op, thr = aggs[(i // 10 + slot) % len(aggs)]
             node = WindowNode(
@@ -327,52 +304,6 @@ def v2_driver(rules: list[Rule], read_ids: bool = False) -> Driver:
     return build
 
 
-def lean_driver(rules: list[dict[str, Any]]) -> Driver:
-    """v1 evaluator without the oracle's fidelity overhead.
-
-    Same real v1 ``_evaluate_pattern`` code, same per-rule loop and per-rule exception swallowing,
-    but: no JSON round trip of the event, no ``deepcopy`` of each rule per event, no
-    deep-copying state. State maps are plain dicts per key (irrelevant for simple rules).
-    """
-
-    class PlainState:
-        def __init__(self) -> None:
-            self.data: dict[Any, Any] = {}
-
-        def get(self, k: Any) -> Any:
-            return self.data.get(k)
-
-        def put(self, k: Any, v: Any) -> None:
-            self.data[k] = v
-
-        def remove(self, k: Any) -> None:
-            self.data.pop(k, None)
-
-    def build() -> Any:
-        engine = v1_oracle._engine_class()(None)
-        active = [r for r in rules if r.get("enabled", True)]
-        keyed: dict[Any, tuple[PlainState, PlainState, PlainState]] = {}
-
-        def feed(ev: dict[str, Any], ts: int) -> int:
-            key = ev.get(KEY, "global")
-            st = keyed.get(key)
-            if st is None:
-                st = keyed[key] = (PlainState(), PlainState(), PlainState())
-            engine.buffer_state, engine.session_state, engine.sequence_state = st
-            n = 0
-            for rule in active:
-                try:
-                    if engine._evaluate_pattern(ev, rule, ts):
-                        n += 1
-                except Exception:  # noqa: BLE001, S110  (v1 swallows rule errors)
-                    pass
-            return n
-
-        return feed, (lambda ts: 0), (lambda: 0)
-
-    return build
-
-
 def measure(
     driver: Driver, events: list[dict[str, Any]], watermarks: bool, warmup: int = WARMUP
 ) -> Run:
@@ -416,28 +347,6 @@ def measure(
     run.events_per_s = (len(events) - warm) / elapsed
     run.state = state()
     run.alerts = alerts
-    return run
-
-
-def measure_oracle(rules: list[dict[str, Any]], events: list[dict[str, Any]]) -> Run:
-    """``v1_oracle.run`` as shipped: total loop only (it processes a whole list per call).
-
-    Includes per-event JSON round trip, a deepcopy of every rule per event, deep-copying
-    ``FakeMapState`` get/put, stdout redirection and (once per call) a JSON copy of the rule
-    list. A fresh oracle state per call; warm-up = a separate call on the first events.
-    """
-    warm = min(WARMUP, len(events) // 2)
-    v1_oracle.run(rules, events[:warm])  # warm-up (also builds the cached v1 class)
-    measured = events[warm:]
-    gc.collect()
-    rss0 = _rss_mb()
-    t0 = time.perf_counter()
-    alerts = v1_oracle.run(rules, measured)
-    elapsed = time.perf_counter() - t0
-    run = Run()
-    run.rss_mb = _rss_mb() - rss0
-    run.events_per_s = len(measured) / elapsed
-    run.alerts = len(alerts)
     return run
 
 
@@ -494,19 +403,12 @@ def run_all(
             flush=True,
         )
 
-    def add_simple(scenario: str, n_rules: int, v1_rules: list[dict[str, Any]]) -> None:
-        v2_rules = [compile_v1(r) for r in v1_rules]
+    def add_simple(scenario: str, n_rules: int, rules: list[Rule]) -> None:
         add(
             scenario,
             n_rules,
             "v2",
-            [measure(v2_driver(v2_rules, read_ids), paper_events, False) for _ in range(repeat)],
-        )
-        add(
-            scenario,
-            n_rules,
-            "v1_lean",
-            [measure(lean_driver(v1_rules), paper_events, False) for _ in range(repeat)],
+            [measure(v2_driver(rules, read_ids), paper_events, False) for _ in range(repeat)],
         )
 
     if "c" in scenarios:
@@ -517,29 +419,7 @@ def run_all(
         if "a2" in scenarios:
             add_simple("a2_real", n_rules, calibrated_rules(n_rules, "a2"))
         if "a" in scenarios:
-            v1_rules = load_static_rules(n_rules)
-            v2_rules = [compile_v1(r) for r in v1_rules]
-            add(
-                "a_simple",
-                n_rules,
-                "v2",
-                [
-                    measure(v2_driver(v2_rules, read_ids), paper_events, False)
-                    for _ in range(repeat)
-                ],
-            )
-            add(
-                "a_simple",
-                n_rules,
-                "v1_oracle",
-                [measure_oracle(v1_rules, paper_events) for _ in range(repeat)],
-            )
-            add(
-                "a_simple",
-                n_rules,
-                "v1_lean",
-                [measure(lean_driver(v1_rules), paper_events, False) for _ in range(repeat)],
-            )
+            add_simple("a_simple", n_rules, load_static_rules(n_rules))
         if "b" in scenarios:
             mixed = mixed_rules(n_rules)
             add(
@@ -556,7 +436,7 @@ def profile_scenario_a(
 ) -> None:
     events = build_events(n_events, sensors, seed, "paper")
     ts_list = [int(e["timestamp"] * 1000) for e in events]
-    feed, _, _ = v2_driver([compile_v1(r) for r in load_static_rules(n_rules)], read_ids)()
+    feed, _, _ = v2_driver(load_static_rules(n_rules), read_ids)()
     prof = cProfile.Profile()
     prof.enable()
     for ev, ts in zip(events, ts_list, strict=True):

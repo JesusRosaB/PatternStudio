@@ -56,6 +56,6 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
 
     @router.get("/templates")
     def templates() -> dict[str, dict[str, Any]]:
-        return build_templates(ctx.settings.v1_key_field)
+        return build_templates(ctx.settings.event_key_fields)
 
     return router

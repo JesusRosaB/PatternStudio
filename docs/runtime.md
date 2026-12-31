@@ -366,8 +366,8 @@ well as transactional producers`. It is harmless: both ways commit only what the
 
 Rules live in a compacted topic (default `patternstudio.rules`) with **exactly one partition**: a worker refuses any
 other number and exits with code 1. Key =
-`rule_id`, value = rule JSON (an IR v2 document with `ir_version` 2, or a v1 rule compiled by
-`compile_v1`); an empty value is a delete tombstone. `kind` is required on every pattern node and
+`rule_id`, value = rule JSON (an IR v2 document with `ir_version` 2; a worker skips any other
+format, a rule of 1.x included); an empty value is a delete tombstone. `kind` is required on every pattern node and
 predicate of an IR v2 document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule without it is rejected. Every worker reads the topic from the beginning
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is

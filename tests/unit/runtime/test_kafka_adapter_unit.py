@@ -43,6 +43,7 @@ from patternstudio.runtime.kafka import (
     parse_rule_document,
 )
 from patternstudio.runtime.serialize import match_to_truncated_json
+from tests.rules import threshold
 from tests.unit.api.fake_log import BOOTSTRAP, FakeLog
 
 from .fakes import (
@@ -762,25 +763,20 @@ def test_tombstone_empty_value_deletes_rule() -> None:
     ]
 
 
-def test_v1_rule_payload_compiled() -> None:
-    v1 = {
-        "id": "v1rule",
-        "name": "Hot",
-        "severity": "critical",
-        "window_type": "simple",
-        "logic": {"field": "temperature", "operator": ">", "value": 30},
-    }
+def test_rule_payload_keeps_its_fields() -> None:
+    doc = threshold(
+        "temperature", ">", 30, id="hot", name="Hot", severity="critical", partition_by=["device"]
+    )
     cluster = FakeCluster()
-    cluster.produce("rules", 0, b"v1rule", json.dumps(v1).encode())
-    feed, _ = _feed(cluster, v1_key_field="device")
+    cluster.produce("rules", 0, b"hot", json.dumps(doc).encode())
+    feed, _ = _feed(cluster)
     (update,) = feed.poll()
     assert update.rule is not None
-    assert update.rule.id == "v1rule"
+    assert update.rule.id == "hot"
     assert update.rule.partition_by == ["device"]
     assert update.rule.ir_version == 2
-    assert parse_rule_document({**v1, "ir_version": 1}).id == "v1rule"
     with pytest.raises(ValueError, match="ir_version"):
-        parse_rule_document({**v1, "ir_version": 3})
+        parse_rule_document({**doc, "ir_version": 3})
 
 
 def test_v2_rule_with_explicit_ir_version() -> None:

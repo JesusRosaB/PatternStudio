@@ -175,7 +175,7 @@ describe("the views", () => {
     });
     await user.click(button(/Empty rule/));
     await user.click(view("JSON"));
-    write('{"window_type":"tumbling"}');
+    write('{"ir_version":2,"id":"hot","name":"Hot","enabled":"true","pattern":{"kind":"event"}}');
     await user.click(await screen.findByRole("button", { name: /as the server reads it/ }));
     expect(loadDraft()).toEqual(RULE);
   });

@@ -7,7 +7,9 @@ rules that are switched off, streams, and the deleted rules that the workers may
 get a tombstone in the rules topic. Every rule gets its record in the rules topic in the same
 transaction, as the workers read it from 2.0, so a rule that did not change is published with equal
 content and the workers keep its open runs. A rule that this release refuses is imported as it is
-and listed as ``invalid``. A rule with an unsafe regex (:func:`check_regex_safety`, as the API
+and listed as ``invalid``. A row in a format that this release does not know (a rule of 1.x,
+which no API of 2.x stored) is not imported: :attr:`ImportReport.invalid` names it with
+``unknown_rule_format``. A rule with an unsafe regex (:func:`check_regex_safety`, as the API
 checks every rule it takes) is imported switched off, is not published, and is listed too:
 enabling it answers ``unsafe_regex`` until it is changed. Webhooks were in the memory of 2.0 only.
 Versions above ``max_rule_versions`` are kept as they are, until the next change of the rule.
@@ -86,6 +88,7 @@ from patternstudio.api.limits import MAX_STRING_LEN
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.store import SCHEMA_VERSION, SqliteRuleStore, UnreadableRule
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
+from patternstudio.ir.models import IR_VERSION
 
 log = logging.getLogger("patternstudio.api")
 
@@ -123,7 +126,8 @@ class ExportRefused(Exception):
 class ImportReport:
     """Counts of what was written. ``refused``: ids of rules that this release refuses (imported
     as they are), that have an unsafe regex (imported switched off) or that are no rule at all
-    (not imported). ``done_before``: the mark of a complete
+    (not imported). ``invalid``: ``(rule id, reason)`` of the rows that are not imported because of
+    their format (``unknown_rule_format``). ``done_before``: the mark of a complete
     import was there, and nothing was written. ``removals`` counts the deleted rules of the file and
     the live rules that ``allow_removals`` takes away. ``content``: the content hash of the file."""
 
@@ -134,6 +138,7 @@ class ImportReport:
     refused: list[str]
     done_before: bool
     content: str = dataclasses.field(default="", compare=False)
+    invalid: list[tuple[str, str]] = dataclasses.field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -195,6 +200,7 @@ class _File:
     skipped: list[str]  # rows that are no rule, not imported
     skipped_versions: list[str]
     unsafe: list[str] = dataclasses.field(default_factory=list)  # imported switched off
+    invalid: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (id, reason)
 
     @property
     def rule_ids(self) -> set[str]:
@@ -212,7 +218,8 @@ def _read(path: Path, max_text_len: int = MAX_STRING_LEN) -> _File:
     snapshot = _snapshot(path)
     try:
         skipped: tuple[list[str], list[str]] = ([], [])
-        units = list(_units(snapshot, skipped))
+        invalid: list[tuple[str, str]] = []
+        units = list(_units(snapshot, skipped, invalid))
     except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise ImportRefused(f"{path.name} cannot be read: {type(exc).__name__}") from None
     finally:
@@ -224,7 +231,7 @@ def _read(path: Path, max_text_len: int = MAX_STRING_LEN) -> _File:
     unsafe: list[str] = []
     units = [_safe(unit, max_text_len, unsafe) for unit in units]
     content = f"sha256:{digest.hexdigest()[:16]}"
-    return _File(units, content, refused, *skipped, unsafe=sorted(unsafe))
+    return _File(units, content, refused, *skipped, unsafe=sorted(unsafe), invalid=sorted(invalid))
 
 
 def _safe(unit: _Unit, max_text_len: int, unsafe: list[str]) -> _Unit:
@@ -340,9 +347,14 @@ def _document(text: str, rule_id: str) -> dict[str, Any] | None:
     return found if isinstance(found, dict) and found.get("id") == rule_id else None
 
 
-def _units(conn: sqlite3.Connection, skipped: tuple[list[str], list[str]]) -> Iterator[_Unit]:
+def _units(
+    conn: sqlite3.Connection,
+    skipped: tuple[list[str], list[str]],
+    invalid: list[tuple[str, str]],
+) -> Iterator[_Unit]:
     """All that the file holds, in the order in which it is written. Rows that are no rule are
-    left out, and named in ``skipped``: rule ids, and versions."""
+    left out, and named in ``skipped``: rule ids, and versions. Rules in a format that this
+    release does not know are left out too, and named in ``invalid`` with the reason."""
     tables = _tables(conn)
     if "streams" in tables:
         for name, fields, description in conn.execute(
@@ -363,6 +375,11 @@ def _units(conn: sqlite3.Connection, skipped: tuple[list[str], list[str]]) -> It
         document = _document(str(text), rule_id)
         if document is None:
             skipped[0].append(rule_id)
+            continue
+        version_of = document.get("ir_version")
+        if version_of != IR_VERSION or isinstance(version_of, bool):
+            skipped[0].append(rule_id)
+            invalid.append((rule_id, "unknown_rule_format"))
             continue
         versions = conn.execute(
             "SELECT version, rule_json, created_at_ms, note FROM rule_versions"
@@ -483,6 +500,7 @@ def _report(units: Iterable[_Unit], found: _File, *, done_before: bool) -> Impor
         refused=sorted(found.refused + found.skipped + found.unsafe),
         done_before=done_before,
         content=found.content,
+        invalid=found.invalid,
     )
 
 
@@ -557,7 +575,13 @@ def _log_file(found: _File, path: Path) -> None:
             "them before you enable them (%d): %s",
             *(path.name, len(found.unsafe), _some(found.unsafe)),
         )
-    rows = found.skipped + found.skipped_versions
+    if found.invalid:
+        log.error(
+            "rows of %s in a format that this release does not know are not imported (%d): %s",
+            *(path.name, len(found.invalid), _some([rule_id for rule_id, _ in found.invalid])),
+        )
+    unknown = {rule_id for rule_id, _ in found.invalid}
+    rows = [r for r in found.skipped if r not in unknown] + found.skipped_versions
     if rows:
         log.error(
             "rows of %s that hold no rule are not imported (%d): %s",

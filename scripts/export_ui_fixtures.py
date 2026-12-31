@@ -175,7 +175,7 @@ WINDOWS: Json = {
 def rules() -> Json:
     documents = [CONDITIONS, NUMBERS, SEQUENCE, GROUPS, WINDOWS]
     documents += [document for _, document in EXAMPLES]
-    documents += build_templates().values()
+    documents += build_templates(("sensor_id",)).values()
     dumped = [Rule.model_validate(d).model_dump(mode="json") for d in documents]
     out = {d["id"]: d for d in dumped}
     if len(out) != len(dumped):

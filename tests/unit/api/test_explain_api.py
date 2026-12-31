@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from patternstudio.api.settings import Settings
+from tests.rules import threshold
 
 from .conftest import TOKEN
 from .fakes import mk, v2
@@ -16,17 +17,12 @@ def c() -> TestClient:
     return mk()[0]
 
 
-def _v1() -> dict[str, Any]:
-    return {
-        "id": "v1-rule",
-        "name": "old",
-        "window_type": "simple",
-        "logic": {"field": "value", "operator": ">", "value": 10},
-    }
+def _threshold() -> dict[str, Any]:
+    return threshold("value", ">", 10, id="threshold-rule", partition_by=["sensor_id"])
 
 
-def test_explain_endpoint_accepts_v1_payload(c: TestClient) -> None:
-    r = c.post("/v2/explain", json={"rule": _v1()})
+def test_explain_endpoint_explains_a_threshold(c: TestClient) -> None:
+    r = c.post("/v2/explain", json={"rule": _threshold()})
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"summary", "steps", "notes"}

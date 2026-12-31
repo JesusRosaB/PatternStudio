@@ -60,22 +60,22 @@ def pattern_chain(depth: int, leaf: dict[str, Any]) -> dict[str, Any]:
     return node
 
 
-def v1_chain(depth: int) -> dict[str, Any]:
-    logic: dict[str, Any] = {"field": "t", "operator": ">", "value": 1}
+def or_chain(depth: int) -> dict[str, Any]:
+    where: dict[str, Any] = LEAF
     for _ in range(depth):
-        logic = {"type": "OR", "conditions": [logic]}
-    return {"id": "v", "name": "v", "window_type": "simple", "logic": logic}
+        where = {"kind": "or", "items": [where]}
+    return rule({"kind": "event", "where": where}, "v")
 
 
 def _fast_small(r: Any) -> None:
     assert len(r.content) < 20_000
 
 
-def v1_not(depth: int) -> dict[str, Any]:
-    logic: dict[str, Any] = {"field": "t", "operator": ">", "value": 1}
+def not_chain(depth: int) -> dict[str, Any]:
+    where: dict[str, Any] = LEAF
     for _ in range(depth):
-        logic = {"type": "NOT", "conditions": [logic]}
-    return {"id": "v", "name": "v", "window_type": "simple", "logic": logic}
+        where = {"kind": "not", "item": where}
+    return rule({"kind": "event", "where": where}, "v")
 
 
 def _timed(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -118,11 +118,11 @@ def test_deep_tagged_rules_valid_and_invalid_are_fast_and_small(depth: int) -> N
     assert store.writes == 6  # 3 creates + 3 replaces of the valid rules only
 
 
-def test_v1_deep_rules() -> None:
+def test_deep_or_and_not_chains() -> None:
     c = client()
-    r = _timed(c.post, "/v2/rules", content=json.dumps(v1_chain(18)))
+    r = _timed(c.post, "/v2/rules", content=json.dumps(or_chain(18)))
     assert r.status_code == 201
-    for payload in (v1_not(100), v1_chain(100)):
+    for payload in (not_chain(100), or_chain(100)):
         r = _timed(c.post, "/v2/rules", content=json.dumps(payload))
         assert r.status_code == 422
         v = _timed(c.post, "/v2/rules/validate", content=json.dumps(payload))
@@ -213,27 +213,27 @@ def test_lone_surrogate_nan_and_overflow_are_422() -> None:
     r = c.post("/v2/rules/validate", content=nan.replace("NaN", "Infinity"))
     assert r.status_code == 200 and r.json()["valid"] is False
     assert c.put("/v2/rules/n", content=nan.replace("NaN", "-Infinity")).status_code == 422
-    v1 = (
-        '{"id":"o","name":"o","window_type":"sliding","logic":{"field":"f",'
-        '"window_seconds":1e999,"aggregator":"avg","operator":">","value":1}}'
+    window = (
+        '{"ir_version":2,"id":"o","name":"o","pattern":{"kind":"window","field":"f",'
+        '"window":{"type":"sliding","size_ms":1e999},"agg":"avg","op":">","value":1}}'
     )
-    assert c.post("/v2/rules", content=v1).status_code == 422
-    r = c.post("/v2/rules/validate", content=v1)
+    assert c.post("/v2/rules", content=window).status_code == 422
+    r = c.post("/v2/rules/validate", content=window)
     assert r.status_code == 200 and r.json()["valid"] is False
-    huge = v1.replace("1e999", "10" + "0" * 400)
+    huge = window.replace("1e999", "10" + "0" * 400)
     assert c.post("/v2/rules", content=huge).status_code in (201, 422)
 
 
-def test_v1_odd_shapes_never_500() -> None:
+def test_odd_shapes_never_500() -> None:
     c = client()
-    for logic in (
+    for where in (
         [1],
         "x",
-        {"type": "AND", "conditions": "nope"},
-        {"type": "NOT", "conditions": [5]},
+        {"kind": "and", "items": "nope"},
+        {"kind": "not", "item": 5},
     ):
-        p = {"id": "q", "name": "q", "window_type": "simple", "logic": logic}
-        assert c.post("/v2/rules", content=json.dumps(p)).status_code == 422, logic
+        p = rule({"kind": "event", "where": where}, "q")
+        assert c.post("/v2/rules", content=json.dumps(p)).status_code == 422, where
         r = c.post("/v2/rules/validate", content=json.dumps(p))
         assert r.status_code == 200 and r.json()["valid"] is False
 

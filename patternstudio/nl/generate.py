@@ -19,8 +19,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from patternstudio.explain import Explanation, explain
-from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
-from patternstudio.ir.models import Rule
+from patternstudio.ir.models import IR_VERSION, Rule
 from patternstudio.ir.validate import RuleValidationError
 from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import NLProvider, RuleRejected
@@ -151,7 +150,7 @@ def _messages_of(exc: Exception) -> list[str]:
         return exc.messages or ["rule is invalid"]
     if isinstance(exc, ValidationError):
         return _validation_messages(exc) or ["rule is invalid"]
-    if isinstance(exc, (RuleValidationError, UnsupportedV1Rule)):
+    if isinstance(exc, RuleValidationError):
         return [str(exc)]
     if isinstance(exc, RecursionError):
         return ["rule is nested too deeply"]
@@ -160,17 +159,11 @@ def _messages_of(exc: Exception) -> list[str]:
     return ["rule could not be processed"]
 
 
-def _default_validator(key_field: str) -> Validator:
-    def validate(payload: dict[str, Any]) -> Rule:
-        if payload.get("ir_version") == 2:
-            return Rule.model_validate(payload)
-        if "ir_version" in payload:
-            raise RuleRejected(["unsupported ir_version (expected 2)"])
-        if "window_type" in payload:
-            return compile_v1(payload, key_field=key_field)
-        raise RuleRejected(["not an IR v2 rule (ir_version: 2) nor a v1 rule (window_type)"])
-
-    return validate
+def _default_validator(payload: dict[str, Any]) -> Rule:
+    version = payload.get("ir_version")
+    if version != IR_VERSION or isinstance(version, bool):
+        raise RuleRejected([f"unknown rule format: a rule needs ir_version: {IR_VERSION}"])
+    return Rule.model_validate(payload)
 
 
 def _user_message(
@@ -212,7 +205,6 @@ def generate_rule(
     *,
     lang: Literal["en", "es"] = "en",
     max_attempts: int = 3,
-    key_field: str = "sensor_id",
     timeout_s: float = 20.0,
     max_output_chars: int = MAX_OUTPUT_CHARS,
     validator: Validator | None = None,
@@ -221,11 +213,11 @@ def generate_rule(
     """Turn ``text`` into a validated rule, re-prompting with the errors up to ``max_attempts``.
 
     Provider exceptions propagate. ``validator`` (dict -> Rule, raising anything on failure,
-    ``RuleRejected`` to carry messages) defaults to plain IR v2 / v1 validation. With ``current``
+    ``RuleRejected`` to carry messages) defaults to plain IR validation. With ``current``
     the text says what to change in that rule, and the result is the whole changed rule.
     """
     system = SYSTEM_PROMPT_V2 if current is None else SYSTEM_PROMPT_REFINE
-    check = validator if validator is not None else _default_validator(key_field)
+    check = validator if validator is not None else _default_validator
     attempts = max(1, max_attempts)
     raw = ""
     errors: list[str] = []

@@ -11,8 +11,8 @@ the in-memory adapters; it says nothing about Kafka client, network or disk late
 snapshot variant does include real file writes).
 
 Workloads (rule shapes of ``engine_bench.py``, imported from there): ``a2`` = 250 calibrated
-simple rules (about 2% alerts per rule evaluation), ``a`` = the 250 paper simple rules from
-``static_rules_250.json`` (56.4% alerts, 141 matches per event). Events are the paper events
+simple rules (about 2% alerts per rule evaluation), ``a`` = the 250 paper simple rules of
+``tests.rules.paper_rules`` (56.4% alerts, 141 matches per event). Events are the paper events
 (``value = 10 + i % 50``, 20 sensors) JSON encoded and produced to the broker keyed by
 ``sensor_id`` over 4 partitions *before* the clock starts; the worker decodes them (included).
 
@@ -65,7 +65,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from patternstudio.engine.match import Match
-from patternstudio.ir.compat_v1 import compile_v1
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import ManualClock
 from patternstudio.runtime.contracts import RuleUpdate
@@ -129,12 +128,10 @@ class Result:
 
 def build_rules(scenario: str, n_rules: int) -> list[Rule]:
     if scenario == "a2":
-        v1 = engine_bench.calibrated_rules(n_rules, "a2")
-    elif scenario == "a":
-        v1 = engine_bench.load_static_rules(n_rules)
-    else:
-        raise SystemExit(f"unknown scenario {scenario!r}; choose from {list(SCENARIOS)}")
-    return [compile_v1(r) for r in v1]
+        return engine_bench.calibrated_rules(n_rules, "a2")
+    if scenario == "a":
+        return engine_bench.load_static_rules(n_rules)
+    raise SystemExit(f"unknown scenario {scenario!r}; choose from {list(SCENARIOS)}")
 
 
 def encode_events(n: int, sensors: int, seed: int) -> list[tuple[bytes, bytes]]:

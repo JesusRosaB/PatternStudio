@@ -58,7 +58,7 @@ def _number(x: Any) -> float:
 def _check_value(op: str, value: Any, where: str) -> None:
     """Refuse bounds that ``between`` can never match (and that always hold under ``not``).
 
-    The other operators accept any literal: rules with a missing or non-numeric value exist in v1.
+    The other operators accept any literal: stored rules with a missing or non-numeric value exist.
     """
     if op == "between":
         bounds = [_number(x) for x in value] if isinstance(value, list) else []

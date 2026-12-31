@@ -11,6 +11,7 @@ from patternstudio.ir.models import Rule
 from patternstudio.nl.generate import generate_rule
 from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import ProviderError
+from tests.rules import window
 
 from ..timing import within
 
@@ -104,21 +105,12 @@ def test_gives_up_after_max_attempts() -> None:
     assert res.errors and all(len(e) <= 300 for e in res.errors) and len(res.errors) <= 10
 
 
-def test_v1_shaped_output_is_compiled() -> None:
-    v1 = {
-        "id": "v1r",
-        "name": "old style",
-        "severity": "critical",
-        "window_type": "tumbling",
-        "logic": {
-            "field": "temp",
-            "window_seconds": 60,
-            "aggregator": "avg",
-            "operator": ">",
-            "value": 75,
-        },
-    }
-    res = generate_rule(Scripted(json.dumps(v1)), "x", key_field="device")
+def test_window_output_is_validated() -> None:
+    answer = window(
+        "tumbling", "temp", "avg", ">", 75, size_ms=60_000,
+        id="w", severity="critical", partition_by=["device"],
+    )  # fmt: skip
+    res = generate_rule(Scripted(json.dumps(answer)), "x")
     assert res.rule is not None
     assert res.rule.partition_by == ["device"]
     assert res.rule.severity == "critical"

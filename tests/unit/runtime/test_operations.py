@@ -246,7 +246,7 @@ def raising_rule(ctl: _Ctl) -> Rule:
 def test_dead_letter_contract_and_memory_sink() -> None:
     from patternstudio.runtime import sinks
 
-    assert sinks.DeadLetterSink is DeadLetterSink  # backward-compatible re-export
+    assert not hasattr(sinks, "DeadLetterSink")  # it lives in runtime.deadletter only
     dl = MemoryDeadLetter(capacity=2)
     assert isinstance(dl, DeadLetterSink)
     recs = [Record("t", 0, i, None, b"x", 0) for i in range(3)]

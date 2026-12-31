@@ -24,7 +24,6 @@ ES = {"Accept-Language": "es"}
 SOURCES = [
     *sorted((ROOT / "api").glob("*.py")),
     ROOT / "ir/validate.py",
-    ROOT / "ir/compat_v1.py",
     ROOT / "nl/generate.py",
     ROOT / "runtime/decode.py",
     ROOT / "runtime/webhook_http.py",
@@ -35,7 +34,7 @@ NOT_API = {
     "config_reader.py", "webhook_delivery.py", "config_transfer.py",
 }  # fmt: skip
 RAISED = {
-    "ApiError", "RuleValidationError", "DecodeError", "UnsupportedV1Rule", "RuleRejected",
+    "ApiError", "RuleValidationError", "DecodeError", "RuleRejected",
     "_reject", "reject", "_NonFinite",
 }  # fmt: skip
 WHOLE = {"event 7", "code 7"}

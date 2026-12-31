@@ -110,7 +110,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
         return rule
 
     def validator(payload: dict[str, Any]) -> Rule:
-        """The user-rule pipeline (shape guards, size limit, v1 compile, regex safety)."""
+        """The user-rule pipeline (shape guards, size limit, format, regex safety)."""
         try:
             rule = parse_rule_payload(payload, s)
             ensure_safe_regex(rule, s)
@@ -148,7 +148,6 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
                 text,
                 lang=body.lang,
                 max_attempts=s.ai_max_attempts,
-                key_field=s.v1_key_field,
                 timeout_s=s.ai_timeout_s,
                 validator=validator,
                 current=current,

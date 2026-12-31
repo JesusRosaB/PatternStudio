@@ -33,7 +33,7 @@ def test_bench_smoke(tmp_path: Path) -> None:
         rows = list(csv.DictReader(fh))
     assert rows, "CSV is empty"
     assert list(rows[0].keys()) == EXPECTED_COLUMNS
-    assert {r["engine"] for r in rows} == {"v2", "v1_oracle", "v1_lean"}
+    assert {r["engine"] for r in rows} == {"v2"}
     assert {r["scenario"] for r in rows} >= {"a_simple", "b_mixed"}
     for r in rows:
         assert float(r["events_per_s"]) > 0
@@ -90,9 +90,13 @@ def test_bench_d_distinct_thresholds(tmp_path: Path) -> None:
     with out.open(newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
     assert {(r["scenario"], r["rules"]) for r in rows} == {("d_distinct_1000", "1000")}
-    v2 = next(r for r in rows if r["engine"] == "v2")
-    lean = next(r for r in rows if r["engine"] == "v1_lean")
-    assert v2["alerts"] == lean["alerts"]
+    (v2,) = rows
+    # each rule fires on the value 59 only, which every 50th paper event has
+    total = 100 + engine_bench.WARMUP
+    events = engine_bench.build_events(total, 20, 42, "paper")[
+        min(engine_bench.WARMUP, total // 2) :
+    ]
+    assert int(v2["alerts"]) == 1000 * sum(e["value"] == 59 for e in events) > 0
     assert len(engine_bench.distinct_threshold_rules(1000, "d")) == 1000
 
 

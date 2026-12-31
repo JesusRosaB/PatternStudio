@@ -1,4 +1,4 @@
-"""Predicate evaluation (port of v1 ``EnhancedPatternEngine._compare`` semantics).
+"""Predicate evaluation.
 
 Numeric operators convert both sides with ``float()``, so booleans compare as numbers
 (``True == 1``, ``False < 0.5``), consistent with partition keys, where ``True``, ``1`` and
@@ -7,7 +7,7 @@ Numeric operators convert both sides with ``float()``, so booleans compare as nu
 ``==`` and ``!=`` compare two texts, or two integers, exactly: through ``float()`` ids above
 2**53 would lose their last digits, and ``"1e5"`` would equal ``"100000"``. Values of different
 types are compared as numbers if both are, with a tolerance of 1e-9, else as text. ``in`` always
-compares the text of both sides. This differs from v1 (``docs/v1-compat-notes.md``, D11).
+compares the text of both sides.
 """
 
 from __future__ import annotations

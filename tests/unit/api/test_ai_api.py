@@ -13,6 +13,7 @@ from patternstudio.ir.models import Rule
 from patternstudio.nl.gemini import MAX_OUTPUT_TOKENS
 from patternstudio.nl.generate import MAX_CURRENT_CHARS, MAX_OUTPUT_CHARS
 from patternstudio.nl.provider import ProviderError, ProviderUnavailable
+from tests.rules import threshold, window
 
 from .conftest import TOKEN
 from .fakes import GOOD, GOOD_RULE, Fake, mk_ai, seq_rule
@@ -77,14 +78,9 @@ def test_llm_output_size_and_depth_limits_apply() -> None:
     assert gen(c2).json()["valid"] is False
 
 
-def test_v1_shaped_output_compiled_with_settings_key_field() -> None:
-    v1 = {
-        "id": "v1",
-        "name": "old",
-        "window_type": "simple",
-        "logic": {"field": "v", "operator": ">", "value": 1},
-    }
-    c, _ = mk_ai(nl=Fake(json.dumps(v1)), v1_key_field="device")
+def test_window_output_keeps_its_partition_by() -> None:
+    answer = window("tumbling", "v", "avg", ">", 1, size_ms=60_000, partition_by=["device"])
+    c, _ = mk_ai(nl=Fake(json.dumps(answer)))
     body = gen(c).json()
     assert body["valid"] is True and body["rule"]["partition_by"] == ["device"]
 
@@ -346,17 +342,12 @@ def test_refine_sends_the_current_rule_and_returns_the_new_one() -> None:
     assert c.get("/v2/rules").json()["rules"] == [] and deployer.applied == []
 
 
-def test_refine_accepts_a_v1_rule_and_keeps_large_integers() -> None:
+def test_refine_keeps_large_integers() -> None:
     fake = Fake()
     c, _ = mk_ai(nl=fake)
-    v1 = {
-        "id": "v1",
-        "name": "old",
-        "window_type": "simple",
-        "logic": {"field": "v", "operator": ">", "value": 9007199254740993},
-    }
-    assert gen(c, REFINE, rule=v1).status_code == 200
-    assert "9007199254740993" in fake.calls[0][1] and "window_type" not in fake.calls[0][1]
+    current = threshold("v", ">", 9007199254740993, id="old")
+    assert gen(c, REFINE, rule=current).status_code == 200
+    assert "9007199254740993" in fake.calls[0][1] and "9007199254740992" not in fake.calls[0][1]
 
 
 @pytest.mark.parametrize(

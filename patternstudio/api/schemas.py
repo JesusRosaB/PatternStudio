@@ -16,8 +16,7 @@ from patternstudio.api.shape import check_payload_shape
 from patternstudio.api.store import InvalidRule, StoredRule
 from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.explain import Lang
-from patternstudio.ir.compat_v1 import UnsupportedV1Rule, compile_v1
-from patternstudio.ir.models import Rule
+from patternstudio.ir.models import IR_VERSION, Rule
 from patternstudio.ir.validate import RuleValidationError
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
@@ -101,7 +100,8 @@ _GENERIC = (ValueError, TypeError, OverflowError, RecursionError, AttributeError
 
 
 def parse_rule_payload(payload: object, settings: Settings) -> Rule:
-    """v2 rule JSON or a v1 rule (``window_type``) -> validated ``Rule``; raises ``ApiError``."""
+    """Rule JSON with ``ir_version`` 2 -> validated ``Rule``; raises ``ApiError``. Anything else,
+    a rule of 1.x included, is ``unknown_rule_format``."""
     if not isinstance(payload, dict):
         raise ApiError(422, "invalid_rule", "rule must be a JSON object")
     check_payload_shape(payload)  # iterative, bounded: must precede anything recursive
@@ -112,18 +112,14 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
     if size > settings.max_rule_bytes:
         raise ApiError(413, "rule_too_large", f"rule JSON exceeds {settings.max_rule_bytes} bytes")
     try:
-        if payload.get("ir_version") == 2:
-            rule = Rule.model_validate(payload)
-        elif "ir_version" in payload:
-            raise ApiError(422, "unknown_rule_format", "unsupported ir_version (expected 2)")
-        elif "window_type" in payload:
-            rule = _compile_v1(payload, settings)
-        else:
+        version = payload.get("ir_version")
+        if version != IR_VERSION or isinstance(version, bool):
             raise ApiError(
                 422,
                 "unknown_rule_format",
-                "payload is neither an IR v2 rule (ir_version: 2) nor a v1 rule (window_type)",
+                f"unknown rule format: a rule needs ir_version: {IR_VERSION}",
             )
+        rule = Rule.model_validate(payload)
     except ValidationError as exc:
         raise _invalid(_details(exc)) from None
     except RuleValidationError as exc:
@@ -135,21 +131,6 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
     if rule.id in (".", ".."):  # a browser resolves them in a URL: /v2/rules/.. is /v2
         raise _invalid([{"path": "id", "message": "id must not be '.' or '..'"}])
     return rule
-
-
-def _compile_v1(payload: dict[str, Any], settings: Settings) -> Rule:
-    try:
-        return compile_v1(payload, key_field=settings.v1_key_field)
-    except (ValidationError, RuleValidationError, ApiError):
-        raise
-    except UnsupportedV1Rule as exc:
-        raise _invalid([{"path": "$", "message": f"v1 rule not supported: {exc}"}]) from None
-    except KeyError as exc:
-        raise _invalid(
-            [{"path": "$", "message": f"v1 rule is missing required key {exc}"}]
-        ) from None
-    except _GENERIC:
-        raise _invalid([{"path": "$", "message": "v1 rule could not be compiled"}]) from None
 
 
 class StreamBody(BaseModel):

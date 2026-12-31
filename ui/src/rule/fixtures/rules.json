@@ -1509,7 +1509,9 @@
       ],
       "within_ms": 60000
     },
-    "partition_by": [],
+    "partition_by": [
+      "sensor_id"
+    ],
     "time_semantics": "processing",
     "allowed_lateness_ms": 0,
     "skip": "skip_past_last",

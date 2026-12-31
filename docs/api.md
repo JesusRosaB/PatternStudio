@@ -228,8 +228,8 @@ dry-runs; a worker has `--max-run-events`. Raising it is expensive for rules wit
 "Sequence bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max`
 never lose a match this way.
 
-Other variables: `DB`, `CONSOLE` (`true`), `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
-(3 600 000), `EVENT_KEY_FIELDS`, `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
+Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
+`SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
 `WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
 `serve` with exit code 2.
 
@@ -266,8 +266,12 @@ entries. A `validation_error` about the body or a parameter lists at most 20 `{"
 
 ## Rules
 
-A rule is an IR v2 document (`"ir_version": 2`) or a v1 rule (`window_type`), which is compiled to
-v2. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an existing rule and does not create one.
+A rule is an IR v2 document (`"ir_version": 2`). Any other body, a rule of 1.x (`window_type`, `logic`,
+`conditions`) included, gets 422 `unknown_rule_format` with the message
+`unknown rule format: a rule needs ir_version: 2`; `POST /v2/rules/validate` gives the same message in `errors`, and
+so does the assistant for a reply in another format. `serve --import-db` does not import a row in another format and
+names it in its report with `unknown_rule_format`. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an
+existing rule and does not create one.
 An `id` has 1 to 128 characters of `A-Za-z0-9_.:-`. `.` and `..` are refused, because browsers resolve them in a
 URL.
 
@@ -428,7 +432,8 @@ if and only if
 
 Enabling, creating, replacing or restoring an enabled rule that does not fit answers 409
 `partition_key_mismatch`. A disabled rule can be stored. The default is no key fields; the compose
-file sets `sensor_id`, which v1 rules and the templates need.
+file sets `sensor_id`. `GET /v2/templates` puts these fields in the `partition_by` of every template, so a template
+fits as it is.
 
 With `--events-topic` the topic is one stream and the workers match each topic separately, so a sequence, window or `all_of`
 that names several streams never matches there. The same requests answer 409 `streams_not_joinable`
@@ -438,7 +443,7 @@ stream and tell them apart by a field.
 With `--shared-events-topic TOPIC[=DEFAULT_STREAM]` the topic holds many streams. Events of any stream are taken, and
 the API names the stream of each one, also of the default one, in the Kafka header `patternstudio-stream`. A rule may
 then join streams if its `partition_by` has every event key field, so all these streams need the same key fields. The
-template `order_payment_join` is such a rule: put the key fields in its `partition_by` first, which is empty. A
+template `order_payment_join` is such a rule, with the key fields in its `partition_by`. A
 rule with a stream name that no event can have (other than 1 to 64 letters without accents, digits, `_`, `.` and `-`)
 answers 409 `stream_name_invalid`. **Every worker must already run 2.1 with `--shared-events` for that topic**: others take
 all its events for one stream and give wrong alerts, and nothing detects it. The compose file starts both this way.
