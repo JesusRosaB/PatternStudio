@@ -42,7 +42,10 @@ OVERRIDE = """\
 services:
   kafka:
     ports: !reset []
-    volumes: ["certs:/certs:ro"]
+    volumes:  # in place of the three files of the broker, by their target
+      - {{type: volume, source: certs, target: /certs/ca.pem, read_only: true, volume: {{subpath: ca.pem}}}}
+      - {{type: volume, source: certs, target: /certs/node.crt, read_only: true, volume: {{subpath: node.crt}}}}
+      - {{type: volume, source: certs, target: /certs/node.key, read_only: true, volume: {{subpath: node.key}}}}
     networks:
       default: {{aliases: [{aliases}]}}
   worker:

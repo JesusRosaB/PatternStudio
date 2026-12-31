@@ -155,7 +155,7 @@ def mounted(file: str, service: str) -> set[str]:
 
 def test_the_mounts_are_read() -> None:
     """So that the test below cannot pass by reading nothing."""
-    assert "certs" in mounted("docker-compose.ha.yml", "kafka")  # the directory, with node.key
+    assert {"ca.pem", "node.crt", "node.key"} <= mounted("docker-compose.ha.yml", "kafka")
     assert {"ca.pem", "node.crt"} <= mounted("docker-compose.ha.yml", "worker")
     assert "kafka-data" in mounted("docker-compose.ha.yml", "kafka")
     assert len(ALL_COMPOSE) >= 4
@@ -164,6 +164,24 @@ def test_the_mounts_are_read() -> None:
 def test_no_broker_key_outside_brokers() -> None:
     """Whoever has the key of a broker, or of the CA of the brokers, can pretend to be a broker."""
     assert [(f, s) for f, s, m in mounts(ALL_COMPOSE) if s != "kafka" and m.name in {"node.key", "ca.key"}] == []  # fmt: skip
+
+
+BROKER_FILES = {"node.key", "node.crt", "ca.pem"}
+API_KEYS = {"api-secret.key", "rules-signing.key"}
+
+
+def test_kafka_mounts_only_the_files_of_the_broker() -> None:
+    """Kafka never sees the secret key of the APIs nor the key that signs the rules (R19)."""
+    kafka = [(f, m) for f, s, m in mounts(ALL_COMPOSE) if s == "kafka"]
+    assert [(f, m) for f, m in kafka if m.name in API_KEYS] == []
+    # in the HA compose file, every file of the certificates directory is named, and no directory is mounted
+    ha = {m for f, m in kafka if f == "docker-compose.ha.yml" and "certs" in m.parts}
+    assert {m.name for m in ha} == BROKER_FILES
+    assert ha == {
+        PurePosixPath(directory, name)
+        for directory in ("/etc/patternstudio/certs", "/certs")
+        for name in BROKER_FILES
+    }
 
 
 def test_api_mounts_its_own_certificate() -> None:
@@ -557,12 +575,6 @@ class Node:
             (path / name).mkdir()
         for name in ("node.key", "node.crt", "ca.pem"):
             (path / "certs" / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
-        for name in (
-            "api-secret.key",
-            "rules-signing.key",
-            "rules-signing.pub",
-        ):  # of the API and the workers
-            (path / "certs" / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
         self.mountinfo = "1 0 0:1 / / rw - overlay overlay rw\n"
         self.clock("0 (clock synchronized)")
         self.ends(node_days=800, ca_days=3000)
@@ -645,15 +657,6 @@ def test_a_missing_certificate_file_is_named(node: Node, name: str) -> None:
     done = node.check("echo", "kafka starts")
     assert (done.returncode, done.stdout) == (1, "")
     assert f"/certs/{name} does not exist" in done.stderr
-
-
-@pytest.mark.parametrize("name", ["api-secret.key", "rules-signing.key", "rules-signing.pub"])
-def test_a_missing_key_of_the_api_or_the_workers_is_a_warning(node: Node, name: str) -> None:
-    """Kafka does not use them: it starts, and says why the API or the workers will not."""
-    (node.path / "certs" / name).unlink()
-    done = node.check("echo", "kafka starts")
-    assert (done.returncode, done.stdout) == (0, "kafka starts\n")
-    assert f"WARNING: {(node.path / 'certs' / name).as_posix()} does not exist" in done.stderr
 
 
 def test_a_certificate_that_ends_soon_gives_a_warning(node: Node) -> None:

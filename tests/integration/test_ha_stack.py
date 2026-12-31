@@ -272,12 +272,11 @@ def test_wrong_host_name_is_refused(ha_stack: HaStack) -> None:
 
 def test_unreadable_key(ha_stack: HaStack) -> None:
     """A key that was made with sudo and copied as it is: of root, with mode 600."""
-    volume = f"{ha_stack.name}-root:/certs:ro"
-    done = ha_stack.compose(
-        1, "run", "--rm", "-T", "--no-deps", "--volume", volume, "kafka", check=False
-    )
+    volume = f"{ha_stack.name}-root:/root-certs:ro"
+    args = ("--volume", volume, "--env", "CERTS=/root-certs", "kafka")
+    done = ha_stack.compose(1, "run", "--rm", "-T", "--no-deps", *args, check=False)
     log, exit_code = done.stdout, done.returncode
-    assert "/certs/node.key" in log and "user 10001" in log and exit_code == 1
+    assert "/root-certs/node.key" in log and "user 10001" in log and exit_code == 1
     assert "belongs to user 0, mode 600" in log
 
 

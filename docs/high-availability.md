@@ -241,8 +241,8 @@ rm -r copy1
 
 The containers run as user 10001, so that user must own `node.key`, `api.key`, `metrics.token`, `api-secret.key` and `rules-signing.key`.
 A key that it cannot read is the most common mistake: Kafka or the API then ends with a message that names the file and the user.
-Kafka mounts the whole directory, and warns at its start about a missing file of the API or of the workers; the API mounts only
-`ca.pem`, `api.crt`, `api.key`, `api-secret.key` and `rules-signing.key`, and the workers `ca.pem`, `node.crt` (for its days left),
+Each service mounts only its own files, one by one: Kafka `node.key`, `node.crt` and `ca.pem`, so it never sees the keys of the
+API; the API `ca.pem`, `api.crt`, `api.key`, `api-secret.key` and `rules-signing.key`, and the workers `ca.pem`, `node.crt` (for its days left),
 `metrics.token` and `rules-signing.pub`. No worker holds the private key of the rules.
 
 To put the data of Kafka on a disk of your choice, make a directory there and name it in `/etc/patternstudio/node.env`. Without that, it is in a volume of Docker.
@@ -796,8 +796,11 @@ own. Therefore the APIs sign every record that they write there (Ed25519), with 
 (`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`), and the workers of `docker-compose.ha.yml` and `docker-compose.worker.yml` run only
 records with a valid signature: `--rules-public-key /certs/rules-signing.pub`. A worker holds only the public key, so not even a
 worker can make a rule. The signature covers the name of the topic, the id of the rule and the whole record, and the deletion of
-a rule is signed too: a copied, changed or unsigned record, or an unsigned deletion, changes nothing. The permissions of Kafka
-stay as they are ([Kafka that you have already](#kafka-that-you-have-already)).
+a rule is signed too: a record copied to another rule or topic, a changed or unsigned record, or an unsigned deletion, changes
+nothing. A signed record written again for the same rule, an older version for instance, is valid: each record carries its own
+signature, and nothing says which one is the newest. This is a known limit. The API counts such records in
+`patternstudio_config_foreign_rule_records_total` and replaces them at its next start (below). The permissions of Kafka stay as
+they are ([Kafka that you have already](#kafka-that-you-have-already)).
 
 `new-cluster.sh` makes the pair. By hand, with openssl 1.1.1 or newer:
 
@@ -814,8 +817,13 @@ Neither ever logs a key.
 
 **What a worker does with a record that is not signed.** It skips it, keeps the version of the rule that it had, and counts it in
 `patternstudio_rule_records_invalid_total{reason="signature"}`; the log says `rule record invalid: rule=ID offset=N reason=signature`
-with the cause: `missing` (no signature), `unknown_key` (another key, whose id it names) or `bad`. A rising count means that
-something other than the APIs writes the rules topic, or that an API runs with another key: look at the key ids in the logs.
+with the cause: `missing` (no signature), `unknown_key` (another key, whose id it names) or `bad`. The count is not always 0:
+at each start, a worker reads the whole topic, and counts once each record still in it that is not signed (records of 2.1, older
+versions of a rule) or signed with a key that it no longer has, until compaction removes them. Watch for a count that rises while
+the worker runs, and for `unknown_key`: these mean that something other than the APIs writes the rules topic, or that an API runs
+with another key. Look at the key ids in the logs. To make compaction remove the old records sooner, give the rules topic the
+settings of [the config topic](#secret-key), with `--entity-name patternstudio.rules`, and take them away again afterwards. A
+deletion stays for `delete.retention.ms` (one day) after that.
 A worker started without `--rules-public-key` runs every record, and says once at its start `rules are not verified`.
 
 **Each start of an API** compares the rules topic with the config topic, and writes again, signed and as `ir_version` 3, every rule
@@ -827,13 +835,17 @@ upgrade order of the design:
 
 1. Install the key pair on the three machines (above). 2.1 does not read it.
 2. Start the workers of 3.0 **without** `--rules-public-key`: in a file of your own, for instance `/etc/patternstudio/upgrade.yml`,
-   give the service `worker` the `command` of `docker-compose.ha.yml` without that line, and run
-   `ha -f /etc/patternstudio/upgrade.yml up -d --build --no-deps worker` on each machine. They read the rules of 2.1 and keep
-   their open windows and sequences.
+   give the service `worker` the `command` of `docker-compose.ha.yml` without that line. Compose replaces the whole list, so
+   repeat every other line of it. Run `ha -f /etc/patternstudio/upgrade.yml up -d --build --no-deps worker` on each machine,
+   with `--scale worker=N` if it runs N workers. They read the rules of 2.1 and keep their open windows and sequences.
 3. Start the APIs of 3.0. The first one writes every rule again, signed; the workers find each one equal to the one that they run,
    and keep its state.
-4. On each machine, one after the other, start the workers with the public key: `ha up -d --no-deps worker`. Check that
-   `reason="signature"` stays at 0.
+4. On each machine, one after the other, start the workers with the public key: `ha up -d --no-deps worker` (with
+   `--scale worker=N` again). Each one counts the unsigned records of 2.1 that are still in the topic once, at its start (above);
+   check that `reason="signature"` does not rise after that.
+
+A rule whose record in the config topic is broken is not written again in step 3. It stays unsigned, and the workers stop
+running it in step 4: fix or delete it before.
 
 **A new key pair**, without stopping:
 

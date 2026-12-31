@@ -119,9 +119,15 @@ services:
     volumes:
       - ./deploy/ha/check-node.sh:/ha/check-node.sh:ro
       - ./deploy/ha/log4j.properties:/ha/log4j.properties:ro
+      # only the files of the broker, one by one: Kafka never sees the secret key or the signing key of the APIs
+      - *ca
       - type: bind
-        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}
-        target: /certs
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.crt
+        target: /certs/node.crt
+        read_only: true
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.key
+        target: /certs/node.key
         read_only: true
       # a directory (/...) or the name of the volume below
       - ${PATTERNSTUDIO_KAFKA_DATA:-kafka-data}:/var/lib/kafka/data
