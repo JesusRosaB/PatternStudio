@@ -361,6 +361,7 @@ jobs:
     timeout-minutes: 90
     env:
       KAFKA_IMAGE: apache/kafka:4.1.0@sha256:bff074a5d0051dbc0bbbcd25b045bb1fe84833ec0d3c7c965d1797dd289ec88f
+      KAFKA_ADVERTISE_CONTROLLERS: "1"  # see docker-compose.three.yml
       PATTERNSTUDIO_CLUSTER: "1"
       PATTERNSTUDIO_KAFKA: 127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094
       PATTERNSTUDIO_NO_SKIPS: "1"

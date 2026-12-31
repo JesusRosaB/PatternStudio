@@ -35,6 +35,10 @@ HEAL_S = 120.0  # limit for brokers to be in sync again after the faults are und
 METADATA, LIST_OFFSETS, CREATE_TOPICS = (3, 1), (2, 1), (19, 2)  # requests and their versions
 LABEL = "patternstudio-lab"
 TOOLS = "/opt/kafka/bin"
+PROBE_TOPIC = "ps-transaction-check"  # one partition led by each broker; kept until "down -v"
+PROBE_S = 10.0  # limit of one probe transaction; a healthy one takes well under a second
+TRANSACTION_PARTITIONS = 50  # of __transaction_state, the default of Kafka
+_faulted = False  # a broker was cut off, paused or killed since the transactions were probed
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,50 @@ class _Reader:
 def _text(value: str) -> bytes:
     data = value.encode()
     return struct.pack(">h", len(data)) + data
+
+
+def _fault() -> None:
+    global _faulted
+    _faulted = True
+
+
+def _java_hash(text: str) -> int:
+    """``String.hashCode`` of Java, by which Kafka finds the coordinator of a transactional id."""
+    h = 0
+    for char in text:  # the ids here are ASCII: one UTF-16 unit each
+        h = (31 * h + ord(char)) & 0xFFFFFFFF
+    return h - (1 << 32) if h >= 1 << 31 else h
+
+
+def _java_abs(n: int) -> int:
+    """``Utils.abs`` of Kafka."""
+    return 0 if n == -(1 << 31) else abs(n)
+
+
+def _probe(ck: Any, bootstrap: str, txn_id: str) -> str | None:
+    """One transaction with a record for each partition of the probe topic; ``None`` if it was
+    committed within ``PROBE_S``, otherwise what went wrong."""
+    ms = int(PROBE_S * 1000)
+    producer = ck.Producer(
+        {
+            "bootstrap.servers": bootstrap,
+            "transactional.id": txn_id,
+            "transaction.timeout.ms": ms,
+            "message.timeout.ms": ms,
+            "log_level": 0,
+        }
+    )
+    try:
+        producer.init_transactions(PROBE_S)
+        producer.begin_transaction()
+        for p in range(len(BROKERS)):
+            producer.produce(PROBE_TOPIC, b"", partition=p)
+        producer.commit_transaction(PROBE_S)
+    except ck.KafkaException as exc:
+        return str(exc.args[0])
+    finally:
+        producer.flush(0)
+    return None
 
 
 def _docker(*args: str, stdin: str | None = None) -> str:
@@ -145,6 +193,7 @@ class Cluster:
 
     def cut(self, broker: int) -> None:
         """Off the network of the brokers, but still there for clients."""
+        _fault()
         if self._connected(self._inspect(broker)):
             _docker("network", "disconnect", NETWORK, self._name(broker))
 
@@ -154,12 +203,14 @@ class Cluster:
             _docker("network", "connect", "--alias", alias, NETWORK, self._name(broker))
 
     def pause(self, broker: int) -> None:
+        _fault()
         self._command("pause", broker)
 
     def unpause(self, broker: int) -> None:
         self._command("unpause", broker)
 
     def kill(self, broker: int) -> None:
+        _fault()
         self._command("kill", broker)
 
     def start(self, broker: int) -> None:
@@ -233,6 +284,69 @@ class Cluster:
             assert time.monotonic() < deadline, f"not in sync after {HEAL_S} s: {problem}"
             time.sleep(0.5)
         self.wait_forwarding()
+        global _faulted
+        if _faulted:
+            self.wait_transactions()
+            _faulted = False
+
+    def wait_transactions(self, timeout_s: float = HEAL_S) -> None:
+        """Until a transaction with a partition on every broker commits within ``PROBE_S``, with
+        its coordinator on each broker that has one.
+
+        After the tests that cut brokers off, broker 2 of CI kept requests of its channels for
+        transactions (ADD_PARTITIONS_TO_TXN to the coordinator, WRITE_TXN_MARKERS to the leaders)
+        30 to 60 s without an answer, minutes later, to another broker and to itself. The clients
+        of the next tests timed out in between: a produce, a commit of offsets, and with what was
+        left a ``CONCURRENT_TRANSACTIONS``. The probe uses every such pair of brokers once, so that
+        a connection that lost a request is replaced here and not in a test."""
+        import confluent_kafka as ck  # only the probe needs a client
+
+        self._probe_topic()
+        for p, broker in enumerate(BROKERS):
+            if self.leader(PROBE_TOPIC, p) != broker:
+                self.move_leader(PROBE_TOPIC, p, broker)
+        deadline = time.monotonic() + timeout_s
+        if not self._ids_by_coordinator():  # no transaction yet: the first one makes the topic
+            _probe(ck, self.bootstrap, "ps-transaction-check-0")
+            self._until(lambda: bool(self._ids_by_coordinator()), "__transaction_state")
+        for coordinator, txn_id in self._ids_by_coordinator().items():
+            while problem := _probe(ck, self.bootstrap, txn_id):
+                assert time.monotonic() < deadline, (
+                    f"no transaction with its coordinator on broker {coordinator} commits: "
+                    f"{problem}"
+                )
+                time.sleep(0.5)
+
+    def _probe_topic(self) -> None:
+        if all((PROBE_TOPIC, p) in v.partitions for v in self._majority() for p in range(3)):
+            return
+        rotated = [[*BROKERS[p:], *BROKERS[:p]] for p in range(len(BROKERS))]
+        tool = f"{TOOLS}/kafka-topics.sh"
+        server = ("--bootstrap-server", ",".join(f"broker{b}:9092" for b in self._able()))
+        assignment = ",".join(":".join(map(str, replicas)) for replicas in rotated)
+        create = ("--create", "--if-not-exists", "--topic", PROBE_TOPIC)
+        self._run(tool, *server, *create, "--replica-assignment", assignment)
+        self._until(
+            lambda: all((PROBE_TOPIC, 2) in v.partitions for v in self._majority()), "probe topic"
+        )
+
+    def _ids_by_coordinator(self) -> dict[int, str]:
+        """A transactional id for each broker that leads a partition of ``__transaction_state``."""
+        view = self._majority()[0]
+        leaders = {
+            p: part.leader
+            for (topic, p), part in view.partitions.items()
+            if topic == "__transaction_state"
+        }
+        found: dict[int, str] = {}
+        for n in range(10_000):
+            txn_id = f"ps-transaction-check-{n}"
+            leader = leaders.get(_java_abs(_java_hash(txn_id)) % TRANSACTION_PARTITIONS, -1)
+            if leader in BROKERS and leader not in found:
+                found[leader] = txn_id
+            if len(found) == len(set(leaders.values()) & set(BROKERS)):
+                break
+        return found
 
     def wait_forwarding(self, timeout_s: float = 90) -> None:
         """Until every broker passes a request on to the controller and brings the answer back.

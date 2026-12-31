@@ -189,13 +189,17 @@ def test_no_files_no_metrics() -> None:
 def test_the_check_runs_at_the_start_and_again_after_a_day(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A day of the wall clock: a machine that sleeps does not put the warning off."""
+    """A day of the wall clock: a machine that sleeps does not put the warning off.
+
+    The thread waits for nothing but ``started``: otherwise its 25 h can pass before the test has
+    looked at the check of the start, which then finds two warnings already."""
     certs = _certs(tmp_path, "c", 10)
     clock = [_now_ms()]
     waits: list[float] = []
-    done = threading.Event()
+    started, done = threading.Event(), threading.Event()
 
     def wait(seconds: float) -> bool:
+        assert started.wait(10)
         waits.append(seconds)
         clock[0] += 5 * 3_600_000  # each wait seems to last 5 h
         if len(waits) == 6:  # 30 h
@@ -207,6 +211,7 @@ def test_the_check_runs_at_the_start_and_again_after_a_day(
     with caplog.at_level(logging.WARNING, LOGGER):
         watch.start()
         assert len(caplog.records) == 1  # at the start, before it returns
+        started.set()
         assert done.wait(10)
         watch.stop()
     assert waits == [3_600.0] * 6  # it looks every hour

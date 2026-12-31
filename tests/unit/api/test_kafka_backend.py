@@ -435,9 +435,15 @@ def reason(b: KafkaBackend, *events: dict[str, Any]) -> str:
     return str(info.value)
 
 
+# The time for a delivery is of the real clock. A message of a partition that answers is delivered
+# at the first poll, but a runner that stalls for 0.1 s between the produce and that poll made it
+# fail as "no answer" in a test that expects it to arrive; a dead partition still waits this long.
+ARRIVES_S = 1.0
+
+
 def test_a_dead_partition_does_not_stop_the_others(cluster: Cluster) -> None:
     now = [0.0]
-    b = two_partitions(cluster, monotonic=lambda: now[0])
+    b = two_partitions(cluster, monotonic=lambda: now[0], delivery_timeout_s=ARRIVES_S)
     good, bad = {"k": PART[0]}, {"k": PART[1]}
     cluster.dead = {1}
     assert "not delivered" in reason(b, bad)
@@ -453,7 +459,7 @@ def test_a_dead_partition_does_not_stop_the_others(cluster: Cluster) -> None:
 
 
 def test_a_partly_confirmed_batch_rests_only_the_partition_that_failed(cluster: Cluster) -> None:
-    b = two_partitions(cluster, monotonic=lambda: 0.0)
+    b = two_partitions(cluster, monotonic=lambda: 0.0, delivery_timeout_s=ARRIVES_S)
     cluster.dead = {1}
     assert b.ingest("default", [{"k": PART[0]}, {"k": PART[1]}]).failed == [1]
     cluster.dead = set()
