@@ -366,7 +366,7 @@ def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics)
     and the test saw only changes that were left out."""
     seen: list[tuple[str, str, bool]] = []
     ends = [0, 0, 0]  # left out, applied without an answer, "ok": in the order of the timeout
-    timeout_ms = 0.0
+    timeout_ms, scale, last = 0.0, 1.0, 0
     for n in range(200):
         if n >= 40 and min(ends) > 0:
             break
@@ -380,9 +380,12 @@ def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics)
         end = 2 if first.code is None else int(value in first_read)
         ends[end] += 1
         aim = ends.index(min(ends))
-        step = random.Random(n).uniform(0.2, 2.0)
-        if end != aim:
-            timeout_ms = max(0.0, timeout_ms + (step if end < aim else -step))
+        side = (end < aim) - (end > aim)  # +1: the timeout was too short for the aim
+        # a band narrower than the step is jumped over: smaller steps after each jump
+        scale = min(1.0, scale * 2) if side == 0 else scale / 2 if side == -last else scale
+        last = side or last
+        step = random.Random(n).uniform(0.2, 2.0) * scale
+        timeout_ms = max(0.0, timeout_ms + side * step)
         # A asks again, while B has a transaction open
         again = attempt("commit again", a.commit_transaction, CALL_S)
         must_write(b, topics.config, b"b", f"b{n}".encode())
