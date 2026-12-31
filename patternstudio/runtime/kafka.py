@@ -107,12 +107,13 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     rule stays active. It is counted by reason (``invalid_reasons``, the metric
     ``patternstudio_rule_records_invalid_total{reason}``) and logged as ``rule record invalid:
     rule=<id> offset=<n> reason=<r>``. The reasons (:data:`INVALID_RULE_REASONS`):
-    ``no_ir_version``; ``unknown_rule_format`` (an ``ir_version`` other than 2 or 3);
-    ``not_json`` (a value that is not UTF-8 or not JSON); ``invalid_literal`` and
-    ``regex_unsupported`` (the checks of 3.0); ``invalid_rule`` (anything else: a value that is
-    not a JSON object, a rule that validation refuses, a missing or non-UTF-8 key, a key that is
-    not the rule's ``id``). A worker that gets a rule equal to the one it runs (after the upgrade,
-    whatever the bytes) keeps the rule's open windows and sequences.
+    ``no_ir_version`` (the key is missing); ``unknown_rule_format`` (an ``ir_version`` other
+    than 2 or 3, ``null`` included); ``not_json`` (a value that is not UTF-8 or not JSON);
+    ``invalid_literal`` and ``regex_unsupported`` (the checks of 3.0); ``invalid_rule``
+    (anything else: a value that is not a JSON object, a rule that validation refuses, a missing
+    or non-UTF-8 key, a key that is not the rule's ``id``). A worker that gets a rule equal to the
+    one it runs (after the upgrade, whatever the bytes) keeps the rule's open windows and
+    sequences.
 
     **Version = message offset.** Monotonic per partition, hence per ``rule_id`` as long as
     producers key messages by ``rule_id``, so the topic must have **one partition**: if

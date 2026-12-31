@@ -20,8 +20,10 @@ from patternstudio.runtime import (
     Worker,
     WorkerConfig,
 )
+from patternstudio.runtime.contracts import RuleUpdate
 from patternstudio.runtime.kafka import INVALID_RULE_REASONS, KafkaRuleFeed
 from patternstudio.runtime.metrics import Metrics
+from patternstudio.runtime.partition import PartitionRuntime
 
 from .fakes import FakeCluster, FakeConsumer
 
@@ -68,6 +70,7 @@ RECORDS = [
     pytest.param(_bytes(V1), "no_ir_version", id="v1"),
     pytest.param(_bytes({**V1, "ir_version": 1}), "unknown_rule_format", id="v1-ir-version-1"),
     pytest.param(_bytes(_doc(4, 2)), "unknown_rule_format", id="format-4"),
+    pytest.param(_bytes(_doc(3, 2) | {"ir_version": None}), "unknown_rule_format", id="null"),
     pytest.param(b"{", "not_json", id="not-json"),
     pytest.param(b"\xff", "not_json", id="not-utf8"),
     pytest.param(_bytes(_doc(2, "80")), "invalid_literal", id="text-literal"),
@@ -213,3 +216,19 @@ def test_an_equal_rule_that_differs_as_json_is_not_kept() -> None:
     true.pattern.where.value = True  # type: ignore[union-attr]
     assert engine.add_rule(one) == "added"
     assert engine.add_rule(true) == "replaced"
+
+
+def test_a_newer_rule_that_changes_1_to_true_replaces_it_on_a_partition() -> None:
+    """As dicts, ``{"value": 1}`` and ``{"value": True}`` are equal; as rules they are not."""
+    doc = _window_doc(3, where={"kind": "cmp", "field": "t", "op": "==", "value": 1})
+    one = Rule.model_validate(doc)
+    true = Rule.model_validate(json.loads(json.dumps(doc).replace('"value": 1}', '"value": true}')))
+    assert true.model_dump(mode="json")["pattern"]["where"]["value"] is True
+    rt = PartitionRuntime("t", 0, {"w": one}, None, versions={"w": 0})
+    rt.engine.on_event({"t": 1, "k": "a", "n": 0}, 1000)
+    assert rt.engine.state_size() == 1
+    rt.apply_rule(RuleUpdate("w", true, 1))
+    assert rt.rules_version == {"w": 1}
+    assert rt.engine.state_size() == 0
+    active = rt.engine.snapshot()["rules"]
+    assert [r["pattern"]["where"]["value"] for r in active] == [True]

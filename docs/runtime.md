@@ -377,8 +377,8 @@ than this worker has, the partition waits until this worker has read them too. T
 feed says its rule set is authoritative (`RuleFeed.authoritative()`, default true); a feed whose
 topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are skipped (the
 previous version of the rule stays active), logged as `rule record invalid: rule=<id> offset=<n> reason=<reason>` and
-counted in `patternstudio_rule_records_invalid_total{reason}`. The reasons: `no_ir_version`, `unknown_rule_format` (an
-`ir_version` other than 2 or 3), `not_json`, `invalid_literal` and `regex_unsupported` (the checks of 3.0, a rule of 2.1
+counted in `patternstudio_rule_records_invalid_total{reason}`. The reasons: `no_ir_version` (the key is missing), `unknown_rule_format` (an
+`ir_version` other than 2 or 3, `null` included), `not_json`, `invalid_literal` and `regex_unsupported` (the checks of 3.0, a rule of 2.1
 that compares a text with `>` for example), `invalid_rule` (anything else, a key that is not the rule's `id` included).
 A rejected update is counted
 (`rule_rejected`, see `Worker.rejected_rules()`).

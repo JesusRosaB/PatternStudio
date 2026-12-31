@@ -7,8 +7,8 @@ update whose version is older than the remembered one, and an update of the **sa
 unless it is an upsert whose rule differs (JSON dump comparison) from the rule currently
 applied: such an upsert replaces the rule (state discarded) like a newer version would. So
 replaying a rule feed (or the same update twice) is idempotent and does not reset the state of
-a rule that did not change (``Engine.add_rule`` always discards state), while an edited rule
-with an unchanged version (e.g. a static config without versions) still takes effect. A
+a rule that did not change (``Engine.add_rule`` discards the state of a changed rule), while an
+edited rule with an unchanged version (e.g. a static config without versions) still takes effect. A
 **newer** upsert whose rule equals (JSON dump) the applied rule only bumps the remembered
 version and **keeps the state** (an API that re-publishes every rule at startup must not
 discard open runs); a changed rule, or an upsert after a tombstone, replaces it. A
@@ -106,8 +106,10 @@ def _is_offset(value: Any) -> bool:
     return type(value) is int and 0 <= value <= _MAX_INT64
 
 
-def _rule_json(rule: Rule) -> dict[str, Any]:
-    return rule.model_dump(mode="json")
+def _rule_json(rule: Rule) -> str:
+    """The JSON text of ``rule``: as text, ``1``, ``1.0`` and ``true`` differ (as dicts they are
+    equal in Python)."""
+    return rule.model_dump_json()
 
 
 def _invalid(msg: str) -> ValueError:
@@ -188,7 +190,7 @@ class PartitionRuntime:
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
         )
         self._versions: dict[str, int] = {}
-        self._applied: dict[str, dict[str, Any]] = {}  # rule_id -> JSON dump of applied rule
+        self._applied: dict[str, str] = {}  # rule_id -> JSON dump of applied rule
         self._apply_rule_set(rules, versions)
 
     @property

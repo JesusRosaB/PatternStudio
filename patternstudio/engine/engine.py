@@ -454,6 +454,8 @@ class Engine:
         differ): nothing changes, its open windows, sequences and cooldowns stay (R37; a rule of
         format 2 and its upgrade to 3 are equal, whatever the bytes they came from).
         ``"replaced"``: any other rule; the state of the previous version is discarded.
+        Re-adding the same ``Rule`` object after mutating it is a no-op (``"kept"``): build a
+        changed copy instead (``rule.model_copy(update=...)``).
 
         ``rule`` is already semantically valid: ``Rule`` runs ``validate_rule`` in its model
         validator (``model_validate`` / construction); ``model_construct`` bypasses it.
