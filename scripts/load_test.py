@@ -94,6 +94,7 @@ def build_rules() -> dict[str, dict[str, Any]]:
             "kind": "window", "where": _cmp("type", "==", "pay_fail"),
             "window": {"type": "tumbling", "size_ms": WINDOW_MS},
             "field": "amount", "agg": "count", "op": "==", "value": 3,
+            "emit": "every_event",  # as in 2.1: the alert comes with the third pay_fail
         }),
         # simple filters
         "big-transfer": base("big-transfer", "info", _event(None, {

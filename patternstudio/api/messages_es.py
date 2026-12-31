@@ -11,6 +11,7 @@ ES = {
     "an object": "un objeto",
     "a number that is not finite": "un número no finito",
     "text": "un texto",
+    "null": "nulo",
     "regex in {where} is not supported: {reason}": "Esta expresión regular no se admite, en {where}: {reason}.",
     "a sliding window alerts at every event: 'on_close' is for tumbling and session windows": "Una ventana deslizante avisa en cada evento: «on_close» es para ventanas fijas y de sesión.",
     "max_run_events bounds a step without max: leave it out when max is set": "max_run_events limita un paso sin máximo: quítalo si el paso tiene max.",

@@ -49,10 +49,9 @@ class UpgradeError(ValueError):
 
 
 def _version(doc: Mapping[str, Any]) -> int | None:
+    """2 or 3; ``None`` for anything else, ``true``, ``2.0`` and ``"2"`` included."""
     version = doc.get("ir_version")
-    if isinstance(version, bool) or version not in (2, 3):
-        return None
-    return int(version)
+    return version if type(version) is int and version in (2, 3) else None
 
 
 def _nodes(node: Any) -> list[dict[str, Any]]:
@@ -81,7 +80,7 @@ def _quantifiers(node: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _from_2(doc: dict[str, Any]) -> dict[str, Any]:
     """``doc`` (a deep copy of a format 2 document) changed in place into format 3."""
-    if doc.get("output"):
+    if "output" in doc and not (doc["output"] is None or doc["output"] == {}):
         raise UpgradeError("invalid_rule", "'output' was never supported: a 2 rule holds it empty")
     doc.pop("output", None)
     doc["ir_version"] = 3

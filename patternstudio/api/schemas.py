@@ -18,7 +18,6 @@ from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.explain import Lang
 from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
 from patternstudio.ir.upgrade import UpgradeError, upgrade
-from patternstudio.ir.validate import RuleValidationError
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
 _RULE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -120,8 +119,6 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
         if isinstance(exc.__cause__, ValidationError):
             raise _invalid(_details(exc.__cause__)) from None
         raise _invalid([{"path": "$", "message": exc.detail}]) from None
-    except RuleValidationError as exc:
-        raise _invalid([{"path": "$", "message": str(exc)}]) from None
     except _GENERIC:
         raise _invalid([{"path": "$", "message": "rule could not be processed"}]) from None
     if _RULE_ID_RE.fullmatch(rule.id) is None:

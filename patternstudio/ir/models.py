@@ -21,10 +21,10 @@ DEFAULT_MAX_RUN_EVENTS: Final = 1000
 
 
 def is_current_ir(doc: Mapping[str, Any]) -> bool:
-    """Whether ``doc`` says it is in a format this release reads (``ir_version`` 2 or 3, not
-    ``true``)."""
+    """Whether ``doc`` says it is in a format this release reads (``ir_version`` 2 or 3, an
+    integer: not ``true`` or ``2.0``)."""
     version = doc.get("ir_version")
-    return version in READABLE_VERSIONS and not isinstance(version, bool)
+    return type(version) is int and version in READABLE_VERSIONS
 
 
 Op = Literal[

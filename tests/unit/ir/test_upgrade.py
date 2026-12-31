@@ -61,8 +61,10 @@ def test_upgrade_drops_empty_output(output: Any) -> None:
     assert "output" not in upgrade({**two(threshold("v", ">", 1)), "output": output}).model_dump()
 
 
-def test_upgrade_refuses_a_filled_output() -> None:
-    assert reason({**two(threshold("v", ">", 1)), "output": {"text": "hot"}}) == "invalid_rule"
+@pytest.mark.parametrize("output", [{"text": "hot"}, 0, False, "", []], ids=repr)
+def test_upgrade_refuses_an_output_that_is_not_empty(output: Any) -> None:
+    """2.1 typed ``output`` as an object or ``null`` and accepted only an empty one."""
+    assert reason({**two(threshold("v", ">", 1)), "output": output}) == "invalid_rule"
 
 
 @pytest.mark.parametrize("value", ["75", True, None])
@@ -83,6 +85,10 @@ def test_upgrade_refuses_fields_that_format_2_did_not_have() -> None:
     doc = window2("tumbling")
     doc["pattern"]["emit"] = "on_close"
     assert reason(doc) == "invalid_rule"
+    step = {"event": {"kind": "event"}, "quantifier": {"max": None, "max_run_events": 50}}
+    assert reason(two(sequence(cmp("a", "==", 1), step, within_ms=1000))) == "invalid_rule"
+    group = {"kind": "any_of", "items": [{"kind": "sequence", "steps": [step]}]}
+    assert reason(two(threshold("v", ">", 1)) | {"pattern": group}) == "invalid_rule"
 
 
 @pytest.mark.parametrize(
@@ -93,9 +99,11 @@ def test_upgrade_refuses_fields_that_format_2_did_not_have() -> None:
         {"ir_version": 4, "id": "r1"},
         {"ir_version": True, "id": "r1"},
         {"ir_version": "2", "id": "r1"},
+        {**threshold("v", ">", 1), "ir_version": 2.0},
+        {**threshold("v", ">", 1), "ir_version": 3.0},
         {"window_type": "tumbling", "logic": {}},
     ],
-    ids=["missing", "1", "4", "true", "text", "v1"],
+    ids=["missing", "1", "4", "true", "text", "2.0", "3.0", "v1"],
 )
 def test_upgrade_refuses_other_formats(doc: dict[str, Any]) -> None:
     with pytest.raises(UpgradeError) as info:
@@ -157,6 +165,30 @@ def test_upgrade_is_total_pure_and_idempotent(doc: dict[str, Any]) -> None:
     assert isinstance(r, UpgradeError) or upgrade(r.model_dump()) == r
     if isinstance(r, Rule):
         assert upgrade(r.model_dump(mode="json")) == r and r.ir_version == 3
+
+
+def _covers(dump: Any, source: Any) -> bool:
+    """Whether ``dump`` has every key that ``source`` sets, with the same value."""
+    if isinstance(source, dict):
+        return isinstance(dump, dict) and all(
+            k in dump and _covers(dump[k], v) for k, v in source.items()
+        )
+    if isinstance(source, list):
+        return (
+            isinstance(dump, list) and len(dump) == len(source) and all(map(_covers, dump, source))
+        )
+    return type(dump) is type(source) and dump == source
+
+
+@settings(max_examples=300, deadline=None)
+@given(rules_2_1())
+def test_upgrade_loses_nothing(doc: dict[str, Any]) -> None:
+    """Every key that a 2 document sets keeps its value; the upgrade only adds ``emit``,
+    ``max_run_events`` and defaults, and drops ``output``."""
+    r = try_upgrade(doc)
+    if isinstance(r, Rule):
+        source = {k: v for k, v in doc.items() if k not in ("output", "ir_version")}
+        assert _covers(r.model_dump(mode="json"), source)
 
 
 @pytest.mark.parametrize(

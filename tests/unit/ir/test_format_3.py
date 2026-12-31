@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from patternstudio.ir import IR_VERSION, Rule, RuleValidationError
+from patternstudio.ir import IR_VERSION, Rule, RuleValidationError, is_current_ir
 from patternstudio.ir.models import DEFAULT_MAX_RUN_EVENTS, SequenceNode, WindowNode
 from tests.rules import cmp, sequence, threshold, window
 
@@ -32,6 +32,8 @@ def test_the_format_is_3() -> None:
     assert Rule.model_validate(threshold("v", ">", 1)).ir_version == 3
     with pytest.raises(ValidationError):
         Rule.model_validate({**threshold("v", ">", 1), "ir_version": 2})
+    assert not is_current_ir({"ir_version": 3.0}) and not is_current_ir({"ir_version": True})
+    assert is_current_ir({"ir_version": 2}) and is_current_ir({"ir_version": 3})
 
 
 def _emit(kind: str, **spec: Any) -> str:
