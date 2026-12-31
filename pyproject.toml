@@ -88,6 +88,7 @@ filterwarnings = [
 ]
 markers = [
     "integration: tests requiring external services",
+    "parity: tests of tests/parity, against the 2.1.0 engine (PATTERNSTUDIO_ORACLE_PYTHON)",
 ]
 
 [tool.ruff]

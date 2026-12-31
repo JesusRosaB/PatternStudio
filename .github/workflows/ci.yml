@@ -34,6 +34,41 @@ jobs:
       - run: mypy patternstudio
       - run: pytest tests/unit
 
+  # V9 of 3.0: format 3 against the 2.1.0 engine (tests/parity). The oracle is built from the tag v2.1.0 in a
+  # virtual environment of its own; while that tag does not exist, from PATTERNSTUDIO_ORACLE_FALLBACK_REF. The tests
+  # fail without the oracle, they never skip
+  parity:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PATTERNSTUDIO_NO_SKIPS: "1"
+      PATTERNSTUDIO_ORACLE_FALLBACK_REF: origin/v2.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the tag v2.1.0, or the branch of the fallback
+          fetch-tags: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - name: The 2.1.0 engine as oracle
+        run: |
+          ref=v2.1.0
+          if ! git rev-parse -q --verify "refs/tags/$ref^{commit}" > /dev/null; then
+            echo "::warning::no tag $ref: the oracle comes from $PATTERNSTUDIO_ORACLE_FALLBACK_REF"
+            ref="$PATTERNSTUDIO_ORACLE_FALLBACK_REF"
+          fi
+          echo "oracle: $ref at $(git rev-parse "$ref^{commit}")"
+          mkdir "$RUNNER_TEMP/oracle-src"
+          git archive "$ref" | tar -x -C "$RUNNER_TEMP/oracle-src"
+          python -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/python" -m pip install "$RUNNER_TEMP/oracle-src"
+          echo "PATTERNSTUDIO_ORACLE_PYTHON=$RUNNER_TEMP/oracle/bin/python" >> "$GITHUB_ENV"
+      - run: python -m pytest -m parity tests/parity --hypothesis-show-statistics
+        timeout-minutes: 20
+
   # the web console; its built files are committed, so that users need no Node.js
   ui:
     if: github.event_name != 'schedule'

@@ -121,3 +121,35 @@ def test_both_images_are_built_for_both_platforms() -> None:
     assert "for platform in linux/amd64 linux/arm64" in script
     assert "for image in runtime api" in script
     assert {p.name for p in ROOT.glob("Dockerfile.*")} == {"Dockerfile.runtime", "Dockerfile.api"}
+
+
+def test_the_parity_tests_run_in_their_own_job_against_2_1_0() -> None:
+    """tests/parity (V9 of 3.0) runs in the job parity only, with an oracle built from the tag
+    v2.1.0 (or the fallback ref while the tag is missing), and no skip allowed; the quick jobs
+    and the default test paths leave it out."""
+    jobs = _jobs()
+    runners = {
+        name
+        for name, job in jobs.items()
+        for run in _runs(job)
+        if "tests/parity" in shlex.split(run.replace("\n", " "))
+    }
+    assert runners == {"parity"}
+    job = jobs["parity"]
+    runs = _runs(job)
+    assert "python -m pytest -m parity tests/parity --hypothesis-show-statistics" in runs
+    assert job["env"]["PATTERNSTUDIO_NO_SKIPS"] == "1"
+    fallback = job["env"]["PATTERNSTUDIO_ORACLE_FALLBACK_REF"]
+    assert fallback == "origin/v2.1"
+    checkout = next(
+        s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
+    )
+    assert checkout["with"]["fetch-depth"] == 0 and checkout["with"]["fetch-tags"] is True
+    oracle = next(run for run in runs if "PATTERNSTUDIO_ORACLE_PYTHON=" in run)
+    assert "ref=v2.1.0" in oracle and '"refs/tags/$ref^{commit}"' in oracle
+    assert 'ref="$PATTERNSTUDIO_ORACLE_FALLBACK_REF"' in oracle
+    assert isinstance(job.get("timeout-minutes"), int)
+    assert "pytest tests/unit" in _runs(jobs["test"])
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'testpaths = ["tests/unit", "tests/integration"]' in pyproject
+    assert '"parity: ' in pyproject
