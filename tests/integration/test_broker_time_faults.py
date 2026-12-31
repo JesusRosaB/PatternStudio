@@ -313,12 +313,30 @@ def test_leader_cut_off_with_the_payment_on_the_new_leader(cluster: Cluster, tim
     assert 0 not in timed.orders("absent")
     cluster.heal(old)
     timed.wait_orders("absent", [1, 2, 3, 4], timeout=180)
-    assert timed.orders("paired") == [0]
+    assert timed.orders("paired") == [0], _why_not_paired(timed)
     rules, dump, alerts = timed.finish()
     report = compare(replay(rules, dump), alerts, LATE_MS)
     assert not report.missing and not report.false, report
     assert not report.differs, report
     print(f"absences {time.monotonic() - cut:.0f} s after the cut")
+
+
+def _why_not_paired(run: _Timed) -> str:
+    """Once failed in CI (Kafka 4.1) with the absences there and no pairing: was it late or never
+    sent, was the payment stored, and what did the worker say."""
+    time.sleep(15)
+    stored = [(r.offset, r.ts_ms, r.value.decode(errors="replace")) for r in run.dump()]
+    alerts = [(a["rule_id"], a["partition_key"], a["emitted_at_ms"]) for a in run.every_alert()]
+    log = run.logs.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+    return "\n".join(
+        [
+            f"paired 15 s later: {run.orders('paired')}",
+            f"events topic (offset, append time, value): {stored}",
+            f"alerts (rule, key, sent): {alerts}",
+            "last lines of the worker:",
+            *log,
+        ]
+    )
 
 
 def _switch_to_append_time(run: _Timed) -> None:
