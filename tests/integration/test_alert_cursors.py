@@ -30,6 +30,10 @@ TRAFFIC_S = float(os.environ.get("PATTERNSTUDIO_CURSOR_TEST_S", "300"))
 STAY_S = 3.0
 
 
+class NotWritten(Exception):
+    """The reports of the producer name records that it did not write."""
+
+
 class Alerts:
     """Writes alerts, as a worker does, or in transactions, which leave offsets without a record."""
 
@@ -47,7 +51,16 @@ class Alerts:
         self.count = 0
 
     def write(self, n: int, partition: int | None = None) -> list[str]:
+        """Raises ``NotWritten`` if a record is not written: ``flush`` does not tell."""
+        from confluent_kafka import KafkaException
+
         names = []
+        failed: list[str] = []
+
+        def report(err: Any, _: Any) -> None:
+            if err is not None:
+                failed.append(err.name())
+
         if self.transactions:
             self.producer.begin_transaction()
         for _ in range(n):
@@ -55,11 +68,30 @@ class Alerts:
             names.append(f"m{self.count}")
             doc = {"match_id": names[-1], "rule_id": "r", "ts_ms": time.time_ns() // 1_000_000}
             where = self.count % 3 if partition is None else partition
-            self.producer.produce(self.topic, value=json.dumps(doc).encode(), partition=where)
+            value = json.dumps(doc).encode()
+            try:
+                self.producer.produce(self.topic, value=value, partition=where, on_delivery=report)
+            except KafkaException as exc:
+                failed.append(exc.args[0].name())
         if self.transactions:
             self.producer.commit_transaction(30)
         assert self.producer.flush(30) == 0
+        if failed:
+            raise NotWritten(f"{len(failed)} of {n}: {failed[0]}")
         return names
+
+    def write_new(self, partition: int) -> str:
+        """One alert to a partition that was just added. A producer can learn the partitions from a
+        broker that does not know it yet: then the record fails, and is written again."""
+        until = time.monotonic() + DEADLINE_S
+        while True:
+            try:
+                [name] = self.write(1, partition=partition)
+                return name
+            except NotWritten as exc:
+                if "_UNKNOWN_PARTITION" not in str(exc) or time.monotonic() >= until:
+                    raise
+            time.sleep(0.5)
 
 
 class Stream:
@@ -227,7 +259,7 @@ def test_gaps_and_restarts(three_apis: ThreeApis, tmp_path: Path) -> None:
     wait(lambda: 4 in _partitions(topics), "the partition is there")
     fresh = Alerts(topics)  # the other does not know the partition yet
     fresh.count = 50
-    [new] = fresh.write(1, partition=3)
+    new = fresh.write_new(3)
     client.visit(three_apis[0], lambda: new in client.got)
     assert client.gaps == [] and client.got[9:] == [new]
 
@@ -249,6 +281,16 @@ def test_gaps_and_restarts(three_apis: ThreeApis, tmp_path: Path) -> None:
     before = len(client.got)
     client.visit(three_apis[2], lambda: len(client.got) >= before + 6)
     assert len(client.gaps) == 1 and sorted(client.got[before:]) == sorted(newest)
+
+
+def test_an_alert_that_is_not_written_fails_the_writer() -> None:
+    """A partition that the producer does not know: the record fails only in its report."""
+    topics = Topics()
+    try:
+        with pytest.raises(NotWritten, match="_UNKNOWN_PARTITION"):
+            Alerts(topics).write(1, partition=3)
+    finally:
+        topics.delete("config", "rules", "events", "alerts", "webhooks")
 
 
 def _partitions(topics: Topics) -> set[int]:
