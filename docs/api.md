@@ -668,7 +668,9 @@ A receiver accepts a request when:
 
 1. one `sha256` of the header equals the HMAC for one of its secrets (compare in constant time);
 2. `t` is at most 300 s from its clock (`|now - t| <= 300`);
-3. it has not accepted the `match_id` of the body before (keep them for at least 300 s).
+3. it has not accepted the `match_id` of the body before. Keep the accepted ones for at least 300 s, so that a
+   captured request cannot be sent again, and for as long as the API may still repeat an alert (retries go on for more
+   than an hour with `--config-topic`), so that repeats are dropped.
 
 A request that fails 1 or 2 gets 4xx and is not used. One that fails 3 is a repeat of an alert that was accepted: answer
 2xx, or the API tries it again, and do nothing else. The `match_id` to check is the one in the signed body; the headers
@@ -723,18 +725,20 @@ HTTPServer(("127.0.0.1", 8080), Receiver).serve_forever()
 
 `verify_webhook(secrets, headers, body, tolerance_s=300, now=None, seen=None)` returns the `match_id`, or raises
 `WebhookVerificationError` with `reason` `missing` (no signature header), `malformed`, `mismatch`, `expired` or `repeat`.
-It needs only the standard library (`patternstudio.runtime.webhook_signing`). Without the SDK, in Python:
+It needs only the standard library (`patternstudio.runtime.webhook_signing`) and is the reference for the rules above.
+Without the SDK, a shorter version in Python:
 
 ```python
-import hashlib, hmac, json, time
+import hashlib, hmac, json, re, time
 
 def verify(secret: str, header: str, body: bytes) -> str:
-    parts = [p.split("=", 1) for p in header.split(",")]
-    t = int(next(v for k, v in parts if k == "t"))
+    parts = [p.partition("=")[::2] for p in header.split(",")]
+    [t] = [v for k, v in parts if k == "t" and v.isdigit() and len(v) <= 20]
+    hexes = [v for k, v in parts if k == "sha256" and re.fullmatch(r"[0-9a-f]{64}", v)]
     mac = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
-    if not any(k == "sha256" and hmac.compare_digest(v, mac) for k, v in parts):
+    if not any(hmac.compare_digest(v, mac) for v in hexes):
         raise ValueError("signature")
-    if abs(time.time() - t) > 300:
+    if abs(time.time() - int(t)) > 300:
         raise ValueError("expired")
     return json.loads(body)["match_id"]  # then refuse a match_id seen before
 ```
@@ -742,7 +746,9 @@ def verify(secret: str, header: str, body: bytes) -> str:
 **Rotation.** `POST /v2/webhooks/{id}/secret` (scope `admin`) answers `{"secret": "whsec_...", "previous_valid_until_ms": ...}`.
 For 24 h each request carries two signatures, by the new secret and by the old one; then only the new one. Give the
 receiver the new secret within that time and keep the old one until then. A second rotation within the 24 h forgets the
-oldest secret at once. The rotation counts from the next attempt, also for a delivery that is retried.
+oldest secret at once. The rotation counts from the next attempt, also for a delivery that is retried. If a rotation
+answers 503 `outcome_unknown` and you send it again, the second answer has another secret and the first one may already
+be the previous: install the secret of the **last** answer in the receiver at once.
 
 **Webhooks without a secret.** Webhooks registered with 2.1 have none: they are delivered unsigned until they are rotated.
 `patternstudio_webhooks_unsigned` counts them, `GET` shows `signed: false`, and the instance that delivers one logs a

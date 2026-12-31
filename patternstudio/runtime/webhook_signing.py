@@ -40,6 +40,7 @@ __all__ = [
     "ROTATION_OVERLAP_MS",
     "SIGNATURE_HEADER",
     "TOLERANCE_S",
+    "NoSecretKnown",
     "WebhookVerificationError",
     "active_secrets",
     "delivery_headers",
@@ -63,6 +64,11 @@ ROTATION_OVERLAP_MS = 86_400_000
 Reason = Literal["missing", "malformed", "expired", "mismatch", "repeat"]
 _HEX = frozenset("0123456789abcdef")
 _PLAIN = re.compile(r"[!-~]+")
+
+
+class NoSecretKnown(OSError):
+    """A webhook that signs has no secret at hand right now: nothing is sent (it is tried again
+    like an unreachable receiver), never an unsigned request."""
 
 
 class WebhookVerificationError(ValueError):
@@ -153,7 +159,12 @@ def _parse(value: str) -> tuple[int, list[str]]:
                 )
             signatures.append(text)
         # other names are for later schemes: ignored
-    if len(stamps) != 1 or not stamps[0].isascii() or not stamps[0].isdigit():
+    if (
+        len(stamps) != 1
+        or not stamps[0].isascii()
+        or not stamps[0].isdigit()
+        or len(stamps[0]) > 20
+    ):
         raise WebhookVerificationError("malformed", f"{SIGNATURE_HEADER} needs one t=<seconds>")
     if not signatures:
         raise WebhookVerificationError("malformed", f"{SIGNATURE_HEADER} has no sha256 signature")

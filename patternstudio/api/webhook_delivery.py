@@ -87,7 +87,7 @@ from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_config import principal
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.webhook import Blocked, Endpoint, Sender
-from patternstudio.runtime.webhook_signing import delivery_headers, header_key
+from patternstudio.runtime.webhook_signing import NoSecretKnown, delivery_headers, header_key
 
 log = logging.getLogger("patternstudio.api")
 
@@ -246,6 +246,10 @@ class _Runner:
         self.progress = begin
         """Everything before it is settled. Written by the thread of the runner only."""
         self._rule_ids = frozenset(definition.rule_ids)
+        self._known = definition
+        """The newest definition seen: it signs while the state has none (a record that cannot
+        be read, or a deletion that is not yet seen by ``_may_send``)."""
+        self._warned_http = False
         self._endpoint = endpoint
         self._counts = counts
         self._tools = tools
@@ -448,15 +452,26 @@ class _Runner:
     def _headers(self, payload: bytes, key: str, attempt: int) -> dict[str, str]:
         """Signed again for each attempt, by the secrets that the definition has now."""
         now = self._tools.wall()
-        definition = self._tools.state.webhook(self.id)
-        secrets = [] if definition is None else definition.signing_secrets(int(now * 1000))
+        found = self._tools.state.webhook(self.id)
+        if found is not None:
+            self._known = found
+        secrets = self._known.signing_secrets(int(now * 1000))
+        if self._known.secret is not None and not secrets:
+            raise NoSecretKnown  # never unsigned once it had a secret
         return delivery_headers(secrets, payload, key, attempt, int(now))
 
     def _attempt(self, payload: bytes, key: str, attempt: int) -> tuple[str | None, str]:
         """The outcome, or ``None`` if it is worth another try; and the problem."""
         try:
             status = self._endpoint.post(payload, self._headers(payload, key, attempt))
-        except Blocked:
+        except Blocked as exc:
+            if exc.plain_http and not self._warned_http:
+                self._warned_http = True
+                log.warning(
+                    "webhook %s sends to http:// beyond loopback, which is refused: its alerts are "
+                    "dropped. Use https://, or set PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true",
+                    self.id,
+                )
             return "dropped_blocked", "destination not allowed"
         except Exception as exc:  # noqa: BLE001 - whatever it is, it may pass
             return None, type(exc).__name__

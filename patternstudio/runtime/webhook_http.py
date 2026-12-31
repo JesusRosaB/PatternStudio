@@ -74,6 +74,10 @@ def parse_target(url: str) -> Target:
     return Target(parts.scheme, host, port or _PORTS[parts.scheme], path)
 
 
+class PlainHttpRefused(ValueError):
+    """A plain ``http://`` destination that the D5 rule refuses (``api.ssrf.HttpRefused``)."""
+
+
 def check_headers(headers: Mapping[str, str]) -> None:
     """Raise ``ValueError`` (never quoting a value) for headers that cannot be sent safely."""
     seen: set[str] = set()

@@ -150,3 +150,19 @@ def test_a_sender_without_secrets_does_not_sign() -> None:
 def test_the_signing_headers_cannot_be_registered(name: str) -> None:
     with pytest.raises(ValueError, match="set by the sender"):
         WebhookSender("https://h.test/in", headers={name.lower(): "x"}, sender=Attempts())
+
+
+def test_a_signed_sender_without_a_secret_at_hand_sends_nothing() -> None:
+    got = Attempts()
+    got.times = iter([1.0, 2.0, 3.0, 4.0])
+    sender = WebhookSender(
+        "https://h.test/in",
+        sender=got,
+        sleep=lambda _s: None,
+        secrets=lambda _now_ms: [],
+        wall=got.wall,
+        signed=True,
+    )
+    sender.submit_bytes(b'{"match_id":"m1"}', match_id="m1")
+    sender.close(10)
+    assert got.headers == [] and sender.stats()["dropped_failed"] == 1

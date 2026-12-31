@@ -24,7 +24,7 @@ import socket
 from collections.abc import Callable
 from typing import Any
 
-from patternstudio.runtime.webhook_http import Target, parse_target
+from patternstudio.runtime.webhook_http import PlainHttpRefused, Target, parse_target
 
 # one message for both outcomes: it must not tell which internal names exist
 _UNREACHABLE = "url host does not resolve to an allowed address"
@@ -35,7 +35,7 @@ HTTP_REFUSED = (
 )
 
 
-class HttpRefused(ValueError):
+class HttpRefused(PlainHttpRefused):
     """An ``http://`` URL beyond loopback without ``webhook_allow_http`` (D5)."""
 
     def __init__(self) -> None:

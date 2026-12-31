@@ -37,8 +37,13 @@ from dataclasses import dataclass, field
 from patternstudio.engine.match import Match
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.serialize import match_to_json
-from patternstudio.runtime.webhook_http import check_headers, parse_target, post_json
-from patternstudio.runtime.webhook_signing import delivery_headers
+from patternstudio.runtime.webhook_http import (
+    PlainHttpRefused,
+    check_headers,
+    parse_target,
+    post_json,
+)
+from patternstudio.runtime.webhook_signing import NoSecretKnown, delivery_headers
 
 __all__ = [
     "Blocked",
@@ -68,7 +73,12 @@ _RETRY_4XX = frozenset((408, 429))
 
 
 class Blocked(Exception):
-    """``resolve`` refused the destination."""
+    """``resolve`` refused the destination. ``plain_http``: because it is ``http://`` beyond
+    loopback (D5)."""
+
+    def __init__(self, plain_http: bool = False) -> None:
+        super().__init__()
+        self.plain_http = plain_http
 
 
 @dataclass(frozen=True)
@@ -92,8 +102,8 @@ class Endpoint:
         if self.resolve is not None:
             try:
                 addresses = self.resolve(self.url)
-            except ValueError:
-                raise Blocked from None
+            except ValueError as exc:
+                raise Blocked(isinstance(exc, PlainHttpRefused)) from None
         added = extra or {}
         names = {name.lower() for name in added}
         kept = {name: v for name, v in self.headers.items() if name.lower() not in names}
@@ -115,7 +125,9 @@ class WebhookSender:
 
     ``resolve``, ``use_env_proxy`` and ``sender``: see :class:`Endpoint`. ``sleep`` replaces the
     backoff wait (tests); the default wait ends early when ``close`` gives up. ``secrets`` sign
-    each attempt (see the module doc), with the time of ``wall`` (Unix seconds).
+    each attempt (see the module doc), with the time of ``wall`` (Unix seconds). ``signed``: the
+    webhook has a secret, so an attempt for which ``secrets`` gives none is not sent
+    (:class:`~.webhook_signing.NoSecretKnown`, tried again) instead of going out unsigned.
     """
 
     def __init__(
@@ -135,6 +147,7 @@ class WebhookSender:
         name: str | None = None,
         secrets: Secrets | None = None,
         wall: Callable[[], float] = time.time,
+        signed: bool = False,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s must be a finite number > 0")
@@ -155,6 +168,7 @@ class WebhookSender:
         self._max_retries = max_retries
         self._backoff_s = backoff_s
         self._secrets = secrets
+        self._signed = signed
         self._wall = wall
         self._abort = threading.Event()  # close() ran out of time: give up at once
         self._sleep = self._abort.wait if sleep is time.sleep else sleep
@@ -245,6 +259,8 @@ class WebhookSender:
         """Of one attempt: signed again, with the time of now."""
         now = self._wall()
         secrets = () if self._secrets is None else self._secrets(int(now * 1000))
+        if self._signed and not secrets:
+            raise NoSecretKnown
         return delivery_headers(secrets, payload, match_id, attempt, int(now))
 
     def _deliver(self, payload: bytes, match_id: str | None = None) -> str:

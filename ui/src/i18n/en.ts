@@ -659,7 +659,7 @@ export const en = {
   "webhooks.add": "Add a webhook",
   "webhooks.delete": "Delete {name}",
   "webhooks.url": "Address",
-  "webhooks.url.hint": "It starts with https://. The server takes http:// only to its own machine, unless it is set up to allow more. After you add it, only its server is shown.",
+  "webhooks.url.hint": "It starts with https://. The server takes http:// only to its own machine, and only if it allows private addresses (or is set up to allow http:// everywhere). After you add it, only its server is shown.",
   "webhooks.url.bad": "Write an address that starts with https:// or http://.",
   "webhooks.description": "Description",
   "webhooks.description.example": "e.g. Chat of the night shift",

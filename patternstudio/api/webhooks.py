@@ -173,6 +173,7 @@ class WebhookRegistry:
         self._registering = threading.BoundedSemaphore(MAX_REGISTRATIONS)
         self._lock = threading.Lock()
         self._webhooks: dict[str, Webhook] = {}  # in registration order
+        self._draining: dict[str, Webhook] = {}  # forgotten by stop(), still sending their queue
         self._dispatcher: tuple[threading.Thread, threading.Event] | None = None
 
     # --------------------------------------------------------------- registry
@@ -242,6 +243,7 @@ class WebhookRegistry:
                 name=f"{definition.id}@{parse_target(definition.url).host}",
                 secrets=partial(self._secrets, definition.id),
                 wall=self._wall,
+                signed=definition.secret is not None,
             )
             webhook = Webhook(definition, frozenset(definition.rule_ids), sender)
             self._webhooks[webhook.id] = webhook
@@ -266,7 +268,8 @@ class WebhookRegistry:
 
     def _secrets(self, webhook_id: str, now_ms: int) -> list[str]:
         with self._lock:
-            webhook = self._webhooks.get(webhook_id)
+            webhook = self._webhooks.get(webhook_id) or self._draining.get(webhook_id)
+        # none: removed, so its sender gives up (a signed webhook is never sent unsigned)
         return [] if webhook is None else webhook.definition.signing_secrets(now_ms)
 
     def delivery(self) -> None:
@@ -337,10 +340,13 @@ class WebhookRegistry:
         with self._lock:
             webhooks = list(self._webhooks.values())
             self._webhooks.clear()
+            self._draining = {w.id: w for w in webhooks}
         for webhook in webhooks:
             webhook.sender.stop_accepting()
         for webhook in webhooks:
             webhook.sender.close(deadline - time.monotonic())
+        with self._lock:
+            self._draining = {}
 
     def _dispatch(
         self, feed: AlertFeed, sub: Subscription, seen: int, stopping: threading.Event

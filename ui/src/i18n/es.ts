@@ -660,7 +660,7 @@ export const es: Messages = {
   "webhooks.add": "Añadir un webhook",
   "webhooks.delete": "Borrar {name}",
   "webhooks.url": "Dirección",
-  "webhooks.url.hint": "Empieza por https://. El servidor solo acepta http:// hacia su propia máquina, salvo que esté configurado para permitir más. Después de añadirla solo se muestra su servidor.",
+  "webhooks.url.hint": "Empieza por https://. El servidor solo acepta http:// hacia su propia máquina, y solo si permite direcciones privadas (o si está configurado para permitir http:// en cualquier dirección). Después de añadirla solo se muestra su servidor.",
   "webhooks.url.bad": "Escribe una dirección que empiece por https:// o http://.",
   "webhooks.description": "Descripción",
   "webhooks.description.example": "p. ej. Chat del turno de noche",

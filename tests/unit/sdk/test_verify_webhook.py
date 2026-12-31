@@ -111,3 +111,11 @@ def test_the_match_id_is_read_from_the_signed_body() -> None:
 def test_no_secret_is_a_mistake_of_the_caller() -> None:
     with pytest.raises(ValueError, match="no secret"):
         verify_webhook([], headers(), BODY, now=T)
+
+
+def test_a_huge_time_stamp_is_malformed() -> None:
+    for t in ("9" * 21, "1" + "0" * 4300):
+        value = headers()["PatternStudio-Signature"].replace(f"t={T}", f"t={t}")
+        with pytest.raises(WebhookVerificationError) as caught:
+            verify_webhook(SECRET, {"PatternStudio-Signature": value}, BODY, now=T)
+        assert caught.value.reason == "malformed"

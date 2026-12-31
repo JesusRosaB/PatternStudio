@@ -1034,3 +1034,62 @@ def test_http_beyond_loopback_is_blocked_at_send(world: World) -> None:
     world.settled("a")
     assert world.receiver.got == []
     assert one.stats()["a"].counters()["dropped_blocked"] == 1
+
+
+def _broken(world: World, name: str) -> None:
+    """A record of the webhook that cannot be read: the state forgets the definition but still
+    has the webhook."""
+    world.state.apply(world._records, encode_key(("webhook", name)), b"not json")
+    world._records += 1
+    assert world.state.webhook(name) is None and world.state.has_webhook(name)
+
+
+def test_a_signed_webhook_whose_record_breaks_stays_signed(world: World) -> None:
+    secret = new_secret()
+    world.hook("a", secret=secret)
+    world.instance()
+    world.alerts.add()
+    world.settled("a")
+    _broken(world, "a")
+    world.alerts.add()
+    wait_until(lambda: len(world.receiver.got) == 2)
+    for headers, body in zip(world.receiver.headers, world.receiver.raw, strict=True):
+        assert verify_webhook(secret, headers, body)
+
+
+def test_a_webhook_without_a_secret_whose_record_breaks_stays_unsigned(world: World) -> None:
+    world.hook("a")
+    world.instance()
+    world.alerts.add()
+    world.settled("a")
+    _broken(world, "a")
+    world.alerts.add()
+    wait_until(lambda: len(world.receiver.got) == 2)
+    assert all("PatternStudio-Signature" not in h for h in world.receiver.headers)
+
+
+def test_a_signed_webhook_deleted_between_the_check_and_the_request_is_signed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_may_send`` still saw it, the definition is already gone."""
+    secret = new_secret()
+    world.hook("a", secret=secret)
+    world.instance()
+    world.alerts.add()
+    world.settled("a")
+    monkeypatch.setattr(world.state, "webhook", lambda _id: None)
+    world.alerts.add()
+    wait_until(lambda: len(world.receiver.got) == 2)
+    assert verify_webhook(secret, world.receiver.headers[1], world.receiver.raw[1])
+
+
+def test_plain_http_blocked_at_send_is_logged_once(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.hook("a", secret=new_secret())
+    one = world.instance(resolver=lambda *_a, **_kw: [(2, 1, 6, "", ("10.0.0.7", 80))])
+    world.alerts.fill(3)
+    world.settled("a")
+    assert one.stats()["a"].counters()["dropped_blocked"] == 3
+    lines = [r.getMessage() for r in caplog.records if "WEBHOOK_ALLOW_HTTP" in r.getMessage()]
+    assert len(lines) == 1 and "webhook a" in lines[0]

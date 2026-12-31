@@ -312,6 +312,7 @@ def test_dispatcher_that_fell_behind_catches_up_from_the_ring() -> None:
         buf.publish({"rule_id": "r", "ts_ms": n})
     registry.stop()
     assert [body["seq"] for _, _, body in recorder.calls] == list(range(1, 501))
+    assert all("PatternStudio-Signature" in headers for _, headers, _ in recorder.calls)  # stop
     assert buf.subscribers_dropped > 0 and buf.subscriber_count == 0
 
 
@@ -579,3 +580,19 @@ def test_rotation_of_an_unsigned_webhook() -> None:
         headers, raw = recorder.calls[0][1], recorder.raw[0]
         assert headers["PatternStudio-Signature"].count("sha256=") == 1
         assert verify_webhook(r.json()["secret"], headers, raw)
+
+
+def test_a_signed_webhook_deleted_while_its_alert_waits_is_not_sent_unsigned() -> None:
+    """Gone from the registry before its sender took the alert: nothing unsigned goes out."""
+    recorder = RawRecorder()
+    registry = WebhookRegistry(resolver=public, sender=recorder)
+    with mk(registry) as c:
+        wid = add(c)["id"]
+        webhook = registry.get(wid)
+        with registry._lock:
+            del registry._webhooks[wid]  # what remove() does first
+        webhook.sender.submit_bytes(b'{"match_id":"m1"}', "m1")
+        wait_until(lambda: webhook.sender.stats()["queue_depth"] == 0)
+        webhook.sender.close(5)
+        assert webhook.sender.stats()["sent"] == 0
+    assert recorder.calls == []
