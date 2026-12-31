@@ -1,0 +1,149 @@
+.shell {
+  display: grid;
+  grid-template-columns: 14.5rem minmax(0, 1fr);
+  min-block-size: 100dvh;
+
+  & > main {
+    box-sizing: border-box;
+    inline-size: 100%;
+    max-inline-size: 90rem;
+    margin-inline: auto;
+    padding: var(--space-6);
+
+    &:focus {
+      outline: none; /* it only gets the focus from a link: the page is what changed */
+    }
+    & > .notice {
+      margin-block-end: var(--space-5);
+    }
+  }
+}
+
+.skip {
+  position: fixed;
+  inset-block-start: var(--space-2);
+  inset-inline-start: var(--space-2);
+  z-index: 1;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--surface);
+
+  &:not(:focus) {
+    clip-path: inset(50%);
+    pointer-events: none;
+  }
+}
+
+.sidebar {
+  position: sticky;
+  inset-block-start: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  box-sizing: border-box;
+  block-size: 100dvh;
+  padding: var(--space-5) var(--space-3);
+  overflow-y: auto;
+  border-inline-end: 1px solid var(--line);
+  background: var(--surface);
+
+  & nav {
+    display: grid;
+    gap: var(--space-1);
+
+    & a {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius);
+      color: var(--text);
+      font-weight: 500;
+      text-decoration: none;
+
+      &:hover:not([aria-current]) {
+        background: var(--surface-hover);
+      }
+      &[aria-current] {
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 650;
+
+        /* a border, as backgrounds disappear with forced colours */
+        &::before {
+          content: "";
+          position: absolute;
+          inset-block: var(--space-2);
+          inset-inline-start: 0;
+          border-inline-start: 3px solid var(--brand-red);
+          border-radius: 3px;
+        }
+      }
+    }
+  }
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+.sidebar-foot {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  margin-block-start: auto;
+  padding-inline: var(--space-2);
+
+  & .button {
+    padding-inline: var(--space-2);
+  }
+}
+
+/* narrow laptop screens: icons with the text below */
+@media (width < 1100px) {
+  .shell {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+
+    & > main {
+      padding: var(--space-5);
+    }
+  }
+  .sidebar {
+    align-items: center;
+    padding-inline: var(--space-2);
+
+    & nav {
+      inline-size: 100%;
+
+      & a {
+        flex-direction: column;
+        gap: var(--space-1);
+        padding-inline: var(--space-1);
+        font-size: 0.8125rem;
+      }
+    }
+  }
+  .brand span {
+    display: none;
+  }
+  .sidebar-foot {
+    justify-items: center;
+    padding: 0;
+
+    & .badge {
+      white-space: normal;
+      text-align: center;
+    }
+  }
+}

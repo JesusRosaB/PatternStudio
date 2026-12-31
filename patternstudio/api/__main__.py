@@ -1,0 +1,593 @@
+"""Command line of the API: ``python -m patternstudio.api serve ...``.
+
+Examples::
+
+    python -m patternstudio.api serve --embedded --db rules.db
+    python -m patternstudio.api serve --bootstrap kafka:9092 --db rules.db
+    python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 \\
+        --config-topic patternstudio.config --webhooks-topic patternstudio.webhooks
+
+``--embedded`` matches events inside the API process. Without it ``--bootstrap`` is required:
+rules and events go to Kafka and workers (``python -m patternstudio.runtime worker``) match them;
+see :mod:`patternstudio.api.kafka_backend`. ``--events-topic TOPIC=STREAM`` names the stream the
+workers give to the events topic (``default`` when omitted). ``--shared-events-topic
+TOPIC[=DEFAULT_STREAM]`` takes its place if the topic holds many streams, for workers with
+``--shared-events``. Everything else is configured by the
+``PATTERNSTUDIO_API_*`` variables (:meth:`patternstudio.api.settings.Settings.from_env`), the
+tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. The options
+to connect to Kafka (TLS, SASL) come from ``PATTERNSTUDIO_KAFKA_*`` variables or
+``--kafka-config-file`` (:mod:`patternstudio.runtime.kafka_config`). ``--db``
+wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
+
+Run one process per database file. With ``--config-topic`` instead of a database, rules, streams and
+webhooks are in that Kafka topic, and any number of processes with the same topics and
+``PATTERNSTUDIO_API_EVENT_KEY_FIELDS`` serve them (:mod:`patternstudio.api.replica`). They share the
+delivery of the webhooks through ``--webhooks-topic`` (:mod:`patternstudio.api.webhook_delivery`). A
+process with other settings ends with code 1. On SIGINT or SIGTERM the server ends the alert streams
+and waits for open requests for the dry-run timeout plus 5 s (15 s by default), then stops the
+backend and the webhooks: give a container a longer grace period (45 s). At most
+``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
+others get 503. A connection that is silent or sends its request too slowly is closed.
+
+**TLS.** ``--tls-cert FILE --tls-key FILE`` serve HTTPS only, TLS 1.2 at least: the certificate,
+with the chain up to the CA after it, and its key, in PEM form, the key without a password. A file
+that cannot be read, or a key that does not match, ends the start with code 1 and a message that
+names the file (:func:`patternstudio.api.server.tls_context`). The files are read once, at the
+start: a renewed certificate is served after a restart. Its days left are in
+``certificate_days_left`` too. The handshake has the time of a request head
+(``PATTERNSTUDIO_API_REQUEST_HEAD_TIMEOUT_S``).
+
+With Kafka, a thread asks once at the start whether the topics survive a lost broker
+(:func:`patternstudio.runtime.topic_checks.check_durability`): a warning and the metric
+``topics_not_durable`` tell if not. The server does not wait for it. The certificate files of the
+connection (``ssl.ca.location``, ``ssl.certificate.location``) are in the metric
+``certificate_days_left``, read at each scrape; below 30 days the log warns at the start and once a
+day (:mod:`patternstudio.runtime.certificates`).
+
+**Logs.** uvicorn logs an unhandled error with its traceback, and an exception message can quote
+the request. Every line therefore goes through :class:`SafeFormatter`, which writes the type of
+the error only. uvicorn's access log is off, because it would show query strings; the API's own
+access log (logger ``patternstudio.api.access``, one JSON object per line, no prefix) has none.
+
+**Import and export.** ``serve --config-topic ... --import-db FILE`` imports the rules, versions and
+streams of a SQLite database of 2.0 at the start, once (:mod:`patternstudio.api.config_transfer`);
+the file is only read. Live rules of the rules topic that the file does not hold refuse the import,
+unless ``--import-allow-removals`` takes them away. ``export-db --bootstrap ... --config-topic TOPIC
+FILE`` writes the config topic into a new database that the API of 2.0 opens, and never over an
+existing file::
+
+    python -m patternstudio.api export-db --bootstrap k1:9092 --config-topic patternstudio.config \\
+        backup.db
+
+Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
+the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import re
+import signal
+import sys
+import threading
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+# Keep this module light, and free of fastapi and uvicorn: a dry-run child process is spawned and
+# imports it again.
+from patternstudio.api.settings import Settings
+from patternstudio.api.streams import STREAM_NAME_RE
+
+if TYPE_CHECKING:
+    import ssl
+
+    from fastapi import FastAPI
+
+    from patternstudio.api.backend import Backend
+    from patternstudio.api.metrics import Metrics
+    from patternstudio.api.replica import Replica
+    from patternstudio.api.server import ApiServer
+    from patternstudio.api.webhook_delivery import WebhookDelivery
+    from patternstudio.runtime.certificates import CertificateWatch
+
+log = logging.getLogger("patternstudio.api")
+
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_NO_EXTRA = 3
+MIN_TOKEN_CHARS = 16  # shorter ones only give a warning
+DEFAULT_STREAM = "default"
+TOPIC_RE = re.compile(r"[A-Za-z0-9._-]{1,249}")  # what Kafka allows
+TRACEBACK = "Traceback (most recent call last)"
+
+
+class SafeFormatter(logging.Formatter):
+    """One line per record; of an exception only its type, never message or traceback.
+
+    Starlette hands uvicorn a failed lifespan as a formatted traceback, which is then the log
+    *message*: such a message is dropped whole. The app's lifespan logs the error type itself.
+    """
+
+    def __init__(self, fmt: str = "%(asctime)s %(levelname)s %(name)s: %(message)s") -> None:
+        super().__init__(fmt)
+
+    def format(self, record: logging.LogRecord) -> str:
+        error = record.exc_info[0] if record.exc_info else None
+        clean = logging.makeLogRecord(record.__dict__)
+        if TRACEBACK in clean.getMessage():
+            clean.msg, clean.args = "an error was logged (traceback omitted)", None
+        clean.exc_info = clean.exc_text = clean.stack_info = None
+        line = " ".join(super().format(clean).split("\n")).rstrip()
+        return line if error is None else f"{line} [{error.__name__}]"
+
+
+def _configure_logging() -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(SafeFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    # the access log is JSON lines for log shippers: no timestamp/level prefix, same leak guard
+    access = logging.StreamHandler()
+    access.setFormatter(SafeFormatter("%(message)s"))
+    access_log = logging.getLogger("patternstudio.api.access")
+    access_log.handlers[:] = [access]
+    access_log.propagate = False  # no second, prefixed copy through the root handler
+    # uncaught errors of threads would otherwise be printed with their traceback
+    threading.excepthook = lambda args: log.error("a thread died: %s", args.exc_type.__name__)
+
+
+def _port(text: str) -> int:
+    value = int(text)
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 65535, got {value}")
+    return value
+
+
+def _bootstrap(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text.strip()
+
+
+def _topic(text: str) -> str:
+    if TOPIC_RE.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(f"a topic must match {TOPIC_RE.pattern}, got {text!r}")
+    return text
+
+
+def _topic_and_stream(text: str) -> tuple[str, str]:
+    topic, sep, stream = (part.strip() for part in text.partition("="))
+    if not topic or (sep and not stream):
+        raise argparse.ArgumentTypeError(f"expected TOPIC or TOPIC=STREAM, got {text!r}")
+    if sep and STREAM_NAME_RE.fullmatch(stream) is None:
+        raise argparse.ArgumentTypeError(
+            f"a stream must match {STREAM_NAME_RE.pattern}, got {stream!r}"
+        )
+    return _topic(topic), stream or DEFAULT_STREAM
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m patternstudio.api")
+    sub = parser.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("serve", help="serve the /v2 API")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=_port, default=8000)
+    s.add_argument("--db", help="SQLite file of the rules (default: PATTERNSTUDIO_API_DB)")
+    where = s.add_mutually_exclusive_group(required=True)
+    where.add_argument("--embedded", action="store_true", help="match in this process, no Kafka")
+    where.add_argument(
+        "--bootstrap", type=_bootstrap, help="Kafka bootstrap servers HOST:PORT[,...]"
+    )
+    events = s.add_mutually_exclusive_group()
+    events.add_argument(
+        "--events-topic",
+        type=_topic_and_stream,
+        default=("patternstudio.events", DEFAULT_STREAM),
+        metavar="TOPIC[=STREAM]",
+        help="the topic holds the events of one stream (default: patternstudio.events=default)",
+    )
+    events.add_argument(
+        "--shared-events-topic",
+        type=_topic_and_stream,
+        metavar="TOPIC[=DEFAULT_STREAM]",
+        help="the topic holds the events of many streams, which one rule can join. Every worker "
+        "must already run with --shared-events for it",
+    )
+    s.add_argument("--rules-topic", type=_topic, default="patternstudio.rules")
+    s.add_argument("--alerts-topic", type=_topic, default="patternstudio.alerts")
+    s.add_argument(
+        "--config-topic",
+        type=_topic,
+        metavar="TOPIC",
+        help="compacted topic with one partition that holds rules, streams and webhooks, for "
+        "several instances; needs --bootstrap and takes the place of --db",
+    )
+    s.add_argument(
+        "--webhooks-topic",
+        type=_topic,
+        default="patternstudio.webhooks",
+        metavar="TOPIC",
+        help="with --config-topic: compacted topic that divides the webhooks among the instances "
+        "and holds how far each was delivered (default: patternstudio.webhooks)",
+    )
+    s.add_argument(
+        "--kafka-config-file",
+        metavar="FILE",
+        help="key=value lines with the options to connect to Kafka (TLS, SASL); also from "
+        "PATTERNSTUDIO_KAFKA_* variables, e.g. PATTERNSTUDIO_KAFKA_SASL_PASSWORD",
+    )
+    s.add_argument(
+        "--import-db",
+        type=Path,
+        metavar="FILE",
+        help="with --config-topic: import the rules and streams of this SQLite database of 2.0 at "
+        "the start, once; the file is only read. Once imported, the file is not needed",
+    )
+    s.add_argument(
+        "--import-allow-removals",
+        action="store_true",
+        help="with --import-db: take away the live rules of the rules topic that the file does not "
+        "hold, instead of refusing the import",
+    )
+    s.add_argument(
+        "--tls-cert",
+        type=Path,
+        metavar="FILE",
+        help="serve HTTPS with this certificate, in PEM form, followed by the chain up to the CA; "
+        "needs --tls-key",
+    )
+    s.add_argument(
+        "--tls-key",
+        type=Path,
+        metavar="FILE",
+        help="the private key of --tls-cert, in PEM form and without a password; mode 600",
+    )
+    e = sub.add_parser("export-db", help="write the config topic into a new SQLite database")
+    e.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
+    e.add_argument("--config-topic", type=_topic, required=True, metavar="TOPIC")
+    e.add_argument(
+        "--kafka-config-file",
+        metavar="FILE",
+        help="key=value lines with the options to connect to Kafka (TLS, SASL)",
+    )
+    e.add_argument("file", type=Path, metavar="FILE", help="a file that does not exist yet")
+    return parser
+
+
+def graceful_timeout_s(settings: Settings) -> int:
+    """How long a stopping server waits for open requests: longer than a dry-run or
+    an ingestion may take."""
+    return math.ceil(max(settings.dryrun_timeout_s, settings.ingest_timeout_s)) + 5
+
+
+def events_source(args: argparse.Namespace) -> tuple[str, str, bool]:
+    """The events topic, its (default) stream, and whether it holds others too."""
+    topic, stream = args.shared_events_topic or args.events_topic
+    return topic, stream, args.shared_events_topic is not None
+
+
+def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
+    """Why ``--config-topic`` does not fit the other arguments."""
+    if args.import_db is not None:
+        if args.config_topic is None:
+            return "--import-db needs --config-topic: it imports into the config topic"
+    elif args.import_allow_removals:
+        return "--import-allow-removals needs --import-db"
+    if args.config_topic is None:
+        return None
+    if args.embedded:
+        return "--config-topic needs --bootstrap"
+    if args.db is not None:
+        return "--config-topic and --db exclude each other: the state is in one place"
+    if settings.db_path not in ("", ":memory:"):
+        return (
+            "--config-topic and PATTERNSTUDIO_API_DB exclude each other: the state is in one place"
+        )
+    events_topic, _, shared = events_source(args)
+    events_option = "--shared-events-topic" if shared else "--events-topic"
+    others = {
+        events_option: events_topic,
+        "--rules-topic": args.rules_topic,
+        "--alerts-topic": args.alerts_topic,
+        "--webhooks-topic": args.webhooks_topic,
+    }
+    same = [option for option, topic in others.items() if topic == args.config_topic]
+    if same:
+        return f"--config-topic and {same[0]} name the same topic"
+    webhooks_topic = others.pop("--webhooks-topic")
+    same = [option for option, topic in others.items() if topic == webhooks_topic]
+    return f"--webhooks-topic and {same[0]} name the same topic" if same else None
+
+
+def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | None:
+    """What keeps the state in Kafka, or ``None`` without ``--config-topic``."""
+    if args.config_topic is None:
+        return None
+    from patternstudio.api.replica import connect
+    from patternstudio.runtime.kafka_config import connection_config
+
+    topic, stream, shared = events_source(args)
+    return connect(
+        args.bootstrap,
+        config_topic=args.config_topic,
+        rules_topic=args.rules_topic,
+        events_topic=topic,
+        default_stream=stream,
+        shared=shared,
+        event_key_fields=settings.event_key_fields,
+        max_versions=settings.max_rule_versions,
+        timeout_s=settings.rule_lock_timeout_s,
+        client_config=connection_config(args.kafka_config_file),
+        import_from=args.import_db,
+        import_allow_removals=args.import_allow_removals,
+        max_text_len=settings.max_event_string_len,
+    )
+
+
+def build_backend(
+    args: argparse.Namespace, settings: Settings, replica: Replica | None = None
+) -> Backend | None:
+    """The Kafka backend, or ``None`` for the embedded one that ``create_app`` makes."""
+    if args.embedded:
+        return None
+    from patternstudio.api.kafka_backend import KafkaBackend
+    from patternstudio.runtime.kafka_config import connection_config
+
+    topic, stream, shared = events_source(args)
+    return KafkaBackend(
+        args.bootstrap,
+        events_topic=topic,
+        rules_topic=args.rules_topic,
+        alerts_topic=args.alerts_topic,
+        stream=stream,
+        shared=shared,
+        event_key_fields=settings.event_key_fields,
+        alert_buffer=settings.alert_buffer,
+        alert_buffer_bytes=settings.alert_buffer_bytes,
+        max_regex_field_len=settings.max_event_string_len,
+        ingest_timeout_s=settings.ingest_timeout_s,
+        max_late_requests=max(1, settings.ingest_places // 2),
+        max_ingest_bytes=settings.max_ingest_bytes,
+        client_config=connection_config(args.kafka_config_file),
+        rules_from=None if replica is None else replica.state,
+    )
+
+
+def build_delivery(
+    args: argparse.Namespace, settings: Settings, replica: Replica | None, backend: Backend | None
+) -> WebhookDelivery | None:
+    """What delivers the webhooks of the config topic; ``None`` without ``--config-topic``."""
+    if replica is None or backend is None:
+        return None
+    from patternstudio.api import webhook_delivery
+    from patternstudio.api.alert_log import AlertLog
+    from patternstudio.runtime.kafka_config import connection_config
+
+    alerts = backend.alerts()
+    if not isinstance(alerts, AlertLog):  # it is one if the backend takes the rules from Kafka
+        return None
+    return webhook_delivery.WebhookDelivery(
+        args.bootstrap,
+        args.webhooks_topic,
+        alerts,
+        replica.state,
+        config_topic=args.config_topic,
+        confirmed_age_s=replica.confirmed_age_s,
+        allow_private=settings.allow_private_webhooks,
+        use_env_proxy=settings.webhook_use_env_proxy,
+        client_config=connection_config(args.kafka_config_file),
+    )
+
+
+CLUSTER_TIMEOUT_S = 5.0
+
+
+def start_durability_check(
+    args: argparse.Namespace, metrics: Metrics, stopped: threading.Event
+) -> None:
+    """Checks the topics in a thread of its own, because Kafka may not answer yet."""
+    from patternstudio.runtime.kafka_config import connection_config
+    from patternstudio.runtime.topic_checks import ask_cluster, check_durability
+
+    config = connection_config(args.kafka_config_file)
+    describe = ask_cluster(args.bootstrap, config, CLUSTER_TIMEOUT_S)
+    topics = [events_source(args)[0], args.rules_topic, args.alerts_topic]
+    if args.config_topic is not None:
+        topics += [args.config_topic, args.webhooks_topic]
+
+    def check() -> None:
+        metrics.topics_not_durable = check_durability(
+            topics, describe, stop=stopped.is_set, sleep=stopped.wait
+        )
+
+    threading.Thread(target=check, name="durability", daemon=True).start()
+
+
+def start_certificate_watch(args: argparse.Namespace, metrics: Metrics) -> CertificateWatch | None:
+    """The certificate files of the connection to Kafka and of ``--tls-cert`` in the metrics, and a
+    warning now and once a day for one that ends within 30 days. ``None`` if there are none."""
+    tls = [] if args.tls_cert is None else [args.tls_cert]
+    if args.embedded and not tls:
+        return None
+    from patternstudio.runtime.certificates import CertificateWatch, certificate_files
+
+    configs = []
+    if not args.embedded:
+        from patternstudio.runtime.kafka_config import connection_config
+
+        configs.append(connection_config(args.kafka_config_file))
+    watch = CertificateWatch(certificate_files(configs, extra=tls))
+    metrics.certificates = watch
+    watch.start()
+    return watch
+
+
+def build_server(
+    app: FastAPI, settings: Settings, *, host: str, port: int, tls: ssl.SSLContext | None
+) -> ApiServer:
+    """The server of ``serve``, with its limits."""
+    import uvicorn
+
+    from patternstudio.api.server import ApiServer
+
+    return ApiServer(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_config=None,  # ours, see SafeFormatter
+            access_log=False,
+            lifespan="on",
+            http="h11",  # the protocol whose slow connections ApiServer closes
+            loop="asyncio",  # whose TLS handshake ApiServer limits, also where uvloop is installed
+            limit_concurrency=settings.max_connections,
+            timeout_keep_alive=settings.keep_alive_s,
+            timeout_graceful_shutdown=graceful_timeout_s(settings),
+        ),
+        head_timeout_s=settings.request_head_timeout_s,
+        body_timeout_s=settings.request_body_timeout_s,
+        read_timeout_s=settings.response_read_timeout_s,
+        tls=tls,
+    )
+
+
+def serve(args: argparse.Namespace, settings: Settings) -> int:
+    """Run the server until a signal; returns the exit code (see the module doc)."""
+    from patternstudio.runtime.kafka import KafkaUnavailableError
+    from patternstudio.runtime.kafka_config import connection_config, principal, refused_config
+
+    try:
+        from patternstudio.api.app import create_app
+        from patternstudio.api.server import TlsFileError, tls_context
+    except ImportError:
+        print("error: the API needs pip install patternstudio[api]", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    import sqlite3
+
+    from patternstudio.api.store import StoreError
+
+    _configure_logging()
+    tls = None
+    if args.tls_cert is not None:
+        try:
+            tls = tls_context(args.tls_cert, args.tls_key)
+        except TlsFileError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
+    if not settings.tokens and not settings.auth_disabled:
+        log.warning("PATTERNSTUDIO_API_TOKENS is not set: every request but health gets 401")
+    if settings.auth_disabled:
+        log.warning("PATTERNSTUDIO_API_AUTH_DISABLED is set: every route is open, without a token")
+    elif any(len(token) < MIN_TOKEN_CHARS for token in settings.tokens):
+        log.warning("a token has less than %d characters: use long random ones", MIN_TOKEN_CHARS)
+    if settings.db_path == ":memory:" and args.config_topic is None:
+        log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
+    try:
+        if not args.embedded:  # the brokers' answer to a wrong password does not say whose it is
+            user = principal(connection_config(args.kafka_config_file))
+            log.info("connecting to Kafka at %s as %s", args.bootstrap, user)
+        replica = build_replica(args, settings)
+        backend = build_backend(args, settings, replica)
+        delivery = build_delivery(args, settings, replica, backend)
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    except ValueError as exc:  # of the Kafka options; names no value
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # the client library refused an option
+        why = refused_config(exc, connection_config(args.kafka_config_file))
+        if why is None:
+            raise
+        print(f"error: {why}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        app = create_app(settings, backend=backend, replica=replica, delivery=delivery)
+    except (sqlite3.Error, StoreError) as exc:
+        log.error("the rule database could not be opened: %s", type(exc).__name__)
+        return EXIT_FAILURE
+    server = build_server(app, settings, host=args.host, port=args.port, tls=tls)
+
+    def on_signal(signum: int, frame: object) -> None:
+        server.should_exit = True
+        if replica is not None:
+            replica.cancel()  # before uvicorn has its own handlers; see ApiServer.handle_exit
+
+    # uvicorn has its own handlers while it serves; after a clean stop it restores these and
+    # raises the signal again, which must not turn the exit code into a failure
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
+    stopped = threading.Event()
+    if not args.embedded:
+        start_durability_check(args, app.state.metrics, stopped)
+    certificates = start_certificate_watch(args, app.state.metrics)
+    # A start that a signal ended is a clean stop. When a start fails, newer versions of uvicorn
+    # raise SystemExit with codes of their own (its 3 is not ours); older ones, like 0.30, return
+    ended = False
+    try:
+        server.run()
+    except SystemExit:
+        ended = True
+    finally:
+        stopped.set()
+        if certificates is not None:
+            certificates.stop()
+    cancelled = replica is not None and replica.cancelled  # by a signal, during the start
+    return EXIT_OK if cancelled or (server.started and not ended) else EXIT_FAILURE
+
+
+def export(args: argparse.Namespace) -> int:
+    """``export-db``; returns the exit code."""
+    import sqlite3
+
+    from patternstudio.api import config_transfer
+    from patternstudio.runtime.contracts import SourceError
+    from patternstudio.runtime.kafka import KafkaUnavailableError
+    from patternstudio.runtime.kafka_config import connection_config
+
+    _configure_logging()
+    path: Path = args.file
+    if path.exists():
+        print(f"error: {path} exists; the export writes a new file only", file=sys.stderr)
+        return EXIT_FAILURE
+    try:
+        config = connection_config(args.kafka_config_file)
+        config_transfer.export_topic(args.bootstrap, args.config_topic, path, config=config)
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_EXTRA
+    except ValueError as exc:  # of the Kafka options; names no value
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (config_transfer.ExportRefused, SourceError, OSError, sqlite3.Error) as exc:
+        log.error("the export failed: %s", exc)
+        return EXIT_FAILURE
+    return EXIT_OK
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)  # exits with 2 on invalid arguments
+    if args.command == "export-db":
+        return export(args)
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:  # names the variable, not its value
+        parser.error(str(exc))
+    if args.db is not None:
+        settings = replace(settings, db_path=args.db)
+    problem = topic_problem(args, settings)
+    if problem is not None:
+        parser.error(problem)
+    if (args.tls_cert is None) != (args.tls_key is None):
+        parser.error("--tls-cert and --tls-key go together")
+    return serve(args, settings)
+
+
+if __name__ == "__main__":  # required: dry-run children are spawned and import this module
+    sys.exit(main())

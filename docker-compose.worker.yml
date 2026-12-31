@@ -1,0 +1,75 @@
+# PatternStudio v2 on several machines, EVERY OTHER machine: workers that join the stack of the first one.
+# The first machine runs docker-compose.runtime.yml with docker-compose.cluster.yml. The steps are in
+# docs/runtime.md, "Workers on several machines". This is what docker-compose-slave.yml was in version 1.
+#
+#   # ca.pem, copied from the first machine, is next to this file
+#   export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
+#   export PATTERNSTUDIO_CLUSTER_PASSWORD=...           # the one of the first machine
+#   docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+#
+# For the three machines of docker-compose.ha.yml, take the values from the worker.env that deploy/ha/new-cluster.sh
+# writes: PATTERNSTUDIO_BOOTSTRAP then has three addresses, so that the workers go on without any one of them, and
+# PATTERNSTUDIO_CLUSTER_USER is worker (docs/high-availability.md, "Adding workers").
+#
+# The workers need nothing else: rules, events and state come from Kafka, and they connect to it, never
+# the other way round. They are in the same group as the workers of the first machine, so Kafka divides
+# the partitions among all of them. More workers than partitions of the events topic leave some idle:
+# it has 3, or PATTERNSTUDIO_EVENT_PARTITIONS at the first start of the first machine. "--scale" takes up to
+# 10 on one machine, because of the ports at the end of this file; give a wider range for more. Stop a machine
+# whenever you want: its partitions move, with their state, to the others.
+#
+# The clocks of the machines should be synchronised (NTP). Use the same version of PatternStudio, and
+# the same options below as the first machine: a partition can move to any worker.
+
+# Docker keeps the logs of a container for ever unless a size is given
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
+services:
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.runtime
+    image: patternstudio-runtime:dev
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true  # only /tmp can be written
+    tmpfs: [/tmp]
+    mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
+    logging: *logging
+    # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
+    # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
+    environment:
+      PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL: SASL_SSL
+      PATTERNSTUDIO_KAFKA_SASL_MECHANISM: PLAIN
+      PATTERNSTUDIO_KAFKA_SASL_USERNAME: ${PATTERNSTUDIO_CLUSTER_USER:-patternstudio}  # worker, with docker-compose.ha.yml
+      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_CLUSTER_PASSWORD:?use the password of the first machine, or of the user worker}
+      PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION: /certs/ca.pem
+    command:
+      - worker
+      - --bootstrap=${PATTERNSTUDIO_BOOTSTRAP:?HOST:9094 of the first machine, or of all three with commas}
+      - --shared-events=patternstudio.events=default
+      - --state-topic=patternstudio.state
+      - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # the same as on the first machine
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --consumer-config=session.timeout.ms=10000
+    volumes:
+      - type: bind  # fails if the file is missing, instead of making a directory
+        source: ${PATTERNSTUDIO_CA_FILE:-./ca.pem}
+        target: /certs/ca.pem
+        read_only: true
+    ports:
+      - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics

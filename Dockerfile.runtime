@@ -1,0 +1,21 @@
+# PatternStudio v2 runtime worker (pure-Python engine + confluent-kafka adapter).
+# The digest makes two builds start from the same image. To update it: docker pull python:3.12-slim
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY patternstudio ./patternstudio
+# this version of confluent-kafka is the one that was tested against broker restarts (pyproject.toml)
+RUN pip install --no-cache-dir ".[kafka]" "confluent-kafka==2.15.1" \
+    && useradd --create-home --uid 10001 patternstudio \
+    && mkdir -p /state && chown patternstudio /state
+
+USER patternstudio
+VOLUME ["/state"]
+EXPOSE 9100
+
+ENTRYPOINT ["python", "-m", "patternstudio.runtime"]
+CMD ["worker", "--help"]

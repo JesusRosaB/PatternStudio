@@ -1,0 +1,297 @@
+"""``/v2/rules`` CRUD, enable/disable and version history."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal, TypedDict
+from urllib.parse import quote
+
+from fastapi import APIRouter, Body, Query, Request, Response
+from fastapi import Path as PathParam
+from pydantic import BaseModel, ConfigDict
+
+from patternstudio.api.changes import Change, Done
+from patternstudio.api.context import (
+    ApiContext,
+    config_read,
+    ensure_runnable,
+    ensure_safe_regex,
+    log,
+    position_headers,
+    store_errors,
+)
+from patternstudio.api.errors import ApiError
+from patternstudio.api.messages import lang_of, translate
+from patternstudio.api.schemas import (
+    RuleChangeOut,
+    RuleId,
+    StoredRuleOut,
+    VersionOut,
+    parse_rule_payload,
+    stored_out,
+)
+from patternstudio.api.store import (
+    InvalidVersion,
+    RuleNotFound,
+    RuleStore,
+    RuleVersion,
+    StoredRule,
+    UnreadableRule,
+)
+from patternstudio.explain import Explanation, Lang, explain
+from patternstudio.ir.models import Rule
+
+
+class RuleListOut(TypedDict):
+    rules: list[StoredRuleOut]
+    next_after: str | None
+
+
+class VersionListOut(TypedDict):
+    versions: list[VersionOut]
+    next_before: int | None
+
+
+class ExplainOut(TypedDict):
+    summary: str
+    steps: list[str]
+    notes: list[str]
+
+
+class ExplainBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rule: Any
+    lang: Literal["en", "es"] = "en"
+
+
+def _explain_out(e: Explanation) -> ExplainOut:
+    return {"summary": e.summary, "steps": list(e.steps), "notes": list(e.notes)}
+
+
+Payload = Annotated[Any, Body()]
+MAX_VERSION_NO = 2_147_483_647
+MAX_VERSION_PAGE = 100
+_INT64 = 2**63 - 1
+VersionNo = Annotated[int, PathParam(ge=1, le=MAX_VERSION_NO)]
+
+
+def _version_out(v: RuleVersion | InvalidVersion, lang: Lang) -> VersionOut:
+    return {
+        "version": v.version,
+        "created_at_ms": v.created_at_ms,
+        "note": v.note,
+        "rule": v.document if isinstance(v, InvalidVersion) else v.rule.model_dump(mode="json"),
+        "invalid": translate(v.reason, lang) if isinstance(v, InvalidVersion) else None,
+    }
+
+
+def _changed(done: Done[StoredRule], response: Response) -> RuleChangeOut:
+    """The answer of a rule change. ``rules_position`` can be compared with
+    ``patternstudio_rule_feed_position`` of the workers; ``None`` when nothing was written to the
+    rules topic, or without one."""
+    response.headers.update(position_headers(done))
+    return {**stored_out(done.value), "rules_position": done.rules_position}
+
+
+def build_rules_router(ctx: ApiContext) -> APIRouter:
+    router = APIRouter(prefix="/v2", tags=["rules"])
+    reads = [config_read(ctx)]
+
+    @router.post("/rules", status_code=201, response_model=RuleChangeOut)
+    def create_rule(payload: Payload, response: Response) -> RuleChangeOut:
+        rule = parse_rule_payload(payload, ctx.settings)
+        ensure_safe_regex(rule, ctx.settings)
+        if rule.enabled:
+            ensure_runnable(ctx, rule)
+
+        def work(change: Change) -> StoredRule:
+            with store_errors():
+                if change.rules.count() >= ctx.settings.max_rules:
+                    raise ApiError(
+                        409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
+                    )
+                stored = change.rules.create(rule)
+            return change.publish(stored)
+
+        done = ctx.changes.run(work)
+        response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
+        return _changed(done, response)
+
+    @router.get("/rules", response_model=RuleListOut, dependencies=reads)
+    def list_rules(
+        request: Request,
+        enabled: bool | None = None,
+        tag: Annotated[str | None, Query(max_length=128)] = None,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+        after: Annotated[str | None, Query(max_length=128)] = None,
+    ) -> RuleListOut:
+        """The stored rules by id. ``invalid`` says why this release refuses a rule that an older
+        one stored; it does not run and must be replaced or deleted."""
+        with store_errors():
+            items = ctx.store.list(enabled=enabled, tag=tag, limit=limit, after=after)
+        more = len(items) == limit
+        return {
+            "rules": [stored_out(s, lang_of(request)) for s in items],
+            "next_after": items[-1].rule_id if more and items else None,
+        }
+
+    @router.post("/explain", response_model=ExplainOut)
+    def explain_payload(body: ExplainBody) -> ExplainOut:
+        """Read-only: parses like validate (same hardening), never stores or deploys."""
+        rule = parse_rule_payload(body.rule, ctx.settings)
+        ensure_safe_regex(rule, ctx.settings)
+        return _explain_out(explain(rule, body.lang))
+
+    @router.get("/rules/{rule_id}/explain", response_model=ExplainOut, dependencies=reads)
+    def explain_stored(
+        rule_id: RuleId, lang: Annotated[Literal["en", "es"], Query()] = "en"
+    ) -> ExplainOut:
+        with store_errors():
+            stored = ctx.store.get(rule_id)
+        return _explain_out(explain(stored.rule, lang))
+
+    @router.get("/rules/{rule_id}", response_model=StoredRuleOut, dependencies=reads)
+    def get_rule(rule_id: RuleId) -> StoredRuleOut:
+        with store_errors():
+            return stored_out(ctx.store.get(rule_id))
+
+    def _ensure_unchanged(
+        rules: RuleStore, rule: Rule, version: int | None, updated_at_ms: int | None
+    ) -> None:
+        """409 when the stored rule is not the one that the client started from."""
+        now = rules.stamp(rule.id)
+        if version in (None, now[0]) and updated_at_ms in (None, now[1]):
+            return
+        try:
+            # as text, like the store: for Python the values true, 1 and 1.0 are equal
+            if rules.get(rule.id).rule.model_dump_json() == rule.model_dump_json():
+                return  # the change is there already: the answer to an earlier try was lost
+        except UnreadableRule:
+            pass
+        raise ApiError(
+            409,
+            "version_conflict",
+            "the stored rule has changed since the given version",
+            {"version": now[0], "updated_at_ms": now[1]},
+        )
+
+    @router.put("/rules/{rule_id}", response_model=RuleChangeOut)
+    def replace_rule(
+        rule_id: RuleId,
+        payload: Payload,
+        response: Response,
+        expected_version: Annotated[int | None, Query(ge=1, le=MAX_VERSION_NO)] = None,
+        expected_updated_at_ms: Annotated[int | None, Query(ge=0, le=_INT64)] = None,
+    ) -> RuleChangeOut:
+        """Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from
+        the stored rule, only if it has not changed since: else 409 ``version_conflict``."""
+        rule = parse_rule_payload(payload, ctx.settings)
+        if rule.id != rule_id:
+            raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
+        ensure_safe_regex(rule, ctx.settings)
+        if rule.enabled:
+            ensure_runnable(ctx, rule)
+
+        def work(change: Change) -> StoredRule:
+            with store_errors():
+                if expected_version is not None or expected_updated_at_ms is not None:
+                    _ensure_unchanged(change.rules, rule, expected_version, expected_updated_at_ms)
+                stored = change.rules.replace(rule)
+            return change.publish(stored)
+
+        return _changed(ctx.changes.run(work), response)
+
+    @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
+    def delete_rule(rule_id: RuleId) -> Response:
+        """Delete the rule. After a 502 the rule is gone from the store but its removal from
+        the runtime is still pending: the same DELETE tries again, and so does every startup."""
+
+        def work(change: Change) -> None:
+            with store_errors():
+                try:
+                    change.rules.delete(rule_id)
+                except RuleNotFound:
+                    if rule_id not in change.rules.pending_removals():
+                        raise
+            try:
+                change.unpublish(rule_id)
+            except Exception as exc:  # noqa: BLE001 - see publish(): rule is already deleted
+                log.error("deployer remove failed for deleted rule: %s", type(exc).__name__)
+                raise ApiError(
+                    502,
+                    "deploy_failed",
+                    "the rule was deleted but removing it from the runtime failed",
+                    {
+                        "rule_id": rule_id,
+                        "deleted": True,
+                        "note": "the runtime may still hold the rule; repeat the DELETE to "
+                        "retry (the next startup retries too)",
+                    },
+                ) from None
+
+        done = ctx.changes.run(work)
+        return Response(status_code=204, headers=position_headers(done))
+
+    def _set_enabled(rule_id: str, enabled: bool, response: Response) -> RuleChangeOut:
+        def work(change: Change) -> StoredRule:
+            with store_errors():
+                rule = change.rules.get(rule_id).rule  # an unreadable one: refused before the write
+            if enabled:
+                ensure_safe_regex(rule, ctx.settings)  # it may have been stored under older limits
+                ensure_runnable(ctx, rule)
+            with store_errors():
+                stored = change.rules.set_enabled(rule_id, enabled)
+            return change.publish(stored)
+
+        return _changed(ctx.changes.run(work), response)
+
+    @router.post("/rules/{rule_id}/enable", response_model=RuleChangeOut)
+    def enable_rule(rule_id: RuleId, response: Response) -> RuleChangeOut:
+        return _set_enabled(rule_id, True, response)
+
+    @router.post("/rules/{rule_id}/disable", response_model=RuleChangeOut)
+    def disable_rule(rule_id: RuleId, response: Response) -> RuleChangeOut:
+        return _set_enabled(rule_id, False, response)
+
+    @router.get("/rules/{rule_id}/versions", response_model=VersionListOut, dependencies=reads)
+    def list_versions(
+        request: Request,
+        rule_id: RuleId,
+        limit: Annotated[int, Query(ge=1, le=MAX_VERSION_PAGE)] = 20,
+        before: Annotated[int | None, Query(ge=1, le=MAX_VERSION_NO)] = None,
+    ) -> VersionListOut:
+        """The stored versions, newest first. ``next_before`` is the ``before`` of the next page.
+
+        Only the newest versions of a rule are kept (``MAX_RULE_VERSIONS`` of the deployment)."""
+        with store_errors():
+            found = ctx.store.versions(rule_id, limit=limit + 1, before=before)
+        page = found[-limit:][::-1]
+        return {
+            "versions": [_version_out(v, lang_of(request)) for v in page],
+            "next_before": page[-1].version if len(found) > limit else None,
+        }
+
+    @router.get(
+        "/rules/{rule_id}/versions/{version}", response_model=VersionOut, dependencies=reads
+    )
+    def get_version(rule_id: RuleId, version: VersionNo, request: Request) -> VersionOut:
+        with store_errors():
+            return _version_out(ctx.store.get_version(rule_id, version), lang_of(request))
+
+    @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=RuleChangeOut)
+    def restore_version(rule_id: RuleId, version: VersionNo, response: Response) -> RuleChangeOut:
+        def work(change: Change) -> StoredRule:
+            with store_errors():
+                old = change.rules.get_version(rule_id, version)
+                enabled = change.rules.is_enabled(rule_id)  # the current rule may be unreadable
+            # restore the rule body only: the current enabled flag is kept
+            rule = old.rule.model_copy(update={"enabled": enabled}, deep=True)
+            ensure_safe_regex(rule, ctx.settings)
+            if rule.enabled:
+                ensure_runnable(ctx, rule)
+            with store_errors():
+                stored = change.rules.replace(rule, note=f"restore of version {version}")
+            return change.publish(stored)
+
+        return _changed(ctx.changes.run(work), response)
+
+    return router

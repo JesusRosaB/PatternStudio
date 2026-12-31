@@ -1,0 +1,33 @@
+# keep the runtime image build context small and free of local state
+.git
+.gitignore
+.superpowers
+.venv
+venv
+**/venv*
+**/.venv*
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.hypothesis
+node_modules
+**/node_modules
+# the source of the web console: the image uses the built files in patternstudio/api/ui
+ui
+frontend
+tests/benchmarks/results
+tests/benchmarks/env.*
+.env
+.env.*
+*.log
+*.db
+*.db-*
+ca.pem
+pki
+env
+# local to one machine, never part of an image
+devices.json
+.claude

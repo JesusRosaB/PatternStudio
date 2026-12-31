@@ -1,0 +1,97 @@
+# Three Kafka brokers for the integration tests, with one network that can be cut. Only for tests.
+#
+#   docker compose -f tests/integration/docker-compose.three.yml up -d
+#   python tests/integration/cluster.py          # waits until the three are in sync
+#   export PATTERNSTUDIO_CLUSTER=1
+#   export PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094
+#   python -m pytest -m integration tests/integration
+#   docker compose -f tests/integration/docker-compose.three.yml down -v
+#
+# Network "brokers" carries replication and the controllers, "clients" the published ports. Off
+# "brokers", a node is cut off from the others and still answers clients: cluster.py does that. The
+# names broker1 to broker3 exist only on "brokers", so that nothing goes around the cut.
+# A client that starts at the listener PROXIED is sent on to 127.0.0.1:28192 to 28194, where nothing
+# is: a test puts a proxy there to cut off that client alone (test_replicated_webhooks.py). All
+# ports are below those that Linux takes for outgoing connections (32768 and up): the proxy binds
+# late, and a broker that a test stops needs its published ports again when it starts.
+# KAFKA_IMAGE names another version. From Kafka 3.9 on, set KAFKA_ADVERTISE_CONTROLLERS=1 too: such a
+# controller tells the others an address of its own, by default the host name of the container, which
+# Docker resolves on "clients" as well, and a follower then still reaches a leader that is cut off.
+# Kafka 3.8 refuses a controller listener among the advertised ones.
+
+name: patternstudio-three
+
+x-labels: &labels
+  patternstudio-lab: "1"
+
+x-broker: &broker
+  image: ${KAFKA_IMAGE:-apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069}
+  labels: *labels
+  restart: "no"  # a killed broker stays down until the test starts it
+  mem_limit: 1g
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+x-environment: &environment
+  CLUSTER_ID: ps-three-brokers-test0
+  KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,BROKERS:PLAINTEXT,CLIENTS:PLAINTEXT,PROXIED:PLAINTEXT
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: BROKERS
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@broker1:9093,2@broker2:9093,3@broker3:9093
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_AUTO_LEADER_REBALANCE_ENABLE: "false"  # leaders move only when a test, or a fault, moves them
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+services:
+  kafka1:
+    <<: *broker
+    environment:
+      <<: *environment
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:27092,PROXIED://:28092
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker1:9092,CLIENTS://127.0.0.1:27092,PROXIED://127.0.0.1:28192${KAFKA_ADVERTISE_CONTROLLERS:+,CONTROLLER://broker1:9093}
+    networks:
+      brokers: {aliases: [broker1]}
+      clients: {}
+    ports: ["127.0.0.1:27092:27092", "127.0.0.1:28092:28092"]
+
+  kafka2:
+    <<: *broker
+    environment:
+      <<: *environment
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:27093,PROXIED://:28093
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker2:9092,CLIENTS://127.0.0.1:27093,PROXIED://127.0.0.1:28193${KAFKA_ADVERTISE_CONTROLLERS:+,CONTROLLER://broker2:9093}
+    networks:
+      brokers: {aliases: [broker2]}
+      clients: {}
+    ports: ["127.0.0.1:27093:27093", "127.0.0.1:28093:28093"]
+
+  kafka3:
+    <<: *broker
+    environment:
+      <<: *environment
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:27094,PROXIED://:28094
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker3:9092,CLIENTS://127.0.0.1:27094,PROXIED://127.0.0.1:28194${KAFKA_ADVERTISE_CONTROLLERS:+,CONTROLLER://broker3:9093}
+    networks:
+      brokers: {aliases: [broker3]}
+      clients: {}
+    ports: ["127.0.0.1:27094:27094", "127.0.0.1:28094:28094"]
+
+networks:
+  brokers:
+    internal: true  # never the way out, so the published ports do not depend on it
+    labels: *labels
+  clients:
+    labels: *labels

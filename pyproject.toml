@@ -1,0 +1,126 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "patternstudio"
+version = "2.1.0"
+description = "Complex event processing in pure Python: rules, engine, Kafka workers, HTTP API and SDK"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jesus Rosa" }]
+keywords = ["cep", "complex-event-processing", "event-processing", "kafka", "rules-engine", "streaming"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Monitoring",
+    "Typing :: Typed",
+]
+dependencies = ["pydantic>=2.8"]
+
+[project.optional-dependencies]
+# google-genai: for the test that checks our calls against the types of the real SDK.
+# ruff and mypy have an upper bound, so that a new release does not break CI by itself.
+dev = [
+    "pytest",
+    "hypothesis",
+    "pyyaml",  # tests/unit/test_ci.py reads the workflow of CI
+    "ruff>=0.17,<0.18",
+    "mypy>=2.4,<3",
+    "psutil",
+    "fastapi>=0.120",
+    "httpx>=0.28.1",
+    "uvicorn>=0.30",
+    "google-genai>=1.30",
+]
+# 2.16.0 to 2.16.2 never return from the first transaction after a broker restart. A worker recovers,
+# but it loses 15 s each time. Before you raise the limit, run tests/integration/test_broker_restart.py
+# with the new version and look for "the Kafka client did not return" in the logs of the workers.
+kafka = ["confluent-kafka>=2.4,<2.16"]
+api = ["fastapi>=0.120", "uvicorn>=0.30"]
+sdk = ["httpx>=0.28.1"]
+ai = ["google-genai>=1.30"]
+
+[project.urls]
+Homepage = "https://github.com/JesusRosaB/PatternStudio"
+Documentation = "https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md"
+Changelog = "https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CHANGELOG.md"
+Issues = "https://github.com/JesusRosaB/PatternStudio/issues"
+
+[tool.hatch.build.targets.sdist]
+# a list of what goes in: the repository also holds v1, benchmarks and local files
+include = [
+    "/patternstudio",
+    "/examples",
+    "/docs/api.md",
+    "/docs/api/openapi.json",
+    "/docs/high-availability.md",
+    "/docs/load-test.md",
+    "/docs/runtime.md",
+    "/docs/v1-compat-notes.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+    "/LICENSE",
+    "/README.es.md",
+    "/README.md",
+    "/pyproject.toml",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["patternstudio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration"]
+addopts = ["--strict-markers"]
+filterwarnings = [
+    "error",
+    # raised when the garbage collector runs, so in a test that has nothing to do with it
+    "default::ResourceWarning",
+    "default::pytest.PytestUnraisableExceptionWarning",
+]
+markers = [
+    "integration: tests requiring external services",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+extend-select = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# v1 code and tests (long expected strings) are not held to the line length
+"patternstudio/api/messages_es.py" = ["E501"]  # one message per line
+"api/**" = ["E501"]
+"datagen/**" = ["E501"]
+"flink_job/**" = ["E501"]
+"persistence/**" = ["E501"]
+"tests/**" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+
+[[tool.mypy.overrides]]
+module = [
+    "patternstudio.ir", "patternstudio.ir.*",
+    "patternstudio.engine", "patternstudio.engine.*",
+    "patternstudio.runtime", "patternstudio.runtime.*",
+    "patternstudio.api", "patternstudio.api.*",
+    "patternstudio.sdk", "patternstudio.sdk.*",
+    "patternstudio.explain", "patternstudio.nl", "patternstudio.nl.*",
+]
+strict = true
+
+[[tool.mypy.overrides]]
+# optional extras: the check must pass without them
+module = ["confluent_kafka", "confluent_kafka.*", "google", "google.*"]
+ignore_missing_imports = true

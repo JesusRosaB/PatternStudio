@@ -1,0 +1,175 @@
+#!/bin/bash
+# Makes the topics and the permissions of PatternStudio on a cluster of three brokers. The service "init" of
+# docker-compose.ha.yml runs it once; it can be repeated. A topic that exists is left as it is, and differences are
+# reported. Nothing is ever deleted. It returns when every broker knows the topics.
+#
+# With arguments it only runs that tool of Kafka as the user "broker": init.sh kafka-topics.sh --describe
+#
+# Needs BOOTSTRAP, BROKER_PASSWORD (of the user "broker") and /certs/ca.pem.
+set -euo pipefail
+
+TOOLS=/opt/kafka/bin
+REPLICAS=3
+EVENT_PARTITIONS=${EVENT_PARTITIONS:-6}
+[[ $EVENT_PARTITIONS =~ ^[1-9][0-9]*$ ]] || { echo "EVENT_PARTITIONS is not a number: $EVENT_PARTITIONS" >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+(
+  umask 077
+  cat > "$work/client" <<PROPERTIES
+security.protocol=SASL_SSL
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="broker" password="$BROKER_PASSWORD";
+ssl.truststore.type=PEM
+ssl.truststore.location=/certs/ca.pem
+default.api.timeout.ms=30000
+PROPERTIES
+)
+kafka() { local tool=$1; shift; "$TOOLS/$tool" --bootstrap-server "$BOOTSTRAP" --command-config "$work/client" "$@"; }
+if [ $# -gt 0 ]; then
+  kafka "$@"
+  exit
+fi
+
+# ------------------------------------------------------------ the brokers
+brokers=0
+for _ in $(seq 60); do
+  # one line for each broker: HOST:PORT (id: 1 rack: null) -> (
+  brokers=$(kafka kafka-broker-api-versions.sh 2> "$work/error" | grep -c '(id: ' || true)
+  [ "$brokers" -lt "$REPLICAS" ] || break
+  echo "waiting: $brokers of $REPLICAS brokers answer"
+  sleep 2
+done
+if [ "$brokers" -lt "$REPLICAS" ]; then
+  echo "ERROR: only $brokers of $REPLICAS brokers answer. The last error:" >&2
+  grep -v '^\s*at ' "$work/error" | tail -n 5 >&2 || true
+  exit 1
+fi
+
+# ------------------------------------------------------------ topics
+# name, partitions, settings. The state topic must keep its number of partitions, and so must webhooks.
+topics() {
+  # the time of an event is the one at which Kafka stored it: docs/runtime.md, "The time setting of the events topic"
+  echo "patternstudio.events $EVENT_PARTITIONS cleanup.policy=delete message.timestamp.type=LogAppendTime"
+  echo "patternstudio.rules 1 cleanup.policy=compact"
+  echo "patternstudio.alerts 3 cleanup.policy=delete"
+  echo "patternstudio.dead-letter 1 cleanup.policy=delete"
+  echo "patternstudio.state 6 cleanup.policy=compact segment.ms=600000 segment.bytes=67108864 min.cleanable.dirty.ratio=0.1"
+  echo "patternstudio.config 1 cleanup.policy=compact"
+  echo "patternstudio.webhooks 12 cleanup.policy=compact"
+}
+
+# Lines "TOPIC NAME VALUE" of the topics that exist: partitions, replicas, and the settings that are not
+# the default of Kafka. A value can have commas: cleanup.policy=compact,delete
+kafka kafka-topics.sh --describe | tr '\t' '\n' | awk '
+  /^Topic: /             { topic = $2 }
+  /^PartitionCount: /    { print topic, "partitions", $2 }
+  /^ReplicationFactor: / { print topic, "replicas", $2 }
+  /^Configs: / {
+    sub(/^Configs: */, ""); n = split($0, part, ",")
+    for (i = 1; i <= n; i++) {
+      if (part[i] ~ /^[a-z.]+=/) { if (line) print topic, line; line = part[i]; sub(/=/, " ", line) }
+      else if (part[i]) line = line "," part[i]
+    }
+    if (line) print topic, line; line = ""
+  }' > "$work/found"
+
+differences=0
+compare() {  # topic, name, expected
+  local value
+  value=$(awk -v t="$1" -v n="$2" '$1 == t && $2 == n { print $3; exit }' "$work/found")
+  case $2:$value in cleanup.policy:) value=delete;; *:) value="the default";; esac
+  [ "$value" = "$3" ] || { echo "$1: $2: $value, expected $3"; differences=$((differences + 1)); }
+}
+
+while read -r topic partitions settings; do
+  if grep -q "^$topic partitions " "$work/found"; then
+    before=$differences
+    compare "$topic" partitions "$partitions"
+    compare "$topic" replicas "$REPLICAS"
+    for setting in min.insync.replicas=2 $settings; do compare "$topic" "${setting%%=*}" "${setting#*=}"; done
+    [ "$before" != "$differences" ] || echo "$topic: exists"
+  else
+    options=()
+    for setting in min.insync.replicas=2 $settings; do options+=(--config "$setting"); done
+    kafka kafka-topics.sh --create --topic "$topic" --partitions "$partitions" \
+      --replication-factor "$REPLICAS" "${options[@]}" < /dev/null > /dev/null
+    echo "$topic: created"
+  fi
+done < <(topics)
+
+# ------------------------------------------------------------ permissions
+# docs/runtime.md, "Permissions". Describe comes with Read and Write, for topics and groups. The user "broker" needs none.
+allow() {  # user, operations with commas, then resources as kafka-acls.sh takes them
+  local user=$1 operation operations=() pattern=LITERAL kind
+  for operation in ${2//,/ }; do operations+=(--operation "$operation"); done
+  shift 2
+  kafka kafka-acls.sh --add --force --allow-principal "User:$user" "${operations[@]}" "$@" > /dev/null
+  case "$*" in *" --resource-pattern-type prefixed") pattern=PREFIXED;; esac
+  while [ $# -gt 0 ] && [ "$1" != --resource-pattern-type ]; do
+    kind=${1#--}
+    for operation in "${operations[@]}"; do
+      [ "$operation" = --operation ] || echo "User:$user ALLOW $operation ${kind//-/_} $pattern $2" >> "$work/given"
+    done
+    shift 2
+  done
+}
+permissions() {  # one line for each: USER ALLOW OPERATION KIND PATTERN NAME, and the host if it is not *
+  kafka kafka-acls.sh --list | awk '
+    function value(name) { match($0, name "=[^,)]*"); return substr($0, RSTART + length(name) + 1, RLENGTH - length(name) - 1) }
+    /ResourcePattern/ { on = value("resourceType") " " value("patternType") " " value("name") }
+    /principal=/ {
+      host = value("host")
+      print value("principal"), value("permissionType"), value("operation"), on (host == "*" ? "" : " from " host)
+    }' | sort
+}
+topic=patternstudio
+: > "$work/given"
+permissions > "$work/before"
+# Describe on the groups of readers that never join them: else each asks again for ever, and every broker logs it
+allow worker Read,Write,DescribeConfigs --topic $topic.events --topic $topic.state
+allow worker Read,DescribeConfigs --topic $topic.rules
+allow worker Write,DescribeConfigs --topic $topic.alerts --topic $topic.dead-letter
+allow worker Read --group patternstudio-worker
+allow worker Describe --group patternstudio-rules- --resource-pattern-type prefixed
+allow worker Describe --group patternstudio-worker-state-reader- --resource-pattern-type prefixed
+allow worker Write --transactional-id patternstudio-worker-state- --resource-pattern-type prefixed
+allow api Read,Write,DescribeConfigs --topic $topic.rules --topic $topic.config --topic $topic.webhooks
+allow api Write,DescribeConfigs --topic $topic.events
+allow api Read,DescribeConfigs --topic $topic.alerts
+allow api Read --group patternstudio-api- --resource-pattern-type prefixed  # the one of the webhooks too
+allow api Describe --group patternstudio-config- --resource-pattern-type prefixed
+allow api Describe --group patternstudio-rules- --resource-pattern-type prefixed
+allow api Write --transactional-id $topic.config-writer
+allow producer Write --topic $topic.events
+permissions > "$work/after"
+if cmp -s "$work/before" "$work/after"; then echo "permissions: exist"; else echo "permissions: added"; fi
+# what these users may do besides, from an older version or by hand. DescribeConfigs is DESCRIBE_CONFIGS in the list
+sed -E 's/ DescribeConfigs / DESCRIBE_CONFIGS /' "$work/given" | awk '{ $3 = toupper($3); $4 = toupper($4); print }' | sort > "$work/wanted"
+while read -r line; do
+  echo "permission that this script does not give: $line"
+  differences=$((differences + 1))
+done < <(comm -13 "$work/wanted" "$work/after" | { grep -E '^User:(worker|api|producer|\*) ' || true; })
+
+# ------------------------------------------------------------ until every broker knows the topics
+# They hear of a new topic one after the other, and a worker that joins its group in between can stay without
+# partitions. Each broker is asked for the partitions that it has on its disk: with three replicas, all of them.
+wanted=$(topics | awk '{ print $1 }' | paste -sd, -)
+total=$(kafka kafka-topics.sh --describe | awk -v names=",$wanted," '
+  /^Topic: / && /PartitionCount/ && index(names, "," $2 ",") {
+    match($0, /PartitionCount: [0-9]+/); p = substr($0, RSTART + 16, RLENGTH - 16)
+    match($0, /ReplicationFactor: [0-9]+/); sum += p * substr($0, RSTART + 19, RLENGTH - 19)
+  } END { print sum }')
+for _ in $(seq 30); do
+  known=$(kafka kafka-log-dirs.sh --describe --topic-list "$wanted" 2> /dev/null \
+    | { grep -o '"partition":"[^"]*"' || true; } | wc -l)
+  [ "$known" -lt "$total" ] || break
+  sleep 1
+done
+if [ "$known" -lt "$total" ]; then
+  echo "ERROR: the brokers have only $known of the $total replicas of the topics. Repeat this before you start the workers" >&2
+  exit 1
+fi
+[ "$differences" = 0 ] || echo "$differences differences: nothing was changed. See docs/high-availability.md, \"Topics and permissions that differ\""
+echo "done: the topics are on every broker"

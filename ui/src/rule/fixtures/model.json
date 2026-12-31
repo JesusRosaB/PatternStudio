@@ -1,0 +1,278 @@
+{
+  "fields": {
+    "Ref": {
+      "ref": {
+        "required": true
+      }
+    },
+    "Cmp": {
+      "kind": {
+        "default": "cmp"
+      },
+      "field": {
+        "required": true
+      },
+      "op": {
+        "required": true
+      },
+      "value": {
+        "default": null
+      }
+    },
+    "And": {
+      "kind": {
+        "default": "and"
+      },
+      "items": {
+        "required": true
+      }
+    },
+    "Or": {
+      "kind": {
+        "default": "or"
+      },
+      "items": {
+        "required": true
+      }
+    },
+    "Not": {
+      "kind": {
+        "default": "not"
+      },
+      "item": {
+        "required": true
+      }
+    },
+    "EventNode": {
+      "kind": {
+        "default": "event"
+      },
+      "stream": {
+        "default": "default"
+      },
+      "alias": {
+        "default": null
+      },
+      "where": {
+        "default": null
+      }
+    },
+    "Quantifier": {
+      "min": {
+        "default": 1
+      },
+      "max": {
+        "default": 1
+      },
+      "greedy": {
+        "default": true
+      },
+      "until": {
+        "default": null
+      }
+    },
+    "Step": {
+      "event": {
+        "required": true
+      },
+      "mode": {
+        "default": "match"
+      },
+      "contiguity": {
+        "default": "relaxed"
+      },
+      "quantifier": {
+        "default": null
+      }
+    },
+    "SequenceNode": {
+      "kind": {
+        "default": "sequence"
+      },
+      "steps": {
+        "required": true
+      },
+      "within_ms": {
+        "default": null
+      }
+    },
+    "WindowSpec": {
+      "type": {
+        "required": true
+      },
+      "size_ms": {
+        "default": null
+      },
+      "gap_ms": {
+        "default": null
+      }
+    },
+    "WindowNode": {
+      "kind": {
+        "default": "window"
+      },
+      "stream": {
+        "default": "default"
+      },
+      "where": {
+        "default": null
+      },
+      "window": {
+        "required": true
+      },
+      "field": {
+        "required": true
+      },
+      "agg": {
+        "required": true
+      },
+      "op": {
+        "required": true
+      },
+      "value": {
+        "required": true
+      }
+    },
+    "AllOf": {
+      "kind": {
+        "default": "all_of"
+      },
+      "items": {
+        "required": true
+      },
+      "within_ms": {
+        "default": null
+      }
+    },
+    "AnyOf": {
+      "kind": {
+        "default": "any_of"
+      },
+      "items": {
+        "required": true
+      }
+    },
+    "Rule": {
+      "ir_version": {
+        "default": 2
+      },
+      "id": {
+        "required": true
+      },
+      "name": {
+        "required": true
+      },
+      "description": {
+        "default": ""
+      },
+      "severity": {
+        "default": "info"
+      },
+      "enabled": {
+        "default": true
+      },
+      "tags": {
+        "default": []
+      },
+      "pattern": {
+        "required": true
+      },
+      "partition_by": {
+        "default": []
+      },
+      "time_semantics": {
+        "default": "processing"
+      },
+      "allowed_lateness_ms": {
+        "default": 0
+      },
+      "skip": {
+        "default": "skip_past_last"
+      },
+      "cooldown_ms": {
+        "default": 0
+      },
+      "output": {
+        "default": null
+      }
+    }
+  },
+  "choices": {
+    "WindowNode.agg": [
+      "avg",
+      "sum",
+      "max",
+      "min",
+      "count",
+      "stddev",
+      "variance",
+      "p50",
+      "p90",
+      "p95",
+      "p99",
+      "rate",
+      "delta",
+      "first",
+      "last",
+      "distinct_count"
+    ],
+    "Cmp.op": [
+      ">",
+      "<",
+      ">=",
+      "<=",
+      "==",
+      "!=",
+      "between",
+      "in",
+      "contains",
+      "starts_with",
+      "ends_with",
+      "regex",
+      "exists"
+    ],
+    "Step.mode": [
+      "match",
+      "not"
+    ],
+    "Step.contiguity": [
+      "strict",
+      "relaxed",
+      "any"
+    ],
+    "WindowSpec.type": [
+      "tumbling",
+      "sliding",
+      "session"
+    ],
+    "WindowNode.op": [
+      ">",
+      "<",
+      ">=",
+      "<=",
+      "==",
+      "!=",
+      "between",
+      "in",
+      "contains",
+      "starts_with",
+      "ends_with",
+      "regex",
+      "exists"
+    ],
+    "Rule.severity": [
+      "info",
+      "warning",
+      "critical"
+    ],
+    "Rule.time_semantics": [
+      "processing",
+      "event"
+    ],
+    "Rule.skip": [
+      "no_skip",
+      "skip_past_last",
+      "skip_to_next"
+    ]
+  }
+}

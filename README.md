@@ -1,592 +1,577 @@
-# 🎯 PatternStudio
+# PatternStudio
 
-[🇪🇸 Español](README.es.md) | [🇬🇧 English](README.md)
+[Español](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/README.es.md) | English
 
----
+PatternStudio watches streams of events and raises an alert when a pattern appears: a value that is too
+high, an average over five minutes, "three failed logins and then a successful one", "an order that
+nobody paid". You write the pattern as a rule, in a web console or as JSON, and change it while events
+flow. It is written in Python and needs no Java, Flink or Spark: one process on your computer, or workers
+over Kafka on three machines, of which any one can fail.
 
-<div align="center">
+![From a sentence to a rule, its diagram and a test with example events, in the web console](docs/images/first-rule.gif)
 
-![PatternStudio Banner](https://img.shields.io/badge/PatternStudio-v1.0-6366f1?style=for-the-badge&logo=apache-flink&logoColor=white)
-[![Apache Flink](https://img.shields.io/badge/Apache_Flink-1.18-E6526F?style=for-the-badge&logo=apache-flink&logoColor=white)](https://flink.apache.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.104-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
+> **Status: 2.1.0, Beta.** The three-node setup, the upgrade from 2.0 and the loss of a broker are covered by automated
+> unit, integration and fault tests that run in CI. Version 3.0 adds the long runs on physical machines and will mark
+> PatternStudio as stable. What is checked and what is still to do:
+> [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#what-is-not-verified).
 
-**Complex Event Processing Platform with Dynamic Pattern Deployment**
+**Contents:** [Quick start](#quick-start-in-60-seconds) · [The web console](#the-web-console) ·
+[What a rule can say](#what-a-rule-can-say) · [Modes of use](#modes-of-use) ·
+[Rules from natural language](#rules-from-natural-language) · [Configuration](#configuration) ·
+[Limits and safety](#limits-and-safety) · [Documentation](#documentation)
 
-*Create, deploy, and monitor complex event patterns in real-time without restarting your processing pipeline.*
+## Quick start in 60 seconds
 
-[🚀 Quick Start](#-quick-start) • [📖 Documentation](#-architecture) • [🎮 Examples](#-usage-examples) • [🤝 Contributing](#-contributing)
+You need Python 3.12 or later and Git. The package is not on PyPI yet, so install it from a clone.
 
-</div>
-
----
-
-## ✨ Key Features
-
-### 🎨 **Intuitive Visual Interface**
-- **4-step wizard** for creating patterns without technical knowledge
-- **6 predefined pattern types**: Simple, Tumbling, Sliding, Session, Join, Sequence
-- **Real-time alert visualization** with smooth animations
-- **Ready-to-use templates** for common use cases
-
-### 🤖 **Integrated AI Assistant**
-- Generate patterns from **natural language** using Gemini AI
-- *Example: "Detect average temperature above 75 in the last 60 seconds"*
-- Automatic conversion to validated JSON configuration
-
-### 🔥 **Hot Deploy**
-- Update rules **without restarting** the Flink cluster
-- **Broadcast State Pattern** for instant propagation
-- Automatic pattern persistence in JSON file
-
-### 📊 **Advanced Operators**
-**Comparison:**
-- Numeric: `>`, `<`, `==`, `!=`, `>=`, `<=`, `between`
-- Text: `regex`, `contains`, `starts_with`, `ends_with`, `in`
-
-**Aggregations:**
-- Statistics: `avg`, `sum`, `max`, `min`, `count`, `stddev`, `variance`
-- Percentiles: `p50`, `p90`, `p95`, `p99`
-- Advanced: `rate` (events/sec), `delta` (difference)
-
----
-
-## 🏗️ Architecture
-
-```mermaid
-graph TB
-    subgraph Frontend["🎨 Frontend (Bootstrap 5)"]
-        UI[Visual Interface]
-        Wizard[Pattern Wizard]
-        AI[AI Assistant]
-    end
-
-    subgraph Backend["⚙️ Backend (FastAPI)"]
-        API[REST API]
-        Validation[Pydantic Validation]
-        Templates[Template System]
-    end
-
-    subgraph Processing["🔥 Processing Engine"]
-        Flink[Apache Flink 1.18]
-        Engine[Pattern Engine]
-        State[Broadcast State]
-    end
-
-    subgraph Data["📦 Data Layer"]
-        Kafka[Apache Kafka]
-        DB[(Patterns DB)]
-    end
-
-    subgraph Sources["📡 Data Sources"]
-        Sensors[IoT Sensors]
-        Events[Business Events]
-        Logs[Application Logs]
-    end
-
-    UI --> Wizard
-    Wizard --> AI
-    Wizard --> API
-    AI --> API
-    API --> Validation
-    API --> Templates
-    API --> Kafka
-    API --> DB
-
-    Sources --> Kafka
-    Kafka --> Flink
-    Flink --> Engine
-    Engine --> State
-    State --> |Alerts| Frontend
-
-    style Frontend fill:#667eea
-    style Backend fill:#764ba2
-    style Processing fill:#f093fb
-    style Data fill:#4facfe
-```
-
-### 📦 System Components
-
-| Component | Technology | Port | Description |
-|-----------|-----------|------|-------------|
-| **API** | FastAPI + Pydantic | 8000 | Control plane, validation and persistence |
-| **Flink JobManager** | Apache Flink 1.18 | 8081 | Cluster coordinator |
-| **Flink TaskManager** | PyFlink | - | Processing worker |
-| **Kafka** | Apache Kafka 3.5 | 9092 | Message bus |
-| **Zookeeper** | Apache ZooKeeper | 2181 | Kafka coordination |
-| **Frontend** | Bootstrap 5 + Vanilla JS | 80 | User interface |
-
----
-
-## 🚀 Quick Start
-
-### Prerequisites
-
-- Docker >= 20.10
-- Docker Compose >= 2.0
-- 8GB available RAM (recommended)
-
-### Installation
-
-1. **Clone the repository**
-```bash
-git clone https://github.com/JesusRosaB/PatternStudio.git
-cd patternstudio
-```
-
-2. **Start the infrastructure**
-```bash
-docker-compose up -d
-```
-
-> ⏳ **Note:** First time takes ~60 seconds while downloading images and starting Kafka.
-
-3. **Check status**
-```bash
-docker-compose ps
-```
-
-You should see all services in `Up` state.
-
-4. **Deploy the Flink Job**
-```bash
-docker-compose exec jobmanager /opt/flink/bin/flink run -py /opt/flink/job.py -d
-```
-
-5. **Open the interface**
-- **Frontend:** http://localhost:8080
-- **Flink Dashboard:** http://localhost:8081
-- **API Docs:** http://localhost:8000/docs
-
----
-
-## 🌐 Deployment Modes
-
-PatternStudio supports two execution modes: **Single Node** (for development/testing) and **Distributed Cluster** (for production/performance on devices like Raspberry Pi).
-
-### Option A: Single Node (Default)
-
-The entire stack runs on a single machine. Ideal for testing on your PC.
+**1. Install.** On Linux or macOS:
 
 ```bash
-# Create your .env file with the keys
-docker compose up -d --build
+git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git
+cd PatternStudio
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[api,sdk]"
 ```
 
-### Option B: Distributed Cluster (Master-Slave) 🏗️
+On Windows, with PowerShell. With Python 3.12, `pip install -e` does not work in a folder whose path has letters such as
+`ú`; use Python 3.13 or later there, or another folder:
 
-Allows distributing processing load across multiple machines (e.g., 1 Raspberry Pi 4 as Master and 3 Raspberries as Workers).
+```powershell
+git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git
+cd PatternStudio
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[api,sdk]"
+```
 
-#### Prerequisites
-
-* All machines must be on the same local network.
-* Static IPs are recommended.
-* The source code (`flink_job/`) must be present on all worker machines.
-
-#### Step 1: Configure the Master Node (Brain)
-
-On the main machine (e.g., `192.168.1.10`), create a `.env` file with the actual IP:
+**2. Start the server.** The token is a password that you choose. The rules are kept in the file `rules.db`.
 
 ```bash
-# .env on the MASTER
-MASTER_IP=192.168.1.10
-GEMINI_API_KEY=your_api_key_here
-JOB_PARALLELISM=12
+export PATTERNSTUDIO_API_TOKENS=dev-token
+python -m patternstudio.api serve --embedded --db rules.db
 ```
 
-Start the master stack (Kafka + Zookeeper + Flink JobManager + API):
-
-```bash
-docker compose -f docker-compose-master.yml up -d --build
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+python -m patternstudio.api serve --embedded --db rules.db
 ```
 
-#### Step 2: Configure Worker Nodes (Muscle)
+**3. Make a rule and see an alert.** Open <http://127.0.0.1:8000/ui/> and enter the token, `dev-token`. Then:
 
-On each worker machine (e.g., `192.168.1.11`), copy the project folder. Create a `.env` file pointing to the master:
+1. Choose **Create the first rule** (later it is **New rule**) and the template **High temperature**: the
+   average of the last minute is above 75.
+2. Choose **Save and activate**.
+3. Choose **Test**, then **Load an example** and **Run the test**. The console writes events that fit
+   the rule, and shows the alerts that they would raise. Nothing changes on the server.
+4. Choose **Send live…** to send those events to the server, confirm, and open **See the alerts**.
 
-```bash
-# .env on the WORKER
-MASTER_IP=192.168.1.10   # Master IP
-WORKER_IP=192.168.1.11   # THIS machine's IP
+`Ctrl+C` stops the server.
+
+**Only want to look around?** This starts a demo with example rules, in memory, at
+<http://127.0.0.1:8010/ui/>. The token is `demo-token`. Its assistant is a stand-in that knows one rule, the one
+in the animation above; no AI model is called.
+
+```
+python scripts/console_demo.py
 ```
 
-Start the worker:
+## The web console
 
-```bash
-docker compose -f docker-compose-slave.yml up -d --build
-```
+The server has it at `/ui/`, in English and Spanish, light and dark. It needs no Node.js and loads nothing
+from other sites. The browser keeps the token until you close the tab.
 
-Done! The worker will automatically connect to the cluster and increase processing capacity.
+**Rules.** Search them, switch them on and off, delete them, or go back to an earlier version.
 
----
+![The list of rules, each with its severity, tags and a switch](docs/images/rules.png)
 
-## 🎮 Usage Examples
+**Editor.** Start from a sentence, a template or an empty rule. Edit it with blocks or as JSON; the diagram
+and the explanation in words follow each change. The sentence box needs an
+[AI service](#rules-from-natural-language); everything else works without one.
 
-### 1️⃣ Simple Pattern (Real-Time)
+![The rule made from a sentence: its diagram and what it does in words](docs/images/editor.png)
 
-**Use Case:** Detect critical temperature instantly
+![The same rule as blocks: its name, severity and conditions](docs/images/editor-blocks.png)
 
-**Wizard:**
-1. Select type: **Simple**
-2. Field: `temperature`
-3. Operator: `>`
-4. Value: `80`
-5. Name: "Critical Temperature"
-6. Severity: `critical`
+**Test.** Try a rule on events that you paste, or on an example that the console writes. Nothing changes on the
+server.
 
-**JSON Equivalent:**
+![The test page: three events on the left, the alert they raise on the right](docs/images/test.png)
+
+**Alerts.** They appear as they happen, with the events that caused them. Filter them by rule or severity.
+
+![The alerts page, connected live, with one alert open](docs/images/alerts.png)
+
+With [several instances](#4-three-machines) the page follows the alerts by a cursor that every instance knows, so
+it goes on where it was when a load balancer sends it to another instance. Below, the address changes from one
+instance to the other every 3 seconds (`python scripts/console_demo.py --replicated`); no alert is missing or shown
+twice:
+
+![Ten alerts arrive one by one on the alerts page while two instances take turns behind one address](docs/images/alerts-live.gif)
+
+**Settings** has the limits of the server, the descriptions of your streams, and webhooks that send each alert
+to another program.
+
+## What a rule can say
+
+| To detect | Use |
+|---|---|
+| a reading above 80 | one event with a condition |
+| an average above 240 in the last 5 minutes | a window with an aggregate |
+| three failed logins, then a successful one | a sequence with a repeated step |
+| an order without a payment in 10 minutes | a sequence with a step that must **not** happen |
+| a card used in two countries | a sequence that compares an event with an earlier one |
+| a leak and a pressure drop, in any order | `all_of` |
+| an order in one stream and its payment in another | a sequence over two streams |
+
+This is the order without a payment, as JSON:
+
 ```json
 {
-  "name": "Critical Temperature",
-  "severity": "critical",
-  "window_type": "simple",
-  "logic": {
-    "field": "temperature",
-    "operator": ">",
-    "value": 80
-  }
-}
-```
-
----
-
-### 2️⃣ Sliding Window with 95th Percentile
-
-**Use Case:** Alert if p95 latency exceeds 500ms in the last 2 minutes
-
-**Configuration:**
-```json
-{
-  "name": "High Latency (P95)",
+  "ir_version": 2,
+  "id": "unpaid-order",
+  "name": "Order without payment",
   "severity": "warning",
-  "window_type": "sliding",
-  "logic": {
-    "field": "latency_ms",
-    "window_seconds": 120,
-    "aggregator": "p95",
-    "operator": ">",
-    "value": 500
-  }
-}
-```
-
----
-
-### 3️⃣ Session Window
-
-**Use Case:** Detect more than 5 errors in a user session (30-second gap)
-
-**Configuration:**
-```json
-{
-  "name": "Error-Prone Session",
-  "severity": "warning",
-  "window_type": "session",
-  "logic": {
-    "field": "error_code",
-    "session_gap_seconds": 30,
-    "aggregator": "count",
-    "operator": ">",
-    "value": 5
-  }
-}
-```
-
----
-
-### 4️⃣ Event Join (Correlation)
-
-**Use Case:** Correlate orders with payments within 1 minute
-
-**Configuration:**
-```json
-{
-  "name": "Order with Payment",
-  "severity": "info",
-  "window_type": "join",
-  "logic": {
-    "target_event_type": "payment",
-    "join_key_field": "order_id",
-    "within_ms": 60000
-  }
-}
-```
-
----
-
-### 5️⃣ Event Sequence
-
-**Use Case:** Detect complete purchase flow (view → cart → checkout)
-
-**Configuration:**
-```json
-{
-  "name": "Complete Customer Journey",
-  "severity": "info",
-  "window_type": "sequence",
-  "logic": {
-    "within_seconds": 300,
+  "partition_by": ["order_id"],
+  "pattern": {
+    "kind": "sequence",
+    "within_ms": 600000,
     "steps": [
-      {"field": "action", "operator": "==", "value": "page_view"},
-      {"field": "action", "operator": "==", "value": "add_to_cart"},
-      {"field": "action", "operator": "==", "value": "checkout"}
+      {"event": {"kind": "event", "where": {"kind": "cmp", "field": "type", "op": "==", "value": "order"}}},
+      {"event": {"kind": "event", "where": {"kind": "cmp", "field": "type", "op": "==", "value": "payment"}}, "mode": "not"}
     ]
   }
 }
 ```
 
----
+`partition_by` keeps each order apart. For sensors or users, name the field that identifies them.
 
-### 6️⃣ Using the AI Assistant
+| | |
+|---|---|
+| Conditions | `>`, `<`, `>=`, `<=`, `==`, `!=`, `between`, `in`, `contains`, `starts_with`, `ends_with`, `regex`, `exists`, joined with `and`, `or`, `not` |
+| Windows | `tumbling` (fixed blocks of time), `sliding` (the last stretch of time), `session` (until events stop for a while) |
+| Aggregates | `avg`, `sum`, `min`, `max`, `count`, `stddev`, `variance`, `p50`, `p90`, `p95`, `p99`, `rate`, `delta`, `first`, `last`, `distinct_count` |
+| Combinations | `sequence`, `all_of`, `any_of` |
+| Alerts | a severity (`info`, `warning`, `critical`), the events that matched, and `cooldown_ms`, a silence after each alert |
 
-**Natural language prompt:**
+## Modes of use
+
+There are four ways to use it, with the same rules and the same engine:
+
+| | What runs | Good for |
+|---|---|---|
+| [**Library**](#1-library-inside-your-program) | the engine, inside your program | adding rules to a Python application |
+| [**One server**](#2-one-server) | the web console, the HTTP API and the engine in one process | trying it out, one machine |
+| [**Kafka**](#3-kafka) | the console and the API in front of Kafka, and several workers, on one or more machines | more load, events that are already in Kafka |
+| [**Three machines**](#4-three-machines) | three Kafka brokers, workers and API instances that share their rules through Kafka | production: any one machine can fail |
+
+One server keeps everything in one process. With Kafka, workers share the partitions of the events and save their
+state in Kafka, so a partition moves to another worker when one stops:
+
+```mermaid
+flowchart LR
+    subgraph one["One server"]
+        C1["console, Python client,<br>any HTTP client"] --> A1["API + engine<br>(rules in SQLite)"]
+    end
+    subgraph kafka["Kafka"]
+        C2["console, clients"] --> A2["API"]
+        P["your producers"] --> K[("Kafka: events, rules,<br>alerts, state")]
+        A2 --> K
+        K <--> W["workers, one engine<br>per partition"]
+    end
 ```
-"I want an alert if average temperature exceeds 75 degrees 
-in a sliding window of 60 seconds"
+
+On three machines every machine runs a broker, workers and an API. The APIs keep rules, versions, streams and
+webhooks in a topic of their own, so any of them takes changes and serves alerts:
+
+```mermaid
+flowchart LR
+    C["console, Python client,<br>any HTTP client"] --> LB["load balancer<br>(or the client tries each address)"]
+    subgraph m1["machine 1"]
+        A1["API"] ~~~ W1["workers"] ~~~ K1[("broker")]
+    end
+    subgraph m2["machine 2"]
+        A2["API"] ~~~ W2["workers"] ~~~ K2[("broker")]
+    end
+    subgraph m3["machine 3"]
+        A3["API"] ~~~ W3["workers"] ~~~ K3[("broker")]
+    end
+    LB --> A1 & A2 & A3
+    K1 -.-|"replicas, TLS"| K2 -.- K3
 ```
 
-**System automatically generates:**
-```json
-{
-  "name": "Sustained High Temperature",
-  "description": "Average temperature above 75°C in 60 seconds",
-  "severity": "warning",
-  "window_type": "sliding",
-  "logic": {
-    "field": "temperature",
-    "window_seconds": 60,
-    "aggregator": "avg",
-    "operator": ">",
-    "value": 75
-  }
+Install what your mode needs. Keep the quotes: some shells give brackets a meaning of their own.
+
+| Mode | Command, in the clone |
+|---|---|
+| Library | `pip install -e .` |
+| One server and the Python client | `pip install -e ".[api,sdk]"` |
+| Kafka, three machines | `pip install -e ".[api,sdk,kafka]"`, or only Docker |
+| Rules from natural language | add `ai`: `pip install -e ".[api,sdk,ai]"` |
+
+### 1. Library, inside your program
+
+You pass the events and the time; the engine returns the matches. No server, no files, no network.
+
+```python
+from patternstudio import Engine, Rule
+
+rule = Rule.model_validate({
+    "ir_version": 2,
+    "id": "two-hot",
+    "name": "Two hot readings within a minute",
+    "partition_by": ["sensor_id"],
+    "pattern": {
+        "kind": "sequence",
+        "within_ms": 60_000,
+        "steps": [{
+            "event": {"kind": "event", "alias": "hot",
+                      "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}},
+            "quantifier": {"min": 2, "max": 2},
+        }],
+    },
+})
+
+engine = Engine()
+engine.add_rule(rule)
+
+events = [
+    (1_000, {"sensor_id": "s1", "temp": 85}),
+    (2_000, {"sensor_id": "s2", "temp": 95}),
+    (3_000, {"sensor_id": "s1", "temp": 91}),
+]
+for n, (ts_ms, event) in enumerate(events):
+    for match in engine.on_event(event, ts_ms=ts_ms, event_id=str(n)):
+        print(match.rule_name, match.partition_key)
+```
+
+It prints `Two hot readings within a minute ('s1',)`. Rules that wait for something that does not happen also
+need `engine.on_watermark(ts_ms)`, which says how far time has moved on.
+[examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/examples/embedded_library.py) shows it:
+
+```
+python examples/embedded_library.py
+```
+
+### 2. One server
+
+Start it as in the [quick start](#quick-start-in-60-seconds). Besides the console, it has an HTTP API and a Python client.
+Run these in another terminal while the server is running. The pauses are for the [Kafka mode](#3-kafka); one server
+needs none.
+
+**With curl:** create a rule, send two events and read the alert.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v2/rules \
+  -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
+  -d '{"ir_version": 2, "id": "hot", "name": "Hot sensor", "severity": "critical",
+       "partition_by": ["sensor_id"],
+       "pattern": {"kind": "event",
+                   "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+sleep 1
+curl -X POST http://127.0.0.1:8000/v2/events \
+  -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
+  -d '{"stream": "default", "events": [{"sensor_id": "s1", "temp": 91}, {"sensor_id": "s2", "temp": 60}]}'
+sleep 2
+curl http://127.0.0.1:8000/v2/alerts -H "Authorization: Bearer dev-token"
+```
+
+**With PowerShell:**
+
+```powershell
+$api = "http://127.0.0.1:8000/v2"
+$auth = @{ Authorization = "Bearer dev-token" }
+
+$rule = @'
+{"ir_version": 2, "id": "hot-ps", "name": "Hot sensor (PowerShell)", "severity": "critical",
+ "partition_by": ["sensor_id"],
+ "pattern": {"kind": "event",
+             "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
+'@
+Invoke-RestMethod "$api/rules" -Method Post -Headers $auth -ContentType "application/json" -Body $rule
+Start-Sleep 1
+
+$events = '{"stream": "default", "events": [{"sensor_id": "s1", "temp": 91}, {"sensor_id": "s2", "temp": 60}]}'
+Invoke-RestMethod "$api/events" -Method Post -Headers $auth -ContentType "application/json" -Body $events
+Start-Sleep 2
+
+(Invoke-RestMethod "$api/alerts" -Headers $auth).alerts
+```
+
+**With the Python client** (activate the environment in this terminal too):
+
+```python
+import time
+
+from patternstudio.sdk import Client
+
+rule = {
+    "ir_version": 2,
+    "id": "warm-room",
+    "name": "Warm room",
+    "partition_by": ["sensor_id"],
+    "cooldown_ms": 60_000,
+    "pattern": {
+        "kind": "window",
+        "window": {"type": "sliding", "size_ms": 300_000},
+        "field": "temp",
+        "agg": "avg",
+        "op": ">",
+        "value": 26,
+    },
 }
+events = [{"sensor_id": "lab", "temp": 25}, {"sensor_id": "lab", "temp": 29}]
+
+with Client("http://127.0.0.1:8000", "dev-token") as client:
+    print(client.explain(rule)["summary"])
+    print(len(client.dry_run(rule, events)["matches"]), "alert in the test")
+    client.rules.create(rule)
+    time.sleep(1)
+    client.ingest(events)
+    time.sleep(2)
+    for alert in client.alerts(rule_id="warm-room")["alerts"]:
+        print(alert["rule_name"], alert["partition_key"], alert["details"])
 ```
 
----
+[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/examples/api_quickstart.py) is a longer tour.
 
-## 📡 REST API
-
-### Main Endpoints
-
-#### **GET** `/patterns`
-List all deployed patterns.
+**To receive alerts** in your own programs, ask for them (`GET /v2/alerts`), register a webhook (in **Settings**
+or with `POST /v2/webhooks`), or keep the live stream open:
 
 ```bash
-curl http://localhost:8000/patterns
+curl -N http://127.0.0.1:8000/v2/alerts/stream -H "Authorization: Bearer dev-token"
 ```
 
-#### **POST** `/patterns`
-Create and deploy a new pattern.
+### 3. Kafka
+
+The API writes rules and events to Kafka. Workers read them, share the partitions among themselves and write
+the alerts to a topic. If a worker stops, another one continues with its saved state. Rules change while events
+flow: in our test every worker had a change in about 0.2 s. An alert can arrive twice after a failure, with the same `match_id`.
+In processing time a rule counts by the moment at which Kafka stored an event, so events that wait while a worker is
+down count when they were stored, not when they are read.
+
+**Everything with Docker:** one broker, two workers and the API, reachable from your computer only. Stop the
+server of the quick start first, because both use port 8000. The first start builds the images.
 
 ```bash
-curl -X POST http://localhost:8000/patterns \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "Test Pattern",
-    "severity": "info",
-    "window_type": "simple",
-    "logic": {"field": "value", "operator": ">", "value": 50}
-  }'
+export PATTERNSTUDIO_API_TOKENS=dev-token
+docker compose -f docker-compose.runtime.yml up -d --build
 ```
 
-#### **DELETE** `/patterns/{pattern_id}`
-Delete a pattern.
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+docker compose -f docker-compose.runtime.yml up -d --build
+```
+
+The console is at <http://127.0.0.1:8000/ui/>, and the commands of the [previous section](#2-one-server) work here
+too. Keep their pauses: the workers get a new rule a moment after the API has answered, and an event that comes before it raises no
+alert, not even later. The alerts take a moment as well: if the list is empty, ask for them again. This stack splits
+events by `sensor_id`, so each rule needs `sensor_id` in its `partition_by`;
+`PATTERNSTUDIO_API_EVENT_KEY_FIELDS` changes that field. Its events topic holds several streams, so a rule may join
+them. The alerts are in a topic as well:
+
+```
+docker compose -f docker-compose.runtime.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic patternstudio.alerts --from-beginning --max-messages 1
+```
+
+Stop it with the first command, or with the second one to delete its data as well:
+
+```
+docker compose -f docker-compose.runtime.yml down
+docker compose -f docker-compose.runtime.yml down -v
+```
+
+**On several machines:** `docker-compose.cluster.yml` opens Kafka on the first machine, with TLS and a password, and
+`docker-compose.worker.yml` runs workers on the others. A partition moves between machines with its open
+sequences and windows. If the first machine stops, everything waits for it. The steps, for bash and PowerShell, are in
+[Workers on several machines](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#workers-on-several-machines).
+
+**With your own Kafka:** create four topics. Replace `127.0.0.1:29092` by the address of your broker, and use
+`--replication-factor 3` if you have three brokers or more. The events topic gets the time at which the broker
+stored each event (`LogAppendTime`).
+
+```
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.events --partitions 3 --replication-factor 1 --config message.timestamp.type=LogAppendTime
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.alerts --partitions 3 --replication-factor 1
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --create --topic patternstudio.state --partitions 6 --replication-factor 1 --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 --config min.cleanable.dirty.ratio=0.1
+```
+
+The rules and the state must be compacted (`cleanup.policy=compact`), or Kafka deletes them after some days; a worker checks this when it
+starts. The events topic must not be compacted. With fewer than three brokers, set `transaction.state.log.replication.factor=1` and
+`transaction.state.log.min.isr=1` in the configuration of the broker, because the state is saved in transactions.
+
+Install the `kafka` extra (`pip install -e ".[api,sdk,kafka]"`). Then start one or more workers, on as many machines as you like, and one API:
 
 ```bash
-curl -X DELETE http://localhost:8000/patterns/P-abc123
+python -m patternstudio.runtime worker --bootstrap 127.0.0.1:29092 --events patternstudio.events=default --state-topic patternstudio.state
 ```
 
-#### **POST** `/ai-generate`
-Generate a pattern using AI.
+(Workers on one machine can also share a directory: `--state-dir state` instead of `--state-topic`.) A worker ends when something
+is wrong that it cannot repair, so run it under something that starts it again, such as systemd or Docker. With
+`--shared-events` in place of `--events`, and `--shared-events-topic` for the API, one topic holds several streams.
+
+In another terminal:
 
 ```bash
-curl -X POST http://localhost:8000/ai-generate \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Detect temperature > 80"}'
+export PATTERNSTUDIO_API_TOKENS=dev-token
+export PATTERNSTUDIO_API_EVENT_KEY_FIELDS=sensor_id
+python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.db
 ```
 
-#### **GET** `/templates`
-Get predefined templates.
+```powershell
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+$env:PATTERNSTUDIO_API_EVENT_KEY_FIELDS = "sensor_id"
+python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.db
+```
+
+Your producers can write to the events topic directly: one JSON object per message, with the same key for all
+events that a rule groups together. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md) explains keys, time, TLS and
+SASL, metrics and what happens when something fails.
+
+### 4. Three machines
+
+`docker-compose.ha.yml` runs on each of three machines a Kafka broker, workers and an API, with TLS, passwords and
+permissions. When one machine fails, the others go on and nothing that they confirmed is lost; when a second one
+fails, everything waits until one of the two is back. The APIs keep rules, versions, streams and webhooks in the
+topic `patternstudio.config` (`serve --config-topic`), so each one takes changes and the others have them a moment
+later. Put a load balancer in front of them, or give the Python client all three addresses:
+
+```python
+with Client(["https://node1:8000", "https://node2:8000", "https://node3:8000"], token, verify="ca.pem", timeout_s=40) as client:
+    ...
+```
+
+`timeout_s=40` is longer than the 30 s that these APIs wait for Kafka to confirm events (`INGEST_TIMEOUT_S`); with the
+default of 15 s the client could give up before it learns which events were stored.
+
+The guide, from the certificates to a lost machine, is
+[Three machines](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/high-availability.md). It also explains
+the upgrade from 2.0, and the move from the one broker of `docker-compose.runtime.yml` to three.
+
+## Rules from natural language
+
+This is optional and off by default. With it, you can write in the console:
+
+> Three failed logins of the same user and then a successful one, all in 5 minutes. The field status is
+> failure or success
+
+Then ask for changes: "make it critical", "at most one alert every 10 minutes". The pictures above were made with
+the stand-in of the demo, which answers with one fixed rule, not with a model. Name the fields of your events, because the model does not
+know them. **Read the explanation before you save**: the model can misunderstand you. It never saves or activates a
+rule by itself.
+
+It uses Google Gemini and needs your own API key. Your sentence, and the rule to change, are sent to Google.
 
 ```bash
-curl http://localhost:8000/templates
+pip install -e ".[api,sdk,ai]"
+export PATTERNSTUDIO_API_TOKENS=dev-token
+export PATTERNSTUDIO_API_AI_PROVIDER=gemini
+export GEMINI_API_KEY=your-key
+python -m patternstudio.api serve --embedded --db rules.db
 ```
 
-#### **WebSocket** `/ws/alerts`
-Real-time alert stream.
-
-```javascript
-const ws = new WebSocket('ws://localhost:8000/ws/alerts');
-ws.onmessage = (event) => {
-  const alert = JSON.parse(event.data);
-  console.log('New alert:', alert);
-};
+```powershell
+pip install -e ".[api,sdk,ai]"
+$env:PATTERNSTUDIO_API_TOKENS = "dev-token"
+$env:PATTERNSTUDIO_API_AI_PROVIDER = "gemini"
+$env:GEMINI_API_KEY = "your-key"
+python -m patternstudio.api serve --embedded --db rules.db
 ```
 
----
+The same from Python:
 
-## 🔧 Configuration
+```python
+from patternstudio.sdk import Client
 
-### Environment Variables
-
-Create a `.env` file in the root:
-
-```bash
-# Kafka
-KAFKA_BROKER=kafka:29092
-
-# Gemini AI (Optional)
-GEMINI_API_KEY=your-api-key-here
-
-# Flink
-FLINK_PARALLELISM=1
+with Client("http://127.0.0.1:8000", "dev-token") as client:
+    answer = client.ai_generate("alert when the temp of a sensor_id is above 80 twice in one minute")
+    print(answer["valid"], answer["rule"])
 ```
 
-### Persistence
+The default model, `gemini-3.5-flash-lite`, was tried by hand with a few sentences in English and Spanish. How
+often it is right has not been measured. Other providers can be added in code; see
+[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md#ai-generation).
 
-Patterns are automatically saved to:
+## Configuration
+
+The server is configured with environment variables. The most used ones:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PATTERNSTUDIO_API_TOKENS` | none | the accepted tokens, separated by commas. Without any, every request for data is refused |
+| `PATTERNSTUDIO_API_DB` | in memory | the file with the rules, like `--db` |
+| `PATTERNSTUDIO_API_CONSOLE` | `true` | `false` turns the web console off |
+| `PATTERNSTUDIO_API_AI_PROVIDER`, `GEMINI_API_KEY` | none | `gemini` and your key, for rules from natural language |
+| `PATTERNSTUDIO_API_AI_MODEL` | `gemini-3.5-flash-lite` | the Gemini model |
+| `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` | none | with Kafka: the fields that make the message key. The compose file sets `sensor_id` |
+| `PATTERNSTUDIO_API_INGEST_TIMEOUT_S` | `10` | with Kafka: how long a request waits for the broker to confirm its events |
+| `PATTERNSTUDIO_API_STATE_TTL_MS` | never | one server: forget keys without events for this long. Set it if new keys keep coming and a sequence has no `within_ms` |
+| `PATTERNSTUDIO_API_CORS` | none | web origins that may call the API |
+| `PATTERNSTUDIO_KAFKA_*` | none | how to connect to Kafka: TLS, user, password |
+
+`serve` also takes `--host` (`127.0.0.1`), `--port` (`8000`), `--tls-cert FILE --tls-key FILE` to serve HTTPS, and
+`--config-topic` for [several instances](#4-three-machines). Every option is in `--help`:
+
 ```
-/data/patterns_db.json
-```
-
-To backup:
-```bash
-docker cp patternstudio-api:/data/patterns_db.json ./backup.json
-```
-
----
-
-## 🐛 Troubleshooting
-
-### Issue: API doesn't connect to Kafka
-
-**Symptom:** Logs show `NoBrokersAvailable`
-
-**Solution:**
-```bash
-# Wait 30 seconds and restart
-docker-compose restart api
-```
-
-### Issue: Flink Job fails to start
-
-**Symptom:** `ModuleNotFoundError` in logs
-
-**Solution:**
-```bash
-# Rebuild with clean cache
-docker-compose build --no-cache flink
-docker-compose up -d
+python -m patternstudio.api serve --help
+python -m patternstudio.runtime worker --help
 ```
 
-### Issue: No alerts appear
+All variables and limits are in [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md#limits). For real use, take a long random token:
 
-**Symptom:** Frontend doesn't show events
-
-**Verification:**
-```bash
-# Check TaskManager logs
-docker-compose logs -f taskmanager
-
-# Check events in Kafka
-docker-compose exec kafka kafka-console-consumer \
-  --bootstrap-server localhost:9092 \
-  --topic detected-alerts \
-  --from-beginning
+```
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
----
+## Limits and safety
 
-## 📊 Monitoring
+- **Access.** Every token can do everything; there are no roles. The server listens on `127.0.0.1`, and
+  without `--tls-cert` it has no TLS: give it a certificate, or put a reverse proxy with TLS in front of it, before
+  others can reach it. The Kafka broker of `docker-compose.runtime.yml` has no password; that of the three machines
+  has TLS, passwords and permissions.
+- **Memory.** With one server, recent alerts, webhooks and open windows and sequences are lost when it stops. With
+  Kafka, alerts stay in their topic and workers save their state; with `--config-topic` webhooks survive a restart too.
+- **At least once.** After a failure an alert can arrive twice, with the same `match_id`, and a client that sends
+  events again after an unknown result can store them twice.
+- **Time.** Unless a rule says otherwise, it goes by the moment when an event arrives, not by its `timestamp`: with
+  Kafka the time at which the broker stored it, with one server the clock of the server. Old events sent now count as
+  now. To try a rule on past events, use the test page or a dry-run. With Kafka the clocks of the brokers count:
+  keep them right with NTP.
+- **Kafka.** A rule cannot combine two topics, and its `partition_by` must include the fields of the message key. To join
+  streams, put them in one shared events topic. The API refuses rules that cannot work.
+- **Sequences.** One with a step that repeats without a maximum holds up to 200 events (a setting). A longer one is
+  lost, and the log says so.
+- **Regular expressions** that could take too long are refused, and at times a harmless one with them.
+- **State.** A worker holds what is open at the same time: about 1 KB for each key in a small window, 2.5 KB for each open
+  sequence. [Capacity](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#capacity) tells how much fits.
+- **Speed.** On one Windows machine, which also made the load, each server mode accepted about 20 000 events per
+  second with five simple rules. [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/load-test.md) has the method and what it does not
+  prove.
 
-### Flink Metrics
+## Documentation
 
-Access Flink dashboard: http://localhost:8081
+- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md): the API, its limits, security and the Python client
+- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api/openapi.json): every route and body
+- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md): the Kafka workers, time, and what is not verified
+- [docs/high-availability.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/high-availability.md): three machines, the upgrade from 2.0 and the move to three brokers
+- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CHANGELOG.md): what changed, and what to do before an upgrade
+- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CONTRIBUTING.md): setup, tests and the console's source
+- [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/SECURITY.md): how to report a problem, and what is not protected
 
-- **Jobs:** Running job status
-- **Task Managers:** Resources and parallelism
-- **Checkpoints:** Persistence status
+## Legacy v1 (Flink)
 
-### Logs
+Version 1 ran on Apache Flink and is no longer developed. Use the tag
+[`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0). Its code is still here (`api/`, `flink_job/`, `frontend/`
+and the other compose files) and does not work with the v2 server. The v2 API accepts most v1 rules and converts
+them: [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/v1-compat-notes.md).
 
-```bash
-# All services
-docker-compose logs -f
+## Contact
 
-# Only Flink
-docker-compose logs -f taskmanager jobmanager
+Questions and ideas: [Discussions](https://github.com/JesusRosaB/PatternStudio/discussions). Bugs:
+[Issues](https://github.com/JesusRosaB/PatternStudio/issues). Security problems:
+[SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/SECURITY.md).
 
-# Only API
-docker-compose logs -f api
-```
+## License
 
----
-
-## 🗺️ Roadmap
-
-### v1.1
-- [ ] Support for multiple data sources (REST, MQTT, PostgreSQL CDC)
-- [ ] Metrics dashboard with Grafana
-- [ ] Export/import patterns
-
-### v1.2
-- [ ] Authentication and user roles
-- [ ] Pattern versioning
-- [ ] A/B testing for rules
-
-### v1.3
-- [ ] Visual graph editor (React Flow)
-- [ ] Integrated Machine Learning (anomaly detection)
-- [ ] Multi-tenant with data isolation
-
----
-
-## 🤝 Contributing
-
-Contributions are welcome! Please:
-
-1. Fork the project
-2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-### Guidelines
-
-- Document code with docstrings
-- Unit tests for new features
-- Follow PEP 8 for Python
-- Semantic commits (feat, fix, docs, etc.)
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
-
----
-
-## 🙏 Acknowledgments
-
-- [Apache Flink](https://flink.apache.org/) - Stream processing engine
-- [FastAPI](https://fastapi.tiangolo.com/) - Modern web framework
-- [Bootstrap](https://getbootstrap.com/) - CSS framework
-- [Google Gemini](https://ai.google.dev/) - Generative AI model
-
----
-
-## 📞 Contact
-
-- **Issues:** [GitHub Issues](https://github.com/JesusRosaB/PatternStudio/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/JesusRosaB/PatternStudio/discussions)
-- **Email:** jesusrosaproyecto@gmail.com
-
----
-
-<div align="center">
-
-**Made with ❤️ using Apache Flink and Python**
-
-[⬆ Back to top](#-patternstudio)
-
-</div>
+MIT. See [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/LICENSE).

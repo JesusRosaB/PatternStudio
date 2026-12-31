@@ -1,0 +1,919 @@
+# PatternStudio v2 API guide
+
+The `/v2` API manages rules, takes events and serves alerts over HTTP. Status:
+2.1.0. This guide covers what the contract cannot say; the contract itself (every
+route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish it at a
+URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
+
+Read [What is NOT verified](#what-is-not-verified) before relying on any of this in production.
+
+## Start
+
+From a clone (Python 3.12 or later):
+
+```
+pip install -e ".[api,sdk]"
+export PATTERNSTUDIO_API_TOKENS=dev-token
+python -m patternstudio.api serve --embedded --db rules.db
+```
+
+Then, in another terminal, `PATTERNSTUDIO_TOKEN=dev-token python examples/api_quickstart.py` walks
+through validate, explain, dry-run, create, ingest and alerts. To match events without any server,
+see `examples/embedded_library.py`.
+
+| | Embedded (`--embedded`) | Kafka (`--bootstrap HOST:PORT`) |
+|---|---|---|
+| Matching | in the API process | separate workers, `python -m patternstudio.runtime worker` |
+| Engine state | in memory, lost on restart | worker snapshots |
+| Extra | `api` | `api`, `kafka` |
+| Use for | tests, one node, trying things out | several workers, isolation from slow rules |
+
+For the compose stack `HOST:PORT` is `127.0.0.1:29092` from the host. Do not use `localhost`: it can
+resolve to `::1` first, where the broker does not listen.
+
+`serve` options: `--host` (127.0.0.1), `--port` (8000), `--db`, and for Kafka `--events-topic
+TOPIC[=STREAM]` (`patternstudio.events=default`) or, in its place, `--shared-events-topic TOPIC[=DEFAULT_STREAM]`
+([several streams in one topic](#kafka-mode-which-rules-can-run)), `--rules-topic` (`patternstudio.rules`),
+`--alerts-topic` (`patternstudio.alerts`), and `--tls-cert FILE --tls-key FILE`, which serve HTTPS only, TLS 1.2 at
+least: the certificate in PEM form followed by its chain, and its key without a password. A file that cannot be read,
+or a key that does not match the certificate, ends the start with code 1 and names the file; for a file that the
+user may not read, also the user, the owner of the file and its mode. The files are read at
+the start: restart after a renewal. Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
+memory and lost on exit. `--config-topic` takes the place of the database: see
+[Several instances](#several-instances).
+
+Exit codes: 0 clean stop, 1 failure, 2 invalid arguments or environment, 3 missing extra.
+
+The compose file `docker-compose.runtime.yml` has an `api` service in Kafka mode. Set
+`PATTERNSTUDIO_API_TOKENS` before starting it: there is no default token. The image contains the `ai`
+extra, and the service passes on the variables of [AI generation](#ai-generation).
+
+### Serving it yourself
+
+`patternstudio.api.server.ApiServer` with the app **object** is the supported server; `serve` uses
+it. It also closes silent and stalled connections, which plain uvicorn keeps for ever, but only with uvicorn's
+`h11` protocol (`http="h11"`; `serve` sets it). Plain uvicorn waits for open requests before it ends
+the alert streams, so one stream client can keep it from stopping. A program that calls `create_app` and serves dry-runs also needs an
+`if __name__ == "__main__":` guard, because each dry-run starts a child process that imports the
+main module again. Without the guard dry-runs answer 502 `dryrun_failed`.
+
+On a stop signal `serve` waits for open requests for the dry-run timeout or `INGEST_TIMEOUT_S`, whichever
+is longer, plus 5 s (15 s by default) and then stops the backend and the webhooks. In Kafka mode this takes up to `INGEST_TIMEOUT_S` for the
+messages that are left, 10 s for the reader of the alerts and 2 s for the webhooks. So the grace period of
+a container must be longer than `max(DRYRUN_TIMEOUT_S, INGEST_TIMEOUT_S) + INGEST_TIMEOUT_S + 17` seconds:
+45 s with the defaults, 80 s with `INGEST_TIMEOUT_S=30`. With `--config-topic`, a signal that comes before the start is
+complete ends it too, with exit code 0; it takes about 10 s if Kafka does not answer.
+
+**Run one API process per database file.** The rule write lock, the embedded engine, the alert
+buffer and the webhooks live in the process, so two processes on one file end up running different
+rules.
+
+### Several instances
+
+With `--config-topic TOPIC` rules, their versions, streams and webhooks are in a Kafka topic instead of a
+database, and any number of API processes can serve them. Each one takes changes, and the others have them
+a moment later. A change writes the config topic and the rules topic in one transaction, so a stored rule is
+always deployed: `deploy_status` is always `deployed`, and 502 `deploy_failed` does not occur.
+
+```
+kafka-topics.sh --create --topic patternstudio.config --partitions 1 --replication-factor 3 \
+    --config cleanup.policy=compact --config min.insync.replicas=2 --bootstrap-server ...
+kafka-topics.sh --create --topic patternstudio.webhooks --partitions 12 --replication-factor 3 \
+    --config cleanup.policy=compact --config min.insync.replicas=2 --bootstrap-server ...
+python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-topic patternstudio.config
+```
+
+- The topic must have **one partition** and be compacted. The rules topic must have one partition too.
+  `--config-topic` needs `--bootstrap`, and excludes `--db` and `PATTERNSTUDIO_API_DB` (exit code 2).
+- **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
+  writes them into the topic, and they cannot be changed afterwards, with [one exception](#from-one-stream-to-a-shared-topic). One with other settings ends with code 1, and
+  its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.
+- **At the start** an instance reads both topics and does not publish every rule again. It writes only those
+  whose record in the rules topic is missing or is not the one that the config topic names, and logs their ids.
+  If a topic cannot be read or written, it ends with code 1 after one to a few minutes; the log names a missing
+  permission with topic, operation and user. [Permissions](runtime.md#permissions) lists what the user needs.
+- **Only the API may write the rules topic.** A record that comes from elsewhere, for example from an API of
+  2.0 that still runs, is used by the workers. The API logs it and counts it in
+  `patternstudio_config_foreign_rule_records_total`. The next start of an instance replaces it, and so does a
+  change of that rule.
+- **A config topic without any rule next to a rules topic with rules refuses the start**: the instance would take
+  these rules away from the workers. This is so if the config topic was deleted, or if the rules belong to an API
+  with a database. To bring the rules of a database over, start with `--import-db FILE`
+  ([Rules from a database of 2.0](high-availability.md#rules-from-a-database-of-20)). To start without these rules, use a new
+  config topic and a new rules topic, or write a tombstone for each rule into the rules topic.
+- **A rule whose config record cannot be read** is left alone: the start does not compare what the rules topic has
+  for it, and the log names it.
+- **If the config topic is deleted or made again while instances run**, they refuse every change (503
+  `backend_unavailable`), go on answering reads and taking events, and never fill the new topic. The same holds
+  when a newer release has written a format that this one does not know. Stop all of them before you start one
+  with a new topic.
+- **If the rules topic is deleted, or deleted and made again, while instances run**, they refuse every change (503
+  `backend_unavailable`, then `not_ready`), are not ready within seconds (`/v2/ready` 503), and go on answering reads.
+  Before each change an instance asks a broker for the id of the rules topic: a topic that was made again has
+  another one, and no rule is written into it, as it does not hold the rules that the config topic names. The log
+  says what to do: if the topic is missing, create it again; a rules topic that was made again needs a restart of
+  all the API instances, which write the missing rules into it at their start. A topic that is made again in the
+  few milliseconds between that question and the commit of a change is not noticed by that change; the restart
+  repairs it too. Reads go on only for clients that reach the instances directly: a load balancer that checks
+  `/v2/ready` decides where reads go, and it finds all instances not ready at once, since they share the topic.
+- **A change can answer 503 `outcome_unknown`**: Kafka did not confirm it in time, and it may have been made or
+  not. This can also happen without a fault, when several instances make changes at the same time. Read the
+  object before you repeat the request. After `rules_busy` and `backend_unavailable` nothing was changed.
+- **Alerts can be followed on any instance**, see [Following alerts on any instance](#following-alerts-on-any-instance).
+- **Per instance** are the limits of the assistant and of dry-runs, connections and metrics.
+- **Each webhook is delivered by one instance**, see [Webhooks of several instances](#webhooks-of-several-instances). That needs
+  the second topic, `--webhooks-topic` (`patternstudio.webhooks` by default). Without it everything else works, and the log says that no webhook
+  is delivered.
+
+#### From one stream to a shared topic
+
+A deployment with a config topic can change from `--events-topic T=S` to `--shared-events-topic T=S`, with the same topic
+and default stream and nothing else different. This works in one direction only.
+
+1. Restart every worker with `--shared-events T=S`, one by one. The API does not check this.
+2. Restart the API instances with `--shared-events-topic T=S`, one by one. The first one writes the change into the
+   config topic and logs a warning. If several start at the same time, one writes it and the others find it done.
+3. Only when all instances have the option, send events of other streams and create rules that join streams.
+4. If the workers need `--stream-field`, add it only now, when they have also read all events that were stored before step 2 was
+   complete. An instance without the option writes events without the header, and with `--stream-field` a field of the
+   event would then decide its stream, instead of `S`.
+
+With a database (`--db`) the same order holds, for its one API process. There nothing guards the way back: an API that is started
+again with `--events-topic` is not refused, although it does not name streams and marks the rules that join them as `failed`.
+
+Between the first and the last restart, an instance without the option goes on. It takes events of stream `S`, which
+count for the same stream (without `--stream-field`) and have the same keys, and rejects those of other streams: they are not in `failed`, so a client
+that sends them too early loses them. For a rule that joins streams it answers 409 `streams_not_joinable`, but
+it lists, disables and deletes those that others created. It logs once that it must be restarted with the option. Without it,
+**it does not start again** (exit code 1), also after a crash; nor does any other instance without it.
+
+## Authentication
+
+Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNSTUDIO_API_TOKENS`
+(comma separated) and are compared as SHA-256 digests in constant time.
+
+- With no tokens configured, everything but health answers 401. The API is never open by accident:
+  only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it.
+- The files of the web console (`GET` and `HEAD` under `/ui/`, and `/`, which leads there) are public.
+  They hold no data: every call the console makes to `/v2` needs a token.
+  `PATTERNSTUDIO_API_CONSOLE=false` turns the console off. The console is not supported under a root path
+  (the `root_path` of an ASGI server, or a proxy that adds a prefix): with a root path its files answer 401.
+- Unknown paths also answer 401 without a token. Tokens in the query string are ignored.
+- All tokens have the same rights. There are no roles, no per-rule permissions and no tenants.
+- Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of
+  an error code would alter `code`.
+- To change tokens, change the variable and restart.
+- Without `--tls-cert` the API speaks plain HTTP: put a reverse proxy with TLS in front of it, or keep it on a
+  private network.
+- **Do not expose the server directly to the internet**, also because of connections: they count
+  towards `MAX_CONNECTIONS` before any token is checked. Those that are silent, slow to send or do not
+  read the answers are closed after the times under [Limits](#limits). But a client that keeps opening
+  new ones, or keeps just enough data moving on many, can still keep others out (503, health
+  included). A reverse proxy with its own timeouts
+  and a limit per client address prevents that.
+
+`GET /v2/health` is the only open route of the API. **`HEAD /v2/health` answers 401** (405 with a token), so
+configure load balancer probes to use GET. The open route is matched on the path the server
+receives: a proxy that adds a prefix (`/ps/v2/health`) must strip it, otherwise health answers 401
+too.
+
+CORS is off until `PATTERNSTUDIO_API_CORS` lists the exact origins. Credentials (cookies) are never
+allowed. A 413 for an oversize body has no CORS headers, so a browser reports it as a CORS failure.
+
+## Limits
+
+`GET /v2/health` reports the first four, as enforced, so that clients can split batches.
+
+| Limit | Default | Variable (`PATTERNSTUDIO_API_...`) | When exceeded |
+|---|---|---|---|
+| Events per batch | 1 000 | `MAX_INGEST_BATCH` | 413 `batch_too_large` |
+| Request body | 1 048 576 bytes | `MAX_BODY_BYTES` | 413 `payload_too_large` |
+| One event, as JSON | 65 536 bytes | `MAX_EVENT_BYTES` | event rejected by index |
+| Events per dry-run | 10 000 | `MAX_DRYRUN_EVENTS` | 413 `too_many_events` |
+| Text value or key in an event | 256 characters | `MAX_EVENT_STRING_LEN` | event rejected by index |
+| Nesting of an event | 64 levels | fixed | event rejected by index |
+| Rule JSON | 262 144 bytes | `MAX_RULE_BYTES` | 413 `rule_too_large` |
+| One record in Kafka (`--config-topic`) | the limit of the topic, 1 MiB by default | `max.message.bytes` of the topic | 413 `rule_too_large`; for a stream or webhook 413 `payload_too_large`. Nothing was changed |
+| Stored rules | 1 000 | `MAX_RULES` | 409 `rule_limit` |
+| Versions kept per rule | 100, the current one included | `MAX_RULE_VERSIONS` | the oldest are deleted |
+| Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
+| Time for the broker to confirm the events of a request (Kafka) | 10 s, at most 120 s | `INGEST_TIMEOUT_S` | the events not confirmed are rejected by index; 503 `backend_unavailable` if none was confirmed |
+| Ingestion requests at once | 128, half of `MAX_CONNECTIONS` | `MAX_CONNECTIONS` | 503 `ingest_busy`, nothing was stored |
+| Bytes of the ingestion requests at once (their `Content-Length`, or `MAX_BODY_BYTES` without one, held from before the body arrives: a slow upload holds its share for up to `REQUEST_BODY_TIMEOUT_S`) | 64 MiB, at least `MAX_BODY_BYTES` | `MAX_INGEST_BYTES` | 503 `ingest_busy` with `Retry-After: 1` before the body is read, nothing was stored |
+| Wait for another rule change | 5 s | `RULE_LOCK_TIMEOUT_S` | 503 `rules_busy`, nothing was changed |
+| Dry-run time | 10 s | `DRYRUN_TIMEOUT_S` | 422 `dryrun_timeout` |
+| Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
+| Dry-run result | 10 000 matches, 2 MiB | fixed | truncated, flagged in `stats` |
+| Alerts in memory | 10 000 and 64 MiB of JSON | `ALERT_BUFFER`, `ALERT_BUFFER_BYTES` | the oldest are forgotten |
+| Alert stream clients | 99 | fixed | 503 `too_many_subscribers` |
+| Webhooks | 20 | fixed | 409 `webhook_limit` |
+| Registered streams | 200, of 500 fields | fixed | 409 `stream_limit`, 422 |
+| Connections at once (`serve`) | 256 | `MAX_CONNECTIONS` | 503 from the server, not in the API's error format |
+| Time to send the head of a request (`serve`) | 10 s | `REQUEST_HEAD_TIMEOUT_S` | connection closed |
+| Time for the TLS handshake (`serve --tls-cert`); these connections do not count in `MAX_CONNECTIONS` | the same | `REQUEST_HEAD_TIMEOUT_S` | connection closed |
+| Time to send the body of a request (`serve`) | 30 s | `REQUEST_BODY_TIMEOUT_S` | connection closed |
+| Time without reading, once the send buffer (64 KiB) is full or the connection is being closed (`serve`) | 30 s | `RESPONSE_READ_TIMEOUT_S` | connection closed |
+| Idle time between two requests (`serve`) | 5 s | `KEEP_ALIVE_S` (whole seconds) | connection closed |
+
+The limit on text length applies to **every** text value of an event, not only to those a regex
+reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price described under
+[Regex safety](#regex-safety).
+
+Two more limits are in the engine. The quantifiers of a sequence may add up to at most 1000 events
+(`max`, or `min` for a step without `max`); a rule that asks for more is refused. And a sequence with an
+**unbounded** step (`"max": null`) keeps at most `MAX_RUN_EVENTS` (200) events while it is open. If it
+needs one more it is dropped and its match is lost; the log names the rule and
+`patternstudio_sequence_runs_capped_total` counts it. The setting applies to the embedded mode and to
+dry-runs; a worker has `--max-run-events`. Raising it is expensive for rules with `skip: "no_skip"`: see
+"Sequence bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max`
+never lose a match this way.
+
+Other variables: `DB`, `CONSOLE` (`true`), `V1_KEY_FIELD` (`sensor_id`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS`
+(3 600 000), `EVENT_KEY_FIELDS`, `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
+`WEBHOOK_USE_ENV_PROXY` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
+`serve` with exit code 2.
+
+## Errors
+
+Every error of the API has the same body:
+
+```json
+{"error": {"code": "rule_not_found", "message": "rule not found", "details": null}}
+```
+
+Program against `code`; messages may change. They are in English, or in Spanish if the request has the header
+`Accept-Language: es` (the console sends it). That also covers the `errors` and `warnings` of a validation, the
+`reason` of a rejected event, the `invalid` of a stored rule and the `errors` of the assistant. A message
+without a translation stays in English, and so do the logs and `deploy_error`. A browser sends the header by
+itself.
+
+| Status | Codes |
+|---|---|
+| 400 | `bad_request` (the body cannot be parsed: extreme nesting, integers of thousands of digits, not UTF-8) |
+| 401 | `unauthorized` |
+| 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
+| 405 | `method_not_allowed` |
+| 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
+| 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
+| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
+| 429 | `rate_limited`, `busy`; both with `Retry-After` |
+| 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
+| 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
+| 503 | `backend_unavailable`, `ingest_busy` (with `Retry-After`), `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `outcome_unknown` (the change may have been made or not, see [Several instances](#several-instances)), `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
+
+For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
+entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
+
+## Rules
+
+A rule is an IR v2 document (`"ir_version": 2`) or a v1 rule (`window_type`), which is compiled to
+v2. `POST /v2/rules` creates, `PUT /v2/rules/{id}` replaces an existing rule and does not create one.
+An `id` has 1 to 128 characters of `A-Za-z0-9_.:-`. `.` and `..` are refused, because browsers resolve them in a
+URL.
+
+**`kind` is required** on every pattern node and every predicate:
+
+```json
+{"ir_version": 2, "id": "hot", "name": "Hot sensor", "partition_by": ["sensor_id"],
+ "pattern": {"kind": "event",
+             "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
+```
+
+The field `output` is reserved for alert templates. Nothing uses it yet, so a rule with a non-empty `output`
+is refused.
+
+**Two people, one rule.** A `PUT` wins over a change that somebody else made in the meantime. To avoid that,
+send back what you read of the stored rule, as `?expected_version=3&expected_updated_at_ms=1766660000000`: if it
+has changed, the answer is 409 `version_conflict`, with the current `version` and `updated_at_ms` in
+`details`, and nothing is stored. Either parameter works alone, but switching a rule on or off changes only
+`updated_at_ms`, and a rule that was deleted and created again starts at version 1. If the stored rule is already
+equal to the new one there is no conflict, so a request whose answer was lost can be repeated.
+
+A replacement or restore adds a version if it changes the stored rule. If nothing changes, the rule is only
+deployed again: `version` and `updated_at_ms` stay the same, and its open windows, sequences and cooldowns go
+on. Any change, also of the name, starts them again. Only the newest 100 versions are kept
+(`MAX_RULE_VERSIONS`). `GET /v2/rules/{id}/versions` returns them newest first in
+pages of `limit` (20 by default, at most 100); pass `next_before` as `before` for the next page. Restoring
+a version brings back its body but keeps the current enabled or disabled state.
+
+`POST /v2/rules/validate` answers 200 also for an invalid rule: look at `valid` and `errors`. Its
+`warnings` cover fields that a registered stream does not declare and problems of this deployment.
+Registered streams (`/v2/streams`) only produce these warnings, and one for events of
+[a stream that is not registered](#events): the fields of events are not checked against them.
+
+**After an upgrade** a stored rule may break a check that is new. Such a rule does not run: startup logs
+the reason and marks it `failed`. The lists of rules and of versions still show it, with the reason in `invalid`
+(`null` for every other rule), so that you can correct it: `PUT` a new body, restore an older version that
+is valid, or `DELETE` it. Other requests for that rule answer 409 `stored_rule_invalid`, and so does
+restoring a version that is itself invalid. If the stored text is damaged, the lists show only
+the `id`, and the other requests answer 500 `store_corrupt`.
+
+### What `deploy_status` means
+
+It compares the runtime with the **stored** rule.
+
+- `pending`: stored, no outcome recorded yet.
+- `deployed`: the runtime confirmed the stored state. In embedded mode the engine has the rule. In
+  Kafka mode **the broker** has it, not yet the workers: they apply it a moment later, or seconds later while
+  Kafka has a fault, and if a worker rejects the rule the API does not know. The metrics of the workers tell both: see
+  [Rule hot deploy](runtime.md#rule-hot-deploy-compacted-rules-topic).
+- `failed`: the runtime did not confirm the stored state. It does **not** mean that nothing runs.
+
+| What failed (502 `deploy_failed`) | What usually runs |
+|---|---|
+| create | nothing |
+| replace, restore | the **previous version** |
+| disable | the rule, which keeps firing |
+| delete | the rule, although the API no longer lists it |
+
+The rule is saved in spite of the 502, so repeat a failed create as a `PUT`: another `POST` answers
+409. Every restart deploys the enabled rules again. A failed delete stays recorded as pending: the
+same `DELETE` tries again, and so does every startup. After a timeout in Kafka mode the broker may
+still have taken the change.
+
+Rule changes run one at a time. While the broker does not answer, one change can take 10 s. Another
+one that has waited 5 s for its turn gets 503 `rules_busy` with `Retry-After` and changes nothing.
+
+If the broker is down when the API starts, the rules are marked `failed` and stay so until they are
+written again or the API restarts.
+
+## Events
+
+`POST /v2/events` takes `{"stream": "default", "events": [...]}`, and `POST /v2/events/{stream}` one
+event as the body. Both answer 202 with
+`{"accepted": n, "rejected": [{"index", "reason"}], "failed": [index], "warnings": [text]}`. **A 202 can contain
+rejections**; always check them.
+
+- An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
+  processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
+  ignore it and use the clock when the event is processed (in Kafka mode, the time at which Kafka stored the
+  event, or the worker's clock if [the topic](runtime.md#the-time-setting-of-the-events-topic) does not have it). So old
+  events sent now count as happening now, and the events of one batch as a burst: the `rate` of a
+  client that sends its readings in batches is far too high.
+  Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
+- An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
+  worker decides (`--max-future-skew-ms`), after the API has answered 202, and compares with
+  [the time at which Kafka stored the event](runtime.md#the-time-setting-of-the-events-topic).
+- `ingest time budget exceeded` (embedded) means the batch took too long and this event was not
+  processed. It is safe to send those events again, in the same order; `failed` lists them.
+- In Kafka mode `not confirmed by the broker in time`, `not delivered to the broker` and a 503
+  `backend_unavailable` are ambiguous: the event may be stored, and sending it again can duplicate it.
+- **Send only the events in `failed` again.** They were valid, but the broker did not confirm them or, in
+  embedded mode, there was no time to process them. Every other rejected event was invalid or is too
+  large for the broker: do not send it again, it would be rejected again. If no event was confirmed the
+  answer is 503 `backend_unavailable` with the list in `error.details.failed`; there too, an event of the
+  request that is not in the list must not be sent again. The 503 gives no reasons for these.
+- `warnings` is empty, except with `--shared-events-topic`: if any stream is registered and that of the request is
+  not, it has one text that says so, as the name may be misspelled. The events are stored all the same.
+- **While a partition has no leader** the events of the other partitions are still stored. A request
+  with events for that partition waits up to `INGEST_TIMEOUT_S`. After that, events for it are refused at
+  once for 5 s (`its partition did not answer a moment ago`; these were not sent). Then one request tries
+  it while the others are still refused; each time that fails the pause gets longer, up to 20 s. Until the
+  API has learnt from the broker how many partitions the topic has, the 5 s apply to the whole topic.
+- A partition is **late** when an event has waited for 2 s and the partition has confirmed nothing in the
+  last 2 s; one that is slow but goes on confirming is not. At most a quarter of `MAX_CONNECTIONS` (64)
+  requests wait for late partitions, all of them together. Events of further requests for these partitions
+  are refused at once with the same reason. If more requests than that were waiting already, the newest get
+  `not confirmed by the broker in time`. Until a partition is late its requests are not limited: if more
+  than 128 of them wait, the next requests get `ingest_busy`, whatever their partition. With `INGEST_TIMEOUT_S` of 2 s
+  or less no partition is ever late, so this limit never applies.
+- **A healthy broker that pauses for more than 2 s** looks the same. If more than 64 requests wait for it
+  at that moment, those that give up may have their events stored when it goes on, so sending `failed`
+  again stores them twice. With 64 waiting requests or fewer none gives up before `INGEST_TIMEOUT_S`.
+- **The timeout of a client must be longer than `INGEST_TIMEOUT_S`.** Otherwise it gives up before the
+  answer comes and does not learn which events were stored. That of the Python SDK is 15 s, longer than
+  the default of the server: with a higher `INGEST_TIMEOUT_S` use `Client(url, token, timeout_s=...)` above it
+  (`timeout_s=40` for the 30 s of `docker-compose.ha.yml`).
+- Requests that wait for the broker take up connections, so at most half of `MAX_CONNECTIONS` may do so.
+  The next one gets 503 `ingest_busy` at once, with `Retry-After: 1`, and nothing of it was stored. This
+  holds for the embedded mode too.
+- **Their bodies have a limit too**: `MAX_INGEST_BYTES` (64 MiB) for all ingestion requests together, counted by their
+  `Content-Length` from before the body is read until the answer is sent. A request that does not fit gets the same 503
+  `ingest_busy` at once. So a client that sends its body slowly holds its share all that time, up to
+  `REQUEST_BODY_TIMEOUT_S` (30 s): 32 clients that announce 1 MiB and send it slowly fill the 32 MiB of
+  `docker-compose.ha.yml` for everyone else. Load balancers that limit the connections of one address bound this. Each byte of a body takes several bytes of memory while it waits: parsed and queued for the
+  broker, a body of 1 MiB took 3.4 MiB (events with text) to 6.2 MiB (arrays of numbers) in a test with 100 such
+  requests at once, of which 64 were let in. The queue of the producer holds at most twice `MAX_INGEST_BYTES`
+  (`queue.buffering.max.kbytes`, which `--kafka-config-file` can change). Lower `MAX_INGEST_BYTES` where an API has
+  little memory: `docker-compose.ha.yml` sets 32 MiB for its 640 MiB.
+
+### Embedded mode
+
+- The engine's time follows the clock. Event-time rules drop events that lag behind it by more than
+  `allowed_lateness_ms`, although they are reported as accepted, and a dry-run does not show this.
+  Validation warns about it. Use a worker with `--event-time` for such rules.
+- A sequence or `all_of` without `within_ms` waits for ever unless `STATE_TTL_MS` is set. With one partitioned by a field
+  with many distinct values, memory grows. Windows, cooldowns and sequences with `within_ms` end by themselves. For event-time rules the TTL compares event timestamps with the clock, so
+  leave it unset for backfills.
+- A batch is not atomic: rule changes and other batches can run in between.
+- Rules run in the API process, so slow rules slow the whole API. The time budget is checked between
+  events, not within one: an event that many slow regex rules look at can exceed it by far.
+
+### Kafka mode: which rules can run
+
+Workers keep separate state per Kafka partition, so all events that a rule groups together must have
+the same message key. The API builds the key from `PATTERNSTUDIO_API_EVENT_KEY_FIELDS`. A rule fits
+if and only if
+
+> every event key field is in the rule's `partition_by`, **and** there is at least one key field or
+> `partition_by` is empty.
+
+| Key fields | `partition_by` | |
+|---|---|---|
+| `plant` | `plant`, `line` | fits |
+| `plant`, `line` | `plant` | refused: one plant is spread over several partitions |
+| `plant` | (empty) | refused |
+| (none) | (empty) | fits: every event has the same key, so one partition and no parallelism |
+| (none) | `plant` | refused |
+
+Enabling, creating, replacing or restoring an enabled rule that does not fit answers 409
+`partition_key_mismatch`. A disabled rule can be stored. The default is no key fields; the compose
+file sets `sensor_id`, which v1 rules and the templates need.
+
+With `--events-topic` the topic is one stream and the workers match each topic separately, so a sequence, window or `all_of`
+that names several streams never matches there. The same requests answer 409 `streams_not_joinable`
+for such a rule (branches of an `any_of` are independent and may differ). Use a shared topic, or publish the events to one
+stream and tell them apart by a field.
+
+With `--shared-events-topic TOPIC[=DEFAULT_STREAM]` the topic holds many streams. Events of any stream are taken, and
+the API names the stream of each one, also of the default one, in the Kafka header `patternstudio-stream`. A rule may
+then join streams if its `partition_by` has every event key field, so all these streams need the same key fields. The
+template `order_payment_join` is such a rule: put the key fields in its `partition_by` first, which is empty. A
+rule with a stream name that no event can have (other than 1 to 64 letters without accents, digits, `_`, `.` and `-`)
+answers 409 `stream_name_invalid`. **Every worker must already run 2.1 with `--shared-events` for that topic**: others take
+all its events for one stream and give wrong alerts, and nothing detects it. The compose file starts both this way.
+If the workers also have `--events OTHER=STREAM`, do not send events of `STREAM` through this API: unless it is the default
+stream of the shared topic, they go to the dead letter. More in
+[Several streams in one topic](runtime.md#several-streams-in-one-topic).
+
+- **Changing the key fields later is not safe by itself.** At the next start the stored rules that no
+  longer fit are marked `failed`, but their last published version keeps running in the workers, on
+  wrongly split events, until each is fixed, disabled or deleted.
+- Other producers of the events topic must use the same keys and librdkafka's CRC32 partitioner, which is not that of Java
+  clients. [The key format and examples in Python and Java](runtime.md#producing-without-the-api).
+- With `--events-topic` the topic carries one stream; events for another one are rejected by index.
+- With a database, one API instance should own the rules topic (for more, see
+  [Several instances](#several-instances)). If the rule database is lost, rules left in the topic
+  keep running and the API cannot list or delete them.
+- **TLS and SASL.** The options come from `PATTERNSTUDIO_KAFKA_*` variables or from a file
+  (`--kafka-config-file` or `PATTERNSTUDIO_KAFKA_CONFIG_FILE`), the same ones for the API and the workers:
+  see [Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl).
+
+## Dry-run
+
+`POST /v2/dry-run` replays events through a fresh engine in a child process. It touches neither the
+stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `final_watermark_ms`.
+
+- All events are of the stream `stream` ("default"). For a rule that joins several, give `streams` instead: a list
+  with the stream of each event, in the same order.
+- An event without `timestamp` gets its index as its time, in milliseconds. Every rule runs on these
+  times: a dry-run assumes that each event arrives when its `timestamp` says.
+- Time advances once, to `final_watermark_ms`, after the last event. Without it a trailing absence
+  ("no payment within 10 minutes") cannot fire, and `stats.hint` says so.
+- The time limit bounds time only: there is no memory limit on the child.
+
+## Alerts
+
+- `GET /v2/alerts` returns the newest matching alerts still in memory. `cursor` of an alert, or `latest_cursor`, is the
+  id to go on from in the stream.
+- `GET /v2/alerts/stream` sends them live as server-sent events. Reconnect with `Last-Event-ID` to
+  receive what was missed. A `gap` event says that older alerts were forgotten or that the server
+  restarted; a `dropped` event ends the stream of a client that reads too slowly. Browsers'
+  `EventSource` cannot send the token; use `fetch` or another client.
+- `POST /v2/webhooks` registers a URL that gets every alert, or those of `rule_ids`.
+
+**Without `--config-topic` the alert buffer and the webhook registry belong to one API process and are lost when it
+stops.** The `seq` numbers are its own too, so a client that reaches another process can miss alerts. In Kafka mode the
+durable record is the alerts topic; in embedded mode there is none.
+
+### Following alerts on any instance
+
+With `--config-topic` the ids of the stream are cursors, for example `v1.cQ9H6A9px00.120-88-301`. They mean the
+same on every instance. Treat them as opaque text.
+
+- After a reconnection with `Last-Event-ID` (or `?last_event_id=`) the stream goes on after that position, on any instance.
+  What is no longer in memory is read from the alerts topic. At most 8 streams per instance do that at the same
+  time; others get 503 `too_many_replays` with `Retry-After`.
+- When it opens, and in place of each heartbeat, the stream sends a frame with only an `id`. Keep that id as well: it is the
+  position of a client that got no alert, or whose `rule_id` filter left them out.
+- `gap` has a `cursor` in place of `oldest_seq`: alerts are lost, and the stream goes on from there. It comes when retention has
+  removed alerts, or when the alerts topic was created again or lost its end. It also comes when the id is not a cursor, for example the number that
+  a client of 2.0 still has; then the stream goes on with new alerts only.
+- Two limits of `gap`. If the topic lost its end and new alerts reach the old offsets before the instance notices (it asks the
+  brokers every 10 s), the alerts at the offsets that were used twice can be missing without a `gap`. And with an alerts topic
+  that is written in transactions, a client that leaves right after an alert and returns after retention removed all up to there can get a
+  `gap` although it missed nothing.
+- `seq` and `latest_seq` are absent.
+- After a start the memory is filled from the end of the alerts topic, up to `ALERT_BUFFER` alerts in equal parts for the
+  partitions. Until then both routes answer 503 `alerts_unavailable`. Instances can list the alerts of different partitions in a different order.
+- A consumer of the alerts topic that gets no partition although the topic has some (it can happen right after the topic was created) makes the
+  instance not ready (`alert_consumer_ready` false in the backend info). After a minute the log has a `WARNING` that names the topic and the
+  group, and the instance joins again with a new consumer. This holds with one instance too.
+- Partitions that are added to the alerts topic are read from their start, and cursors from before stay valid. Keep
+  to 48 partitions at most: with more, a cursor can get longer than the 1000 characters that are accepted.
+
+Alerts can repeat, for example after a worker restart. Deduplicate by `match_id`.
+
+An alert has two times, in epoch milliseconds. `ts_ms` is when the match happened, or when an absence was due. `emitted_at_ms` is when the alert
+was sent, by the clock of the worker (embedded mode: of the server). After an outage it can be much later, and it differs when an
+alert repeats. Alerts sent by a worker of 2.0 and the matches of a dry-run do not have it.
+
+Without `--config-topic` webhook delivery is best effort: 3 retries for 5xx, 408, 429 and connection errors, redirects are not
+followed, and a full queue drops the oldest alerts. In every mode, URLs that resolve to private, loopback or other
+non-public addresses are refused, and the address is checked again before each attempt.
+`ALLOW_PRIVATE_WEBHOOKS` lifts this for internal receivers. `WEBHOOK_USE_ENV_PROXY` weakens it,
+because the proxy resolves the host name again.
+
+**Deliveries are not signed.** A receiver cannot prove that a request came from PatternStudio, or when; the only proof
+is a header that you register with the webhook, such as a token, and it is the same in every request. Whoever sees one
+request (a log, a proxy) can send it again as often as they like. Use `https://`: an `http://` webhook is taken, but its
+alerts and header values travel unencrypted, and the API logs a warning that names the webhook when it is registered.
+Receivers that must not count an alert twice remove repeats by `match_id` (`Idempotency-Key`).
+
+### Webhooks of several instances
+
+With `--config-topic` webhooks survive a restart, and every alert is sent **at least once**.
+
+- **Who sends.** One instance delivers each webhook. If it stops or dies, another one goes on from where it was, also if all
+  were stopped for a while. `GET /v2/webhooks` shows `owned: true` and the numbers on that instance only; the others answer `owned: false` and
+  `stats: null`.
+- **An instance that is not fit to deliver gives its webhooks away.** That is so before it has read the alerts topic, and when for more than 45 s it does
+  not get what is new there or cannot confirm that it knows all webhooks, for example because a newer release wrote the config topic. It takes part again
+  when that is over. The log says why, and `webhook_delivery_up` is 0. If this is true of every instance, no webhook is delivered, and nothing is skipped.
+  A transaction in the alerts topic that stays open does not count: no reader gets its records before it ends, so the brokers are asked for the ends as
+  a reader with `read_committed` sees them. The other partitions go on being delivered. A partition that the brokers do not name in three looks in a
+  row (about 30 s), for example one without a leader, no longer counts as one that the instance does not get: its alerts come when it is back.
+- **An instance without partitions of the webhooks topic** is fine if the other instances have all of them. If for a minute it has none while some have
+  no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
+  again with a new consumer. To ask the group it needs Describe on it, which Read gives. The question holds up the delivery for 5 s at most; each
+  of its calls may take 10 s, for a connection with TLS and SASL, and a later answer counts at the next look.
+- **Repeats.** After a change of the instance an alert can be sent again. Each request has the header `Idempotency-Key` with the `match_id` of
+  the alert: remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
+- **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic
+  yet, `POST /v2/webhooks` answers 503 `alerts_unavailable`.
+- **A receiver that fails.** No answer within 5 s, 5xx, 408, 425 and 429 are repeated after 1 s, 2 s and so on up to 5 min, for one hour.
+  Then the alert is dropped and counted, and the next one follows. Other answers than 2xx drop it at once. A change of the instance begins the hour again.
+  Meanwhile the later alerts of that webhook wait in the alerts topic; other webhooks are not delayed.
+- **Lost alerts.** If the alerts topic deletes alerts before their turn, they are counted in `lost`. The number can be too high: it includes
+  alerts of rules that the webhook does not want. So retention must be longer than a receiver may be down. If the alerts topic is deleted and created
+  again, what was left of the old one counts too, or 1 if no instance was running and nobody knows the number.
+- **Far behind.** What an instance no longer has in memory is read from the topic, for at most 4 webhooks of an instance at the same time. The others wait for
+  their turn.
+- **Slow receivers do not disturb the group.** The requests run in threads of their own. An instance that Kafka has not confirmed as the owner in the last 10 s
+  sends nothing until it is confirmed again.
+- **Do not change the number of partitions of the webhooks topic.** It decides where the progress of a webhook is, so webhooks would begin again
+  at their creation. If the topic is deleted, the same happens.
+- **Each deployment needs its own webhooks topic.** If two of them use one Kafka cluster, start at least one with another `--webhooks-topic`; all instances of one
+  deployment need the same. Two deployments that share the topic leave the records of the other alone, but each delivers only a part of
+  its webhooks. When an instance finds records of another config topic there, the log has an error.
+- **The progress belongs to the name of the config topic.** A config topic that is copied to a new name, or a `--config-topic` that changes,
+  begins every webhook again at its creation, so alerts are sent again; the records of the old name stay, and the error about another config topic
+  comes back at each change of the owner. Records of early test builds of 2.1 have no name in their key; they are ignored the same way, and the error names config topic `''`.
+
+## Regex safety
+
+Python cannot interrupt a running regular expression, so a bad pattern could block a process. Rules
+are therefore checked before they are stored or run (422 `unsafe_regex`).
+
+**The guarantee.** The regex conditions of one accepted rule take at most about **1 second together
+for one event**, on a machine like the one measured below, for texts up to `MAX_EVENT_STRING_LEN`.
+The check computes an upper bound of the work from the pattern and the length limit, and refuses the
+rule when that estimate is above 1 s. The message gives the estimate:
+
+```
+regex too slow: worst case estimated at 2.5 s per event, limit 1 s
+```
+
+- The limit is on the sum over all conditions of the rule (`where`, `until`, window comparisons).
+- It follows `MAX_EVENT_STRING_LEN` (256 by default): with a higher limit, fewer patterns are
+  accepted. `a*a*$b` passes at 256 characters and is refused at 1 024.
+- A condition on the field of an earlier step (`a.msg`) can read a different text for each open
+  sequence, so it counts 1 001 times. Simple patterns such as `^\w+@\w+$` still pass.
+
+The bound holds only for patterns with a simple structure, so these are refused as well:
+
+- more than 200 characters, or a reference to another event instead of a literal text;
+- anything variable inside a repeated group: `(a+)+` and `(foo|bar)+`;
+- more than 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
+- a lookahead or lookbehind inside a repeated group: `(?:(?=ab)a)*c`, but not `^(?!test)\w+$`;
+- nested repeat counts whose product is above 1 000: `(a{10}){200}`;
+- more than 20 regex conditions in one rule;
+- character ranges in `[...]` that together cover more than 500 000 characters in one rule, counting only
+  those below U+10000: they are slow to compile. Eight times `[\u0100-\uffff]` is too much.
+
+**When a pattern is refused as too slow**, several wildcards usually overlap. In `.*a.*b.*c` each `.*`
+can take what the next one wants. Drop the leading `.*`, which changes nothing in a search, start
+with `^`, or separate the parts by a character that they cannot contain: `\d+\.\d+\.\d+` costs 2 ms.
+
+The check refuses harmless patterns too. The usual IPv4 pattern
+`^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$` has four variable elements. Split such a condition into several
+predicates, or loosen it: `^[\d.]{7,15}$`.
+
+**What is not bounded:**
+
+- **The sum over rules.** An event can cost (enabled rules that look at it) x 1 s, so in theory 1 000 s
+  with the 1 000 rules of `MAX_RULES`. In embedded mode this also holds up the other requests of the
+  process, `/v2/health` included. Use Kafka mode when people you do not trust can write rules.
+- **Rules that are already running.** Enabling a stored rule checks it again. The start of the server
+  does not: an enabled rule that was stored under older or looser limits, a lower
+  `MAX_EVENT_STRING_LEN` included, keeps running until it is replaced, disabled or deleted.
+- **Events that do not come through this API.** The API refuses events with longer texts, on ingestion
+  and in dry-runs. The Kafka workers have no such limit and do not check rules: another producer on
+  the events topic can send a longer text, and the time grows up to the fourth power of its length.
+  The engine does not skip long texts, because a condition that is silently false becomes true under
+  a `not` and would raise false alerts.
+- **A slower machine.** The amount of work is bounded, the seconds are those of the machine below.
+
+**How it was measured** (2026-12-25, Intel i7-13620H, `python:3.12-slim` in Docker Desktop, Python 3.12.16,
+texts of 256 characters, other containers running). `python scripts/regex_worst_case.py` generates patterns from
+the whole regex syntax, mutates them towards the highest measured time relative to the estimate, and sends
+one event through the engine with rules filled up to the limit. This Python build is slower than that of
+Windows for patterns with many groups, so the estimate has a margin over it.
+
+| Two runs with `--seconds 420 --rules 150`, seeds 21 and 22 | |
+|---|---|
+| Patterns tried, accepted and timed | 23 684, 8 237 (958 of them with more than 12 groups) |
+| Accepted searches above their estimate | none; the closest took 0.76 of it |
+| Slowest single search | 0.41 s |
+| **Slowest full rule, one event** | **0.65 s** |
+| Rules with large character classes tried, accepted | 2 044, 557 |
+| Slowest check of such a rule, compilation included | 0.055 s |
+
+Times vary with the load and the temperature of the machine: the same rule was seen to take 30 % longer
+in one run than in another.
+
+Before this check, `a*a*a*(?:aa){30}$b` was accepted and took 22.8 s for one search. A short version of
+the search runs in the test suite. It is a search, not a proof: a shape that nobody has tried could
+exceed its estimate. An earlier version of the estimate was too low for nested groups, where searches
+took up to 0.93 of it; the weights were raised after that. They were raised again when the Python of the
+Linux image took 1.03 times the estimate for one pattern, and 1.05 s for a full rule.
+
+## AI generation
+
+`POST /v2/ai-generate` turns `{"text", "lang"}` into a rule and its explanation. It never stores or
+deploys anything: a person should read the explanation, then create the rule. Check `valid`, since the
+answer is 200 also when no valid rule came out.
+
+With `"rule"` in the body, `text` says what to change in that rule ("change the time limit to 5
+minutes") and the answer is the whole changed rule. The rule passes the same checks as in
+`POST /v2/rules` before the provider is called, and may have at most 6 000 characters as JSON (413
+`rule_too_large`), because the answer of the model has a limit too. The model is told to change nothing else and to keep the `id`, but the server does not
+check that: compare the two rules before you replace the old one. In the SDK:
+`client.ai_generate(text, rule=rule)`.
+
+It is off (503 `ai_not_configured`) until the extra is installed and both variables are set:
+
+```
+pip install -e ".[api,ai]"
+export PATTERNSTUDIO_API_AI_PROVIDER=gemini
+export GEMINI_API_KEY=...
+```
+
+With the compose file, set the two variables in the environment that runs `docker compose`; never write
+the key into the file. Limits: 10 requests per minute and token with bursts of 5
+(`AI_RATE_PER_MIN`, `AI_BURST`), 4 at once (`AI_MAX_CONCURRENT`), 2 000 characters
+(`AI_MAX_TEXT_CHARS`), at most 2 048 output tokens, 3 model attempts of 20 s each (`AI_MAX_ATTEMPTS`, `AI_TIMEOUT_S`). A request
+that ends in a provider error still counts; one that ends in `busy` does not.
+
+- **The provider is a small PoC adapter, easy to replace** (`patternstudio/nl/gemini.py`, one class
+  implementing `NLProvider`). It uses the maintained `google-genai` package (extra `ai`). The model
+  is `PATTERNSTUDIO_API_AI_MODEL` (1-100 characters of `A-Za-z0-9._/-`), default
+  `gemini-3.5-flash-lite`.
+- **Tried against the live service on 2026-12-25, by hand.** The default model answered in 1 to 8 s
+  with valid rules that said what was asked, for seven English and Spanish sentences. `gemini-3.8-flash`
+  took 24 to 72 s, answered 503 or 504 at times, and gave no rule within 45 s in three tries: a slower
+  model needs a higher `AI_TIMEOUT_S`. Models get retired; run
+  `GEMINI_API_KEY=... python scripts/gemini_smoke.py` to check the model and the latency with a real
+  call. It is not part of the test suite.
+- The SDK's timeout applies per connection phase, not to the whole call, so the adapter also stops
+  waiting after `AI_TIMEOUT_S` plus 2 s and abandons the worker thread. It asks the SDK for a single
+  attempt; `AI_MAX_ATTEMPTS` repeats only replies that are not a valid rule, not failed calls.
+- When the provider fails the client gets 502 `ai_provider_error`, whatever the reason. The log line
+  `ai-generate` has the HTTP status of the provider as `provider_status`: 429 is a quota, 503 an
+  overloaded service, `-` no answer in time or no HTTP answer.
+- The text, and the rule to change, are sent to Google. Do not put secrets in them.
+- **Prompt injection is contained, not prevented.** The model's output passes the same checks as a
+  rule from a user, so it cannot get an invalid rule or a refused regex accepted, and it triggers no
+  action. But a hostile text can still produce a valid rule that does something other than asked.
+- How often the generated rule is the intended one has not been measured.
+
+## Logs and metrics
+
+`serve` writes everything to stderr. Requests are logged by `patternstudio.api.access`, one bare JSON
+object per line with `request_id`, `method`, `route`, `status` and `duration_ms`. Other lines have a
+time, level and logger name, so a log collector must accept both kinds. The route is the template
+(`/v2/rules/{rule_id}`), never the real path.
+
+Tracebacks and exception texts are removed, because they can quote a request: an error line ends with
+the exception type only. Under another server or logging setup that protection is yours to add.
+The lines of the Kafka library about connections name broker addresses. They come from the logger
+`patternstudio.kafka.client`, at most one per minute of each kind and client, with the number of lines left
+out.
+
+Every response has an `X-Request-ID`; a valid one sent by the client is kept.
+
+`GET /v2/metrics` is in Prometheus format and **needs a token**. The names start with
+`patternstudio_`: `http_requests_total`, `http_request_duration_seconds`, `ingest_events_total`,
+`alerts_emitted_total`, `ai_generate_attempts_total`, `ai_generate_failures_total`,
+`rules{deploy_status}`, `webhook_events{outcome}`, `webhook_queue_depth`, `sse_subscribers`,
+`sse_stalled_dropped_total`, and in Kafka mode `rules_position`, the offset after the last rule change, and `topics_not_durable`, how
+many topics at least [do not survive a lost broker](runtime.md#topics-and-a-lost-broker) (absent if none is known to be weak and some could not be read). In Kafka mode also `certificate_days_left{file}` for the certificate files of the connection, below 0 once expired, and `certificate_unreadable{file}`; below 30 days the log warns at the start and once a day. With `--config-topic` also
+`config_foreign_rule_records_total`: alert on any increase, and `config_reader_up{topic="config"|"rules"}`: alert on 0.
+Also `config_records_unknown_total`, records of a kind that this release does not know (written by a newer release:
+upgrade this instance), and `config_records_unreadable_total`, records that cannot be read (the log names the
+offset). Both are skipped; alert on any increase.
+Then this instance no longer knows what is new in that topic, for example because the topic was made again: with
+`config` it refuses changes, with `rules` it no longer finds foreign records. The log says why.
+The instance that delivers a webhook also has `webhook_oldest_undelivered_seconds{webhook}`, `webhook_dropped_total{webhook}` and
+`webhook_lost_total{webhook}`, by the id of the webhook. Every instance has `webhook_delivery_up`: 0 means that it does not take part in the delivery, and the log says why.
+For alerts that are no longer in memory, the age is that of the oldest one that still is; the real one is higher.
+
+- Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read there are no `rules`
+  samples, and an error is in the log, so alert on `absent(patternstudio_rules)` too.
+- `webhook_events` is a gauge: deleting a webhook lowers it, and with `--config-topic` so does another instance that takes it over.
+- With `--config-topic`, alert on `webhook_delivery_up` of 0 for some minutes, on a high `webhook_oldest_undelivered_seconds`, on any increase of the other two, and, if there are webhooks, on
+  `absent(patternstudio_webhook_oldest_undelivered_seconds)`: then no instance delivers.
+- An alert stream is counted when it ends, and its duration is that of the connection.
+
+## Python SDK
+
+```python
+from patternstudio.sdk import Client
+
+with Client("http://127.0.0.1:8000", token) as client:
+    client.rules.create(rule)               # a dict or a patternstudio Rule
+    result = client.ingest(events)          # split into batches by the server's limits
+    for alert in client.stream_alerts():    # reconnects by itself
+        ...
+```
+
+- **Retries.** GET, PUT and DELETE are tried up to 3 times on connection errors, timeouts, 502 and 503,
+  with a growing pause between tries. A POST is sent once: it could ingest, create or pay for something
+  twice. Only a refused connection, after which nothing was sent, is tried again for a POST, at the next
+  address. Neither is a 429 retried: catch `RateLimited` and wait `retry_after_s`.
+- **Ingestion.** `ingest` returns `{"accepted", "rejected", "failed", "warnings"}`, with the indexes of
+  the events as given, over all batches. Send the events of `failed` again; see [Events](#events). It
+  raises `IngestError` if a batch fails. `failed_from` is the first event of that batch; after a
+  connection error, an `invalid_response` or a 5xx the server may still have accepted it. `IngestError.failed`
+  lists the events that were not stored and are worth sending again, of the batches before and, when a 503
+  names them, of the failing one.
+- **Errors.** `AuthError`, `RateLimited` and `ApiConnectionError` are kinds of `ApiClientError`, which
+  has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both. `status` is 0
+  when there was no usable answer: `connection_error`, `invalid_response` (cannot be decompressed) or
+  `invalid_url`. An id that cannot be part of a path (`""`, `"."`, `".."`) is a `ValueError`.
+- The token is only sent to the addresses given to the client, redirects are not followed, and it does not appear in
+  `repr` or in errors: `code`, `message` and `details` have it replaced by `***`. An address with a user or
+  password in it is refused (`ValueError`); the error does not repeat the address.
+- **Proxies.** The client's own `httpx.Client` ignores `HTTP_PROXY`, `HTTPS_PROXY` and the other proxy
+  settings of the environment (`trust_env=False`), so the token goes to the addresses and nowhere else. To go
+  through a proxy, pass your own `http=httpx.Client(proxy=...)`; then the proxy gets the requests too, and with
+  `http://` addresses it reads the token.
+- **Timeout.** `timeout_s` is 15 s, longer than the default `INGEST_TIMEOUT_S` of the server. Raise it above a
+  higher `INGEST_TIMEOUT_S`: `docker-compose.ha.yml` sets 30 s, so use `timeout_s=40` there.
+- **TLS.** `verify=` takes `False`, the path of a CA file or an `ssl.SSLContext`, for an API that serves a
+  certificate of a private CA (`serve --tls-cert`): `Client("https://node1:8000", token, verify="ca.pem")`. With
+  your own `http=httpx.Client(...)` set it there instead; giving both is a `ValueError`, and so is `verify` with
+  `http://` addresses only, where it would do nothing. `verify=False` gives a `UserWarning`: anyone on the way
+  could then read the token.
+
+### The SDK with several instances
+
+Give the client the addresses of all instances of one deployment, all `http` or all `https`:
+
+```python
+addresses = ["https://node1:8000", "https://node2:8000", "https://node3:8000"]
+with Client(addresses, token, verify="ca.pem", timeout_s=40) as client:  # above INGEST_TIMEOUT_S: 30 s in docker-compose.ha.yml
+    ...
+```
+
+- **It stays on one address while that works.** `client.base_url` is the one in use.
+- **A refused connection** means that nothing was sent: every call goes on at the next address at once,
+  POSTs too. Only when every address refused does it raise `ApiConnectionError` (an idempotent call first
+  pauses and goes round again, up to `max_attempts` rounds).
+- **After a timeout, another broken connection, 502 or 503**, the request may have been carried out. Only GET,
+  PUT and DELETE go on at the next address, for `max_attempts` rounds over the addresses (3), with a pause
+  of `backoff_s` (0.25 s) doubled each round, at most `max_backoff_s` (10 s) and at least a `Retry-After` up to
+  that. A POST of a rule, a dry-run or `ai_generate` is not repeated: its error is raised.
+- **Events** are sent again only with `client.ingest(events, retry_events=True)`, and only those that were not
+  stored or whose fate is unknown: the `failed` of a 202 (at the same address), the `details.failed` of a 503,
+  or the whole batch after a timeout or an answer that names none, each at the next address. A batch is tried
+  up to `max_attempts` times. **Events can be stored twice** that way; accept it, or drop repeats by
+  `match_id` of the alerts.
+- **A retried `replace(..., expected_version=n)` that gets 409 `version_conflict`** reads the rule: if it is the
+  rule that was sent, the earlier try had been carried out, and the answer of that read is returned. It has the
+  shape of `GET /v2/rules/{id}`: no `rules_position`, and a `version` that can be above `n + 1` when others wrote
+  the rule in between and then wrote it back. The config position of the lost answer is not learnt, so a read on
+  another instance right after may not show it yet. Any other content raises the 409, and so does a failing read
+  (its error is the `__cause__`). The rules are compared with their defaults, as the server compares them.
+- **Your own changes are always seen.** Every answer of a change has `PatternStudio-Config-Position`. The client
+  keeps the highest one (`client.config_position`, never lowered) and sends it with every request, so an
+  instance that has not read that far waits up to 2 s, then answers 503 `not_caught_up`, and the client asks the next one.
+  Values above 2^63-1 are ignored.
+- **A position that no instance reaches.** If every address answers `not_caught_up` in one round, the client drops
+  the position it sent and raises that 503, so the next call starts without one. This happens after the config
+  topic was created again or restored, or when the client is pointed at another deployment: there the numbers
+  start again. In those cases call `client.reset_config_position()`, or make a new `Client`; otherwise the first
+  read takes up to 2 s per address before it fails once.
+- **Stale instances.** A read answered with `PatternStudio-Stale` (the instance could not confirm its state for
+  so many seconds) is asked of at most two other addresses, and a fresh answer is preferred; if all are stale, the
+  freshest. The search ends at the first of them that fails or times out. When all instances are stale (a broker
+  outage) every read is sent up to three times, so it costs more requests. `client.stale_s` is that header of the
+  last answer in the calling thread, `None` for a fresh one.
+- **The alert stream** goes on at the next address after a refused or broken connection, a 502 or a 503, with
+  `Last-Event-ID` set to the last id: of an alert, or of a frame with only an id, which the stream sends when it
+  opens and in place of heartbeats. `last_event_id=` takes such a cursor (`"v1.<topic id>.120-88-301"`) or a
+  number, and sends it as text; one with a line break, or that is not printable ASCII, is a `ValueError`. Up to
+  `max_reconnects` (5) reconnections in a row without progress are made, with the same pauses, but a refused
+  address is passed at once; then `ApiConnectionError`. Progress is an alert, a gap, an id that moved, or a second
+  frame on one connection (a heartbeat). So in practice progress needs an alert, or a connection that lived for one
+  heartbeat (15 s): six connections in a row that end sooner without an alert end the stream with the default
+  `max_reconnects`; raise it where kills or restarts come in quick series. A single server sends heartbeats as
+  comments, which never count, as in 2.0.
+- A gap is yielded among the alerts: `{"event": "gap", "cursor": "..."}` with `--config-topic`, else
+  `{"event": "gap", "oldest_seq": n}`. Alerts were lost before it; check for it.
+- **Threads.** A client may be shared between threads: the address in use and the position are guarded by
+  a lock. Each thread has its own `stale_s`. There is no async client.
+- With one address everything works as in 2.0, except the longer timeout, the fields `failed` and `warnings`
+  of `ingest`, `IngestError.failed`, cursors as `last_event_id`, the proxies of the environment, which are no
+  longer used, and `IngestError.rejected`: after a 503 with `details.failed` it also holds the other events of
+  the batch, with the reason `not stored; the server answered 503 and gave no reason for this event`. An answer
+  of the events that names events which were not sent raises `IngestError` with `invalid_response`.
+
+Known limitations:
+
+- `rules.delete` that was retried after a try whose answer was lost once sent, or after 503 `outcome_unknown`, and
+  then gets `rule_not_found` returns as if it had deleted the rule, because that try may have done it; another
+  client's delete in the meantime looks the same. After answers that say nothing was done (`not_caught_up`, a 502
+  of a load balancer and other 502 or 503 answers) `rule_not_found` is raised, so a misspelled id is noticed. Other DELETEs (streams, webhooks) can still raise their not-found error after a retry. A retried PUT without
+  `expected_version` cannot tell its own earlier try from another change: it just writes the rule again,
+  which adds no version when it is the same.
+- Inside `ingest`, an auth or rate limit error arrives as `IngestError.cause`.
+- One event above the body limit aborts `ingest` instead of being rejected alone.
+- The server's limits are read once per client.
+- With your own `httpx.Client`, `timeout_s` applies only to `stream_alerts`, which overrides the
+  timeouts of that client.
+- A 503 that says nothing was done (`not_ready`, `ingest_busy`, `rules_busy`) is not tried again for a POST
+  either: the client does not read the codes.
+- With `retry_events=True`, an `IngestError` after an earlier try of the same batch does not say which of its
+  events that try stored: they are counted in `accepted` only. And if that earlier try was a 202 with `failed`,
+  and the next try of those events fails without naming any (a timeout, a 502), those events are in neither
+  `failed` nor `rejected` of the error. Their fate is unknown: send the batch from `failed_from` again if repeats
+  are acceptable, or read the alerts to see what arrived.
+
+### The web console with several instances
+
+The console in `/ui/` has one address, the one it was loaded from, normally a load balancer.
+
+- It keeps the highest `PatternStudio-Config-Position` of the tab (also over a reload) and sends it with every
+  request. A 503 `not_caught_up` is tried again once, after `Retry-After`; then the position is dropped and the
+  error shown, so that a position that no instance reaches does not stay.
+- **Behind one address that is a single round of two tries, on whichever instances the load balancer picks.**
+  If both reach an instance that lags more than about 5 s (but less than the 30 s after which it says it is
+  stale), the read shows the error, and the next read on that instance goes without a position and can show a
+  rule as it was before the change. Reloading after a few seconds shows it.
+- A read answered with `PatternStudio-Stale` shows a notice; it stays for 10 s after the last such answer, so
+  that a stale and a fresh instance answering in turn do not make it come and go.
+- Alerts are followed by cursor, told apart by `match_id` and shown newest first by `ts_ms`. A `gap` (also
+  after retention, or a topic created again) shows a notice.
+
+## What is NOT verified
+
+**What ran for this guide** (2026-12-30, Windows 11, Python 3.12, no broker):
+
+| Command | Result |
+|---|---|
+| `pytest tests/unit` | `3913 passed, 8 skipped, 26 xfailed in 727.90s` |
+| `mypy patternstudio` | `Success: no issues found in 116 source files` |
+| `ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py` | `All checks passed!` |
+| `ruff format --check patternstudio scripts examples tests/unit` | `276 files already formatted` |
+
+The Kafka integration tests are not in this table, because they need a broker; what they cover, and what ran on three
+brokers, is in [runtime.md](runtime.md#what-is-not-verified). The suite includes `tests/unit/test_examples.py`, which runs
+both scripts of `examples/`, the API one against a real embedded server process. The quick start of the README ran in a
+new clone on 2026-12-30 (of the local repository: the tag is not published yet), with Python 3.14.6: the install,
+the four steps in the console, curl, PowerShell 5.1, the Python client, both examples, both demos, and the Compose
+stack with the alerts topic. The ruff commands leave out other directories: v1 code and some tests have older errors.
+
+**Not verified:**
+
+- Anything on real machines or on arm64, and CI on GitHub: see [runtime.md](runtime.md#what-is-not-verified), which lists
+  the runs that are still to be done.
+- Several API instances behind a load balancer on real machines: HAProxy and nginx ran in Docker in front of
+  instances on one computer ([high-availability.md](high-availability.md#load-balancers)).
+- Load beyond one machine: one 5-minute soak per mode on one Windows machine with a single broker
+  over loopback (see [load-test.md](load-test.md)); no TLS, no regex-heavy rules, no multi-broker run.
+- A start with 1 000 rules, and a real fatal error of the Kafka client.
+- `ai-generate` beyond a handful of sentences: the service was tried by hand with seven, and how often the
+  generated rule is the intended one has not been measured.
+- Webhooks over TLS with a real certificate, or to a public host.
+- The import of a real rule database of 2.0 that was in use: the tests import databases that the API of 2.0.0 made.
+
+## What is not done
+
+- Reference tables.
+- The evaluation set for AI generation, the work on its prompt, and the step where the user confirms
+  the explanation.
+- MQTT, and WebSocket ingestion.
+- Permissions per rule or per token, and tenants.
+- Without Kafka: storage for alerts and webhooks that survives a restart.
+- An event-time watermark in embedded mode.

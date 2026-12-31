@@ -12,7 +12,7 @@ import numpy as np
 from kafka import KafkaConsumer, KafkaProducer
 
 
-KAFKA_BROKER = "localhost:9092"
+KAFKA_BROKER = "127.0.0.1:9092"
 INPUT_TOPIC = "sensor-data"
 OUTPUT_TOPIC = "detected-alerts"
 FLINK_CONTAINER_NAME = "patternstudio-taskmanager-1"

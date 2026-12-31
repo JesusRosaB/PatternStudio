@@ -1,0 +1,224 @@
+# PatternStudio v2 runtime stack: single-broker Kafka (KRaft), topic creation, two workers, API.
+# Status: 2.1.0.
+#
+# Verified by hand on 2026-12-25 (Docker Desktop, one broker, state in a topic): workers and API, a clean
+# stop, and the broker killed for half a minute, twice. In 2.1 tests/integration/test_move_to_three_brokers.py starts
+# this file as the one broker that it moves from. See docs/runtime.md, "What is NOT verified".
+#
+#   docker compose -f docker-compose.runtime.yml up -d --build
+#   # rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
+#   # events: topic patternstudio.events (3 partitions, or PATTERNSTUDIO_EVENT_PARTITIONS); the header
+#   #         patternstudio-stream names the stream of an event, "default" without it
+#   # alerts: topic patternstudio.alerts, key = match_id, value = alert JSON
+#   # events that could not be processed: topic patternstudio.dead-letter, reason in a header
+#   # metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
+#   # API:     http://127.0.0.1:8000/v2/health
+#   # console: http://127.0.0.1:8000/ui/ (it asks for one of the PATTERNSTUDIO_API_TOKENS)
+#
+# Every port is published on 127.0.0.1 only, because the broker and the worker metrics have no
+# authentication: whoever reaches Kafka can write rules and alerts, read all events, and skip every
+# check of the API. To use them from other machines, do not just remove the address:
+#   * workers and event producers on other machines: add docker-compose.cluster.yml, which gives Kafka a
+#     listener with TLS and a password, and start docker-compose.worker.yml on each of those machines
+#     (docs/runtime.md, "Workers on several machines");
+#   * the API: put a reverse proxy with TLS in front of it.
+# Ports that Docker publishes usually bypass the firewall of the host. Use Docker 28 or newer: before, other
+# computers in the same network segment could reach ports published on 127.0.0.1.
+#
+# The API takes its bearer tokens (comma separated) from PATTERNSTUDIO_API_TOKENS of the calling
+# environment. There is no default: when it is unset the API answers 401 to everything but
+# /v2/health and the files of the console. PATTERNSTUDIO_API_EVENT_KEY_FIELDS (default sensor_id) are the event fields that make
+# the Kafka message key: every rule needs them in its partition_by.
+#
+# AI generation is off unless PATTERNSTUDIO_API_AI_PROVIDER=gemini and GEMINI_API_KEY are set in the
+# calling environment (or in a .env file next to this one, which git ignores). Never write the key here.
+#
+# Integration test against this broker (from the host):
+#   docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
+#   PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
+#
+# State: the workers keep their snapshots in the compacted topic patternstudio.state, so they need no
+# volume and share nothing but Kafka. A partition that moves to another worker, on this machine or on
+# another one, continues with its open sequences and windows. Everything Kafka holds (events, rules,
+# alerts, state) is in the volume kafka-data: "docker compose down" keeps it, "down -v" deletes it.
+
+# Docker keeps the logs of a container for ever unless a size is given
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
+x-worker: &worker
+  build:
+    context: .
+    dockerfile: Dockerfile.runtime
+  image: patternstudio-runtime:dev
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+  restart: unless-stopped
+  stop_signal: SIGTERM
+  stop_grace_period: 30s
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true  # only /tmp can be written
+  tmpfs: [/tmp]
+  mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
+  logging: *logging
+  # tells "docker compose ps" about a worker that makes no progress. Docker does not restart it for that;
+  # the worker ends by itself after two minutes (docs/runtime.md, "Exit codes"), and then it is restarted
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+    interval: 15s
+    timeout: 10s
+    retries: 2
+    start_period: 30s
+
+services:
+  kafka:
+    image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+    hostname: kafka
+    restart: unless-stopped
+    mem_limit: 2g  # its Java heap takes up to 1 GB
+    logging: *logging
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports:
+      - "127.0.0.1:29092:29092" # IPv4 only: connect to 127.0.0.1, not to localhost
+    healthcheck:
+      # An ApiVersions request, and the start of the answer. kafka-broker-api-versions.sh asks the same, but starts
+      # a Java machine each time: a third of a core all day on a fast computer, more than one on a small one
+      test:
+        - CMD-SHELL
+        - >-
+          printf '\000\000\000\012\000\022\000\000\000\000\000\001\377\377' | nc -w 3 localhost 9092
+          | head -c 8 | od -An -tx1 | grep -q '00 00 00 01'
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  kafka-init:
+    mem_limit: 1g
+    image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      # at most this many workers have something to do, on all machines together; read only when the
+      # topic is made, and changing it later mixes up which worker has which key
+      EVENT_PARTITIONS: ${PATTERNSTUDIO_EVENT_PARTITIONS:-3}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        B="--bootstrap-server kafka:9092"
+        # the time of an event is the one at which Kafka stored it. This does not change a topic that exists:
+        # docs/runtime.md, "The time setting of the events topic"
+        $$T $$B --create --if-not-exists --topic patternstudio.events --partitions $${EVENT_PARTITIONS} --replication-factor 1 --config message.timestamp.type=LogAppendTime
+        $$T $$B --create --if-not-exists --topic patternstudio.rules --partitions 1 --replication-factor 1 --config cleanup.policy=compact
+        $$T $$B --create --if-not-exists --topic patternstudio.alerts --partitions 3 --replication-factor 1
+        $$T $$B --create --if-not-exists --topic patternstudio.dead-letter --partitions 1 --replication-factor 1
+        # the state of the workers; do not add partitions to it later: they would stay empty
+        $$T $$B --create --if-not-exists --topic patternstudio.state --partitions 6 --replication-factor 1 \
+          --config cleanup.policy=compact --config segment.ms=600000 --config segment.bytes=67108864 \
+          --config min.cleanable.dirty.ratio=0.1
+        $$T $$B --list
+    restart: "no"
+
+  worker-1:
+    <<: *worker
+    command:
+      - worker
+      - --bootstrap=kafka:9092
+      - --shared-events=patternstudio.events=default
+      - --state-topic=patternstudio.state
+      - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --consumer-config=session.timeout.ms=10000
+    ports:
+      - "127.0.0.1:9101:9100"
+
+  worker-2:
+    <<: *worker
+    command:
+      - worker
+      - --bootstrap=kafka:9092
+      - --shared-events=patternstudio.events=default
+      - --state-topic=patternstudio.state
+      - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --consumer-config=session.timeout.ms=10000
+    ports:
+      - "127.0.0.1:9102:9100"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: patternstudio-api:dev
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    # longer than the server's graceful timeout (15 s) plus stopping the backend and the webhooks
+    stop_grace_period: 45s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true  # only the data volume and /tmp can be written
+    tmpfs: [/tmp]
+    mem_limit: 1g  # dry-runs, in processes of their own, count too
+    logging: *logging
+    environment:
+      PATTERNSTUDIO_API_TOKENS:  # passed through from the environment, no default on purpose
+      PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}
+      PATTERNSTUDIO_API_AI_PROVIDER:  # passed through as well; unset means no AI generation
+      GEMINI_API_KEY:
+      PATTERNSTUDIO_API_CONSOLE:  # passed through as well; false turns the web console off
+    command:
+      - serve
+      - --host=0.0.0.0
+      - --port=8000
+      - --db=/data/rules.db
+      - --bootstrap=kafka:9092
+      # the API names the stream of every event, and only workers that run with --shared-events read
+      # that name: a worker of 2.0 takes every event for one stream and gives wrong alerts. So upgrade in
+      # this order (with docker-compose.cluster.yml, name both files in 1 and 3):
+      #   1. the workers here:
+      #        docker compose -f docker-compose.runtime.yml up -d --build --no-deps worker-1 worker-2
+      #   2. the workers of every other machine, with as many as it had:
+      #        docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
+      #   3. only then the API:
+      #        docker compose -f docker-compose.runtime.yml up -d --build --no-deps api
+      - --shared-events-topic=patternstudio.events=default
+      - --rules-topic=patternstudio.rules
+      - --alerts-topic=patternstudio.alerts
+    volumes:
+      - api-data:/data  # one API process per database file: do not scale this service
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  kafka-data:
+  api-data:
