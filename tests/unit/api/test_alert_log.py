@@ -13,6 +13,7 @@ from patternstudio.api.alert_log import (
     MAX_REPLAYS,
     TEMPORARY_CONSUMER,
     AlertLog,
+    AlertLogReader,
     LogStream,
 )
 from patternstudio.api.alerts import TooManySubscribers
@@ -647,3 +648,42 @@ def test_a_partition_that_no_answer_names_for_long_is_no_longer_behind() -> None
     log.note_ends({0: 9, 1: 5}, now[0])  # back, and still behind: counted from now
     now[0] += 5
     assert log.stalled_s() == 5
+
+
+def _read(reader: AlertLogReader, topic: AlertTopic) -> None:
+    """One consumer of the reader, as the backend makes it, until it has read what is there."""
+    consumer = topic.consumer({"enable.partition.eof": True})
+    consumer.subscribe([TOPIC], on_assign=lambda c, parts: reader.assigned(c, parts, 1.0))
+    for _ in range(50):
+        if reader.again.is_set():
+            break
+        msg = consumer.poll(0)
+        if msg is not None and msg.error() is None:
+            reader.take(msg)
+        elif msg is not None:
+            reader.reached_end(msg)
+    consumer.close()
+
+
+def test_a_topic_that_no_longer_fits_is_named_again_before_it_is_read() -> None:
+    """Right after a topic was created again, a broker can still name the id of the old one. The
+    consumer then gets the new one, which must not be read under the old id (seen in CI)."""
+    topic = AlertTopic()
+    topic.fill(6)
+    log = AlertLog(TOPIC, 10, connect=lambda: None)
+    reader = AlertLogReader(log, topic.look)
+    assert reader.identify()
+    _read(reader, topic)
+    assert log.latest() == Cursor("topic-A", (2, 2, 2))
+    topic.create_again("topic-B")
+    new = topic.fill(3)
+    topic.topic_id = "topic-A"  # a broker that does not know it yet
+    assert reader.identify()
+    _read(reader, topic)
+    assert log.topic_id is None and reader.again.is_set()
+    assert not reader.identify()  # one answer is not enough now
+    topic.topic_id = "topic-B"
+    assert not reader.identify()
+    assert reader.identify()
+    _read(reader, topic)
+    assert log.latest() == Cursor("topic-B", (1, 1, 1)) and sorted(names(log)) == sorted(new)

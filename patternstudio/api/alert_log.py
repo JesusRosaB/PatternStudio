@@ -29,7 +29,8 @@ alert is lost.
 :class:`AlertLogReader` fills the log. It starts some way before the end of the topic, so there is a
 history after a restart. If the topic is another one than before, or no longer fits the positions,
 it empties the log and ends the streams: the clients come back with their cursors, which then tell
-what they missed.
+what they missed. A topic that no longer fits is read again only after its id was said twice in a
+row: right after a topic was created again, a broker can still name the id of the old one.
 """
 
 from __future__ import annotations
@@ -802,6 +803,7 @@ class AlertLogReader:
     _filling: _Filling | None = None
     _topic_id: str | None = None
     _other: _Doubt = field(default_factory=_Doubt)
+    _unsure: bool = False  # the topic did not fit: its id counts only when it is said again
 
     def identify(self) -> bool:
         """Find out which topic it is, before anything is read. False: not known now."""
@@ -816,14 +818,16 @@ class AlertLogReader:
                     *(self.alerts.topic, left_out(more)),
                 )
             return False
-        if self._topic_id not in (None, topic_id):
-            if not self._other.believe(topic_id):
-                return False
+        other = self._topic_id not in (None, topic_id)
+        if (other or self._unsure) and not self._other.believe(topic_id):
+            return False
+        if other:
             log.warning(
                 "alerts topic %r was deleted and created again: the alerts in memory are gone",
                 self.alerts.topic,
             )
             self.alerts.reset()
+        self._unsure = False
         self._other = _Doubt()
         self._topic_id = topic_id
         return True
@@ -855,6 +859,10 @@ class AlertLogReader:
                     self.alerts.topic,
                 )
                 self.alerts.reset()
+                # it may be another topic, while a broker still names the id of the old one
+                self._unsure = True
+                self.again.set()
+                return
             if count > SAFE_PARTITIONS:
                 log.warning(
                     "alerts topic %r has %d partitions: with more than %d the position of a client "
