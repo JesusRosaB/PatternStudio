@@ -220,6 +220,7 @@ def test_a_broker_that_stops_by_itself_while_it_is_healed_is_started_again(
     monkeypatch.setattr(cluster_module, "time", _Clock())
     monkeypatch.setattr(Cluster, "_view", view)
     monkeypatch.setattr(Cluster, "_forwarding_problem", lambda self, broker, body: "")
+    monkeypatch.setattr(Cluster, "wait_transactions", lambda self: None)  # needs a real client
     with pytest.warns(UserWarning, match="broker 2 stopped by itself"):
         Cluster().heal_all()
     assert done == [("start", f"{cluster_module.PROJECT}-kafka2-1")]
