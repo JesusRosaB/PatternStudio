@@ -14,7 +14,10 @@
 # is: a test puts a proxy there to cut off that client alone (test_replicated_webhooks.py). All
 # ports are below those that Linux takes for outgoing connections (32768 and up): the proxy binds
 # late, and a broker that a test stops needs its published ports again when it starts.
-# KAFKA_IMAGE names another version.
+# KAFKA_IMAGE names another version. From Kafka 3.9 on, set KAFKA_ADVERTISE_CONTROLLERS=1 too: such a
+# controller tells the others an address of its own, by default the host name of the container, which
+# Docker resolves on "clients" as well, and a follower then still reaches a leader that is cut off.
+# Kafka 3.8 refuses a controller listener among the advertised ones.
 
 name: patternstudio-three
 
@@ -56,7 +59,7 @@ services:
       <<: *environment
       KAFKA_NODE_ID: 1
       KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:27092,PROXIED://:28092
-      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker1:9092,CLIENTS://127.0.0.1:27092,PROXIED://127.0.0.1:28192
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker1:9092,CLIENTS://127.0.0.1:27092,PROXIED://127.0.0.1:28192${KAFKA_ADVERTISE_CONTROLLERS:+,CONTROLLER://broker1:9093}
     networks:
       brokers: {aliases: [broker1]}
       clients: {}
@@ -68,7 +71,7 @@ services:
       <<: *environment
       KAFKA_NODE_ID: 2
       KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:27093,PROXIED://:28093
-      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker2:9092,CLIENTS://127.0.0.1:27093,PROXIED://127.0.0.1:28193
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker2:9092,CLIENTS://127.0.0.1:27093,PROXIED://127.0.0.1:28193${KAFKA_ADVERTISE_CONTROLLERS:+,CONTROLLER://broker2:9093}
     networks:
       brokers: {aliases: [broker2]}
       clients: {}
@@ -80,7 +83,7 @@ services:
       <<: *environment
       KAFKA_NODE_ID: 3
       KAFKA_LISTENERS: BROKERS://:9092,CONTROLLER://:9093,CLIENTS://:27094,PROXIED://:28094
-      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker3:9092,CLIENTS://127.0.0.1:27094,PROXIED://127.0.0.1:28194
+      KAFKA_ADVERTISED_LISTENERS: BROKERS://broker3:9092,CLIENTS://127.0.0.1:27094,PROXIED://127.0.0.1:28194${KAFKA_ADVERTISE_CONTROLLERS:+,CONTROLLER://broker3:9093}
     networks:
       brokers: {aliases: [broker3]}
       clients: {}
