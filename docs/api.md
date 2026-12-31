@@ -149,8 +149,41 @@ it lists, disables and deletes those that others created. It logs once that it m
 
 ## Authentication
 
-Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNSTUDIO_API_TOKENS`
-(comma separated) and are compared as SHA-256 digests in constant time.
+Every request needs `Authorization: Bearer <secret>`. Tokens come from `PATTERNSTUDIO_API_TOKENS`
+(comma separated) and from `PATTERNSTUDIO_API_TOKENS_FILE` (one per line; blank lines and lines that
+start with `#` are left out). Their secrets are compared as SHA-256 digests in constant time.
+
+A token is written `name:scope+scope:secret`. The secret is everything after the second `:`, so it may
+hold `:`; in the variable it cannot hold `,`. The header carries the secret only:
+
+```
+export PATTERNSTUDIO_API_TOKENS="console:read+write:$(openssl rand -hex 24),feed:ingest:$(openssl rand -hex 24)"
+curl -H "Authorization: Bearer <the secret of feed>" ...
+```
+
+| Scope | Allows |
+|---|---|
+| `read` | `GET` of rules, versions, streams, webhooks (without secrets), templates, alerts and the alert stream; validate, explain, dry-run |
+| `ingest` | `POST /v2/events` and `POST /v2/events/{stream}` |
+| `write` | changes of rules, streams and webhooks; `POST /v2/ai-generate` (it costs money) |
+| `metrics` | `GET /v2/metrics` |
+| `admin` | all of the above, and routes for administration (no route needs `admin` alone yet) |
+
+- A request whose token lacks the scope of the route gets 403 `forbidden`, with the scope in the
+  message and in `details.scope`. The scope is checked before the body is read. The OpenAPI document
+  names the scope of each route in `x-patternstudio-scope`.
+- `GET /v2/whoami` answers `{"name": ..., "scopes": [...]}` for any valid token, whatever its scopes.
+  The SDK has `Client.whoami()`. The web console asks it and hides what the token cannot do: with
+  `read` only, the editor shows a rule without saving it, and the Test page has no live sending without
+  `ingest`.
+- A token as 2.1 wrote it, without `:`, still works and has `admin`. At start the log says once how
+  many such tokens there are. A 2.1 token that holds `:` is now read as `name:scope+scope:secret`, so
+  the start fails with an error that names the place of the item: write it with a name and scopes.
+- Errors in the tokens stop the start (exit code 2). They name the variable or the file, the place of the
+  item and, once its scopes could be read, the name of the token; never its secret, nor a part that could
+  belong to a 2.1 token with `:`. Two tokens with one name or one secret are refused.
+- On Linux and macOS a token file that the group or others can read gives a warning with its path:
+  `chmod 600` it.
 
 - With no tokens configured, everything but health answers 401. The API is never open by accident:
   only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it.
@@ -159,10 +192,10 @@ Every request needs `Authorization: Bearer <token>`. Tokens come from `PATTERNST
   `PATTERNSTUDIO_API_CONSOLE=false` turns the console off. The console is not supported under a root path
   (the `root_path` of an ASGI server, or a proxy that adds a prefix): with a root path its files answer 401.
 - Unknown paths also answer 401 without a token. Tokens in the query string are ignored.
-- All tokens have the same rights. There are no roles, no per-rule permissions and no tenants.
+- Scopes are per route. There are no per-rule permissions, users or tenants.
 - Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of
   an error code would alter `code`.
-- To change tokens, change the variable and restart.
+- To change tokens, change the variable or the file and restart.
 - Without `--tls-cert` the API speaks plain HTTP: put a reverse proxy with TLS in front of it, or keep it on a
   private network.
 - **Do not expose the server directly to the internet**, also because of connections: they count

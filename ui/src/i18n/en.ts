@@ -44,6 +44,7 @@ export const en = {
   "settings.title": "Settings",
   "settings.intro": "How this browser connects to the server, and how the console looks.",
   "settings.connection": "Connection",
+  "settings.scopes": "What this token may do (its scopes): {scopes}.",
   "settings.connection.token": "The token of this tab works.",
   "settings.connection.open": "This server needs no token.",
   "settings.connection.unknown": "Not checked yet.",
@@ -128,6 +129,7 @@ export const en = {
 
   "editor.intro": "Say what you want to detect, or start from a template.",
   "editor.version": "Version {version}",
+  "editor.readOnly": "This token can only read rules: changes cannot be saved.",
   "editor.unsaved": "Not saved",
   "editor.test": "Test",
   "editor.save": "Save",

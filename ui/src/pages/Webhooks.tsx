@@ -4,6 +4,7 @@ import { useLoad } from "../api/useLoad";
 import { Chips } from "../editor/blocks/inputs";
 import { errorText, formatNumber, useLang, useT } from "../i18n";
 import { Button, Card, ConfirmDialog, Dialog, IconButton, Loading, Notice, TextField } from "../ui";
+import { useCan } from "../state/session";
 import { LoadError } from "./LoadError";
 import { ALL_RULES, identity } from "./rule-paths";
 
@@ -156,6 +157,7 @@ export function Webhooks() {
   const [adding, setAdding] = useState(false);
   const [asking, setAsking] = useState<Webhook | null>(null);
   const [failed, setFailed] = useState<ApiError | null>(null);
+  const write = useCan("write");
   const webhooks = data?.webhooks ?? [];
   const nameOf = (w: Webhook) => w.description || w.url;
 
@@ -182,7 +184,8 @@ export function Webhooks() {
     <Card
       title={t("webhooks.title")}
       actions={
-        data && (
+        data &&
+        write && (
           <Button icon="plus" onClick={() => setAdding(true)}>
             {t("webhooks.add")}
           </Button>
@@ -213,13 +216,15 @@ export function Webhooks() {
                 )}
                 <p className="muted small">{stats(webhook.stats)}</p>
               </div>
-              <div className="list-actions">
-                <IconButton
-                  icon="trash"
-                  label={t("webhooks.delete", { name: nameOf(webhook) })}
-                  onClick={() => setAsking(webhook)}
-                />
-              </div>
+              {write && (
+                <div className="list-actions">
+                  <IconButton
+                    icon="trash"
+                    label={t("webhooks.delete", { name: nameOf(webhook) })}
+                    onClick={() => setAsking(webhook)}
+                  />
+                </div>
+              )}
             </li>
           ))}
         </ul>

@@ -229,6 +229,7 @@ ES = {
     "too many open alert streams": "Hay demasiadas conexiones de alertas abiertas.",
     "the server is shutting down": "El servidor se está apagando.",
     "missing or invalid bearer token": "Falta el token o no es válido.",
+    "this token lacks the scope {scope}": "Este token no tiene el permiso {scope}.",
     "request validation failed": "La petición no es válida.",
     "Not Found": "No existe.",
     "Method Not Allowed": "Este método no se puede usar aquí.",

@@ -468,6 +468,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         return EXIT_NO_EXTRA
     import sqlite3
 
+    from patternstudio.api.scopes import short_tokens
     from patternstudio.api.store import StoreError
 
     _configure_logging()
@@ -479,11 +480,18 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return EXIT_FAILURE
     if not settings.tokens and not settings.auth_disabled:
-        log.warning("PATTERNSTUDIO_API_TOKENS is not set: every request but health gets 401")
+        log.warning(
+            "PATTERNSTUDIO_API_TOKENS and PATTERNSTUDIO_API_TOKENS_FILE are not set: "
+            "every request but health gets 401"
+        )
     if settings.auth_disabled:
         log.warning("PATTERNSTUDIO_API_AUTH_DISABLED is set: every route is open, without a token")
-    elif any(len(token) < MIN_TOKEN_CHARS for token in settings.tokens):
-        log.warning("a token has less than %d characters: use long random ones", MIN_TOKEN_CHARS)
+    elif short := short_tokens(settings.tokens, MIN_TOKEN_CHARS):
+        log.warning(
+            "the secret of token(s) %s has less than %d characters: use long random ones",
+            ", ".join(short),
+            MIN_TOKEN_CHARS,
+        )
     if settings.db_path == ":memory:" and args.config_topic is None:
         log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
     try:

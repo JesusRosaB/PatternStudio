@@ -7,8 +7,9 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
+from patternstudio.api.scopes import parse_tokens, read_token_file, token_items, tokens_of
 from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
 from patternstudio.nl.gemini import DEFAULT_MODEL as DEFAULT_AI_MODEL
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
@@ -39,8 +40,29 @@ def _csv(value: str) -> tuple[str, ...]:
     return tuple(p.strip() for p in value.split(",") if p.strip())
 
 
+def _tokens(env: Mapping[str, str], p: str) -> tuple[str, ...]:
+    """The token items of the variable and of the file, checked one source at a time so that an
+    error names where the item is (never its secret)."""
+    items: tuple[str, ...] = ()
+    sources: list[tuple[str, str, Literal["env", "file"]]] = [
+        (p + "TOKENS", env.get(p + "TOKENS", ""), "env")
+    ]
+    path = env.get(p + "TOKENS_FILE", "").strip()
+    if path:
+        sources.append((f"{p}TOKENS_FILE {path}", read_token_file(path, p + "TOKENS_FILE"), "file"))
+    for where, text, source in sources:
+        try:
+            parse_tokens(text, source=source)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
+        items += token_items(text, source)
+    return items
+
+
 @dataclass(frozen=True)
 class Settings:
+    # items of PATTERNSTUDIO_API_TOKENS and of the lines of PATTERNSTUDIO_API_TOKENS_FILE, each
+    # ``name:scope+scope:secret`` or a token without ``:`` (scope admin): see ``api/scopes.py``
     tokens: tuple[str, ...] = field(default=(), repr=False)
     auth_disabled: bool = False
     console: bool = True  # serve the web console at /ui/ (its static files need no token)
@@ -101,6 +123,7 @@ class Settings:
     )
 
     def __post_init__(self) -> None:
+        tokens_of(self.tokens)  # raises ValueError for a bad item or two with one name or secret
         for name in _AT_LEAST_1:
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1")
@@ -199,7 +222,7 @@ class Settings:
             raise ValueError(f"{p}ALERT_BUFFER_BYTES must be >= {MIN_ALERT_BUFFER_BYTES}")
 
         return cls(
-            tokens=_csv(env.get(p + "TOKENS", "")),
+            tokens=_tokens(env, p),
             auth_disabled=flag("AUTH_DISABLED"),
             console=switch("CONSOLE", d.console),
             max_body_bytes=num("MAX_BODY_BYTES", d.max_body_bytes),

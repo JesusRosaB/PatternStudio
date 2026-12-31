@@ -3,6 +3,7 @@ import { api, type ApiError, type Schema } from "../api/client";
 import { useLoad } from "../api/useLoad";
 import { errorText, type MessageKey, useT } from "../i18n";
 import { Button, Card, ConfirmDialog, Dialog, IconButton, Loading, Notice, TextField } from "../ui";
+import { useCan } from "../state/session";
 import { LoadError } from "./LoadError";
 
 type Stream = Schema<"StreamOut">;
@@ -168,6 +169,7 @@ export function Streams() {
   const [form, setForm] = useState<{ stream: Stream | null } | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [failed, setFailed] = useState<ApiError | null>(null);
+  const write = useCan("write");
   const streams = data?.streams ?? [];
 
   async function remove(name: string) {
@@ -185,7 +187,8 @@ export function Streams() {
     <Card
       title={t("streams.title")}
       actions={
-        data && (
+        data &&
+        write && (
           <Button icon="plus" onClick={() => setForm({ stream: null })}>
             {t("streams.add")}
           </Button>
@@ -217,18 +220,20 @@ export function Streams() {
                     ))}
                   </p>
                 </div>
-                <div className="list-actions">
-                  <IconButton
-                    icon="edit"
-                    label={t("streams.edit", { name: stream.name })}
-                    onClick={() => setForm({ stream })}
-                  />
-                  <IconButton
-                    icon="trash"
-                    label={t("streams.delete", { name: stream.name })}
-                    onClick={() => setAsking(stream.name)}
-                  />
-                </div>
+                {write && (
+                  <div className="list-actions">
+                    <IconButton
+                      icon="edit"
+                      label={t("streams.edit", { name: stream.name })}
+                      onClick={() => setForm({ stream })}
+                    />
+                    <IconButton
+                      icon="trash"
+                      label={t("streams.delete", { name: stream.name })}
+                      onClick={() => setAsking(stream.name)}
+                    />
+                  </div>
+                )}
               </li>
             );
           })}

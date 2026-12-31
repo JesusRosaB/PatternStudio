@@ -614,7 +614,7 @@ El servidor se configura con variables de entorno. Las más usadas:
 
 | Variable | Por defecto | Qué hace |
 |---|---|---|
-| `PATTERNSTUDIO_API_TOKENS` | ninguno | los tokens aceptados, separados por comas. Sin ninguno se rechaza toda petición de datos |
+| `PATTERNSTUDIO_API_TOKENS` | ninguno | los tokens aceptados, separados por comas: `nombre:permiso+permiso:secreto`, o un token sin `:`, que lo puede todo. Sin ninguno se rechaza toda petición de datos |
 | `PATTERNSTUDIO_API_DB` | en memoria | el fichero de las reglas, como `--db` |
 | `PATTERNSTUDIO_API_CONSOLE` | `true` | `false` desactiva la consola web |
 | `PATTERNSTUDIO_API_AI_PROVIDER`, `GEMINI_API_KEY` | ninguno | `gemini` y tu clave, para las reglas a partir de lenguaje natural |
@@ -642,7 +642,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ## Límites y seguridad
 
-- **Acceso.** Cualquier token permite hacerlo todo; no hay roles. El servidor escucha en `127.0.0.1`, y sin
+- **Acceso.** Un token tiene permisos por ruta (`read`, `ingest`, `write`, `metrics`, `admin`); no hay usuarios ni
+  permisos por regla. El servidor escucha en `127.0.0.1`, y sin
   `--tls-cert` no usa TLS: dale un certificado, o pon un proxy inverso con TLS por delante, antes de que otros puedan
   llegar a él. El broker de Kafka de `docker-compose.runtime.yml` no tiene contraseña; el de las tres máquinas tiene TLS,
   contraseñas y permisos.

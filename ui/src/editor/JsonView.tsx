@@ -28,6 +28,7 @@ export function readText(t: T, text: string, id: string | undefined): Read {
 }
 
 export function JsonView({
+  readOnly = false,
   rule,
   text,
   error,
@@ -36,6 +37,8 @@ export function JsonView({
   onUseServerRule,
   onDiscard,
 }: {
+  /** The token cannot change rules: the text is shown only */
+  readOnly?: boolean;
   rule: Rule | null;
   /** Text with an error; `null`: the text is the rule */
   text: string | null;
@@ -68,6 +71,7 @@ export function JsonView({
           autoComplete="off"
           autoCapitalize="none"
           wrap="off"
+          readOnly={readOnly}
           value={shown}
           aria-invalid={error ? true : undefined}
           aria-describedby={`${error ? `${id}-error ` : ""}${id}-hint`}
@@ -80,7 +84,7 @@ export function JsonView({
           </p>
         )}
       </div>
-      {text !== null && (serverRule || onDiscard) && (
+      {!readOnly && text !== null && (serverRule || onDiscard) && (
         <div className="row">
           {serverRule && (
             <Button icon="check" onClick={() => onUseServerRule(serverRule)}>

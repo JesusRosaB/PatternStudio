@@ -20,10 +20,11 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import patternstudio
-from patternstudio.api.auth import ANONYMOUS, authenticate, digests, unauthorized
+from patternstudio.api.auth import ANONYMOUS, authenticate, token_id, unauthorized
 from patternstudio.api.backend import Backend, BackendDeployer
 from patternstudio.api.changes import Changes, LocalChanges
 from patternstudio.api.console import console_routes, is_console_request
@@ -50,6 +51,19 @@ from patternstudio.api.routes_streams import build_streams_router
 from patternstudio.api.routes_validate import build_validate_router
 from patternstudio.api.routes_webhooks import build_webhooks_router
 from patternstudio.api.schemas import MAX_DETAILS, trunc
+from patternstudio.api.scopes import (
+    OPEN_ROUTES,
+    ROUTE_SCOPES,
+    SCOPES,
+    UNLISTED,
+    Token,
+    allows,
+    flat_routes,
+    forbidden,
+    tokens_of,
+    warn_of_bare,
+)
+from patternstudio.api.scopes import Scope as TokenScope
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
@@ -62,9 +76,8 @@ from patternstudio.nl.provider import NLProvider
 log = logging.getLogger("patternstudio.api")
 
 MAX_LOC_PARTS = 10  # of the location of one validation error
-OPEN = frozenset(
-    {("GET", "/v2/health"), *((method, "/v2/ready") for method in ("GET", "HEAD", "OPTIONS"))}
-)  # without a token; load balancers check /v2/ready with HEAD or OPTIONS as well
+ADMIN = frozenset({"admin"})  # what a request has when auth is disabled
+OPEN = OPEN_ROUTES  # without a token; load balancers check /v2/ready with HEAD or OPTIONS as well
 
 _HTTP_CODES = {
     400: "bad_request",
@@ -235,19 +248,43 @@ class Readiness:
         return self._replica is None or self._replica.confirmed()
 
 
+class WhoamiOut(TypedDict):
+    name: str
+    scopes: list[TokenScope]
+
+
+def _needed(routes: list[BaseRoute], scope: Scope) -> TokenScope | None:
+    """The scope the route of an HTTP request needs (:data:`ROUTE_SCOPES`; ``admin`` for a route
+    without an entry), or ``None``: none, or no route takes the request (404 or 405 follow)."""
+    for route in routes:
+        match, _ = route.matches(scope)
+        if match == Match.FULL:
+            key = (scope["method"], getattr(route, "path_format", ""))
+            return ROUTE_SCOPES.get(key, UNLISTED)
+    return None
+
+
 class AuthMiddleware:
-    """Default-deny auth for every http/websocket request.
+    """Default-deny auth for every http/websocket request, then the scope of the route.
 
     Open are ``GET /v2/health``, ``GET``, ``HEAD`` and ``OPTIONS /v2/ready`` and, unless it is
-    off, the static files of the console.
+    off, the static files of the console. The scope is checked before the body is read.
     """
 
-    def __init__(self, app: ASGIApp, settings: Settings, cors: bool) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        settings: Settings,
+        cors: bool,
+        tokens: tuple[Token, ...],
+        routes: list[BaseRoute],
+    ) -> None:
         self.app = app
         self.disabled = settings.auth_disabled
-        self.known = digests(settings.tokens)
+        self.known = tokens
         self.cors = cors
         self.console = settings.console
+        self.routes = list(flat_routes(routes))  # built at the first request: every route is in
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
@@ -255,7 +292,8 @@ class AuthMiddleware:
             await self.app(scope, receive, send)
             return
         if self.disabled:
-            scope.setdefault("state", {})["token_id"] = ANONYMOUS
+            state = scope.setdefault("state", {})
+            state.update(token_id=ANONYMOUS, token_name=ANONYMOUS, token_scopes=ADMIN)
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
@@ -271,8 +309,8 @@ class AuthMiddleware:
             if self.cors and method == "OPTIONS" and preflight:
                 await self.app(scope, receive, send)
                 return
-        tid = authenticate(headers.get("authorization"), self.known)
-        if tid is None:
+        token = authenticate(headers.get("authorization"), self.known)
+        if token is None:
             if kind == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
                 return
@@ -281,7 +319,16 @@ class AuthMiddleware:
                 scope, receive, send
             )
             return
-        scope.setdefault("state", {})["token_id"] = tid
+        state = scope.setdefault("state", {})
+        state.update(token_id=token_id(token.digest), token_name=token.name)
+        state["token_scopes"] = token.scopes
+        needed = _needed(self.routes, scope) if kind == "http" else None
+        if needed is not None and not allows(token.scopes, needed):
+            err = forbidden(needed)
+            lang = request_lang(headers.get("accept-language"))
+            message = translate(err.message, lang)
+            await error_response(err.status, err.code, message, err.details)(scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 
@@ -402,7 +449,9 @@ def create_app(
     app.state.alert_streams = ctx.alert_streams
     app.state.metrics = ctx.metrics
     app.state.readiness = readiness
-    app.state.token_digests = digests(settings.tokens)
+    tokens = tokens_of(settings.tokens)
+    if not settings.auth_disabled:
+        warn_of_bare(tokens)
 
     @app.exception_handler(ApiError)
     async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
@@ -465,6 +514,14 @@ def create_app(
             raise ApiError(503, "not_ready", "this instance is not ready")
         return {"ready": True}
 
+    @app.get("/v2/whoami", response_model=WhoamiOut)
+    async def whoami(request: Request) -> WhoamiOut:
+        """The name and the scopes of the token. Any valid token may ask; ``admin`` implies every
+        other scope. A token without a name (as in 2.1) has the first 8 hex digits of its
+        SHA-256 digest as name, and ``admin``."""
+        held = request.state.token_scopes
+        return {"name": request.state.token_name, "scopes": [s for s in SCOPES if s in held]}
+
     @app.api_route("/v2/ready", methods=["HEAD", "OPTIONS"], include_in_schema=False)
     async def ready_check() -> ReadyOut:
         """The same, for the checks of load balancers that do not send ``GET``."""
@@ -495,7 +552,13 @@ def create_app(
         max_bytes=settings.max_ingest_bytes,
         max_body_bytes=settings.max_body_bytes,
     )
-    app.add_middleware(AuthMiddleware, settings=settings, cors=bool(settings.cors_origins))
+    app.add_middleware(
+        AuthMiddleware,
+        settings=settings,
+        cors=bool(settings.cors_origins),
+        tokens=tokens,
+        routes=app.router.routes,
+    )
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,

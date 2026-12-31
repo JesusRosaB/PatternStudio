@@ -539,6 +539,12 @@ class Client:
         out: JsonDict = self._request("GET", "/v2/health")
         return out
 
+    def whoami(self) -> JsonDict:
+        """``GET /v2/whoami``: the name and the scopes of the token (any valid token may ask).
+        ``admin`` implies every other scope; a 403 of another call names the scope it lacks."""
+        out: JsonDict = self._request("GET", "/v2/whoami")
+        return out
+
     def templates(self) -> JsonDict:
         out: JsonDict = self._request("GET", "/v2/templates")
         return out

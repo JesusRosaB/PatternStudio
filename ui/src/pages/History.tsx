@@ -3,6 +3,7 @@ import { api, ApiError, type Schema, toJson } from "../api/client";
 import { formatTime, type T, useLang, useT } from "../i18n";
 import { describePattern } from "../rule/describe";
 import { readRule } from "../rule/model";
+import { useCan } from "../state/session";
 import { Badge, Button, ConfirmDialog, Dialog, Loading, Notice } from "../ui";
 import { forgetCopy, isSavedAnyway, pathOf, ruleError, type Stored } from "./rule-paths";
 
@@ -26,6 +27,7 @@ function VersionItem({
   onRestore(): void;
 }) {
   const t = useT();
+  const write = useCan("write");
   const lang = useLang();
   const [open, setOpen] = useState(false);
   const rule = readRule(item.rule);
@@ -49,7 +51,7 @@ function VersionItem({
           {open && <pre className="code-box">{toJson(item.rule, 2)}</pre>}
         </details>
       </div>
-      {!current && item.invalid === null && (
+      {write && !current && item.invalid === null && (
         <Button
           icon="undo"
           busy={busy}

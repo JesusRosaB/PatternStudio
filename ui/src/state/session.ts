@@ -1,7 +1,11 @@
 /** The API token and what the server said about it. The token never leaves this tab. */
+import type { components } from "../api/types";
 import { createStore, readStorage, useStore, writeStorage } from "./store";
 
 const KEY = "ps.token";
+
+/** What a token may do (`GET /v2/whoami`); `admin` implies every other scope. */
+export type Scope = components["schemas"]["WhoamiOut"]["scopes"][number];
 
 export interface Session {
   readonly token: string | null;
@@ -16,11 +20,19 @@ export interface Session {
   /** A read of rules, streams or webhooks was answered by an instance that could not confirm its
    * state with Kafka (`PatternStudio-Stale`), lately: see `STALE_HOLD_MS` of the client. */
   readonly stale: boolean;
+  /** The scopes of the token, as the server named them; `null` while unknown. The console hides
+   * what the token cannot do; the server refuses it anyway (403). */
+  readonly scopes: readonly Scope[] | null;
+}
+
+/** Whether `scopes` allow what needs `scope`. Unknown scopes allow everything: the server decides. */
+export function allows(scopes: readonly Scope[] | null, scope: Scope): boolean {
+  return scopes === null || scopes.includes(scope) || scopes.includes("admin");
 }
 
 function initial(): Session {
   const token = readStorage("sessionStorage", KEY);
-  return { token, version: 0, access: "unknown", online: true, prompt: false, stale: false };
+  return { token, version: 0, access: "unknown", online: true, prompt: false, stale: false, scopes: null };
 }
 
 const store = createStore<Session>(initial());
@@ -35,16 +47,20 @@ export const session = {
   get: store.get,
   subscribe: store.subscribe,
 
-  /** Use a token that the server has accepted. */
-  accept(token: string): void {
+  /** Use a token that the server has accepted, with its scopes if they are known. */
+  accept(token: string, scopes: readonly Scope[] | null = null): void {
     writeStorage("sessionStorage", KEY, token);
     const version = store.get().version + 1;
-    update({ token, version, access: "granted", online: true, prompt: false });
+    update({ token, version, access: "granted", online: true, prompt: false, scopes });
+  },
+  /** The scopes of `token`, if it is still the one in use. */
+  scopes(token: string | null, scopes: readonly Scope[] | null): void {
+    if (token === store.get().token) update({ scopes });
   },
   /** Without a token the server refuses, unless it needs none; the user knows, so no dialog. */
   forget(): void {
     writeStorage("sessionStorage", KEY, null);
-    update({ token: null, version: store.get().version + 1, access: "denied", prompt: false });
+    update({ token: null, version: store.get().version + 1, access: "denied", prompt: false, scopes: null });
   },
   openPrompt: () => update({ prompt: true }),
   closePrompt: () => update({ prompt: false }),
@@ -73,4 +89,9 @@ export const session = {
 
 export function useSession(): Session {
   return useStore(store);
+}
+
+/** Whether the token may do what needs `scope` (see `allows`). */
+export function useCan(scope: Scope): boolean {
+  return allows(useStore(store).scopes, scope);
 }

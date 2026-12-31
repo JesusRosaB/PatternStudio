@@ -1,9 +1,10 @@
 """The OpenAPI document of the ``/v2`` API, committed as ``docs/api/openapi.json``.
 
 FastAPI describes the success responses; this module adds what it cannot see: the bearer
-scheme, the unified error body (``{"error": {"code", "message", "details"}}``) and the error
-statuses every route can answer. The output depends on the routes only (no settings, clock or
-environment), so ``python scripts/export_openapi.py`` is reproducible and a test compares it.
+scheme, the scope each route needs (``x-patternstudio-scope``, with 403), the unified error body
+(``{"error": {"code", "message", "details"}}``) and the error statuses every route can answer.
+The output depends on the routes only (no settings, clock or environment), so
+``python scripts/export_openapi.py`` is reproducible and a test compares it.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
 from patternstudio.api.context import CONFIG_POSITION, RULES_POSITION, STALE
+from patternstudio.api.scopes import ROUTE_SCOPES, UNLISTED
 from patternstudio.ir.models import Rule
 
 ERROR_REF = {"$ref": "#/components/schemas/ErrorResponse"}
@@ -39,6 +41,8 @@ ERROR_SCHEMAS: dict[str, Any] = {
 DESCRIPTIONS = {
     "400": "The body cannot be parsed (extreme nesting, huge integers, not UTF-8).",
     "401": "Missing or invalid bearer token.",
+    "403": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names "
+    "it.",
     "404": "Not found.",
     "409": "Conflict with the current state.",
     "413": "Payload too large.",
@@ -177,6 +181,11 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
                 codes.append("401")
             else:
                 op["security"] = []  # an open route
+            key = (method.upper(), path)
+            needed = ROUTE_SCOPES.get(key, UNLISTED)
+            if needed is not None:
+                codes.append("403")
+                op["x-patternstudio-scope"] = needed
             if op.get("parameters") or op.get("requestBody"):
                 codes.append("422")
             if method in BODY_METHODS and op.get("requestBody"):

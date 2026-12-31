@@ -6,7 +6,7 @@ import { describePattern } from "../rule/describe";
 import { readRule, type Rule } from "../rule/model";
 import { draft, isDirty } from "../state/draft";
 import { href, navigate } from "../state/route";
-import { useSession } from "../state/session";
+import { useCan, useSession } from "../state/session";
 import { trial } from "../state/trial";
 import {
   Badge,
@@ -117,6 +117,7 @@ function Row({
   const rule: Rule | null = readRule(stored.rule);
   const invalid = stored.invalid !== null;
   const active = stored.rule.enabled !== false;
+  const write = useCan("write");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
@@ -175,26 +176,32 @@ function Row({
         {!invalid && stored.deploy_status === "failed" && (
           <p className="row tight">
             {t("rules.notDeployed.text")}
-            <Button variant="ghost" busy={busy} onClick={() => void setActive(active)}>
-              {t("rules.deployRetry")}
-            </Button>
+            {write && (
+              <Button variant="ghost" busy={busy} onClick={() => void setActive(active)}>
+                {t("rules.deployRetry")}
+              </Button>
+            )}
           </p>
         )}
         {error && <Notice tone="danger">{ruleError(t, error)}</Notice>}
       </div>
       <div className="list-actions">
-        <label className="switch">
-          <input
-            type="checkbox"
-            role="switch"
-            aria-label={t("rules.activeLabel", { name })}
-            checked={active && !invalid}
-            disabled={invalid}
-            aria-busy={busy}
-            onChange={(e) => void setActive(e.target.checked)}
-          />
-          <span aria-hidden="true">{t(active && !invalid ? "rules.active" : "rules.off")}</span>
-        </label>
+        {write ? (
+          <label className="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t("rules.activeLabel", { name })}
+              checked={active && !invalid}
+              disabled={invalid}
+              aria-busy={busy}
+              onChange={(e) => void setActive(e.target.checked)}
+            />
+            <span aria-hidden="true">{t(active && !invalid ? "rules.active" : "rules.off")}</span>
+          </label>
+        ) : (
+          <span className="muted small">{t(active && !invalid ? "rules.active" : "rules.off")}</span>
+        )}
         <IconButton
           icon="test"
           label={t("rules.test", { name })}
@@ -205,7 +212,7 @@ function Row({
           }}
         />
         <IconButton icon="history" label={t("rules.history", { name })} onClick={onHistory} />
-        <IconButton icon="trash" label={t("rules.delete", { name })} onClick={onDelete} />
+        {write && <IconButton icon="trash" label={t("rules.delete", { name })} onClick={onDelete} />}
       </div>
     </li>
   );
@@ -215,6 +222,7 @@ type Deleted = { id: string; name: string } & ({ state: "done" } | { state: "pen
 
 export function Rules() {
   const t = useT();
+  const write = useCan("write");
   const { first, rules, next, moreError, loadingMore, loadMore, change } = useRules();
   const [query, setQuery] = useState("");
   const [history, setHistory] = useState<{ id: string; name: string; version: number } | null>(null);
@@ -270,7 +278,7 @@ export function Rules() {
         title={t("nav.rules")}
         intro={t("rules.intro")}
         actions={
-          first.data && !empty ? (
+          first.data && !empty && write ? (
             <ButtonLink variant="primary" icon="plus" href={href({ name: "rule-new" })}>
               {t("rules.new")}
             </ButtonLink>
@@ -304,9 +312,11 @@ export function Rules() {
             icon="rules"
             title={t("rules.empty")}
             actions={
-              <ButtonLink variant="primary" icon="plus" href={href({ name: "rule-new" })}>
-                {t("rules.empty.action")}
-              </ButtonLink>
+              write && (
+                <ButtonLink variant="primary" icon="plus" href={href({ name: "rule-new" })}>
+                  {t("rules.empty.action")}
+                </ButtonLink>
+              )
             }
           >
             {t("rules.empty.text")}

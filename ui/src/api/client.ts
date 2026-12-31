@@ -1,5 +1,5 @@
 import { currentLang } from "../i18n";
-import { session } from "../state/session";
+import { session, type Scope } from "../state/session";
 import { readStorage, writeStorage } from "../state/store";
 import { parseJson, toJson } from "./json";
 import type { components } from "./types";
@@ -169,13 +169,23 @@ export const api = {
   del: (path: string, options?: RequestOptions) => send<void>("DELETE", path, undefined, options),
 };
 
-const PROBE = "/v2/rules?limit=1";
+/** Any valid token may ask, whatever its scopes. */
+const PROBE = "/v2/whoami";
 
-/** Ask for something that needs a token, to learn whether the current one works. The session keeps
+/** The scopes of an answer of `PROBE`, or `null` if it has none that the console knows. */
+function scopesOf(answer: unknown): readonly Scope[] | null {
+  const scopes = (answer as { scopes?: unknown } | null | undefined)?.scopes;
+  if (!Array.isArray(scopes)) return null;
+  return scopes.filter((s): s is Scope => SCOPES.includes(s as Scope));
+}
+const SCOPES: readonly Scope[] = ["read", "ingest", "write", "metrics", "admin"];
+
+/** Ask who the current token is, to learn whether it works and what it may do. The session keeps
  * the answer. */
 export async function probe(): Promise<void> {
+  const token = session.get().token;
   try {
-    await api.get(PROBE);
+    session.scopes(token, scopesOf(await api.get(PROBE)));
   } catch (cause) {
     if ((cause as ApiError).code !== "network") session.checkFailed(); // no effect after a 401
   }
@@ -183,6 +193,6 @@ export async function probe(): Promise<void> {
 
 /** Try a token and use it if the server takes it; throws an `ApiError` if not. */
 export async function connect(token: string): Promise<void> {
-  await send("GET", PROBE, undefined, {}, token);
-  session.accept(token);
+  const answer = await send("GET", PROBE, undefined, {}, token);
+  session.accept(token, scopesOf(answer));
 }

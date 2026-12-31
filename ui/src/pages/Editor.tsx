@@ -14,6 +14,7 @@ import { useCheck } from "../editor/useCheck";
 import { errorText, formatTime, useLang, useT } from "../i18n";
 import { isObject, type Path, readRule, type Rule } from "../rule/model";
 import { contentOf, type Draft, draft, isBlank, isDirty, newWork, type StoredRule, useDraft } from "../state/draft";
+import { useCan } from "../state/session";
 import { trial } from "../state/trial";
 import { href, navigate, type Route, useLeaveGuard } from "../state/route";
 import { Badge, Button, ButtonLink, Card, Dialog, EmptyState, Loading, Notice, PageHeader, Segmented } from "../ui";
@@ -217,6 +218,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
   const t = useT();
   const lang = useLang();
   const { base, rule, text } = doc;
+  const write = useCan("write"); // without it the rule is only shown
   const [view, setView] = useState<View>("blocks");
   const [undo, setUndo] = useState<Snapshot | null>(null);
   const [saved, setSaved] = useState<Saved | null>(null);
@@ -427,15 +429,17 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
                 >
                   {t("editor.test")}
                 </ButtonLink>
-                <Button
-                  variant="primary"
-                  icon="check"
-                  busy={saving}
-                  disabled={broken || !rule || generating}
-                  onClick={() => void save()}
-                >
-                  {t((rule?.enabled ?? true) ? "editor.saveDeploy" : "editor.save")}
-                </Button>
+                {write && (
+                  <Button
+                    variant="primary"
+                    icon="check"
+                    busy={saving}
+                    disabled={broken || !rule || generating}
+                    onClick={() => void save()}
+                  >
+                    {t((rule?.enabled ?? true) ? "editor.saveDeploy" : "editor.save")}
+                  </Button>
+                )}
               </>
             )
           }
@@ -452,6 +456,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
         )}
       </div>
       <div className="stack">
+        {!write && <Notice icon="key">{t("editor.readOnly")}</Notice>}
         {theirs && base && (
           <Notice
             tone={conflict ? "danger" : "warning"}
@@ -487,6 +492,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
             )}
           </Notice>
         )}
+        {write && (
         <Prompt
           key={restarts}
           rule={blank ? null : rule}
@@ -507,10 +513,13 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
           onBusy={setGenerating}
           onRule={(made) => replace({ rule: made, text: null }, "generated")}
         />
+        )}
         {!started ? (
-          <div inert={generating}>
-            <Start onRule={(chosen) => replace({ rule: chosen, text: null }, "template")} />
-          </div>
+          write && (
+            <div inert={generating}>
+              <Start onRule={(chosen) => replace({ rule: chosen, text: null }, "template")} />
+            </div>
+          )
         ) : (
           <div className={`editor-columns ${generating ? "waiting" : ""}`} inert={generating}>
             <div className="editor-main">
@@ -543,6 +552,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
               {view === "json" ? (
                 <Card>
                   <JsonView
+                    readOnly={!write}
                     rule={rule}
                     text={text}
                     error={read?.error ?? null}
@@ -559,7 +569,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
                 </Card>
               ) : (
                 editing && (
-                  <div inert={broken} className={broken ? "waiting" : ""}>
+                  <div inert={broken || !write} className={broken ? "waiting" : ""}>
                     {view === "blocks" ? (
                       <EditingContext value={editing}>
                         <Blocks missing={missing} />

@@ -188,6 +188,19 @@ def test_health_is_open_and_has_limits(api: Client) -> None:
     assert h["status"] == "ok" and h["limits"]["max_ingest_batch"] == 1000
 
 
+def test_sdk_whoami(sleeps: Sleeps) -> None:
+    s = Settings(tokens=(TOKEN, "feed:ingest:fake-feed-secret"))
+    http = TestClient(create_app(s, deployer=FakeDeployer(), nl=Fake()))
+    with Client("http://testserver", TOKEN, http=http, sleep=sleeps) as c:
+        assert c.whoami()["scopes"] == ["admin"]
+    with Client("http://testserver", "fake-feed-secret", http=http, sleep=sleeps) as c:
+        assert c.whoami() == {"name": "feed", "scopes": ["ingest"]}
+        with pytest.raises(AuthError) as raised:
+            c.rules.list().__next__()
+        assert (raised.value.status, raised.value.code) == (403, "forbidden")
+        assert "fake-feed-secret" not in str(raised.value)
+
+
 # ------------------------------------------------------------------ pagination
 def test_list_auto_paginates(api: Client) -> None:
     for i in range(7):

@@ -1535,6 +1535,34 @@
         "title": "WebhooksOut",
         "type": "object"
       },
+      "WhoamiOut": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "enum": [
+                "read",
+                "ingest",
+                "write",
+                "metrics",
+                "admin"
+              ],
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "scopes"
+        ],
+        "title": "WhoamiOut",
+        "type": "object"
+      },
       "WindowNode": {
         "additionalProperties": false,
         "properties": {
@@ -1739,6 +1767,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -1803,7 +1841,8 @@
         "summary": "Ai Generate",
         "tags": [
           "ai"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/alerts": {
@@ -1888,6 +1927,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -1922,7 +1971,8 @@
         "summary": "Query Alerts",
         "tags": [
           "events"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/alerts/stream": {
@@ -2006,6 +2056,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2040,7 +2100,8 @@
         "summary": "Stream Alerts",
         "tags": [
           "events"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/dry-run": {
@@ -2096,6 +2157,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
           },
           "404": {
             "content": {
@@ -2161,7 +2232,8 @@
         "summary": "Dry Run",
         "tags": [
           "dry-run"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/events": {
@@ -2217,6 +2289,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -2261,7 +2343,8 @@
         "summary": "Ingest Batch",
         "tags": [
           "events"
-        ]
+        ],
+        "x-patternstudio-scope": "ingest"
       }
     },
     "/v2/events/{stream}": {
@@ -2329,6 +2412,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -2373,7 +2466,8 @@
         "summary": "Ingest One",
         "tags": [
           "events"
-        ]
+        ],
+        "x-patternstudio-scope": "ingest"
       }
     },
     "/v2/explain": {
@@ -2429,6 +2523,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -2463,7 +2567,8 @@
         "summary": "Explain Payload",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/health": {
@@ -2529,6 +2634,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -2543,7 +2658,8 @@
         "summary": "Metrics",
         "tags": [
           "ops"
-        ]
+        ],
+        "x-patternstudio-scope": "metrics"
       }
     },
     "/v2/ready": {
@@ -2711,6 +2827,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2753,7 +2879,8 @@
         "summary": "List Rules",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       },
       "post": {
         "description": "Store a rule of format 3, or of format 2, which is upgraded: the answer then says\n``\"upgraded_from\": 2``.",
@@ -2815,6 +2942,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
           },
           "409": {
             "content": {
@@ -2880,7 +3017,8 @@
         "summary": "Create Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/rules/validate": {
@@ -2937,6 +3075,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -2971,7 +3119,8 @@
         "summary": "Validate Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/rules/{rule_id}": {
@@ -3025,6 +3174,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
           },
           "404": {
             "content": {
@@ -3080,7 +3239,8 @@
         "summary": "Delete Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       },
       "get": {
         "operationId": "get_rule_v2_rules__rule_id__get",
@@ -3153,6 +3313,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -3213,7 +3383,8 @@
         "summary": "Get Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       },
       "put": {
         "description": "Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from\nthe stored rule, only if it has not changed since: else 409 ``version_conflict``. A body\nof format 2 is upgraded, as on create.",
@@ -3324,6 +3495,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -3398,7 +3579,8 @@
         "summary": "Replace Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/rules/{rule_id}/disable": {
@@ -3452,6 +3634,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
           },
           "404": {
             "content": {
@@ -3507,7 +3699,8 @@
         "summary": "Disable Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/rules/{rule_id}/enable": {
@@ -3561,6 +3754,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
           },
           "404": {
             "content": {
@@ -3626,7 +3829,8 @@
         "summary": "Enable Rule",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/rules/{rule_id}/explain": {
@@ -3715,6 +3919,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -3775,7 +3989,8 @@
         "summary": "Explain Stored",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/rules/{rule_id}/versions": {
@@ -3881,6 +4096,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -3941,7 +4166,8 @@
         "summary": "List Versions",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/rules/{rule_id}/versions/{version}": {
@@ -4027,6 +4253,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -4087,7 +4323,8 @@
         "summary": "Get Version",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/rules/{rule_id}/versions/{version}/restore": {
@@ -4153,6 +4390,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -4217,7 +4464,8 @@
         "summary": "Restore Version",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/streams": {
@@ -4282,6 +4530,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4324,7 +4582,8 @@
         "summary": "List Streams",
         "tags": [
           "streams"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/streams/{name}": {
@@ -4372,6 +4631,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -4416,7 +4685,8 @@
         "summary": "Delete Stream",
         "tags": [
           "streams"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       },
       "get": {
         "operationId": "get_stream_v2_streams__name__get",
@@ -4489,6 +4759,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -4549,7 +4829,8 @@
         "summary": "Get Stream",
         "tags": [
           "streams"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       },
       "put": {
         "operationId": "put_stream_v2_streams__name__put",
@@ -4640,6 +4921,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4694,7 +4985,8 @@
         "summary": "Put Stream",
         "tags": [
           "streams"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/templates": {
@@ -4734,6 +5026,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -4748,7 +5050,8 @@
         "summary": "Templates",
         "tags": [
           "rules"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       }
     },
     "/v2/webhooks": {
@@ -4814,6 +5117,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4856,7 +5169,8 @@
         "summary": "List Webhooks",
         "tags": [
           "webhooks"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
       },
       "post": {
         "description": "POST every new alert (of ``rule_ids``, or of all rules when empty) to ``url``.\n\nOn a single server: best effort, in memory, registrations are lost when it restarts. With a\nconfig topic: kept, and every alert is sent at least once, with its ``match_id`` in the\nheader ``Idempotency-Key``. Header values and the URL path are never returned.\n\nDeliveries are not signed. Over ``http://`` the alerts and the header values travel\nunencrypted, so the API logs a warning: use ``https://``.",
@@ -4917,6 +5231,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
           },
           "409": {
             "content": {
@@ -4982,7 +5306,8 @@
         "summary": "Create Webhook",
         "tags": [
           "webhooks"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       }
     },
     "/v2/webhooks/{webhook_id}": {
@@ -5030,6 +5355,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -5074,7 +5409,8 @@
         "summary": "Delete Webhook",
         "tags": [
           "webhooks"
-        ]
+        ],
+        "x-patternstudio-scope": "write"
       },
       "get": {
         "operationId": "get_webhook_v2_webhooks__webhook_id__get",
@@ -5146,6 +5482,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The token lacks the scope of the route (x-patternstudio-scope); details.scope names it."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -5206,7 +5552,55 @@
         "summary": "Get Webhook",
         "tags": [
           "webhooks"
-        ]
+        ],
+        "x-patternstudio-scope": "read"
+      }
+    },
+    "/v2/whoami": {
+      "get": {
+        "description": "The name and the scopes of the token. Any valid token may ask; ``admin`` implies every\nother scope. A token without a name (as in 2.1) has the first 8 hex digits of its\nSHA-256 digest as name, and ``admin``.",
+        "operationId": "whoami_v2_whoami_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhoamiOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Always Bearer.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal server error."
+          }
+        },
+        "summary": "Whoami"
       }
     }
   },

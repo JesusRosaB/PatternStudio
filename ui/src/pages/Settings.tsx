@@ -35,6 +35,9 @@ function Connection() {
         <Badge tone={state.tone}>{t(state.key)}</Badge>
         {t(explanation(current))}
       </p>
+      {current.access === "granted" && current.scopes !== null && (
+        <p>{t("settings.scopes", { scopes: current.scopes.join(", ") })}</p>
+      )}
       <div className="row">
         <Button icon="key" onClick={session.openPrompt}>
           {t(hasToken ? "action.changeToken" : "action.enterToken")}

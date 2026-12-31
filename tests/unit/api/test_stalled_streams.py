@@ -96,6 +96,7 @@ def test_server_default_graceful_timeout() -> None:
 
 def test_server_warns_when_it_cannot_find_the_streams(caplog: pytest.LogCaptureFixture) -> None:
     app, _ = mk()
+    caplog.clear()  # what the app logs as it is made (its token has no scopes)
     config = uvicorn.Config(app, log_config=None)
     ApiServer(config)
     assert caplog.records == []

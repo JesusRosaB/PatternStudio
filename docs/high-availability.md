@@ -284,6 +284,17 @@ curl -X DELETE $api/rules/first-test -H "Authorization: Bearer $token"
 
 The list must hold one alert. Before you rely on the cluster, switch off one machine and try again.
 
+The token that `new-cluster.sh` writes has no name and no scopes, so it may do everything (`admin`) and the
+API logs a warning at start. For daily use give each client a token with only what it needs, the same on the
+three machines, and restart the APIs one at a time:
+
+```bash
+PATTERNSTUDIO_API_TOKENS=console:read+write:<secret>,sensors:ingest:<secret>,prometheus:metrics:<secret>
+```
+
+The header then carries only the part after the second `:`, so the `sed` line above no longer gives a
+token. [Authentication](api.md#authentication) lists the scopes.
+
 After a restart of a machine Docker starts the containers by itself, in any order. The order above matters only while the topics are new.
 
 ## Rules from a database of 2.0

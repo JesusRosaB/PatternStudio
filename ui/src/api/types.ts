@@ -505,6 +505,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/whoami": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whoami
+         * @description The name and the scopes of the token. Any valid token may ask; ``admin`` implies every
+         *     other scope. A token without a name (as in 2.1) has the first 8 hex digits of its
+         *     SHA-256 digest as name, and ``admin``.
+         */
+        get: operations["whoami_v2_whoami_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1057,6 +1079,13 @@ export interface components {
             /** Webhooks */
             webhooks: components["schemas"]["WebhookOut"][];
         };
+        /** WhoamiOut */
+        WhoamiOut: {
+            /** Name */
+            name: string;
+            /** Scopes */
+            scopes: ("read" | "ingest" | "write" | "metrics" | "admin")[];
+        };
         /** WindowNode */
         WindowNode: {
             /** Agg */
@@ -1162,6 +1191,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Payload too large. */
             413: {
                 headers: {
@@ -1251,6 +1289,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation error. */
             422: {
                 headers: {
@@ -1308,6 +1355,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -1381,6 +1437,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -1485,6 +1550,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Payload too large. */
             413: {
                 headers: {
@@ -1567,6 +1641,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Payload too large. */
             413: {
                 headers: {
@@ -1641,6 +1724,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -1728,6 +1820,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -1822,6 +1923,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation error. */
             422: {
                 headers: {
@@ -1892,6 +2002,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -1997,6 +2116,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Payload too large. */
             413: {
                 headers: {
@@ -2056,6 +2184,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -2148,6 +2285,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -2252,6 +2398,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -2332,6 +2487,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -2406,6 +2570,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -2506,6 +2679,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -2581,6 +2763,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -2666,6 +2857,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -2736,6 +2936,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -2832,6 +3041,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation error. */
             422: {
                 headers: {
@@ -2893,6 +3111,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -2998,6 +3225,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Conflict with the current state. */
             409: {
                 headers: {
@@ -3076,6 +3312,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -3147,6 +3392,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Internal server error. */
             500: {
                 headers: {
@@ -3186,6 +3440,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -3261,6 +3524,15 @@ export interface operations {
                 headers: {
                     /** @description Always Bearer. */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -3359,6 +3631,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -3432,6 +3713,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The token lacks the scope of the route (x-patternstudio-scope); details.scope names it. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not found. */
             404: {
                 headers: {
@@ -3461,6 +3751,46 @@ export interface operations {
             };
             /** @description Backend unavailable, busy for too long, shutting down, not caught up with the given position (not_caught_up), or unable to confirm its state (not_ready). */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    whoami_v2_whoami_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhoamiOut"];
+                };
+            };
+            /** @description Missing or invalid bearer token. */
+            401: {
+                headers: {
+                    /** @description Always Bearer. */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal server error. */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

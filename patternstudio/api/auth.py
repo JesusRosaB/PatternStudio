@@ -2,26 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
+from collections.abc import Sequence
 
 from starlette.requests import HTTPConnection
 
 from patternstudio.api.errors import ApiError
+from patternstudio.api.scopes import Token, digest, token_id
+
+__all__ = ["ANONYMOUS", "authenticate", "digest", "require_token", "token_id", "unauthorized"]
 
 ANONYMOUS = "anonymous"
-
-
-def digest(token: str) -> bytes:
-    return hashlib.sha256(token.encode("utf-8")).digest()
-
-
-def token_id(token_digest: bytes) -> str:
-    return token_digest.hex()[:8]
-
-
-def digests(tokens: tuple[str, ...]) -> tuple[bytes, ...]:
-    return tuple(digest(t) for t in tokens if t)
 
 
 def unauthorized() -> ApiError:
@@ -42,17 +33,17 @@ def _extract(header: str | None) -> str | None:
     return token
 
 
-def authenticate(authorization: str | None, known: tuple[bytes, ...]) -> str | None:
-    """Return the token id for a valid Authorization header, else None."""
-    token = _extract(authorization)
-    if token is None:
+def authenticate(authorization: str | None, known: Sequence[Token]) -> Token | None:
+    """The token of a valid Authorization header, else None. The header carries the secret only."""
+    secret = _extract(authorization)
+    if secret is None:
         return None
-    candidate = digest(token)
-    matched: bytes | None = None
+    candidate = digest(secret)
+    matched: Token | None = None
     for k in known:
-        if hmac.compare_digest(candidate, k):  # no early exit
+        if hmac.compare_digest(candidate, k.digest):  # no early exit
             matched = k
-    return None if matched is None else token_id(matched)
+    return matched
 
 
 def require_token(request: HTTPConnection) -> str:

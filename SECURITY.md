@@ -23,7 +23,8 @@ that show the problem. There is no guaranteed response time.
 
 [docs/api.md](docs/api.md) describes what is protected and what is not. In short:
 
-- Every token can do everything. Without `--tls-cert` and `--tls-key` the API speaks plain HTTP: give it a
+- A token has scopes (`read`, `ingest`, `write`, `metrics`, `admin`); one written as in 2.1, without a
+  name and scopes, can do everything. Without `--tls-cert` and `--tls-key` the API speaks plain HTTP: give it a
   certificate, or put a reverse proxy with TLS in front of it.
 - The files of the web console under `/ui/` are public and hold no data; its calls to the API need a token
   as any other. The token stays in the `sessionStorage` of the browser tab until the tab is closed, never in

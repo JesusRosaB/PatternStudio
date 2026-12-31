@@ -421,9 +421,8 @@ def test_every_status_the_code_raises_is_documented_for_its_route_group() -> Non
         missing = _raised(*files) - documented
         assert not missing, f"{group}: statuses raised but not documented: {sorted(missing)}"
     grouped = {p for p in paths if any(b(p) for b, _ in GROUPS.values())}
-    assert grouped >= set(paths) - {"/v2/health", "/v2/ready", "/v2/metrics"}, (
-        "a route belongs to no group"
-    )
+    ungrouped = {"/v2/health", "/v2/ready", "/v2/metrics", "/v2/whoami"}
+    assert grouped >= set(paths) - ungrouped, "a route belongs to no group"
 
 
 @pytest.mark.parametrize(

@@ -21,6 +21,7 @@ import { type Num, readRule, type Rule } from "../rule/model";
 import { isBlank, isDirty, useDraft } from "../state/draft";
 import { live, type Refusal, type Sending, useLive } from "../state/live";
 import { href } from "../state/route";
+import { useCan } from "../state/session";
 import { trial, useTrial } from "../state/trial";
 import {
   Button,
@@ -370,6 +371,7 @@ function Trial({
   const { text, example: last } = useTrial();
   const example = last?.text === text ? last : null;
   const now = useDraft();
+  const ingest = useCan("ingest"); // sending to the live server; the dry-run needs read only
   const { rule } = subject;
   const health = useLoad<Schema<"HealthOut">>("/v2/health");
   const limits: Limits = { ...DEFAULTS, ...health.data?.limits };
@@ -604,14 +606,16 @@ function Trial({
           )}
         </Card>
       </div>
-      <Live
-        unsaved={unsaved}
-        off={!unsaved && rule.enabled === false}
-        limits={limits}
-        read={readBox}
-        page={page}
-        refresh={example && refresh}
-      />
+      {ingest && (
+        <Live
+          unsaved={unsaved}
+          off={!unsaved && rule.enabled === false}
+          limits={limits}
+          read={readBox}
+          page={page}
+          refresh={example && refresh}
+        />
+      )}
     </div>
   );
 }

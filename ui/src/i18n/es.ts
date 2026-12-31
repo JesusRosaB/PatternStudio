@@ -45,6 +45,7 @@ export const es: Messages = {
   "settings.title": "Ajustes",
   "settings.intro": "Cómo se conecta este navegador con el servidor y qué aspecto tiene la consola.",
   "settings.connection": "Conexión",
+  "settings.scopes": "Lo que este token puede hacer (sus permisos): {scopes}.",
   "settings.connection.token": "El token de esta pestaña funciona.",
   "settings.connection.open": "Este servidor no necesita token.",
   "settings.connection.unknown": "Aún sin comprobar.",
@@ -129,6 +130,7 @@ export const es: Messages = {
 
   "editor.intro": "Di qué quieres detectar o empieza con una plantilla.",
   "editor.version": "Versión {version}",
+  "editor.readOnly": "Este token solo puede leer reglas: los cambios no se pueden guardar.",
   "editor.unsaved": "Sin guardar",
   "editor.test": "Probar",
   "editor.save": "Guardar",
