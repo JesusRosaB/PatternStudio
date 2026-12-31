@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INTEGRATION = ROOT / "tests" / "integration"
 FIRST_OUTGOING_PORT = 32768  # of Linux, net.ipv4.ip_local_port_range
+ADVERTISE = "KAFKA_ADVERTISE_CONTROLLERS"  # Kafka 3.8 refuses a controller among the advertised
 # where a fixed port of 127.0.0.1 is published for a test, or named for one
 PUBLISHED = [
     *sorted(INTEGRATION.glob("*.py")),
@@ -40,6 +41,25 @@ def test_no_outgoing_connection_can_take_a_fixed_port_of_a_test() -> None:
             if int(port) >= FIRST_OUTGOING_PORT:
                 high.append(f"{path.relative_to(ROOT).as_posix()}: {port}")
     assert high == []
+
+
+def test_a_controller_is_advertised_only_by_its_name_on_the_brokers_network() -> None:
+    """Kafka 3.9 and later tell the other controllers an address for the controller listener.
+    Without one in the advertised listeners it is the host name of the container, which Docker
+    resolves on "clients" too: a follower then still reached a leader that was cut off, voted
+    against a new one, and the controller stayed on the side that the test had cut off."""
+    compose = (INTEGRATION / "docker-compose.three.yml").read_text(encoding="utf-8")
+    lines = [line for line in compose.splitlines() if "ADVERTISED_LISTENERS:" in line]
+    assert len(lines) == 3
+    for line in lines:
+        (name,) = re.findall(r"BROKERS://(broker\d):9092", line)
+        assert line.endswith(f"${{{ADVERTISE}:+,CONTROLLER://{name}:9093}}"), line
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)
+    for job in jobs:
+        for major, minor in re.findall(r"KAFKA_IMAGE: apache/kafka:(\d+)\.(\d+)", job):
+            if (int(major), int(minor)) >= (3, 9):
+                assert f'{ADVERTISE}: "1"' in job, job.split(":", 1)[0]
 
 
 def test_the_three_brokers_are_named_alike_everywhere() -> None:
