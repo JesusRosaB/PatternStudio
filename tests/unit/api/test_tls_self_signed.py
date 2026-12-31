@@ -106,7 +106,7 @@ def test_names_beyond_ascii_are_written_as_a_labels(
     assert not ensure_self_signed(tmp_path, [name], NOW).renewed
 
 
-@pytest.mark.parametrize("name", ["", "a b", "https://x", "a..b"])
+@pytest.mark.parametrize("name", ["", "a b", "https://x", "a..b", "*.example", "*"])
 def test_a_name_that_cannot_be_in_a_certificate_is_refused(name: str) -> None:
     with pytest.raises(ValueError):
         certificate_name(name)
@@ -242,3 +242,69 @@ def test_a_directory_that_cannot_be_written_exits_1_naming_it(
     assert serve(build_parser().parse_args(argv), Settings(tokens=(TOKEN,))) == 1
     err = capsys.readouterr().err
     assert str(where) in err and "Permission denied" in err and "Traceback" not in err, err
+
+
+def test_starts_on_one_directory_at_once_end_with_one_pair(tmp_path: Path) -> None:
+    """Each start makes the pair or takes the one another start made, never a mix: every
+    fingerprint said is that of the certificate on disk, and its key is next to it."""
+    import threading
+
+    starts = 6
+    barrier = threading.Barrier(starts)
+    said: list[str] = []
+    errors: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            barrier.wait(timeout=30)
+            said.append(ensure_self_signed(tmp_path, ["localhost"], NOW).fingerprint_sha256)
+        except Exception as exc:  # noqa: BLE001  # reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=start) for _ in range(starts)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert errors == [] and len(said) == starts
+    on_disk = _cert(tmp_path / SELF_SIGNED_CERT)
+    key = load_pem_private_key((tmp_path / SELF_SIGNED_KEY).read_bytes(), password=None)
+    assert on_disk.public_key().public_numbers() == key.public_key().public_numbers()
+    assert set(said) == {on_disk.fingerprint(hashes.SHA256()).hex(":").upper()}
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".new")] == []
+
+
+def test_the_fingerprint_is_that_of_the_file_read_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If another program replaces the certificate right after it was written, the one said is
+    the one that will be served."""
+    from patternstudio.api import tls
+
+    other = ensure_self_signed(tmp_path / "other", ["localhost"], NOW)
+    made = tls._make
+
+    def make_then_replace(key: Path, cert: Path, *args: Any) -> None:
+        made(key, cert, *args)
+        cert.write_bytes(other.cert.read_bytes())
+        key.write_bytes(other.key.read_bytes())
+
+    monkeypatch.setattr(tls, "_make", make_then_replace)
+    assert ensure_self_signed(tmp_path, ["localhost"], NOW).fingerprint_sha256 == (
+        other.fingerprint_sha256
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_a_kept_key_that_others_can_read_is_made_private(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    first = ensure_self_signed(tmp_path, ["localhost"], NOW)
+    first.key.chmod(0o644)
+    caplog.set_level(logging.WARNING, "patternstudio.api")
+    again = ensure_self_signed(tmp_path, ["localhost"], NOW)
+    assert not again.renewed and again.key.stat().st_mode & 0o777 == 0o600
+    [warning] = [r.getMessage() for r in caplog.records if str(first.key) in r.getMessage()]
+    assert "644" in warning

@@ -22,7 +22,12 @@ import ipaddress
 import logging
 import os
 import socket
-from collections.abc import Sequence
+import stat
+import sys
+import tempfile
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -35,6 +40,9 @@ log = logging.getLogger("patternstudio.api")
 
 SELF_SIGNED_CERT = "api-selfsigned.crt"
 SELF_SIGNED_KEY = "api-selfsigned.key"
+LOCK = "api-selfsigned.lock"  # two starts on one directory take turns: neither mixes a pair
+LOCK_TIMEOUT_S = 60.0
+POSIX = os.name == "posix"  # where the mode of a file says who can read it
 VALIDITY_DAYS = 365  # P17
 RENEW_DAYS = 30  # made again at a start when this many days or fewer are left
 # a client whose clock is a little behind still takes a certificate that was just made
@@ -81,7 +89,7 @@ def certificate_name(name: str) -> str:
         encoded = text.encode("idna").decode("ascii")
     except UnicodeError:
         raise ValueError(f"{name!r} is neither a host name nor an address") from None
-    if not encoded or any(c in encoded for c in " /\\:@"):
+    if not encoded or any(c in encoded for c in " /\\:@*"):  # no wildcards either
         raise ValueError(f"{name!r} is neither a host name nor an address")
     return encoded
 
@@ -124,15 +132,63 @@ def ensure_self_signed(
         raise ValueError("a certificate needs at least one name")
     cert_path, key_path = directory / SELF_SIGNED_CERT, directory / SELF_SIGNED_KEY
     wanted = None if keep_other_names else _names_of(names)
-    found = _load(cert_path, key_path)
-    if found is not None:
-        cert, why = found, _why_new(found, wanted, now)
-        if why is None:
-            return SelfSigned(cert_path, key_path, _fingerprint(cert), False, _names_in(cert))
-        log.info("a new self-signed certificate is made in %s: %s", directory, why)
     directory.mkdir(parents=True, exist_ok=True)
-    cert = _make(key_path, cert_path, names, now)
-    return SelfSigned(cert_path, key_path, _fingerprint(cert), True, _names_in(cert))
+    with _locked(directory / LOCK):
+        found = _load(cert_path, key_path)
+        why = "there is none" if found is None else _why_new(found, wanted, now)
+        if why is not None:
+            log.info("a new self-signed certificate is made in %s: %s", directory, why)
+            _make(key_path, cert_path, names, now)
+        else:
+            _narrow(key_path)
+        served = _load(cert_path, key_path)  # what was written, read back: what is served
+    if served is None:
+        raise OSError(f"{cert_path} and {key_path} do not hold a pair after they were written")
+    return SelfSigned(cert_path, key_path, _fingerprint(served), why is not None, _names_in(served))
+
+
+def _narrow(key_path: Path) -> None:
+    """A kept key that others than its owner may read is made private again (mode 600)."""
+    if not POSIX:
+        return
+    mode = stat.S_IMODE(key_path.stat().st_mode)
+    if mode & 0o077:
+        log.warning("the key file %s had mode %s: it is set to 600", key_path, oct(mode)[2:])
+        os.chmod(key_path, 0o600)
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Holds an exclusive lock on ``path`` (made if missing) for the block."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        _lock(descriptor)
+        yield
+    finally:
+        os.close(descriptor)  # also releases the lock
+
+
+if sys.platform == "win32":
+
+    def _lock(descriptor: int) -> None:
+        import msvcrt
+
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while True:
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"another start holds the lock {LOCK}") from None
+                time.sleep(0.05)
+
+else:
+
+    def _lock(descriptor: int) -> None:
+        import fcntl
+
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
 
 
 def _names_of(names: Sequence[str]) -> frozenset[str]:
@@ -198,7 +254,7 @@ def _fingerprint(cert: x509.Certificate) -> str:
     return cert.fingerprint(hashes.SHA256()).hex(":").upper()
 
 
-def _make(key_path: Path, cert_path: Path, names: Sequence[str], now: datetime) -> x509.Certificate:
+def _make(key_path: Path, cert_path: Path, names: Sequence[str], now: datetime) -> None:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -249,21 +305,23 @@ def _make(key_path: Path, cert_path: Path, names: Sequence[str], now: datetime) 
     # both again
     _write(key_path, pem_key, private=True)
     _write(cert_path, cert.public_bytes(serialization.Encoding.PEM), private=False)
-    return cert
 
 
 def _write(path: Path, data: bytes, *, private: bool) -> None:
-    """Writes ``path`` whole or not at all; a private file only its owner can read (mode 600)."""
-    temporary = path.with_name(f".{path.name}.new")
-    mode = 0o600 if private else 0o644
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(temporary, flags, mode)
+    """Writes ``path`` whole or not at all; a private file only its owner can read (mode 600).
+
+    The temporary file has a name of its own, made with ``O_EXCL`` (and ``O_NOFOLLOW`` where there
+    is one) and mode 600 by ``mkstemp``: nobody can put a link or a file there first.
+    """
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".new")
+    temporary = Path(name)
     try:
         with os.fdopen(descriptor, "wb") as out:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.chmod(temporary, mode)  # also if the file was there with another mode
+        if not private:
+            os.chmod(temporary, 0o644)  # a certificate is public
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)

@@ -139,3 +139,28 @@ def test_a_name_is_loopback_only_if_every_address_is(monkeypatch: pytest.MonkeyP
     assert is_loopback("local.example")
     assert not is_loopback("mixed.example")
     assert not is_loopback("unknown.example")  # unknown: not loopback, so TLS is asked for
+
+
+def _dockerfile_json(prefix: str) -> list[str]:
+    """The JSON array of the instruction that starts with ``prefix`` in Dockerfile.api."""
+    import json
+
+    text = (Path(__file__).resolve().parents[3] / "Dockerfile.api").read_text(encoding="utf-8")
+    joined = text.replace("\\\n", " ")  # continuation lines
+    [line] = [line for line in joined.splitlines() if line.startswith(prefix)]
+    value: list[str] = json.loads(line[line.index("[") :])
+    return value
+
+
+def test_the_image_serves_https_and_its_health_check_tries_https_first(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    command = _dockerfile_json("CMD ")
+    assert command[0] == "serve" and "--tls-self-signed" in command
+    assert "--host=0.0.0.0" in command and "--tls-dir=/data" in command
+    code, stderr = _run(command, monkeypatch, capsys)  # the arguments are valid
+    assert code == 0, stderr
+    check = _dockerfile_json("HEALTHCHECK ")
+    script = check[check.index("-c") + 1]
+    assert 0 <= script.index("'https'") < script.index("'http'"), script
+    compile(script, "healthcheck", "exec")

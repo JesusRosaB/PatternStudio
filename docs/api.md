@@ -65,17 +65,22 @@ Without one, the start ends with code 2 and a message that names the three. Only
 With `--insecure-http` the start log warns.
 
 `--tls-self-signed` keeps an ECDSA P-256 key and a self-signed certificate in `--tls-dir DIR`, or without it in the
-directory of `--db`: `api-selfsigned.key` (mode 600 on Linux and macOS) and `api-selfsigned.crt`. They are made at the
-first start, and kept at the next ones. They are made again at a start when 30 days or fewer are left of the 365 that a
+directory of `--db`: `api-selfsigned.key` (mode 600 on Linux and macOS) and `api-selfsigned.crt`. A kept key that
+others may read is set to mode 600 again, with a warning. On Windows the mode does not say who can read a file: the
+key gets the permissions (ACL) of its directory, so put `--tls-dir` in a directory that only the user of the API can
+read. Two starts on one directory take turns through the file `api-selfsigned.lock`, so they never mix a pair.
+
+The key and the certificate are made at the first start, and kept at the next ones. They are made again at a start when 30 days or fewer are left of the 365 that a
 certificate is valid, when `--tls-name` names other names than the certificate has, or when the files do not hold a
 certificate and its key. Without `--tls-name` a certificate with other names is kept: a container made anew has
 another host name, and its clients would have to trust a new certificate.
-`--tls-name NAME`, repeatable, gives the names and addresses of the certificate. Without it they are the name of the
-machine and `localhost`. A name with letters beyond ASCII is written in its `xn--` form. A running server renews
-nothing: renewal happens at a start, and meanwhile the metric `certificate_days_left` and the log tell when fewer than
-30 days are left.
+`--tls-name NAME`, repeatable, gives the names and addresses of the certificate; a wildcard (`*`) is refused. Without it they are the name of the
+machine and `localhost`. A name with letters beyond ASCII is written in its `xn--` form. **The certificate is renewed
+only when the API starts.** A server that runs for longer serves it until it ends, and then clients refuse it; from 30
+days before, the log warns once a day and the metric `certificate_days_left` shows the days left. Restart the API
+within those 30 days.
 
-Every start prints the file and the SHA-256 fingerprint of the certificate:
+Every start prints the file and the SHA-256 fingerprint of the certificate, as read back from the file that is served:
 
 ```
 TLS: self-signed certificate /data/api-selfsigned.crt (made now) for api.example, localhost; SHA-256 fingerprint 35:E6:...:C6
