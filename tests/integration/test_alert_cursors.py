@@ -111,9 +111,20 @@ class Client:
                 self.last = frame.get("id", self.last)
                 if self.last is not None and done():
                     return
-                assert time.monotonic() < limit, (self.last, len(self.got), self.gaps)
+                if time.monotonic() >= limit:
+                    raise AssertionError(_stuck(api, self))
         finally:
             stream.close()
+
+
+def _stuck(api: Api, client: Client) -> str:
+    """Once failed in CI after a partition was added, with no log of the instance to say why."""
+    try:
+        lines = api.log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+    except OSError as exc:
+        lines = [f"no log: {exc}"]
+    head = f"{DEADLINE_S} s: last {client.last}, {len(client.got)} alerts, gaps {client.gaps}"
+    return "\n".join([head, f"last lines of {api.log.name}:", *lines])
 
 
 @pytest.fixture
