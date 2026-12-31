@@ -100,11 +100,19 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     :class:`SourceError`; if the settings cannot be read it warns
     (:func:`check_topic_keeps_everything`). Message key = ``rule_id``
     (UTF-8), empty or ``None`` value = delete tombstone, otherwise the rule JSON: a document with
-    ``ir_version`` 3, or 2 (or without ``ir_version`` but with a ``pattern``), upgraded to 3;
-    anything else, a rule of 1.x included, is invalid (:func:`parse_rule_document`). JSON is strict
-    (``NaN``/``Infinity`` rejected); duplicate object keys keep the last value. An invalid
-    message (no key, bad UTF-8/JSON, invalid rule, key not equal to the rule's ``id``) is
-    logged and skipped (``invalid``): the previous version of that rule stays active.
+    ``ir_version`` 3, or 2 upgraded to 3 (:func:`~patternstudio.ir.upgrade`); anything else, a
+    document without ``ir_version`` and a rule of 1.x included, is invalid
+    (:func:`parse_rule_document`). JSON is strict (``NaN``/``Infinity`` rejected); duplicate
+    object keys keep the last value. An invalid message is skipped: the previous version of that
+    rule stays active. It is counted by reason (``invalid_reasons``, the metric
+    ``patternstudio_rule_records_invalid_total{reason}``) and logged as ``rule record invalid:
+    rule=<id> offset=<n> reason=<r>``. The reasons (:data:`INVALID_RULE_REASONS`):
+    ``no_ir_version``; ``unknown_rule_format`` (an ``ir_version`` other than 2 or 3);
+    ``not_json`` (a value that is not UTF-8 or not JSON); ``invalid_literal`` and
+    ``regex_unsupported`` (the checks of 3.0); ``invalid_rule`` (anything else: a value that is
+    not a JSON object, a rule that validation refuses, a missing or non-UTF-8 key, a key that is
+    not the rule's ``id``). A worker that gets a rule equal to the one it runs (after the upgrade,
+    whatever the bytes) keeps the rule's open windows and sequences.
 
     **Version = message offset.** Monotonic per partition, hence per ``rule_id`` as long as
     producers key messages by ``rule_id``, so the topic must have **one partition**: if
@@ -211,7 +219,7 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from patternstudio.engine.match import Match
-from patternstudio.ir.models import Rule
+from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
 from patternstudio.ir.upgrade import upgrade
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.contracts import (
@@ -1036,13 +1044,40 @@ def _reject_constant(name: str) -> NoReturn:
     raise ValueError(f"non-finite number {name}")
 
 
+INVALID_RULE_REASONS = (
+    "no_ir_version",
+    "unknown_rule_format",
+    "not_json",
+    "invalid_rule",
+    "invalid_literal",
+    "regex_unsupported",
+)
+"""Why a record of the rules topic is skipped (module doc, :class:`KafkaRuleFeed`)."""
+
+
+class RuleRecordError(ValueError):
+    """A record of the rules topic that holds no rule; ``reason`` is one of
+    :data:`INVALID_RULE_REASONS`."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
 def parse_rule_document(doc: Mapping[str, Any]) -> Rule:
-    """The rule of format 3 that ``doc`` says: ``ir_version`` 3, or 2 (upgraded, also when a
-    document with a ``pattern`` has no ``ir_version``). Raises ``ValueError``
-    (:class:`~patternstudio.ir.UpgradeError`) for anything else, a rule of 1.x included."""
-    if "ir_version" not in doc and "pattern" in doc:
-        doc = {**doc, "ir_version": 2}
+    """The rule of format 3 that ``doc`` says: ``ir_version`` 3, or 2 (upgraded). Raises
+    ``ValueError`` for anything else: :class:`RuleRecordError` (``no_ir_version``) for a document
+    without ``ir_version``, a rule of 1.x included, :class:`~patternstudio.ir.UpgradeError`
+    otherwise."""
+    if "ir_version" not in doc:
+        raise RuleRecordError("no_ir_version", UNKNOWN_RULE_FORMAT)
     return upgrade(doc)
+
+
+def _reason(exc: Exception) -> str:
+    reason = getattr(exc, "reason", None)
+    return reason if reason in INVALID_RULE_REASONS else "invalid_rule"
 
 
 COUNT_CHECK_S = 60.0
@@ -1111,6 +1146,7 @@ class KafkaRuleFeed:
         self.retry_s = retry_s
         self.fail_after_s = fail_after_s
         self.invalid = 0
+        self.invalid_reasons: dict[str, int] = dict.fromkeys(INVALID_RULE_REASONS, 0)
         self.errors = 0
         self.topic_missing = False
         self._monotonic = monotonic
@@ -1436,25 +1472,28 @@ class KafkaRuleFeed:
             "reconnects": self.replaced,
         }
 
-    def _invalid(self, msg: Any, why: str) -> None:
+    def _invalid(self, msg: Any, rule_id: str, reason: str, why: str) -> None:
         self.invalid += 1
+        self.invalid_reasons[reason] += 1
         logger.warning(
-            "rules topic %r partition %s offset %s skipped: %s",
+            "rule record invalid: rule=%s offset=%s reason=%s (rules topic %r partition %s: %s)",
+            rule_id,
+            msg.offset(),
+            reason,
             self.topic,
             msg.partition(),
-            msg.offset(),
             why[:500],
         )
 
     def _parse(self, msg: Any) -> RuleUpdate | None:
         key = msg.key()
         if not key:
-            self._invalid(msg, "message without key (rule_id)")
+            self._invalid(msg, "-", "invalid_rule", "message without key (rule_id)")
             return None
         try:
             rule_id = bytes(key).decode("utf-8")
         except UnicodeDecodeError:
-            self._invalid(msg, "key is not UTF-8")
+            self._invalid(msg, repr(bytes(key)[:100]), "invalid_rule", "key is not UTF-8")
             return None
         version = msg.offset()
         self._last[rule_id] = max(version, self._last.get(rule_id, version))
@@ -1464,16 +1503,17 @@ class KafkaRuleFeed:
         try:
             doc = json.loads(bytes(value).decode("utf-8"), parse_constant=_reject_constant)
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-            self._invalid(msg, f"value is not JSON: {exc}")
+            self._invalid(msg, rule_id, "not_json", f"value is not JSON: {exc}")
             return None
         if not isinstance(doc, dict):
-            self._invalid(msg, f"value must be a JSON object, got {type(doc).__name__}")
+            why = f"value must be a JSON object, got {type(doc).__name__}"
+            self._invalid(msg, rule_id, "invalid_rule", why)
             return None
         try:
             rule = parse_rule_document(doc)
             return RuleUpdate(rule_id, rule, version)
         except Exception as exc:  # noqa: BLE001  (pydantic, format, id mismatch)
-            self._invalid(msg, f"invalid rule: {type(exc).__name__}: {exc}")
+            self._invalid(msg, rule_id, _reason(exc), f"{type(exc).__name__}: {exc}")
             return None
 
     def close(self) -> None:

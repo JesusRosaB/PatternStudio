@@ -21,6 +21,9 @@ job of the deployment layer (Plan 3 Task 7).
   ``time_marker_errors``, ``foreign_stream_events``, ``events_without_rule``, ...);
 * ``stream_events`` with the label ``stream``: events of each stream, for 100 names at most and
   the rest under ``other``;
+* ``rule_records_invalid`` with the label ``reason``: records of the rules topic that the rule feed
+  skipped, every reason of the feed's ``invalid_reasons`` (0 included), when it has them
+  (:class:`~patternstudio.runtime.kafka.KafkaRuleFeed`);
 * gauges summed over the engines of the currently owned partitions (they follow the
   partitions: a revoke makes them drop): ``engine_late_dropped``, ``engine_rule_errors``,
   ``engine_evicted_partitions``, ``engine_quarantined_slots``, ``engine_runs_evicted`` and
@@ -121,6 +124,7 @@ _HELP: dict[str, str] = {
     "append_time_steps_back": "Times that the clock of a broker went back by more than 10 s.",
     "time_markers_written": "Time markers stored in quiet partitions with an alert due.",
     "time_marker_errors": "Time markers that could not be written.",
+    "rule_records_invalid": "Records of the rules topic skipped: they hold no valid rule.",
     "stream_events": "Events offered to the engines, by stream (100 names, the rest: other).",
     "events_without_rule": "Events of a stream that no enabled rule reads.",
     "foreign_stream_events": "Events of a topic of one stream whose header names another one.",
@@ -249,6 +253,10 @@ class Metrics:
             m.set_counter(name, value)
         for stream, n in worker.stream_events.items():
             m.set_counter("stream_events", n, {"stream": stream})
+        reasons = getattr(worker.rule_feed, "invalid_reasons", None)
+        if isinstance(reasons, Mapping):
+            for reason, n in reasons.items():
+                m.set_counter("rule_records_invalid", n, {"reason": reason})
         runtimes = worker.partition_runtimes
         totals = dict.fromkeys(_ENGINE_STATS, 0)
         state_size = 0

@@ -367,7 +367,7 @@ well as transactional producers`. It is harmless: both ways commit only what the
 Rules live in a compacted topic (default `patternstudio.rules`) with **exactly one partition**: a worker refuses any
 other number and exits with code 1. Key =
 `rule_id`, value = rule JSON (a document of format 3, `ir_version` 3, or of format 2, which the worker upgrades to 3
-when it reads it; a worker skips any other format, a rule of 1.x included); an empty value is a delete tombstone.
+when it reads it; a worker skips any other format, a document without `ir_version` and a rule of 1.x included); an empty value is a delete tombstone.
 `kind` is required on every pattern node and predicate of a rule document (`"kind": "event"`, `"kind": "cmp"`, ...): a rule without it is rejected. Every worker reads the topic from the beginning
 and applies upserts and deletes in order, so an update takes effect for the next event on every
 partition. **No event is processed before the rule feed has caught up**; when it has, the rule set is
@@ -375,14 +375,19 @@ authoritative and rules restored from a snapshot that the feed does not know ("z
 tombstone was compacted away) are removed (`rules_reconciled`). If the previous owner of a partition had read more rule changes
 than this worker has, the partition waits until this worker has read them too. This reconcile only happens when the
 feed says its rule set is authoritative (`RuleFeed.authoritative()`, default true); a feed whose
-topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are logged and
-skipped (the previous version of the rule stays active); a rejected update is counted
+topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are skipped (the
+previous version of the rule stays active), logged as `rule record invalid: rule=<id> offset=<n> reason=<reason>` and
+counted in `patternstudio_rule_records_invalid_total{reason}`. The reasons: `no_ir_version`, `unknown_rule_format` (an
+`ir_version` other than 2 or 3), `not_json`, `invalid_literal` and `regex_unsupported` (the checks of 3.0, a rule of 2.1
+that compares a text with `>` for example), `invalid_rule` (anything else, a key that is not the rule's `id` included).
+A rejected update is counted
 (`rule_rejected`, see `Worker.rejected_rules()`).
 
 **Version = the message offset** in the rules topic. A partition ignores an update older than the
 version it has applied for that rule id, which makes replay idempotent. An update with a newer
-version but **identical content** (a re-publish of the same rule) only bumps the version and keeps
-the rule's open runs; changed content, or a delete followed by a re-add, resets the rule's state.
+version but **identical content** (a re-publish of the same rule, also the same rule of format 2 written again as
+3, as the first API of 3.0 does: the content is compared after the upgrade, not as bytes) only bumps the version and
+keeps the rule's open windows and sequences; changed content, or a delete followed by a re-add, resets the rule's state.
 Deleted rule ids keep their version entry in the partition (and its snapshot) so a stale replay
 cannot resurrect them; this table grows by one small entry per distinct rule id ever deleted. Consequently **after
 recreating (or moving) the rules topic, whose offsets restart at 0, stop every worker, clear the
@@ -1281,7 +1286,8 @@ most, and closes any further one.
   (1 for a file that cannot be read). Below 30 days the log has a warning at the start and once a day: [Renewing the certificates](high-availability.md#renewing-the-certificates).
 - Of the rule feed: `rule_feed_position` (how far it has read), `rule_feed_end` (how far the topic reaches, as far as the worker knows),
   `rule_feed_unconfirmed_seconds` (since when no majority of the brokers confirmed that there is nothing newer; some
-  seconds are normal) and `rule_feed_reconnects`.
+  seconds are normal), `rule_feed_reconnects`, and `rule_records_invalid_total` with the label `reason` (records of the
+  rules topic that hold no valid rule, above).
 - Of the consumer of the events: `source_reconnects`, how often it connected again because the leader of one of its partitions
   seemed cut off ([When a broker is cut off](#when-a-broker-is-cut-off)).
 - **Alert on** (growth means something is wrong): `snapshot_corrupt` (open runs lost), `snapshot_rules_skipped`

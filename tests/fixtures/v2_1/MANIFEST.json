@@ -1,6 +1,7 @@
 {
  "config_records.jsonl": "patternstudio 2.1.0",
  "export.sqlite": "patternstudio 2.1.0",
+ "note": "The files of 2.1.0 were made before v2.1.0 was tagged: run scripts/make_2_1_fixtures.py again with the tree of tag v2.1.0, and give it as the source.",
  "rules_topic.jsonl": "patternstudio 2.1.0",
  "snapshots/absence.json": "patternstudio 2.1.0",
  "snapshots/all_of.json": "patternstudio 2.1.0",
@@ -9,6 +10,8 @@
  "snapshots/session.json": "patternstudio 2.1.0",
  "snapshots/sliding.json": "patternstudio 2.1.0",
  "snapshots/tumbling.json": "patternstudio 2.1.0",
+ "source 2.0.0": "tag v2.0.0",
+ "source 2.1.0": "branch v2.1 at ed9fc34 (2.1.0, untagged)",
  "store.sqlite": "patternstudio 2.1.0",
  "store_2_0.sqlite": "patternstudio 2.0.0"
 }

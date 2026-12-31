@@ -42,6 +42,7 @@ from test_kafka_worker import STATE_TOPIC
 from patternstudio.api.app import create_app
 from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.settings import Settings
+from patternstudio.ir import upgrade
 
 ORDERS_PER_S = 60
 WITHIN_MS = 8000
@@ -330,6 +331,64 @@ def test_what_a_change_does_to_open_sequences(hot: _Hot) -> None:
     send("B", after)
     _wait(lambda: set(after) <= set(hot.found().get("open", ())), "the alerts")
     assert sorted(hot.found()["open"]) == [*same, *after]
+
+
+def test_republished_equal_rule_keeps_windows(hot: _Hot) -> None:
+    """R37: rules of 2.1 run with open windows and sequences; the same rules come again as 3, in
+    other bytes, as the first API of 3.0 republishes them. The next alerts come as if nothing
+    happened."""
+    workers = [hot.add_worker(), hot.add_worker()]
+    hot.settled(2)
+    producer = ck.Producer({"bootstrap.servers": BOOTSTRAP, "acks": "all"})
+
+    def publish(documents: dict[str, bytes]) -> None:
+        """Write the records into the rules topic, as the API of 2.1 or of 3.0 would, and wait
+        until every worker has read them."""
+        offsets: list[int] = []
+        for rule_id, value in documents.items():
+            producer.produce(
+                hot.topics["rules"],
+                key=rule_id,
+                value=value,
+                on_delivery=lambda err, msg: offsets.append(-1 if err else msg.offset()),
+            )
+        assert producer.flush(30) == 0 and len(offsets) == len(documents) and min(offsets) >= 0
+        for worker in workers:
+            hot.wait_metric(worker, "rule_feed_position", max(offsets) + 1)
+
+    def send(events: list[dict[str, Any]]) -> None:
+        r = hot.api.post("/v2/events", json={"events": events})
+        assert r.json() == {"accepted": len(events), "rejected": [], "failed": [], "warnings": []}
+        time.sleep(LAG_S)
+
+    two = {
+        rule_id: {**_rule(rule_id, pattern), "ir_version": 2, "output": None}
+        for rule_id, pattern in (("pair", _pair(600_000)), ("three", THREE))
+    }
+    publish({rule_id: json.dumps(doc).encode() for rule_id, doc in two.items()})
+    orders = range(20)
+    send([{"t": "A", "o": order} for order in orders])
+    send([{"t": "C", "o": order, "n": n} for order in orders for n in range(2)])
+    three = {rule_id: upgrade(doc).model_dump(mode="json") for rule_id, doc in two.items()}
+    assert all(doc["ir_version"] == 3 for doc in three.values())
+    again = {rule_id: json.dumps(doc, sort_keys=True).encode() for rule_id, doc in three.items()}
+    publish(again)
+    send([{"t": "B", "o": order} for order in orders])
+    send([{"t": "C", "o": order, "n": 2} for order in orders])
+
+    def complete() -> bool:
+        found = hot.found()
+        return all(set(orders) <= set(found.get(rule_id, ())) for rule_id in two)
+
+    _wait(complete, "the alerts of the windows and sequences opened before")
+    time.sleep(2)
+    found = hot.found()
+    assert {rule_id: sorted(found[rule_id].items()) for rule_id in two} == {
+        rule_id: [(order, 1) for order in orders] for rule_id in two
+    }
+    for worker in workers:
+        metrics = hot.metrics(worker)
+        assert (metrics["rules"], metrics["rule_feed_invalid"]) == (2, 0)
 
 
 def test_workers_come_and_go_while_events_flow_and_rules_change(hot: _Hot) -> None:

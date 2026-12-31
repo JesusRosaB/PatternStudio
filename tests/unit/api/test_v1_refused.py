@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from patternstudio.api.config_transfer import import_db
 from patternstudio.api.store import SqliteRuleStore
 from patternstudio.ir import IR_VERSION, Rule
-from patternstudio.runtime.kafka import parse_rule_document
+from patternstudio.runtime.kafka import RuleRecordError, parse_rule_document
 from tests.rules import threshold
 
 from .fakes import Fake, mk_ai
@@ -141,5 +141,6 @@ def test_rule_feed_has_no_v1_branch(body: dict[str, Any]) -> None:
         parse_rule_document({k: v for k, v in body.items() if k != "pattern"})
     with pytest.raises(ValueError, match="ir_version"):
         parse_rule_document(body | {"ir_version": 1})
-    with pytest.raises(ValueError):
-        parse_rule_document(body)
+    with pytest.raises(RuleRecordError, match="ir_version") as raised:
+        parse_rule_document(body)  # 1.x had no ir_version: no branch reads it as 2 (R4)
+    assert raised.value.reason == "no_ir_version"

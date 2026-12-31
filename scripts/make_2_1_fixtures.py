@@ -4,8 +4,8 @@
 Run it with the release, never with this tree: a venv with ``patternstudio==2.1.0`` (or its
 source tree first on ``PYTHONPATH``, with its ``tests`` package, which holds the fake Kafka log)::
 
-    PYTHONPATH=<2.1.0 tree> python scripts/make_2_1_fixtures.py tests/fixtures/v2_1
-    PYTHONPATH=<2.0.0 tree> python scripts/make_2_1_fixtures.py tests/fixtures/v2_1
+    PYTHONPATH=<2.1.0 tree> python scripts/make_2_1_fixtures.py tests/fixtures/v2_1 "tag v2.1.0"
+    PYTHONPATH=<2.0.0 tree> python scripts/make_2_1_fixtures.py tests/fixtures/v2_1 "tag v2.0.0"
 
 With 2.1.0 it writes:
 
@@ -24,7 +24,11 @@ With 2.1.0 it writes:
 
 With 2.0.0 it writes ``store_2_0.sqlite``: the same SQLite rules, as 2.0.0 stores them.
 
-``MANIFEST.json`` names the release that wrote each file. Nothing here reads the network.
+``MANIFEST.json`` names the release that wrote each file, and under ``source <version>`` the tree
+that release came from (the second argument). The files of 2.1.0 were first made from branch
+``v2.1`` at ed9fc34, before the tag: once ``v2.1.0`` is tagged, run the script again with the
+tree of the tag (``note`` in the manifest says so). The script is deterministic, but for the
+random operation ids of ``config_records.jsonl``. Nothing here reads the network.
 """
 
 from __future__ import annotations
@@ -349,28 +353,41 @@ def make_snapshots(out: Path) -> None:
         (folder / f"{name}.json").write_text(text, encoding="utf-8", newline="\n")
 
 
-def _manifest(out: Path, files: list[str]) -> None:
+RERUN = (
+    "The files of 2.1.0 were made before v2.1.0 was tagged: run scripts/make_2_1_fixtures.py again "
+    "with the tree of tag v2.1.0, and give it as the source."
+)
+
+
+def _manifest(out: Path, files: list[str], source: str | None) -> None:
     path = out / "MANIFEST.json"
     found = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     version = patternstudio.__version__
     found.update({name: f"patternstudio {version}" for name in files})
+    if source is not None:
+        found[f"source {version}"] = source
+    if "tag v2.1.0" in found.get("source 2.1.0", ""):
+        found.pop("note", None)
+    elif "source 2.1.0" in found:
+        found["note"] = RERUN
     path.write_text(
         json.dumps(found, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
     )
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
-        print("usage: make_2_1_fixtures.py OUT_DIR", file=sys.stderr)
+    if len(argv) not in (1, 2):
+        print("usage: make_2_1_fixtures.py OUT_DIR [SOURCE]", file=sys.stderr)
         return 2
     out = Path(argv[0])
+    source = argv[1] if len(argv) == 2 else None
     out.mkdir(parents=True, exist_ok=True)
     version = patternstudio.__version__
     if version == "2.0.0":
         target = out / "store_2_0.sqlite"
         target.unlink(missing_ok=True)
         make_store(target)
-        _manifest(out, [target.name])
+        _manifest(out, [target.name], source)
         return 0
     if version != "2.1.0":
         print(f"run this with patternstudio 2.1.0 or 2.0.0, not {version}", file=sys.stderr)
@@ -381,7 +398,7 @@ def main(argv: list[str]) -> int:
     make_topics(out)
     make_snapshots(out)
     written = ["store.sqlite", "export.sqlite", "config_records.jsonl", "rules_topic.jsonl"]
-    _manifest(out, written + [f"snapshots/{name}.json" for name in SNAPSHOTS])
+    _manifest(out, written + [f"snapshots/{name}.json" for name in SNAPSHOTS], source)
     return 0
 
 

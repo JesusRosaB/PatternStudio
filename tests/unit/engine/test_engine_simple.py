@@ -178,7 +178,10 @@ def test_upsert_discards_cooldown_state() -> None:
     ev = {"sensor_id": "s1", "temp": 90}
     assert len(engine.on_event(ev, 1000)) == 1
     assert engine.on_event(ev, 2000) == []
-    engine.add_rule(_rule(cooldown_ms=10_000))  # upsert -> cooldown memory gone
+    assert engine.add_rule(_rule(cooldown_ms=10_000)) == "kept"  # equal: the cooldown stays
+    assert engine.state_size() == 1 and engine.on_event(ev, 2500) == []
+    changed = _rule(cooldown_ms=10_000, name="Hot")
+    assert engine.add_rule(changed) == "replaced"  # upsert -> cooldown memory gone
     assert engine.state_size() == 0
     assert len(engine.on_event(ev, 3000)) == 1
 
@@ -200,7 +203,8 @@ def test_upsert_discards_old_state() -> None:
     engine = Engine()
     engine.add_rule(_window_rule())
     assert engine.on_event({"sensor_id": "s1", "temp": 1}, 1000) == []
-    engine.add_rule(_window_rule())  # old window contents must be gone
+    changed = _window_rule().model_copy(update={"name": "renamed"})
+    assert engine.add_rule(changed) == "replaced"  # old window contents must be gone
     assert engine.on_event({"sensor_id": "s1", "temp": 1}, 2000) == []
     assert len(engine.on_event({"sensor_id": "s1", "temp": 1}, 3000)) == 1
 

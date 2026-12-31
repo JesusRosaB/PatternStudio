@@ -786,7 +786,8 @@ def test_a_rule_of_format_2_is_upgraded() -> None:
     two = {**doc, "ir_version": 2, "output": None}  # as 2.1 wrote it
     assert parse_rule_document(two) == _rule("x")
     del two["ir_version"]
-    assert parse_rule_document(two) == _rule("x")
+    with pytest.raises(ValueError, match="no_ir_version"):  # R4: not read as 2
+        parse_rule_document(two)
 
 
 def test_invalid_rule_messages_are_skipped_and_counted() -> None:

@@ -166,6 +166,32 @@ def test_2_1_sqlite_reads_as_3(tmp_path: Path, name: str) -> None:
     assert rows(db) == rows_before
 
 
+def test_set_enabled_keeps_a_2_1_row_at_2(tmp_path: Path) -> None:
+    """Switching a rule off or on patches ``enabled`` only: the row stays 2 and reads as 3."""
+    db = copied("store.sqlite", tmp_path)
+
+    def stored(rule_id: str) -> dict[str, Any]:
+        with sqlite3.connect(db) as conn:
+            (text,) = conn.execute(
+                "SELECT rule_json FROM rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+        conn.close()
+        return dict(json.loads(text))
+
+    assert (stored("r-hot")["ir_version"], stored("r-off")["ir_version"]) == (2, 2)
+    store = SqliteRuleStore(str(db))
+    try:
+        off = store.set_enabled("r-hot", False)
+        on = store.set_enabled("r-off", True)
+        assert (off.rule.ir_version, off.rule.enabled) == (3, False)
+        assert (on.rule.ir_version, on.rule.enabled) == (3, True)
+        assert store.get("r-hot").rule.ir_version == 3
+    finally:
+        store.close()
+    assert (stored("r-hot")["ir_version"], stored("r-hot")["enabled"]) == (2, False)
+    assert (stored("r-off")["ir_version"], stored("r-off")["enabled"]) == (2, True)
+
+
 class Applied(EmbeddedBackend):
     def __init__(self) -> None:
         super().__init__()

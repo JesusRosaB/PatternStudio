@@ -93,7 +93,7 @@ import itertools
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from patternstudio.engine import composite, sequence, window  # noqa: F401  (register matchers)
 from patternstudio.engine import threshold_index as _threshold_index
@@ -118,6 +118,9 @@ HeapEntry = tuple[int, int, PartitionKey]  # (deadline, unique tick, key): keys 
 SNAPSHOT_VERSION = 1
 
 _SCALARS = (str, int, float, bool)
+
+AddResult = Literal["added", "replaced", "kept"]
+"""What :meth:`Engine.add_rule` did."""
 
 STAT_NAMES = ("events", "matches", "late_dropped", "evicted_partitions", "rule_errors")
 """Counters every engine's ``stats`` holds (starting at 0); ``restore`` adds any missing one."""
@@ -443,12 +446,23 @@ class Engine:
         self._ctx = MatchContext(self.stats, max_run_events=max_run_events)
 
     # ------------------------------------------------------------------ rules
-    def add_rule(self, rule: Rule) -> None:
-        """Insert or replace ``rule``; any state of a previous version is discarded.
+    def add_rule(self, rule: Rule) -> AddResult:
+        """Insert or replace ``rule``; returns what happened.
+
+        ``"added"``: no rule had its id. ``"kept"``: the active rule of that id is equal to
+        ``rule`` (same model, compared by its JSON dump, so that ``1``, ``1.0`` and ``true``
+        differ): nothing changes, its open windows, sequences and cooldowns stay (R37; a rule of
+        format 2 and its upgrade to 3 are equal, whatever the bytes they came from).
+        ``"replaced"``: any other rule; the state of the previous version is discarded.
 
         ``rule`` is already semantically valid: ``Rule`` runs ``validate_rule`` in its model
         validator (``model_validate`` / construction); ``model_construct`` bypasses it.
         """
+        active = self._rules.get(rule.id)
+        if active is not None and (
+            active is rule or active.model_dump_json() == rule.model_dump_json()
+        ):
+            return "kept"
         matcher = build_matcher(rule)  # raises before any mutation
         entry = _make_entry(rule, matcher)
         self._rules[rule.id] = rule
@@ -456,6 +470,7 @@ class Engine:
         self._entries[rule.id] = entry  # same key order as ``_rules``
         self._drop_rule_state(rule.id)
         self._table = None  # rebuilt on first use: N add_rule calls cost one rebuild
+        return "added" if active is None else "replaced"
 
     def remove_rule(self, rule_id: str) -> None:
         """Remove ``rule_id`` and free all its state (no-op if unknown)."""
