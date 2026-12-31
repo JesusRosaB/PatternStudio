@@ -212,7 +212,7 @@ jobs:
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
           --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_ha_faults.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
           --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers
@@ -346,7 +346,7 @@ jobs:
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
           --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_ha_faults.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
           --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
       - name: Logs of the brokers

@@ -16,6 +16,7 @@ OWNERS = ("integration", "integration-tls", "upgrade", "move", "ha-faults")
 # files that no job of CI runs, only the lab or a person; each with the reason
 MANUAL_ONLY: dict[str, str] = {
     "test_v3_facts.py": "spike of version 3.0; needs the 2.1.0 tag and the HA stack, run by hand",
+    "test_router_transactions.py": "spike V4 of version 3.0; restarts brokers for many minutes, run by hand",
 }
 
 
