@@ -350,20 +350,39 @@ def test_unknown_commit_is_settled_by_the_next_writer(topics: _Topics) -> None:
     assert {True, False} == {visible for _, visible in seen}
 
 
+def _given_up(seen: list[tuple[str, str, bool]]) -> set[bool]:
+    return {visible for first, _, visible in seen if first == "_TIMED_OUT"}
+
+
 def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics) -> None:
-    """A gives up waiting for its commit, but its client goes on with it."""
+    """A gives up waiting for its commit, but its client goes on with it.
+
+    The client flushes the records first and sends the commit request only then. A commit given up
+    before the request left, in the flush for example, is left out when B comes; one given up after
+    it is applied. Which of them a timeout of some milliseconds meets depends on the machine. The
+    timeout moves towards the one of the three ends (left out, applied without an answer, "ok")
+    that came least so far, until each has come; a timeout that only followed the edge between
+    "given up" and "answered" (until 2026-12-31) fell in the flush every time on a slow runner,
+    and the test saw only changes that were left out."""
     seen: list[tuple[str, str, bool]] = []
-    timeout_ms = 5  # follows the time that a commit takes, so that some end just before the answer
-    for n in range(40):
+    ends = [0, 0, 0]  # left out, applied without an answer, "ok": in the order of the timeout
+    timeout_ms = 0.0
+    for n in range(200):
+        if n >= 40 and min(ends) > 0:
+            break
         value = f"a{n}"
         a = topics.open_writer()
         a.begin_transaction()
         topics.write_change(a, value)
         sw.fill(a, topics.rules)
         first = attempt("commit", a.commit_transaction, timeout_ms / 1000)
-        step = random.Random(n).randint(1, 3)
-        timeout_ms = max(0, timeout_ms - step) if first.code is None else timeout_ms + step
         first_read, b = _next_writer_looks(topics)
+        end = 2 if first.code is None else int(value in first_read)
+        ends[end] += 1
+        aim = ends.index(min(ends))
+        step = random.Random(n).uniform(0.2, 2.0)
+        if end != aim:
+            timeout_ms = max(0.0, timeout_ms + (step if end < aim else -step))
         # A asks again, while B has a transaction open
         again = attempt("commit again", a.commit_transaction, CALL_S)
         must_write(b, topics.config, b"b", f"b{n}".encode())
@@ -375,8 +394,7 @@ def test_commit_without_an_answer_is_settled_by_the_next_writer(topics: _Topics)
             assert value in first_read
         seen.append((first.error, again.error, value in first_read))
     print({outcome: seen.count(outcome) for outcome in sorted(set(seen))})
-    timed_out = {visible for first, _, visible in seen if first == "_TIMED_OUT"}
-    assert timed_out == {True, False}, "the commits given up all had the same result"
+    assert _given_up(seen) == {True, False}, "the commits given up all had the same result"
     assert {again for first, again, _ in seen if first == "ok"} == {"_STATE"}
 
 
