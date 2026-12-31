@@ -47,8 +47,8 @@ Exit codes: 0 clean stop, 1 failure, 2 invalid arguments or environment, 3 missi
 
 The compose file `docker-compose.runtime.yml` has an `api` service in Kafka mode. Set
 `PATTERNSTUDIO_API_TOKENS` before starting it: there is no default token. The image contains the `ai`
-extra, and the service passes on the variables of [AI generation](#ai-generation). The service serves plain
-HTTP with `--insecure-http`, because its port is published on `127.0.0.1` only.
+extra, and the service passes on the variables of [AI generation](#ai-generation). The service serves HTTPS with
+a certificate that the first start makes, of its own CA in `secrets/ca/api-ca.pem` ([Docker compose](runtime.md#docker-compose)).
 
 ### HTTPS
 

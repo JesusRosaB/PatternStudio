@@ -26,6 +26,8 @@ tests/benchmarks/results
 ca.pem
 pki
 env
+# the certificates and passwords of docker-compose.runtime.yml
+secrets
 # local to one machine, never part of an image
 devices.json
 .claude

@@ -4,7 +4,7 @@
 #   python scripts/lab/remote.py sync node1
 #   python scripts/lab/remote.py run node1 -- sh scripts/lab/arm64_check.sh [kafka] [build]
 #
-# kafka: the Kafka image pinned in docker-compose.cluster.yml starts, takes a topic, and 1000
+# kafka: the Kafka image pinned in docker-compose.ha.yml starts, takes a topic, and 1000
 #        records are written and read back, each once.
 # build: Dockerfile.runtime and Dockerfile.api built natively, without cache, and
 #        "import confluent_kafka, pydantic_core" in both; source builds of wheels are listed.
@@ -14,7 +14,7 @@
 set -u
 LABEL=patternstudio-lab=1
 NEED_GB=${NEED_GB:-6}
-KAFKA_IMAGE=$(sed -n 's/^ *image: *\(apache\/kafka:[^ ]*\).*/\1/p' docker-compose.cluster.yml | head -1)
+KAFKA_IMAGE=$(sed -n 's/^x-kafka-image: *&kafka-image *\(apache\/kafka:[^ ]*\).*/\1/p' docker-compose.ha.yml | head -1)
 BASE_IMAGE=$(sed -n 's/^FROM \(python:[^ ]*\).*/\1/p' Dockerfile.runtime | head -1)
 OUT=$(cd .. && pwd)  # beside the source folder, which a sync replaces
 what=${*:-kafka build}

@@ -1,10 +1,10 @@
 """End-to-end: two worker processes over a real Kafka broker, one killed mid-stream.
 
 Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server and ``confluent_kafka`` is
-installed (``pip install patternstudio[kafka]``). With the compose stack::
+installed (``pip install patternstudio[kafka]``). With the brokers of the tests, which have no passwords::
 
-    docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
-    PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
+    docker compose -f tests/integration/docker-compose.three.yml up -d
+    PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094 python -m pytest -m integration tests/integration
 
 Scenario (fresh, uniquely named topics per run): a 3-partition events topic, a compacted
 1-partition rules topic and an alerts topic; two ``python -m patternstudio.runtime worker``
@@ -51,7 +51,7 @@ STATE_TOPIC = {
     "segment.bytes": "67108864",
     "min.cleanable.dirty.ratio": "0.1",
 }
-"""The settings of the state topic in ``docker-compose.runtime.yml``."""
+"""The settings of the state topic in ``deploy/ha/init.sh``, for both compose files."""
 
 
 def _rule(rule_id: str, t: str) -> bytes:
@@ -201,7 +201,7 @@ def test_two_workers_one_killed_alerts_union_is_exact(tmp_path: Path) -> None:
             topics["alerts"]: (1, {}),
         }
     )
-    state = tmp_path / "state"  # shared by both workers (see docker-compose.runtime.yml)
+    state = tmp_path / "state"  # shared by both workers
     procs: list[subprocess.Popen[bytes]] = []
     producer = _Producer()
     try:

@@ -41,18 +41,14 @@ def test_every_dependency_has_a_lower_bound_that_ci_installs() -> None:
     )
 
 
-COMPOSE_V2 = (
-    "docker-compose.runtime.yml",
-    "docker-compose.cluster.yml",
-    "docker-compose.worker.yml",
-)
+COMPOSE_V2 = ("docker-compose.runtime.yml",)
 
 
 def test_the_images_are_pinned_by_digest() -> None:
     files = [*ROOT.glob("Dockerfile.*"), *(ROOT / name for name in COMPOSE_V2)]
     lines = [line for p in files for line in p.read_text(encoding="utf-8").splitlines()]
-    used = [s for s in map(str.strip, lines) if s.startswith(("FROM ", "image: apache"))]
-    assert len(used) == 5
+    used = [s for s in map(str.strip, lines) if s.startswith("FROM ") or "apache/kafka:" in s]
+    assert len(used) == 3  # the two Dockerfiles, and the anchor of Kafka in the compose file
     assert all(re.search(r"@sha256:[0-9a-f]{64}$", s) for s in used)
 
 
@@ -189,18 +185,22 @@ def test_kafka_is_advertised_with_the_address_it_is_published_on(path: Path) -> 
 
 
 def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
-    """A partition can move to any of them. Idle keys are forgotten after a day. Who may read the
-    metrics is no option of the partitions: the workers of other machines need a token. Nor is the
-    public key of the rules: those of other machines run only the rules that the API signed (R19)."""
+    """The same options in both stacks: idle keys are forgotten after a day, and every worker needs a token for
+    its metrics and runs only the rules that the API signed (R19, R20). Only the paths of the files differ, and
+    the certificate of the broker of the same machine, which only the three machines have."""
     options = []
-    for name in ("docker-compose.runtime.yml", "docker-compose.worker.yml"):
+    for name in ("docker-compose.runtime.yml", "docker-compose.ha.yml"):
         text = (ROOT / name).read_text(encoding="utf-8")
         for command in re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE):
             lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
-            skip = ("bootstrap=", "metrics-insecure", "metrics-token-file=", "rules-public-key=")
+            lines = [re.sub(r"=/(secrets|certs)/", "=/", line) for line in lines]
+            skip = ("bootstrap=", "certificate=")
             options.append([line for line in lines if not line.startswith(skip)])
-    assert len(options) == 3 and options[0] == options[1] == options[2]
+    assert len(options) == 4 and all(o == options[0] for o in options)
     assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
+    assert {"metrics-token-file=/metrics.token", "rules-public-key=/rules-signing.pub"} <= set(
+        options[0]
+    )
 
 
 def test_the_api_and_the_workers_of_the_compose_files_share_the_events_topic() -> None:
@@ -212,32 +212,31 @@ def test_the_api_and_the_workers_of_the_compose_files_share_the_events_topic() -
 
 
 def test_the_events_topic_of_the_compose_file_has_append_times() -> None:
+    """kafka-init of the runtime stack runs deploy/ha/init.sh with one broker, which leaves a topic that exists
+    as it is."""
     text = (ROOT / "docker-compose.runtime.yml").read_text(encoding="utf-8")
-    [create] = [ln for ln in text.splitlines() if "--topic patternstudio.events " in ln]
-    assert "--if-not-exists" in create  # which leaves an existing topic as it is
-    assert "--config message.timestamp.type=LogAppendTime" in create
+    assert "      - ./deploy/ha/init.sh:/ha/init.sh:ro\n" in text and "      REPLICAS: 1\n" in text
+    init = (ROOT / "deploy" / "ha" / "init.sh").read_text(encoding="utf-8")
+    [events] = [ln for ln in init.splitlines() if 'echo "patternstudio.events ' in ln]
+    assert "message.timestamp.type=LogAppendTime" in events
 
 
 def test_the_memory_of_the_workers_can_be_set_without_editing_a_file() -> None:
     limit = "${PATTERNSTUDIO_WORKER_MEMORY:-512m}"
-    for name in ("docker-compose.runtime.yml", "docker-compose.worker.yml"):
+    for name in ("docker-compose.runtime.yml", "docker-compose.ha.yml"):
         assert f"mem_limit: {limit}" in (ROOT / name).read_text(encoding="utf-8")
     assert "PATTERNSTUDIO_WORKER_MEMORY" in (ROOT / "docs/runtime.md").read_text(encoding="utf-8")
 
 
 def test_the_compose_files_publish_on_this_computer_only() -> None:
-    """Other machines reach one port, the one with a password, and only if an address is given."""
+    """The stack of one machine publishes Kafka, the API and the metrics of the workers on 127.0.0.1 alone."""
     ports = []
     for name in COMPOSE_V2:
         text = (ROOT / name).read_text(encoding="utf-8")
-        for block in re.findall(r"^    ports:\n((?:      - .*\n)+)", text, re.MULTILINE):
+        for block in re.findall(r"^    ports:\n((?:      (?:- |#).*\n)+)", text, re.MULTILINE):
             ports += re.findall(r'- "([^"]+)"', block)
-    assert len(ports) == 6
-    opened = [p for p in ports if not p.startswith("127.0.0.1:")]
-    assert opened == ["${PATTERNSTUDIO_BIND_ADDRESS:-127.0.0.1}:9094:9094"]
-    cluster = (ROOT / "docker-compose.cluster.yml").read_text(encoding="utf-8")
-    assert "CLUSTER:SASL_SSL" in cluster
-    assert "${PATTERNSTUDIO_CLUSTER_PASSWORD:?" in cluster  # no default
+    assert len(ports) == 4
+    assert [p for p in ports if not p.startswith("127.0.0.1:")] == []
 
 
 def test_the_kafka_client_excludes_the_versions_that_hang_after_a_broker_restart() -> None:
@@ -251,23 +250,27 @@ def test_the_kafka_client_excludes_the_versions_that_hang_after_a_broker_restart
 def _services(name: str) -> dict[str, str]:
     """The text of each service, and of the block that the workers share."""
     text = (ROOT / name).read_text(encoding="utf-8")
-    body = text.partition("\nservices:\n")[2].partition("\nvolumes:\n")[0]
+    body = re.split(r"\n(?=\S)", text.partition("\nservices:\n")[2])[0]
     found = re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n)+)", body + "\n", re.MULTILINE)
     shared = re.search(r"^x-worker: &worker\n((?:  .*\n)+)", text, re.MULTILINE)
     return {k: v + (shared[1] if shared and "*worker" in v else "") for k, v in found}
 
 
+STACKS = ("docker-compose.runtime.yml", "docker-compose.ha.yml")
+
+
 def test_every_worker_of_the_compose_files_has_a_health_check() -> None:
-    services = _services("docker-compose.runtime.yml") | _services("docker-compose.worker.yml")
-    workers = {k: v for k, v in services.items() if "- worker\n" in v}
-    assert set(workers) == {"worker-1", "worker-2", "worker"}
+    workers = {(f, k): v for f in STACKS for k, v in _services(f).items() if "- worker\n" in v}
+    assert {k for _, k in workers} == {"worker-1", "worker-2", "worker", "worker-extra"}
     assert all("healthcheck:" in v and ":9100/healthz" in v for v in workers.values())
 
 
 def test_the_logs_of_the_services_that_stay_up_have_a_size_limit() -> None:
-    services = _services("docker-compose.runtime.yml") | _services("docker-compose.worker.yml")
-    stay = {k: v for k, v in services.items() if 'restart: "no"' not in v}
-    assert set(stay) == {"kafka", "worker-1", "worker-2", "api", "worker"}
+    stay = {(f, k): v for f in STACKS for k, v in _services(f).items() if 'restart: "no"' not in v}
+    assert set(stay) == {
+        *(("docker-compose.runtime.yml", k) for k in ("kafka", "worker-1", "worker-2", "api")),
+        *(("docker-compose.ha.yml", k) for k in ("kafka", "worker", "worker-extra", "api")),
+    }
     assert all("logging: *logging" in v for v in stay.values())
 
 

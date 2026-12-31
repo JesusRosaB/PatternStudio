@@ -353,41 +353,71 @@ llegan eventos: en nuestra prueba, todos los workers tenían el cambio en unos 0
 En tiempo de procesamiento, una regla cuenta el momento en que Kafka guardó el evento, así que los eventos que esperan
 mientras un worker está parado cuentan cuando se guardaron, no cuando se leen.
 
-**Todo con Docker:** un broker, dos workers y la API, accesibles solo desde tu ordenador. Detén antes el servidor
-de los primeros pasos, porque los dos usan el puerto 8000. El primer arranque construye las imágenes.
+**Todo con Docker:** un broker, dos workers y la API, accesibles solo desde tu ordenador. Cada conexión con Kafka
+lleva TLS y contraseña, y los workers, la API y tus productores entran cada uno con un usuario que solo puede hacer su
+parte. El primer arranque construye las imágenes y escribe los certificados y las contraseñas en el directorio
+`secrets`, que git ignora. Detén antes el servidor de los primeros pasos, porque los dos usan el puerto 8000.
+
+<!-- quick-start kafka -->
+```bash
+mkdir -p secrets
+export PATTERNSTUDIO_API_TOKENS=dev-token
+docker compose -f docker-compose.runtime.yml up -d --build --wait
+```
+
+La API sirve HTTPS con un certificado de su propia CA, `secrets/ca/api-ca.pem`. Crea una regla, envía dos eventos y lee
+la alerta:
 
 ```bash
-export PATTERNSTUDIO_API_TOKENS=dev-token
-docker compose -f docker-compose.runtime.yml up -d --build
+curl --cacert secrets/ca/api-ca.pem -X POST https://localhost:8000/v2/rules \
+  -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
+  -d '{"ir_version": 3, "id": "hot", "name": "Sensor caliente", "severity": "critical",
+       "partition_by": ["sensor_id"],
+       "pattern": {"kind": "event",
+                   "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+sleep 5
+curl --cacert secrets/ca/api-ca.pem -X POST https://localhost:8000/v2/events \
+  -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
+  -d '{"stream": "default", "events": [{"sensor_id": "s1", "temp": 91}, {"sensor_id": "s2", "temp": 60}]}'
+sleep 5
+curl --cacert secrets/ca/api-ca.pem https://localhost:8000/v2/alerts -H "Authorization: Bearer dev-token"
 ```
+<!-- /quick-start kafka -->
 
 ```powershell
+New-Item -ItemType Directory -Force secrets | Out-Null
 $env:PATTERNSTUDIO_API_TOKENS = "dev-token"
-docker compose -f docker-compose.runtime.yml up -d --build
+docker compose -f docker-compose.runtime.yml up -d --build --wait
 ```
 
-La consola está en <http://127.0.0.1:8000/ui/>, y las órdenes de la [sección anterior](#2-un-servidor) también
-funcionan aquí. Conserva sus pausas: los workers reciben una regla nueva un momento después de que la API responda, y un
-evento que llega antes que la regla no genera ninguna alerta, tampoco más tarde. Las alertas también tardan un momento: si
-la lista está vacía, vuelve a pedirlas. Este montaje reparte los eventos por `sensor_id`, así que cada regla necesita `sensor_id` en su
+En Git Bash para Windows, curl necesita además `--ssl-no-revoke`, porque esta CA no publica lista de revocación. La
+consola está en <https://localhost:8000/ui/>; tu navegador confía en ella cuando importas `secrets/ca/api-ca.pem`. Las
+demás órdenes de la [sección anterior](#2-un-servidor) también funcionan aquí, con `https://localhost:8000` y esa CA: el
+cliente de Python usa `Client("https://localhost:8000", "dev-token", verify="secrets/ca/api-ca.pem")`. Conserva las
+pausas: los workers reciben una regla nueva un momento después de que la API responda, y un evento que llega antes que
+la regla no genera ninguna alerta, tampoco más tarde. Las alertas también tardan un momento: si la lista está vacía,
+vuelve a pedirlas. Este montaje reparte los eventos por `sensor_id`, así que cada regla necesita `sensor_id` en su
 `partition_by`; `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` cambia ese campo. Su topic de eventos admite varios streams, así que
-una regla puede combinarlos. Las alertas están también en un topic:
+una regla puede combinarlos. Las alertas están también en un topic, que una herramienta de Kafka lee como administrador:
 
 ```
-docker compose -f docker-compose.runtime.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic patternstudio.alerts --from-beginning --max-messages 1
+docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-consumer.sh --topic patternstudio.alerts --from-beginning --max-messages 1
 ```
 
-Para detenerlo, usa la primera orden; la segunda borra además sus datos:
+Tus programas en este ordenador llegan a Kafka en `127.0.0.1:29092` con el usuario `producer`, que solo puede escribir
+eventos: `secrets/producer.properties` tiene sus credenciales, para `PATTERNSTUDIO_KAFKA_CONFIG_FILE` o para cualquier
+cliente de Kafka.
+
+Para detenerlo, usa la primera orden; la segunda borra además sus datos. Las dos conservan `secrets`:
 
 ```
 docker compose -f docker-compose.runtime.yml down
 docker compose -f docker-compose.runtime.yml down -v
 ```
 
-**En varias máquinas:** `docker-compose.cluster.yml` abre Kafka en la primera máquina, con TLS y contraseña, y
-`docker-compose.worker.yml` ejecuta workers en las demás. Una partición pasa de una máquina a otra con sus
-secuencias y ventanas abiertas. Si se detiene la primera máquina, todo espera hasta que vuelva. Los pasos están
-[más abajo](#varias-máquinas-paso-a-paso).
+**En varias máquinas:** usa las tres máquinas de `docker-compose.ha.yml`, más abajo. Su perfil `worker` añade workers en
+otras máquinas, que entran con un usuario propio. Una partición pasa de una máquina a otra con sus secuencias y ventanas
+abiertas.
 
 **Con tu propio Kafka:** crea cuatro topics. Cambia `127.0.0.1:29092` por la dirección de tu broker, y usa
 `--replication-factor 3` si tienes tres brokers o más. El topic de eventos guarda el momento en que el broker
@@ -431,118 +461,6 @@ python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.d
 Tus productores pueden escribir directamente en el topic de eventos: un objeto JSON por mensaje, con la misma clave
 para todos los eventos que una regla agrupa. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md) (en inglés) explica las
 claves, el tiempo, TLS y SASL, las métricas y qué pasa cuando algo falla.
-
-#### Varias máquinas, paso a paso
-
-La primera máquina ejecuta todo; las demás, solo workers, que se conectan a su Kafka. Cada máquina necesita Docker (28 o
-posterior) y una copia de este repositorio, de la misma versión (`git clone` como en los [primeros pasos](#primeros-pasos-en-60-segundos)). En los ejemplos, la primera tiene la dirección 192.168.1.10.
-Las variables duran hasta que cierras la terminal.
-
-**1. En la primera máquina**, arranca todo. Usa la dirección con la que la ven las demás. Con bash:
-
-```bash
-export PATTERNSTUDIO_API_TOKENS=...                            # un token largo y aleatorio
-export PATTERNSTUDIO_ADVERTISED_HOST=192.168.1.10
-export PATTERNSTUDIO_BIND_ADDRESS=192.168.1.10                 # escucha en esta dirección; por defecto, 127.0.0.1
-export PATTERNSTUDIO_CLUSTER_PASSWORD=$(openssl rand -hex 24)  # solo letras y cifras
-export PATTERNSTUDIO_EVENT_PARTITIONS=12                       # al menos una por worker; antes del primer arranque
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
-echo $PATTERNSTUDIO_CLUSTER_PASSWORD                           # la necesitan las demás máquinas
-```
-
-Con PowerShell:
-
-```powershell
-$env:PATTERNSTUDIO_API_TOKENS = "..."                          # un token largo y aleatorio
-$env:PATTERNSTUDIO_ADVERTISED_HOST = "192.168.1.10"
-$env:PATTERNSTUDIO_BIND_ADDRESS = "192.168.1.10"               # escucha en esta dirección; por defecto, 127.0.0.1
-$bytes = New-Object byte[] 24
-[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-$env:PATTERNSTUDIO_CLUSTER_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString("x2") })
-$env:PATTERNSTUDIO_EVENT_PARTITIONS = "12"                     # al menos una por worker; antes del primer arranque
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
-$env:PATTERNSTUDIO_CLUSTER_PASSWORD                            # la necesitan las demás máquinas
-```
-
-Las órdenes posteriores de `docker compose` necesitan los dos ficheros y las mismas variables. Para conservarlas, escríbelas
-en un fichero `.env` junto a los ficheros de Compose, una línea `NOMBRE=valor` por variable. Git lo ignora. Ese fichero
-solo lo lee `docker compose`: para usar las variables con `curl` en un terminal nuevo, cárgalas con `set -a; . ./.env; set +a` (bash).
-
-**2. Deja que solo las demás máquinas lleguen al puerto 9094.** En Linux, los puertos que publica Docker no pasan por las
-reglas de `ufw`: usa la cadena `DOCKER-USER`, con tu tarjeta de red y tu red. La regla se pierde al reiniciar la máquina si no la
-guardas.
-
-```bash
-sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
-```
-
-En Windows, el cortafuegos bloquea lo que no tiene una regla. Créala en una PowerShell de administrador:
-
-```powershell
-New-NetFirewallRule -DisplayName "PatternStudio workers" -Direction Inbound -Protocol TCP -LocalPort 9094 -RemoteAddress 192.168.1.11,192.168.1.12 -Action Allow
-Get-NetFirewallRule -DisplayName "Docker Desktop Backend" | Format-Table DisplayName, Enabled, Profile, Action
-```
-
-La segunda orden muestra si Windows creó una regla para Docker Desktop. Esa regla suele dejar pasar a cualquier dirección en los
-tipos de red de la columna `Profile`: si el tuyo está ahí, limítala o desactívala.
-
-**3. Copia** `ca.pem` (no es secreto) y la contraseña (sí lo es) a cada una de las demás máquinas. Pon `ca.pem` junto a los
-ficheros de Compose.
-
-**4. En cada una de las demás máquinas**, prueba la conexión y arranca workers:
-
-```bash
-nc -vz 192.168.1.10 9094
-export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
-export PATTERNSTUDIO_CLUSTER_PASSWORD=...
-docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C cierra el log, no los workers
-```
-
-```powershell
-Test-NetConnection 192.168.1.10 -Port 9094                     # TcpTestSucceeded debe ser True
-$env:PATTERNSTUDIO_BOOTSTRAP = "192.168.1.10:9094"
-$env:PATTERNSTUDIO_CLUSTER_PASSWORD = "..."
-docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C cierra el log, no los workers
-```
-
-Si conecta, tras unos segundos el log dice `rule feed caught up` y `joining group 'patternstudio-worker'`. Si no, la línea con `FAIL` dice por qué:
-
-| El log dice | Motivo |
-|---|---|
-| `Connect to ... failed: Connection refused` | ahí no escucha nadie: dirección o puerto equivocados, o falta `PATTERNSTUDIO_BIND_ADDRESS` en la primera máquina |
-| `Connect to ... failed` tras unos segundos | un cortafuegos, o la primera máquina está apagada |
-| `Authentication failed: Invalid username or password` | no es la contraseña de la primera máquina |
-| `certificate verify failed` | `ca.pem` no es el de la primera máquina, o `PATTERNSTUDIO_BOOTSTRAP` no usa la dirección del certificado, que es `PATTERNSTUDIO_ADVERTISED_HOST` |
-
-**5. Comprueba en la primera máquina** que todos los workers están en el grupo. `HOST` muestra las máquinas y `#PARTITIONS`, el
-trabajo de cada worker. En Git Bash para Windows, ejecuta antes `export MSYS_NO_PATHCONV=1`.
-
-```
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group patternstudio-worker --members
-```
-
-**6. Mira una alerta de otra máquina.** Hazlo antes de usar el sistema de verdad. En la primera máquina, detén sus workers, para
-que solo puedan responder los demás:
-
-```
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
-```
-
-Crea una regla, envía un evento y pide las alertas con las órdenes de la [sección anterior](#2-un-servidor), con sus pausas y con
-tu token en lugar de `dev-token`. Si hay una alerta, la ha generado otra máquina. Si la lista está vacía, vuelve a pedir las alertas
-tras unos segundos. Después arranca de nuevo los workers:
-
-```
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start worker-1 worker-2
-```
-
-Para añadir o quitar una máquina, arranca o detén sus workers. Si se detiene la primera, todo espera hasta que vuelva. La
-contraseña da acceso completo a Kafka, y quien pueda usar Docker en esas máquinas puede leerla. La
-[guía en inglés](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#workers-on-several-machines) da más detalles.
 
 ### 4. Tres máquinas
 
@@ -646,8 +564,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - **Acceso.** Un token tiene permisos por ruta (`read`, `ingest`, `write`, `metrics`, `admin`); no hay usuarios ni
   permisos por regla. El servidor escucha en `127.0.0.1` con HTTP sin cifrar. En otra dirección necesita un
-  certificado (`--tls-cert` o `--tls-self-signed`), o `--insecure-http` detrás de un proxy inverso con TLS. El broker de Kafka de `docker-compose.runtime.yml` no tiene contraseña; el de las tres máquinas tiene TLS,
-  contraseñas y permisos.
+  certificado (`--tls-cert` o `--tls-self-signed`), o `--insecure-http` detrás de un proxy inverso con TLS. Todos los listeners de Kafka de `docker-compose.runtime.yml` y de las tres máquinas tienen
+  TLS, contraseñas y permisos.
 - **Memoria.** Con un solo servidor, las alertas recientes, los webhooks y las ventanas y secuencias abiertas se pierden
   cuando se detiene. Con Kafka, las alertas quedan en su topic y los workers guardan su estado; con `--config-topic`,
   los webhooks también sobreviven a un reinicio.

@@ -18,7 +18,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 HA = ROOT / "deploy" / "ha"
 COMPOSE = (ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8")
-WORKER = (ROOT / "docker-compose.worker.yml").read_text(encoding="utf-8")
 INIT = (HA / "init.sh").read_text(encoding="utf-8")
 IMAGE = "apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069"
 THREE = ",".join(f"${{PATTERNSTUDIO_HOST_{n}:?}}:9094" for n in (1, 2, 3))
@@ -67,7 +66,13 @@ def test_only_the_broker_logs_in_at_the_controllers() -> None:
     controllers = controllers.partition(";")[0]
     assert re.findall(r"user_(\w+)=", controllers) == ["broker"]
     clients = _service("kafka").partition("CLIENTS_PLAIN_SASL_JAAS_CONFIG:")[2].partition(";")[0]
-    assert re.findall(r"user_(\w+)=", clients) == ["broker", "worker", "api", "producer"]
+    assert re.findall(r"user_([\w-]+)=", clients) == [
+        "broker",
+        "worker",
+        "worker-extra",
+        "api",
+        "producer",
+    ]
 
 
 def test_what_is_confirmed_is_on_two_machines() -> None:
@@ -99,7 +104,8 @@ def test_a_node_fits_in_two_gigabytes() -> None:
 def test_the_image_is_pinned() -> None:
     assert f"x-kafka-image: &kafka-image {IMAGE}\n" in COMPOSE
     assert re.findall(r"^    image: (.*)$", COMPOSE, re.MULTILINE) == [
-        "*kafka-image", "*kafka-image", "patternstudio-runtime:dev", "patternstudio-api:dev",
+        "*kafka-image", "*kafka-image", "patternstudio-runtime:dev", "patternstudio-runtime:dev",
+        "patternstudio-api:dev",
     ]  # fmt: skip
 
 
@@ -108,7 +114,10 @@ def test_only_kafka_and_the_api_with_tls_are_published_on_the_network() -> None:
     bind = "PATTERNSTUDIO_BIND_ADDRESS:?"
     published = [p.rpartition("}:")[2] for p in ports if bind in p]
     assert published == ["9094:9094", "9093:9093", "8000:8000"]
-    assert [p for p in ports if bind not in p] == ["127.0.0.1:9111-9120:9100"]
+    assert [p for p in ports if bind not in p] == [
+        "127.0.0.1:9111-9120:9100",
+        "127.0.0.1:9121-9130:9100",
+    ]
     # the address of the machine unless another is given
     assert "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000" in ports
     api = _service("api")
@@ -158,7 +167,7 @@ def test_the_mounts_are_read() -> None:
     assert {"ca.pem", "node.crt", "node.key"} <= mounted("docker-compose.ha.yml", "kafka")
     assert {"ca.pem", "node.crt"} <= mounted("docker-compose.ha.yml", "worker")
     assert "kafka-data" in mounted("docker-compose.ha.yml", "kafka")
-    assert len(ALL_COMPOSE) >= 4
+    assert len(ALL_COMPOSE) >= 3
 
 
 def test_no_broker_key_outside_brokers() -> None:
@@ -207,16 +216,18 @@ def test_api_mounts_the_secret_key() -> None:
 
 def test_ha_files() -> None:
     """R19: only the APIs hold the private key of the rules, the workers the public one, and they
-    run only signed rules; on other machines too (docker-compose.worker.yml)."""
+    run only signed rules; on machines without a broker too (worker-extra). The stack of one machine keeps
+    the files of each service in a directory of its own (tests/unit/test_compose_files.py)."""
     private = [(f, s) for f, s, m in mounts(ALL_COMPOSE) if m.name == "rules-signing.key"]
-    assert sorted(set(private)) == [("docker-compose.cluster.yml", "api"), ("docker-compose.ha.yml", "api")]  # fmt: skip
-    assert "rules-signing.key" not in _service("worker") + _service("kafka") + WORKER
+    assert sorted(set(private)) == [("docker-compose.ha.yml", "api")]
+    workers = _service("worker") + _service("worker-extra")
+    assert "rules-signing.key" not in workers + _service("kafka")
     assert "rules-signing.pub" in mounted("docker-compose.ha.yml", "worker")
-    assert "rules-signing.pub" in mounted("docker-compose.worker.yml", "worker")
+    assert "rules-signing.pub" in mounted("docker-compose.ha.yml", "worker-extra")
     assert "rules-signing.pub" not in _service("api")
     option = r"^      - --rules-public-key=/certs/rules-signing.pub(  #.*)?$"
     assert re.search(option, _service("worker"), re.MULTILINE)
-    assert re.search(option, WORKER, re.MULTILINE)
+    assert re.search(option, _service("worker-extra"), re.MULTILINE)
     assert (
         _settings("api")["PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"] == "/certs/rules-signing.key"
     )
@@ -224,20 +235,21 @@ def test_ha_files() -> None:
     assert mount in _service("api")
 
 
-def test_the_metrics_of_the_workers_need_a_token() -> None:
+@pytest.mark.parametrize("name", ["worker", "worker-extra"])
+def test_the_metrics_of_the_workers_need_a_token(name: str) -> None:
     """Inside the container they listen on 0.0.0.0, which the worker refuses without a token (R20). The
     health check needs no token: the status code is the same."""
-    worker = _service("worker")
+    worker = _service(name)
     assert re.search(r"^      - --metrics-host=0.0.0.0(  #.*)?$", worker, re.MULTILINE)
     assert re.search(
         r"^      - --metrics-token-file=/certs/metrics.token(  #.*)?$", worker, re.MULTILINE
     )
     assert "--metrics-insecure" not in COMPOSE
-    assert "metrics.token" in mounted("docker-compose.ha.yml", "worker")
+    assert "metrics.token" in mounted("docker-compose.ha.yml", name)
 
 
 def test_every_client_knows_the_three_machines() -> None:
-    assert COMPOSE.count(f"--bootstrap={THREE}\n") == 2
+    assert COMPOSE.count(f"--bootstrap={THREE}\n") == 3
     assert f"x-bootstrap: &bootstrap {THREE}\n" in COMPOSE
     assert _settings("init")["BOOTSTRAP"] == "*bootstrap"
     voters = ",".join(f"{n}@${{PATTERNSTUDIO_HOST_{n}:?}}:9093" for n in (1, 2, 3))
@@ -245,18 +257,19 @@ def test_every_client_knows_the_three_machines() -> None:
 
 
 def test_workers_have_the_same_options_as_those_of_other_machines() -> None:
-    """A partition can move to any of them."""
+    """A partition can move to any of them. The machines without a broker log in as worker-extra."""
 
-    def options(text: str) -> list[str]:
+    def options(service: str) -> list[str]:
+        text = _service(service)
         [command] = re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE)
         lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
         # the certificate of the broker of the same machine is no option of the partitions
-        return [line for line in lines if not line.startswith(("bootstrap=", "certificate="))]
+        return [line for line in lines if not line.startswith("certificate=")]
 
-    assert "      - --metrics-token-file=/certs/metrics.token" in WORKER
-
-    assert options(COMPOSE) == options(WORKER)
-    assert "${PATTERNSTUDIO_CLUSTER_USER:-patternstudio}" in WORKER
+    assert options("worker") == options("worker-extra")
+    assert _settings("worker")["PATTERNSTUDIO_KAFKA_SASL_USERNAME"] == "worker"
+    assert _settings("worker-extra")["PATTERNSTUDIO_KAFKA_SASL_USERNAME"] == "worker-extra"
+    assert "node.crt" not in mounted("docker-compose.ha.yml", "worker-extra")
     assert "      - --config-topic=patternstudio.config\n" in COMPOSE and "--db" not in COMPOSE
 
 
@@ -266,12 +279,16 @@ def test_workers_and_apis_share_one_events_topic() -> None:
     times, and the workers may write their time markers into it."""
     options = re.findall(r"^      - (--[\w-]*events[\w-]*=.*?)(?:  #.*)?$", COMPOSE, re.MULTILINE)
     events = "patternstudio.events=default"
-    assert options == [f"--shared-events={events}", f"--shared-events-topic={events}"]
-    for service, option in (("worker", "--shared-events"), ("api", "--shared-events-topic")):
+    assert options == [
+        f"--shared-events={events}", f"--shared-events={events}", f"--shared-events-topic={events}",
+    ]  # fmt: skip
+    for service, option in (
+        ("worker", "--shared-events"), ("worker-extra", "--shared-events"), ("api", "--shared-events-topic"),
+    ):  # fmt: skip
         line = rf"^      - {option}={re.escape(events)}(?:  #.*)?$"
         assert re.search(line, _service(service), re.MULTILINE), service
     assert '  echo "patternstudio.events $EVENT_PARTITIONS ' in INIT
-    assert "allow worker Read,Write,DescribeConfigs --topic $topic.events " in INIT
+    assert "allow worker,worker-extra Read,Write,DescribeConfigs --topic $topic.events " in INIT
     assert "allow api Write,DescribeConfigs --topic $topic.events\n" in INIT
     assert "allow producer Write --topic $topic.events\n" in INIT
 
@@ -320,7 +337,7 @@ def test_kafka_writes_no_log_files() -> None:
     ]
 
 
-@pytest.mark.parametrize("name", ["kafka", "worker", "api"])
+@pytest.mark.parametrize("name", ["kafka", "worker", "worker-extra", "api"])
 def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
     service = _service(name)
     assert "restart: unless-stopped" in service and "logging: *logging" in service
@@ -328,7 +345,8 @@ def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "limit"), [("kafka", 1024), ("init", 1024), ("worker", 1024), ("api", 2048)]
+    ("name", "limit"),
+    [("kafka", 1024), ("init", 1024), ("worker", 1024), ("worker-extra", 1024), ("api", 2048)],
 )
 def test_a_service_has_a_limit_of_processes(name: str, limit: int) -> None:
     """A fork bomb, for instance in a dry-run child of the API, ends at the limit instead of filling memory.
@@ -364,7 +382,9 @@ def test_init_makes_the_topics() -> None:
         "patternstudio.events", "patternstudio.alerts", "patternstudio.dead-letter",
     }  # fmt: skip
     assert "message.timestamp.type=LogAppendTime" in topics["patternstudio.events"][1]
-    assert "REPLICAS=3\n" in INIT and INIT.count("min.insync.replicas=2 $settings") == 2
+    # three replicas, two of them confirmed; with REPLICAS=1, for docker-compose.runtime.yml, one
+    assert "REPLICAS=${REPLICAS:-3}\n" in INIT and "isr=min.insync.replicas=2\n" in INIT
+    assert INIT.count("for setting in $isr $settings;") == 2
 
 
 def test_the_rows_of_the_guide_are_what_init_allows() -> None:
@@ -374,23 +394,28 @@ def test_the_rows_of_the_guide_are_what_init_allows() -> None:
         assert f"| `{name}` |" in guide, name
     kinds = {"topic": "topic", "group": "group", "transactional-id": "transactional id"}
     allowed = set()
-    for user, operations, resource in re.findall(
-        r"^allow (\w+) (\S+) (--.*?)(?:  #.*)?$",
+    for users, operations, resource in re.findall(
+        r"^allow ([\w,-]+) (\S+) (--.*?)(?:  #.*)?$",
         INIT.replace("$topic", "patternstudio"),
         re.MULTILINE,
     ):
         prefix = " with the prefix" if resource.endswith("-type prefixed") else ""
         for kind, name in re.findall(r"--(topic|group|transactional-id) (\S+)", resource):
-            allowed.add((user, kinds[kind] + prefix, name, operations.replace(",", ", ")))
+            for user in users.split(","):
+                allowed.add((user, kinds[kind] + prefix, name, operations.replace(",", ", ")))
     said = set()
-    for user, resource, operations in re.findall(
-        r"^\| `(worker|api|producer)` \| ((?:topic|group|transactional).*?) \| (.*?) \|$",
+    for users, resource, operations in re.findall(
+        r"^\| ((?:`(?:worker|worker-extra|api|producer)`(?:, )?)+) \| ((?:topic|group|transactional).*?) \| (.*?) \|$",
         guide,
         re.MULTILINE,
     ):
         kind = re.sub(r"^(topic|group|transactional id)s", r"\1", resource.partition(" `")[0])
-        said |= {(user, kind, name, operations) for name in re.findall(r"`(.+?)`", resource)}
-    assert said == allowed and len(allowed) == 19
+        for user in re.findall(r"`(.+?)`", users):
+            said |= {(user, kind, name, operations) for name in re.findall(r"`(.+?)`", resource)}
+    assert said == allowed and len(allowed) == 28
+    # the workers of the machines without a broker may do what those of the three machines may do
+    worker = {rest for user, *rest in allowed if user == "worker" for rest in [tuple(rest)]}
+    assert worker == {tuple(rest) for user, *rest in allowed if user == "worker-extra"}
 
 
 # ------------------------------------------------------------ the scripts
@@ -504,12 +529,13 @@ def _env(text: str) -> dict[str, str]:
 
 
 @needs_bash
-def test_a_new_cluster_has_an_id_and_four_passwords() -> None:
+def test_a_new_cluster_has_an_id_and_five_passwords() -> None:
     values = _env(_run("new-cluster.sh").stdout)
     assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{21}", values["PATTERNSTUDIO_CLUSTER_ID"])
     users = {n for n in values if n.endswith("_PASSWORD")}
-    assert users == {f"PATTERNSTUDIO_{u}_PASSWORD" for u in ("BROKER", "WORKER", "API", "PRODUCER")}
-    assert len({values[n] for n in users}) == 4
+    names = ("BROKER", "WORKER", "WORKER_EXTRA", "API", "PRODUCER")
+    assert users == {f"PATTERNSTUDIO_{u}_PASSWORD" for u in names}
+    assert len({values[n] for n in users}) == 5
     assert all(re.fullmatch(r"[0-9a-f]{48}", values[n]) for n in users)
     assert _env(_run("new-cluster.sh").stdout) != values
 
@@ -526,27 +552,35 @@ def test_the_env_files_of_a_new_cluster(tmp_path: Path) -> None:
         ["1", "10.0.0.1", "10.0.0.1"], ["2", "10.0.0.2", "10.0.0.2"], ["3", "node3.lan", ""],
     ]  # fmt: skip
     assert nodes[0] == nodes[1] == nodes[2]
+    # a machine with workers only: the three addresses, its own password, and every other variable that Compose
+    # asks for, with a value that is none of the secrets of the cluster and that Kafka and the API refuse
     worker = _env((out / "worker.env").read_text(encoding="utf-8"))
-    assert worker["PATTERNSTUDIO_BOOTSTRAP"] == "10.0.0.1:9094,10.0.0.2:9094,node3.lan:9094"
-    password = nodes[0]["PATTERNSTUDIO_WORKER_PASSWORD"]
-    assert worker["PATTERNSTUDIO_CLUSTER_PASSWORD"] == password and len(password) == 48
-    assert set(worker) == set(re.findall(r"\$\{(PATTERNSTUDIO_(?!WORKER_MEMORY)\w+)", WORKER))
+    assert [worker[f"PATTERNSTUDIO_HOST_{n}"] for n in (1, 2, 3)] == [
+        "10.0.0.1",
+        "10.0.0.2",
+        "node3.lan",
+    ]
+    password = nodes[0]["PATTERNSTUDIO_WORKER_EXTRA_PASSWORD"]
+    assert worker["PATTERNSTUDIO_WORKER_EXTRA_PASSWORD"] == password and len(password) == 48
+    assert password != nodes[0]["PATTERNSTUDIO_WORKER_PASSWORD"]
+    required = set(re.findall(r"\$\{(PATTERNSTUDIO_\w+):\?", COMPOSE))
+    assert set(worker) == required
+    secrets = {v for v in nodes[0].values() if len(v) > 20} - {password}
+    assert secrets.isdisjoint(worker.values()) and worker["PATTERNSTUDIO_NODE"] == "0"
+    assert (
+        ":none:" in worker["PATTERNSTUDIO_API_TOKENS"]
+    )  # an unknown scope: the API does not start
     assert not any(value in done.stdout for value in nodes[0].values() if len(value) > 20)
     # the token of the metrics of the workers, a file for /etc/patternstudio/certs of every machine
     token = (out / "metrics.token").read_text(encoding="utf-8")
     assert re.fullmatch(r"[0-9a-f]{48}\n", token) and token.strip() not in done.stdout
     assert token.strip() not in nodes[0].values()
-    assert worker["PATTERNSTUDIO_METRICS_TOKEN_FILE"] == "/etc/patternstudio/certs/metrics.token"
     key = (out / "api-secret.key").read_bytes()  # the secret key of the APIs: 32 raw bytes
     assert len(key) == 32 and key.hex() not in done.stdout
     # the key pair of the rules (R19): the private one of the APIs, the public one of the workers
     private = (out / "rules-signing.key").read_text(encoding="ascii")
     public = (out / "rules-signing.pub").read_text(encoding="ascii")
     assert "BEGIN PRIVATE KEY" in private and "BEGIN PUBLIC KEY" in public
-    assert (
-        worker["PATTERNSTUDIO_RULES_PUBLIC_KEY_FILE"]
-        == "/etc/patternstudio/certs/rules-signing.pub"
-    )
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 

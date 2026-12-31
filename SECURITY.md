@@ -32,16 +32,18 @@ that show the problem. There is no guaranteed response time.
   an address. The console loads nothing from other hosts, and its content security policy blocks them.
   `PATTERNSTUDIO_API_CONSOLE=false` turns it off.
 - `scripts/console_demo.py` has a public token: it is for looking and for tests, on `127.0.0.1` only.
-- The metrics of the workers, the Kafka broker of the compose file and the whole v1 stack have no
-  authentication. A worker serves its metrics on `127.0.0.1` unless `--metrics-host` says otherwise, and the
-  compose files publish ports on `127.0.0.1` where they can. Keep all of it on a private network.
+- Every Kafka listener of both compose files has TLS and a password, each client has a user of its own, and Kafka
+  refuses what no permission allows. The metrics of the workers need a token in both. A worker serves its metrics on
+  `127.0.0.1` unless `--metrics-host` says otherwise, and the compose files publish ports on `127.0.0.1` where they
+  can. `docker-compose.runtime.yml` keeps its certificates and passwords in the directory `secrets`, each file
+  readable only by the user of its service.
 - To use a Kafka broker with TLS and SASL, give the password in an environment variable or a file, not on the
   command line: [docs/runtime.md](docs/runtime.md), "Connecting with TLS and SASL".
-- `docker-compose.cluster.yml` opens Kafka to other machines with TLS and one password for all of them. Whoever has
-  it can read and write every topic, rules and state included. Whoever may use Docker on one of those machines can
-  read it (`docker inspect`).
+- Workers on machines without a broker (profile `worker` of `docker-compose.ha.yml`) log in as a user of their own,
+  `worker-extra`, which may do only what the workers may do. Whoever may use Docker on one of those machines can read
+  its password (`docker inspect`).
 - Use Docker 28 or newer. With older releases, computers in the same network segment can reach ports that are published
-  on `127.0.0.1`, such as the Kafka port without a password.
+  on `127.0.0.1`.
 - The Kafka workers trust the rules topic: whoever can write to it skips the checks of the API.
 - With `--config-topic` the config topic holds the rules and the webhooks, their secrets and headers included, without
   encryption. TLS and the permissions of Kafka protect it: in `docker-compose.ha.yml` only the brokers and the user of the

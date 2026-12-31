@@ -28,6 +28,11 @@ ACL_CASES = [
     ("worker", "rules", False),
     ("worker", "config", False),
     ("worker", "webhooks", False),
+    # the workers of machines without a broker: a user of their own, with the permissions of "worker"
+    ("worker-extra", "events", True),
+    ("worker-extra", "dead-letter", True),
+    ("worker-extra", "rules", False),
+    ("worker-extra", "config", False),
     ("api", "events", True),
     ("api", "webhooks", True),
     ("api", "alerts", False),

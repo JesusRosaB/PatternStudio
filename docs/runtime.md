@@ -1341,10 +1341,9 @@ that is not loopback (`127.0.0.1`, `::1`, `localhost`) unless it has one of thes
 - `--metrics-token-file FILE`: a file with one token, read at the start (restart the worker after a change). `/metrics` then needs
   `Authorization: Bearer TOKEN` and answers 401 without it; `/healthz` gives its reasons only with it. Make one with
   `openssl rand -hex 24 > metrics.token`, readable only by the user of the worker. Prometheus sends it with
-  `authorization: {credentials_file: /etc/prometheus/metrics.token}` in the scrape config. `docker-compose.ha.yml` and
-  `docker-compose.worker.yml` use it.
-- `--metrics-insecure`: you know that only trusted machines reach the port, for instance because it is published on
-  `127.0.0.1` only, as in `docker-compose.runtime.yml`. The log has a `WARNING` at the start.
+  `authorization: {credentials_file: /etc/prometheus/metrics.token}` in the scrape config. Both compose files use it.
+- `--metrics-insecure`: you know that only trusted machines reach the port. The log has a `WARNING` at the start. No compose file
+  of this repository uses it.
 
 **HTTPS.** With `--metrics-tls-cert FILE --metrics-tls-key FILE` (both, PEM, the key without a password) the endpoint speaks TLS 1.2
 or newer only; without them, plain HTTP, which shows the token to whoever can read the network. Use a certificate of the CA of
@@ -1393,223 +1392,102 @@ start.
 
 ## Docker compose
 
-`docker-compose.runtime.yml`: single-broker Kafka (KRaft), topic creation (`patternstudio.events`
-with [append times](#the-time-setting-of-the-events-topic) and 3 partitions or `PATTERNSTUDIO_EVENT_PARTITIONS`, `patternstudio.rules` compacted with 1,
-`patternstudio.alerts` with 3, `patternstudio.dead-letter` with 1, `patternstudio.state` compacted with 6), two
-workers, and the [`/v2` API](api.md) on port 8000. What Kafka holds, the state of the workers included, is in
-the volume `kafka-data`. All ports are published on
-`127.0.0.1` only, because the broker and the metrics have no authentication. The header of the file
-says what to add before opening them. **Use Docker 28 or newer:** with older releases, computers in the same
-network segment can reach ports that are published on `127.0.0.1`, [as Docker says](https://docs.docker.com/engine/network/port-publishing/). Without `PATTERNSTUDIO_API_TOKENS` in the environment the API
-refuses everything but its health check and the files of the [web console](api.md#authentication), which is at
-<http://127.0.0.1:8000/ui/>. Each service has a memory limit (`mem_limit`; for the workers `PATTERNSTUDIO_WORKER_MEMORY`), the workers
-can write only to `/tmp`, and the API to its volume and `/tmp`. Docker keeps up to 30 MB of log for each service. The workers have a
-[health check](#is-a-worker-healthy). The images are pinned by digest: update the digests to get
-security fixes of the base images. The workers forget what has no end of its own after a day without events ([State TTL](#state-ttl)).
+`docker-compose.runtime.yml`: single-broker Kafka (KRaft), its topics and permissions, two workers, and the [`/v2` API](api.md)
+on port 8000. The topics are those of the three machines, made by `deploy/ha/init.sh` with one replica (service `kafka-init`, at
+every start; a topic that exists is left as it is): `patternstudio.events` with [append times](#the-time-setting-of-the-events-topic)
+and 3 partitions or `PATTERNSTUDIO_EVENT_PARTITIONS`, `patternstudio.rules` compacted with 1, `patternstudio.alerts` with 3,
+`patternstudio.dead-letter` with 1, `patternstudio.state` compacted with 6, and the topics `patternstudio.config` and
+`patternstudio.webhooks` that only the API of the three machines uses. What Kafka holds, the state of the workers included, is in
+the volume `kafka-data`.
+
+**Security.** Every listener of the broker, those inside the stack and the controller's too, has TLS and a password (SASL PLAIN),
+and Kafka refuses what no [permission](#permissions) allows. The workers log in as `worker`, the API as `api`, and your programs as
+`producer`, which may only write events; `broker`, the broker itself, may do everything. The API signs every rule, and the workers run
+only signed rules ([Signed rules](high-availability.md#signed-rules)). The API serves HTTPS, and the metrics of the workers need a
+token. The service `init` makes all of it at the first start, with `deploy/ha/make-certs.sh one-node` and
+`deploy/ha/new-cluster.sh one-node`, in the directory `secrets` next to the file, and changes nothing that exists afterwards:
+
+| In `secrets` | What it is |
+|---|---|
+| `ca/ca.pem`, `ca/ca.key` | the CA of the broker; Kafka clients trust `ca.pem` |
+| `ca/api-ca.pem`, `ca/api-ca.key` | the CA of the API; clients of the API trust `api-ca.pem` |
+| `kafka/` | the key and the certificate of the broker (for `kafka`, `localhost` and `127.0.0.1`), and the passwords of the four users in `users.env` |
+| `worker/` | the login of the user `worker`, the token of the metrics and the public key of the rules |
+| `api/` | the login of the user `api`, the key and the certificate of HTTPS (for `localhost` and `127.0.0.1`), and the private key of the rules |
+| `producer.properties` | the login of the user `producer`, for your programs |
+
+Each service mounts only its own directory, read only, so the workers never hold the key of the broker or the private key of the
+rules. Files with a secret have mode 600 and belong to the user of their service (1000 for Kafka, 10001 for the workers and the API);
+on Linux read them with `sudo`. `producer.properties` belongs to the owner of the directory `secrets`: make it yourself before the
+first start (`mkdir secrets`) to read it without `sudo`. git and the build of the images ignore the directory. `docker compose down -v`
+keeps it; to start with new passwords and certificates, delete it after `down -v` (on Linux with `sudo`).
+
+Your programs on the same machine reach Kafka at `127.0.0.1:29092` (`PATTERNSTUDIO_KAFKA_PORT` changes the port) with
+`secrets/producer.properties`, a file for `PATTERNSTUDIO_KAFKA_CONFIG_FILE` ([Connecting with TLS and SASL](#connecting-with-tls-and-sasl)),
+whose CA path holds from the directory of the compose file. Other Kafka clients take the same four lines. A tool of Kafka runs as
+the user `broker` through the service `kafka-init`:
 
 ```
-docker compose -f docker-compose.runtime.yml up -d --build
-# rules:  key = rule_id, value = rule JSON (empty value deletes the rule)
+docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-topics.sh --describe
+docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-consumer.sh --topic patternstudio.alerts --from-beginning --max-messages 1
+```
+
+All ports are published on `127.0.0.1` only. **Use Docker 28 or newer:** with older releases, computers in the same network segment
+can reach ports that are published on `127.0.0.1`, [as Docker says](https://docs.docker.com/engine/network/port-publishing/).
+Without `PATTERNSTUDIO_API_TOKENS` in the environment the API refuses everything but its health check and the files of the
+[web console](api.md#authentication), which is at <https://localhost:8000/ui/>. Each service has a memory limit (`mem_limit`; for the
+workers `PATTERNSTUDIO_WORKER_MEMORY`), the workers can write only to `/tmp`, and the API to its volume and `/tmp`. Docker keeps up to
+30 MB of log for each service. The workers have a [health check](#is-a-worker-healthy). The images are pinned by digest: update the
+digests to get security fixes of the base images; `PATTERNSTUDIO_IMAGE_TAG` changes the tag of the images that the file builds
+(`dev`). The workers forget what has no end of its own after a day without events ([State TTL](#state-ttl)).
+
+```
+mkdir -p secrets
+docker compose -f docker-compose.runtime.yml up -d --build --wait
+# rules:  key = rule_id, value = rule JSON (empty value deletes the rule), signed by the API
 # events: topic patternstudio.events, shared by all streams: the header patternstudio-stream names the stream of an
 #         event, "default" without it; key events by the rules' partition_by
 # alerts: topic patternstudio.alerts, key = match_id
-# metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics
+# API:     https://localhost:8000/v2/health, with the CA secrets/ca/api-ca.pem
+# metrics: http://127.0.0.1:9101/metrics and http://127.0.0.1:9102/metrics, with the token of secrets/worker/metrics.token
 ```
 
-**This stack ran end to end** (see "What is NOT verified" for the scope). The
-integration test needs the broker: `docker compose -f docker-compose.runtime.yml up -d kafka kafka-init` and then
-`PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration`. One test restarts the broker, and runs only if
-`PATTERNSTUDIO_TEST_KAFKA_RESTART` holds the command for it, such as `docker restart patternstudio-kafka-1`. Do that only with a
-broker for tests.
+`tests/integration/test_stack_ports.py` starts this stack from a copy of the tree and checks that every published port refuses a
+client without TLS, without a password or without a token; `tests/integration/test_quick_start.py` runs the Kafka quick start of the
+README. The other integration tests need a broker without passwords, `tests/integration/docker-compose.three.yml`:
+`docker compose -f tests/integration/docker-compose.three.yml up -d`, then
+`PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094 python -m pytest -m integration tests/integration`.
+
+**From 2.1.** The stack of 2.1 had no passwords. Its volumes stay: the first start of this file makes `secrets`, `kafka-init` adds the
+permissions to the topics that exist, and the API signs the rules of its database again when it starts. Programs that wrote to
+`127.0.0.1:29092` without a password need `secrets/producer.properties` now. `docker-compose.cluster.yml` and
+`docker-compose.worker.yml` are gone: see the next section.
 
 ## Workers on several machines
 
-This section adds machines to the stack of one: if the first one stops, everything waits for it. For three machines of which any one can
-fail, see [Three machines](high-availability.md).
+The stack of one machine keeps Kafka to itself. For workers on several machines, use the three machines of `docker-compose.ha.yml`
+([Three machines](high-availability.md)): any one of them can fail. Further machines run only workers, with the profile `worker` of
+the same file and the `worker.env` of `deploy/ha/new-cluster.sh`. They log in as the user `worker-extra`, which may do what
+`worker` may do, so its password is not the one of the workers of the three machines, and they get the partitions of the same group
+([Adding workers](high-availability.md#adding-workers)).
 
-The first machine runs the whole stack; each further machine runs only workers. They connect to Kafka on
-the first machine, join the same group and get part of the partitions. Kafka brings them the rules, the events and
-the state, so nothing else has to be shared.
-
-Without these steps no port is open to other machines. With them, one is: 9094, with TLS and a password. The ports
-without authentication (29092, the API, the metrics) stay on `127.0.0.1`.
-
-Each machine needs Docker (28 or newer) and a copy of this repository, of the same version
-(`git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git`). In the examples the first machine
-has the address 192.168.1.10. The variables last until you close the terminal.
-
-**1. On the first machine**, start the stack. Use its address as the others see it (IPv4, or a name that they can resolve).
-First make the key pair with which the API signs the rules: the workers of the other machines run only rules signed with it
-([Signed rules](high-availability.md#signed-rules)). `rules-signing.key` is secret and stays on this machine, next to the
-compose files; `rules-signing.pub` goes to the others in step 3. On Linux the containers run as user 10001, which must read the
-key; in PowerShell use the `openssl.exe` of Git for Windows (`C:\Program Files\Git\usr\bin\openssl.exe`), with the same arguments:
-
-```bash
-(umask 077; openssl genpkey -algorithm ed25519 -out rules-signing.key)
-openssl pkey -in rules-signing.key -pubout -out rules-signing.pub
-sudo chown 10001 rules-signing.key                             # Linux only
-```
-
-With bash:
-
-```bash
-export PATTERNSTUDIO_API_TOKENS=...                            # a long random token
-export PATTERNSTUDIO_ADVERTISED_HOST=192.168.1.10
-export PATTERNSTUDIO_BIND_ADDRESS=192.168.1.10                 # listen on this address; default 127.0.0.1
-export PATTERNSTUDIO_CLUSTER_PASSWORD=$(openssl rand -hex 24)  # letters and digits
-export PATTERNSTUDIO_EVENT_PARTITIONS=12                       # at least one for each worker; before the first start
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
-echo $PATTERNSTUDIO_CLUSTER_PASSWORD                           # the other machines need it
-```
-
-With PowerShell:
-
-```powershell
-$env:PATTERNSTUDIO_API_TOKENS = "..."                          # a long random token
-$env:PATTERNSTUDIO_ADVERTISED_HOST = "192.168.1.10"
-$env:PATTERNSTUDIO_BIND_ADDRESS = "192.168.1.10"               # listen on this address; default 127.0.0.1
-$bytes = New-Object byte[] 24
-[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-$env:PATTERNSTUDIO_CLUSTER_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString("x2") })
-$env:PATTERNSTUDIO_EVENT_PARTITIONS = "12"                     # at least one for each worker; before the first start
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml up -d --build
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml cp kafka:/certs/ca.pem ca.pem
-$env:PATTERNSTUDIO_CLUSTER_PASSWORD                            # the other machines need it
-```
-
-The first start makes a certificate for that address. Without a password or an address the command stops.
-Every later `docker compose` command for this stack needs both files and the same variables. To keep them, write them to a
-file called `.env` next to the compose files, one `NAME=value` per line, saved as UTF-8. Git ignores it. Only `docker compose` reads that
-file. For other commands that use the variables, such as `curl` in step 6, load it in each new terminal:
-
-```bash
-set -a; . ./.env; set +a
-```
-
-```powershell
-Get-Content .env | ForEach-Object { if ($_ -match '^([^#=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
-```
-
-**2. Let only the other machines reach port 9094.** The password protects the port, but whoever reaches it can try.
-
-- **Linux.** Ports that Docker publishes go past the rules of `ufw` and of the `INPUT` chain. Use the `DOCKER-USER` chain, with
-  your network card and your network:
-
-  ```bash
-  sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 9094 ! -s 192.168.1.0/24 -j DROP
-  ```
-
-  The rule is gone after a restart of the machine, unless you save it (for example with `iptables-persistent`).
-- **Windows.** The firewall blocks incoming connections without a rule. In a PowerShell of the administrator:
-
-  ```powershell
-  New-NetFirewallRule -DisplayName "PatternStudio workers" -Direction Inbound -Protocol TCP -LocalPort 9094 -RemoteAddress 192.168.1.11,192.168.1.12 -Action Allow
-  Get-NetFirewallRule -DisplayName "Docker Desktop Backend" | Format-Table DisplayName, Enabled, Profile, Action
-  ```
-
-  The second command shows whether Windows made a rule for Docker Desktop itself. Such a rule usually lets every address reach every
-  port that Docker publishes, on the kinds of network under `Profile`. If yours is among them, limit or disable that rule.
-
-**3. Copy** `ca.pem` and `rules-signing.pub` (not secret) and the password (secret) to each other machine. Put `ca.pem` and
-`rules-signing.pub` next to the compose files, and a
-token for the [metrics](#metrics) of the workers there too, which user 10001 of the containers can read (on Linux:
-`openssl rand -hex 24 > metrics.token && sudo chown 10001 metrics.token && sudo chmod 600 metrics.token`).
-
-**4. On each other machine**, test the connection and start workers.
-
-```bash
-nc -vz 192.168.1.10 9094
-export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
-export PATTERNSTUDIO_CLUSTER_PASSWORD=...
-docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C ends the log, not the workers
-```
-
-```powershell
-Test-NetConnection 192.168.1.10 -Port 9094                     # TcpTestSucceeded must be True
-$env:PATTERNSTUDIO_BOOTSTRAP = "192.168.1.10:9094"
-$env:PATTERNSTUDIO_CLUSTER_PASSWORD = "..."
-docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
-docker compose -f docker-compose.worker.yml logs -f worker         # Ctrl+C ends the log, not the workers
-```
-
-After some seconds, a worker that connected logs `rule feed caught up` and `joining group 'patternstudio-worker'`. One that cannot connect repeats
-`rules topic 'patternstudio.rules' unavailable` for 60 s, exits with code 1 and starts again. The line with `FAIL` tells why:
+After some seconds, a worker that connected logs `rule feed caught up` and `joining group 'patternstudio-worker'`. One that cannot
+connect repeats `rules topic 'patternstudio.rules' unavailable` for 60 s, exits with code 1 and starts again. The line with `FAIL`
+tells why:
 
 | The log says | Reason |
 |---|---|
-| `Connect to ... failed: Connection refused` | nothing listens there: wrong address or port, or `PATTERNSTUDIO_BIND_ADDRESS` is not set on the first machine |
-| `Connect to ... failed` after some seconds | a firewall, or the first machine is off |
-| `Authentication failed: Invalid username or password` | not the password of the first machine |
-| `certificate verify failed` | `ca.pem` is not the one of the first machine, or `PATTERNSTUDIO_BOOTSTRAP` does not use the name or address in the certificate |
-
-For the last one, see on the first machine which address the certificate has. It must be the one in `PATTERNSTUDIO_BOOTSTRAP`:
-
-```
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec kafka keytool -printcert -file /certs/ca.pem
-```
-
-If the address is wrong, set `PATTERNSTUDIO_ADVERTISED_HOST`, run `up -d` again on the first machine, and copy the new `ca.pem`.
-
-**5. Check on the first machine** that all workers are in the group. `HOST` shows the machines, `#PARTITIONS` the work of each worker.
-In Git Bash on Windows, type `export MSYS_NO_PATHCONV=1` first, or it changes the paths in this command and in the one above.
-
-```
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group patternstudio-worker --members
-```
-
-**6. See an alert from another machine.** Stop the workers of the first one, so that only the others can answer. Do this before
-you use the stack for real, still on the first machine and with the token of step 1. In a new terminal, load `.env` first (step 1), or
-the answer is 401.
-
-```bash
-api=http://127.0.0.1:8000/v2
-curl -X POST $api/rules -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS" -H "Content-Type: application/json" \
-  -d '{"ir_version": 3, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
-curl -X POST $api/events -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS" -H "Content-Type: application/json" \
-  -d '{"events": [{"sensor_id": "remote", "temp": 95}]}'
-sleep 5
-curl "$api/alerts?rule_id=remote-test" -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS"
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start worker-1 worker-2
-curl -X DELETE $api/rules/remote-test -H "Authorization: Bearer $PATTERNSTUDIO_API_TOKENS"
-```
-
-```powershell
-$api = "http://127.0.0.1:8000/v2"
-$auth = @{ Authorization = "Bearer $env:PATTERNSTUDIO_API_TOKENS" }
-$rule = '{"ir_version": 3, "id": "remote-test", "name": "Remote test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
-Invoke-RestMethod "$api/rules" -Method Post -Headers $auth -ContentType "application/json" -Body $rule
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml stop worker-1 worker-2
-$events = '{"events": [{"sensor_id": "remote", "temp": 95}]}'
-Invoke-RestMethod "$api/events" -Method Post -Headers $auth -ContentType "application/json" -Body $events
-Start-Sleep 5
-(Invoke-RestMethod "$api/alerts?rule_id=remote-test" -Headers $auth).alerts
-docker compose -f docker-compose.runtime.yml -f docker-compose.cluster.yml start worker-1 worker-2
-Invoke-RestMethod "$api/rules/remote-test" -Method Delete -Headers $auth
-```
-
-The list must hold one alert. If it is empty, ask again after some seconds.
-
-On a worker machine, `docker compose -f docker-compose.worker.yml ps` shows the health of the workers and the ports of their metrics, from
-9111, on `127.0.0.1` only: `curl -H "Authorization: Bearer $(cat metrics.token)" http://127.0.0.1:9111/metrics`.
+| `Connect to ... failed: Connection refused` | nothing listens there: wrong address or port |
+| `Connect to ... failed` after some seconds | a firewall, or the machine is off |
+| `Authentication failed: Invalid username or password` | not the password of `worker-extra` of this cluster |
+| `certificate verify failed` | `ca.pem` is not the one of the cluster, or the address is not one in the certificate of the broker |
 
 - **To add or remove a machine**, start or stop its workers. Its partitions move with their state. A machine
   that dies is noticed after `session.timeout.ms` (10 s in these files).
 - **More workers than partitions** of the events topic leave some idle. Decide the number of partitions before
   the first start: adding some later sends keys to other partitions, away from their state.
-- **Up to 10 workers on one machine** with `--scale`, because `docker-compose.worker.yml` publishes their metrics on the ports 9111 to 9120.
-  Give a wider range there for more.
-- **One broker.** If the first machine stops, everything waits until it is back; the workers go on by themselves. To survive that, use a Kafka cluster
-  with three brokers: `docker-compose.ha.yml` sets one up on three machines ([Three machines](high-availability.md)).
 - **Clocks.** Synchronise them (NTP), those of the brokers above all; see [the time setting](#the-time-setting-of-the-events-topic), and "Hosts whose
   clocks disagree" above for a topic without append times.
-- **Trust.** The password gives full access to Kafka: rules, events, alerts and state. Give it only to machines that
-  you control, and add ACLs if they must not trust each other.
-- **The password is readable for whoever may use Docker** on these machines: it is in the environment of the containers (`docker inspect`)
-  and, on the first machine, in `server.properties` inside the Kafka container. Being allowed to use Docker is as good as being root anyway.
-- **Producers** on other machines use the same address, password and `ca.pem`.
 - Use the same release and the same worker options everywhere, because a partition can move to any worker.
 
 ## Embedded use

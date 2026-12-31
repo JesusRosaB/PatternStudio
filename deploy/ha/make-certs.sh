@@ -5,6 +5,10 @@
 #   make-certs.sh node DIR NAME ADDRESS[,...]   a certificate that it signs: DIR/NAME/{node.key,node.crt,ca.pem}
 #   make-certs.sh api-ca DIR                    a private CA of the HTTP endpoints: DIR/api-ca.key and DIR/api-ca.pem
 #   make-certs.sh api DIR NAME [ADDRESS...]     a certificate that it signs: DIR/NAME/{api.key,api.crt,api-ca.pem}
+#   make-certs.sh one-node DIR                  all of them for docker-compose.runtime.yml, one machine: the CAs in
+#                                               DIR/ca, and DIR/kafka/{node.key,node.crt,ca.pem} for the broker and
+#                                               DIR/api/{api.key,api.crt,ca.pem} for the API, both named 127.0.0.1
+#                                               and localhost, and DIR/worker/ca.pem. Nothing if they exist already
 #
 # ADDRESS is each IP address or host name by which others reach that machine: clients refuse any other. Without
 # one, an API certificate names NAME. A node certificate serves Kafka, between brokers and to clients; an API
@@ -18,7 +22,7 @@ umask 077
 DAYS=825
 CA_DAYS=3650
 
-usage() { sed -n '4,7s/^# *//p' "$0" >&2; exit 2; }
+usage() { sed -n '4,11s/^# *//p' "$0" >&2; exit 2; }
 fail() { echo "error: $*" >&2; exit 1; }
 # openssl reports progress on stderr: show it only if it fails
 quietly() { local said; said=$("$@" 2>&1) || { echo "$said" >&2; return 1; }; }
@@ -111,5 +115,29 @@ case ${1:-} in
     shift 3
     [ $# -gt 0 ] || set -- "$name"  # without an address, the name is the address
     make_leaf "$dir" api-ca api "$name" serverAuth ${*//,/ };;
+  one-node)
+    [ $# -eq 2 ] || usage
+    dir=$2
+    if [ -e "$dir/kafka/node.crt" ] && [ -e "$dir/api/api.crt" ]; then
+      echo "$dir has its certificates already"
+      exit 0
+    fi
+    # made apart, and moved into the directories of the services at the end: a failure leaves nothing half made
+    new=$dir/.certs-new
+    rm -rf -- "$new"
+    mkdir -p "$new" "$dir/kafka" "$dir/api" "$dir/worker"
+    make_ca "$new" ca "a CA" CA
+    make_ca "$new" api-ca "an API CA" "API CA"
+    make_leaf "$new" ca node kafka "serverAuth, clientAuth" kafka localhost 127.0.0.1
+    make_leaf "$new" api-ca api api serverAuth localhost 127.0.0.1
+    unfinished=("$new")
+    mv "$new/kafka/node.key" "$new/kafka/node.crt" "$dir/kafka/"
+    mv "$new/api/api.key" "$new/api/api.crt" "$dir/api/"
+    for service in kafka api worker; do cp "$new/ca.pem" "$dir/$service/ca.pem" && chmod 644 "$dir/$service/ca.pem"; done
+    rm -rf -- "$new/kafka" "$new/api" "$dir/ca"
+    mv "$new" "$dir/ca"
+    chmod 755 "$dir/ca"  # the two CAs can be read, their keys not
+    unfinished=()
+    echo "made the certificates of $dir; the keys of the CAs are in $dir/ca";;
   *) usage;;
 esac

@@ -1,15 +1,21 @@
 #!/bin/bash
 # Makes the topics and the permissions of PatternStudio on a cluster of three brokers. The service "init" of
 # docker-compose.ha.yml runs it once; it can be repeated. A topic that exists is left as it is, and differences are
-# reported. Nothing is ever deleted. It returns when every broker knows the topics.
+# reported. Nothing is ever deleted. It returns when every broker knows the topics. With REPLICAS=1 it does the same
+# for the one broker of docker-compose.runtime.yml (service "kafka-init"), at every start of that stack.
 #
-# With arguments it only runs that tool of Kafka as the user "broker": init.sh kafka-topics.sh --describe
+# With arguments it only runs that tool of Kafka as the user "broker": init.sh kafka-topics.sh --describe, or
+# init.sh kafka-console-consumer.sh --topic patternstudio.alerts --from-beginning
 #
 # Needs BOOTSTRAP, BROKER_PASSWORD (of the user "broker") and /certs/ca.pem.
 set -euo pipefail
 
 TOOLS=/opt/kafka/bin
-REPLICAS=3
+REPLICAS=${REPLICAS:-3}
+case $REPLICAS in 1|3) ;; *) echo "REPLICAS is 1 or 3, not $REPLICAS" >&2; exit 1;; esac
+# what is confirmed is on two brokers at least, when there are three
+isr=min.insync.replicas=2
+[ "$REPLICAS" -gt 1 ] || isr=
 EVENT_PARTITIONS=${EVENT_PARTITIONS:-6}
 [[ $EVENT_PARTITIONS =~ ^[1-9][0-9]*$ ]] || { echo "EVENT_PARTITIONS is not a number: $EVENT_PARTITIONS" >&2; exit 1; }
 
@@ -26,7 +32,15 @@ ssl.truststore.location=/certs/ca.pem
 default.api.timeout.ms=30000
 PROPERTIES
 )
-kafka() { local tool=$1; shift; "$TOOLS/$tool" --bootstrap-server "$BOOTSTRAP" --command-config "$work/client" "$@"; }
+kafka() {
+  local tool=$1 config=--command-config
+  shift
+  case $tool in
+    kafka-console-consumer.sh) config=--consumer.config;;
+    kafka-console-producer.sh) config=--producer.config;;
+  esac
+  "$TOOLS/$tool" --bootstrap-server "$BOOTSTRAP" "$config" "$work/client" "$@"
+}
 if [ $# -gt 0 ]; then
   kafka "$@"
   exit
@@ -88,11 +102,11 @@ while read -r topic partitions settings; do
     before=$differences
     compare "$topic" partitions "$partitions"
     compare "$topic" replicas "$REPLICAS"
-    for setting in min.insync.replicas=2 $settings; do compare "$topic" "${setting%%=*}" "${setting#*=}"; done
+    for setting in $isr $settings; do compare "$topic" "${setting%%=*}" "${setting#*=}"; done
     [ "$before" != "$differences" ] || echo "$topic: exists"
   else
     options=()
-    for setting in min.insync.replicas=2 $settings; do options+=(--config "$setting"); done
+    for setting in $isr $settings; do options+=(--config "$setting"); done
     kafka kafka-topics.sh --create --topic "$topic" --partitions "$partitions" \
       --replication-factor "$REPLICAS" "${options[@]}" < /dev/null > /dev/null
     echo "$topic: created"
@@ -101,16 +115,19 @@ done < <(topics)
 
 # ------------------------------------------------------------ permissions
 # docs/runtime.md, "Permissions". Describe comes with Read and Write, for topics and groups. The user "broker" needs none.
-allow() {  # user, operations with commas, then resources as kafka-acls.sh takes them
-  local user=$1 operation operations=() pattern=LITERAL kind
+allow() {  # users and operations with commas, then resources as kafka-acls.sh takes them
+  local users=$1 user operation operations=() principals=() pattern=LITERAL kind
+  for user in ${users//,/ }; do principals+=(--allow-principal "User:$user"); done
   for operation in ${2//,/ }; do operations+=(--operation "$operation"); done
   shift 2
-  kafka kafka-acls.sh --add --force --allow-principal "User:$user" "${operations[@]}" "$@" > /dev/null
+  kafka kafka-acls.sh --add --force "${principals[@]}" "${operations[@]}" "$@" > /dev/null
   case "$*" in *" --resource-pattern-type prefixed") pattern=PREFIXED;; esac
   while [ $# -gt 0 ] && [ "$1" != --resource-pattern-type ]; do
     kind=${1#--}
-    for operation in "${operations[@]}"; do
-      [ "$operation" = --operation ] || echo "User:$user ALLOW $operation ${kind//-/_} $pattern $2" >> "$work/given"
+    for user in ${users//,/ }; do
+      for operation in "${operations[@]}"; do
+        [ "$operation" = --operation ] || echo "User:$user ALLOW $operation ${kind//-/_} $pattern $2" >> "$work/given"
+      done
     done
     shift 2
   done
@@ -127,14 +144,15 @@ permissions() {  # one line for each: USER ALLOW OPERATION KIND PATTERN NAME, an
 topic=patternstudio
 : > "$work/given"
 permissions > "$work/before"
-# Describe on the groups of readers that never join them: else each asks again for ever, and every broker logs it
-allow worker Read,Write,DescribeConfigs --topic $topic.events --topic $topic.state
-allow worker Read,DescribeConfigs --topic $topic.rules
-allow worker Write,DescribeConfigs --topic $topic.alerts --topic $topic.dead-letter
-allow worker Read --group patternstudio-worker
-allow worker Describe --group patternstudio-rules- --resource-pattern-type prefixed
-allow worker Describe --group patternstudio-worker-state-reader- --resource-pattern-type prefixed
-allow worker Write --transactional-id patternstudio-worker-state- --resource-pattern-type prefixed
+# Describe on the groups of readers that never join them: else each asks again for ever, and every broker logs it.
+# worker-extra is the user of the workers of machines without a broker (profile "worker" of docker-compose.ha.yml)
+allow worker,worker-extra Read,Write,DescribeConfigs --topic $topic.events --topic $topic.state
+allow worker,worker-extra Read,DescribeConfigs --topic $topic.rules
+allow worker,worker-extra Write,DescribeConfigs --topic $topic.alerts --topic $topic.dead-letter
+allow worker,worker-extra Read --group patternstudio-worker
+allow worker,worker-extra Describe --group patternstudio-rules- --resource-pattern-type prefixed
+allow worker,worker-extra Describe --group patternstudio-worker-state-reader- --resource-pattern-type prefixed
+allow worker,worker-extra Write --transactional-id patternstudio-worker-state- --resource-pattern-type prefixed
 allow api Read,Write,DescribeConfigs --topic $topic.rules --topic $topic.config --topic $topic.webhooks
 allow api Write,DescribeConfigs --topic $topic.events
 allow api Read,DescribeConfigs --topic $topic.alerts
@@ -150,7 +168,7 @@ sed -E 's/ DescribeConfigs / DESCRIBE_CONFIGS /' "$work/given" | awk '{ $3 = tou
 while read -r line; do
   echo "permission that this script does not give: $line"
   differences=$((differences + 1))
-done < <(comm -13 "$work/wanted" "$work/after" | { grep -E '^User:(worker|api|producer|\*) ' || true; })
+done < <(comm -13 "$work/wanted" "$work/after" | { grep -E '^User:(worker|worker-extra|api|producer|\*) ' || true; })
 
 # ------------------------------------------------------------ until every broker knows the topics
 # They hear of a new topic one after the other, and a worker that joins its group in between can stay without

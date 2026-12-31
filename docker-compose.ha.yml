@@ -18,6 +18,11 @@
 # holds the key of a broker. The metrics of the workers are on 127.0.0.1 only, and need the token in metrics.token.
 # The APIs sign every rule with the private key rules-signing.key, and the workers run only signed rules: they hold
 # only the public key, rules-signing.pub (docs/high-availability.md, "Signed rules").
+#
+# More workers on machines without a broker: the profile "worker", with the worker.env of deploy/ha/new-cluster.sh,
+# which logs in as a user of its own, worker-extra (docs/high-availability.md, "Adding workers"):
+#
+#   docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.ha.yml --profile worker up -d --build worker-extra
 
 name: patternstudio-ha
 
@@ -97,6 +102,7 @@ services:
         username="broker" password="${PATTERNSTUDIO_BROKER_PASSWORD:?}"
         user_broker="${PATTERNSTUDIO_BROKER_PASSWORD:?}"
         user_worker="${PATTERNSTUDIO_WORKER_PASSWORD:?}"
+        user_worker-extra="${PATTERNSTUDIO_WORKER_EXTRA_PASSWORD:?}"
         user_api="${PATTERNSTUDIO_API_PASSWORD:?}"
         user_producer="${PATTERNSTUDIO_PRODUCER_PASSWORD:?}";
       KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: >-
@@ -226,6 +232,60 @@ services:
         read_only: true
     ports:
       - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics
+
+  # the workers of a machine without a broker, with a user of their own: --profile worker up -d worker-extra.
+  # The same options as those of the three machines, as a partition can move to any of them
+  worker-extra:
+    profiles: [worker]
+    build:
+      context: .
+      dockerfile: Dockerfile.runtime
+    image: patternstudio-runtime:dev
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true  # only /tmp can be written
+    tmpfs: [/tmp]
+    pids_limit: 1024  # threads count too: about 9 for each Kafka client, also for those left behind after a hang (state_hung_calls)
+    mem_limit: ${PATTERNSTUDIO_WORKER_MEMORY:-512m}  # raise it for many open keys, and to catch up after a stop: docs/runtime.md, "Capacity"
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
+    environment:
+      <<: *client
+      PATTERNSTUDIO_KAFKA_SASL_USERNAME: worker-extra
+      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_WORKER_EXTRA_PASSWORD:?}
+    command:
+      - worker
+      - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
+      - --shared-events=patternstudio.events=default
+      - --state-topic=patternstudio.state
+      - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --metrics-token-file=/certs/metrics.token  # /healthz says why only with it, and /metrics nothing without
+      - --consumer-config=session.timeout.ms=10000
+      - --rules-public-key=/certs/rules-signing.pub  # runs only the rules that the APIs signed
+    volumes:
+      - *ca
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/metrics.token
+        target: /certs/metrics.token
+        read_only: true
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/rules-signing.pub
+        target: /certs/rules-signing.pub
+        read_only: true
+    ports:
+      - "127.0.0.1:9121-9130:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9121/metrics
 
   api:
     build:

@@ -169,12 +169,13 @@ The clock is checked only when Kafka starts. If it goes wrong later, nothing her
 
 ## Certificates and passwords
 
-All connections to Kafka use TLS and a password, those between the brokers too. There are four users:
+All connections to Kafka use TLS and a password, those between the brokers too. There are five users:
 
 | User | Who uses it | What it may do |
 |---|---|---|
 | `broker` | the brokers, and you for administration | everything |
-| `worker` | the workers | what the [permissions](#kafka-that-you-have-already) below say |
+| `worker` | the workers of the three machines | what the [permissions](#kafka-that-you-have-already) below say |
+| `worker-extra` | the workers of [other machines](#adding-workers) | the same as `worker` |
 | `api` | the APIs | the same |
 | `producer` | your programs that write events to Kafka | write events, nothing else |
 
@@ -457,7 +458,7 @@ before step 2. New for the API (step 4): the topics `patternstudio.config` and `
 DescribeConfigs, Read on the groups with the prefix `patternstudio-api-` (the webhooks use `patternstudio-api-webhooks`), Describe on
 those with the prefix `patternstudio-config-`, and Write on the transactional id `patternstudio.config-writer`.
 
-**2. The workers, one by one.** Every worker of 2.0, also those on other machines (`docker-compose.worker.yml`). Stop one and start one
+**2. The workers, one by one.** Every worker of 2.0, also those on other machines (`docker-compose.worker.yml` of 2.0). Stop one and start one
 of 2.1 with the options and the container settings of the Compose file of 2.0:
 
 ```bash
@@ -597,7 +598,7 @@ are a new cluster, and the rules go over as a file. There are two ways:
   twice, once from each cluster.
 
 **What was tested.** `tests/integration/test_move_to_three_brokers.py` (nightly in CI, job `move`) runs both ways on one computer
-(amd64): the one broker is `docker-compose.runtime.yml` of 2.1, with its API and the rules in its SQLite file; the three are three
+(amd64): the one broker is `docker-compose.runtime.yml` of this version, with its API and the rules in its SQLite file; the three are three
 nodes of `docker-compose.ha.yml` with TLS, passwords and permissions, as in `test_ha_stack.py`. It makes a stream, a rule that is
 switched off, a sequence, a sliding window and a filter, and sends the events through the APIs. After the move it checks that
 every alert of a sequence or window that ended before the move or began after it came, that none is false, and that those that
@@ -620,10 +621,11 @@ not start workers and APIs yet. This can be done days before.
 everything:
 
 ```bash
-old exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group patternstudio-worker
+old run --rm kafka-init kafka-consumer-groups.sh --describe --group patternstudio-worker
 ```
 
-`LAG` must be 0 on every partition of `patternstudio.events`. Alerts are written together with the progress of a worker, so from now on
+(With the file of 2.0 or 2.1, whose broker has no password: `old exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh
+--bootstrap-server localhost:9092 --describe --group patternstudio-worker`.) `LAG` must be 0 on every partition of `patternstudio.events`. Alerts are written together with the progress of a worker, so from now on
 no alert of an event comes into `patternstudio.alerts` of the old cluster. Absences are different: the workers fire them by the time
 markers that they write themselves, so an absence that falls due later still gives an alert there while the workers run. Programs
 that read that topic, or the alerts of the old API, should read to its end now, and again before step 4.
@@ -793,7 +795,7 @@ Keep a copy of `env/api-secret.key` with the other secrets. If it is lost all th
 
 A worker runs whatever it finds in `patternstudio.rules`, so whoever may write that topic could make the workers run rules of their
 own. Therefore the APIs sign every record that they write there (Ed25519), with the private key `rules-signing.key`
-(`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`), and the workers of `docker-compose.ha.yml` and `docker-compose.worker.yml` run only
+(`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`), and the workers of `docker-compose.ha.yml`, those of its profile `worker` too, run only
 records with a valid signature: `--rules-public-key /certs/rules-signing.pub`. A worker holds only the public key, so not even a
 worker can make a rule. The signature covers the name of the topic, the id of the rule and the whole record, and the deletion of
 a rule is signed too: a record copied to another rule or topic, a changed or unsigned record, or an unsigned deletion, changes
@@ -851,7 +853,7 @@ running it in step 4: fix or delete it before.
 
 1. Make the new pair and install it next to the old one, for instance as `rules-signing.next.key` and `rules-signing.next.pub`.
 2. Give every worker both public keys, one after the other: a second `--rules-public-key` and a bind mount of the new public
-   key, in a Compose file of your own that extends the service `worker` (and those of `docker-compose.worker.yml`).
+   key, in a Compose file of your own that extends the services `worker` and `worker-extra`.
 3. Give the APIs the new private key, one after the other. Each one writes every rule again at its start, signed with the new key.
    While both keys run, the workers take the records of either.
 4. Once every API runs with the new key, replace `rules-signing.pub` with the new public key everywhere and restart the workers
@@ -864,17 +866,25 @@ it still runs.
 
 **On the three machines:** `ha up -d --scale worker=2`. Every worker may take 512 MB (`PATTERNSTUDIO_WORKER_MEMORY`); count that before you start more.
 
-**On other machines** use `docker-compose.worker.yml` with the `env/worker.env` that `new-cluster.sh` wrote. It has the three
-addresses, so the workers go on when any one of the machines is lost. Copy it with `pki/ca.pem` and `env/rules-signing.pub`, which
-are not secret, and `env/metrics.token`:
+**On other machines** use the profile `worker` of the same file, with the `env/worker.env` that `new-cluster.sh` wrote. Its workers
+log in as the user `worker-extra`, with a password of their own, so the machines without a broker never hold the password of the
+workers of the three machines; `worker-extra` may do what `worker` may do. `worker.env` has the three addresses, so the workers go on
+when any one of the machines is lost, and values that Compose asks for the services that such a machine does not run: none of them is
+a secret of the cluster, and with them Kafka and the API refuse to start there. Copy it with `pki/ca.pem` and `env/rules-signing.pub`,
+which are not secret, and `env/metrics.token`, and a copy of this repository of the same version:
 
 ```bash
 sudo install -d -m 755 /etc/patternstudio/certs
 sudo install -m 644 ca.pem rules-signing.pub /etc/patternstudio/certs/
 sudo install -m 600 -o 10001 metrics.token /etc/patternstudio/certs/
 sudo install -m 600 -o "$USER" worker.env /etc/patternstudio/worker.env
-docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.worker.yml up -d --build --scale worker=2
+docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.ha.yml --profile worker up -d --build --scale worker-extra=2 worker-extra
 ```
+
+Their metrics are on `127.0.0.1`, from port 9121. A cluster made before this profile has no user `worker-extra`: add a line
+`PATTERNSTUDIO_WORKER_EXTRA_PASSWORD=` with a new password (`openssl rand -hex 24`) to the env file of each of the three machines,
+run `ha up -d kafka` on them one after the other, and `ha --profile init run --rm init` for its permissions; then write `worker.env` as
+above, with that password.
 
 More workers than partitions of the events topic leave some idle. [Workers on several machines](runtime.md#workers-on-several-machines) has a table of what the log says
 when a worker cannot connect.
@@ -928,13 +938,13 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 
 | User | Resource | Operations |
 |---|---|---|
-| `worker` | topics `patternstudio.events`, `patternstudio.state` | Read, Write, DescribeConfigs |
-| `worker` | topic `patternstudio.rules` | Read, DescribeConfigs |
-| `worker` | topics `patternstudio.alerts`, `patternstudio.dead-letter` | Write, DescribeConfigs |
-| `worker` | group `patternstudio-worker` | Read |
-| `worker` | groups with the prefix `patternstudio-rules-` | Describe |
-| `worker` | groups with the prefix `patternstudio-worker-state-reader-` | Describe |
-| `worker` | transactional ids with the prefix `patternstudio-worker-state-` | Write |
+| `worker`, `worker-extra` | topics `patternstudio.events`, `patternstudio.state` | Read, Write, DescribeConfigs |
+| `worker`, `worker-extra` | topic `patternstudio.rules` | Read, DescribeConfigs |
+| `worker`, `worker-extra` | topics `patternstudio.alerts`, `patternstudio.dead-letter` | Write, DescribeConfigs |
+| `worker`, `worker-extra` | group `patternstudio-worker` | Read |
+| `worker`, `worker-extra` | groups with the prefix `patternstudio-rules-` | Describe |
+| `worker`, `worker-extra` | groups with the prefix `patternstudio-worker-state-reader-` | Describe |
+| `worker`, `worker-extra` | transactional ids with the prefix `patternstudio-worker-state-` | Write |
 | `api` | topics `patternstudio.rules`, `patternstudio.config`, `patternstudio.webhooks` | Read, Write, DescribeConfigs |
 | `api` | topic `patternstudio.events` | Write, DescribeConfigs |
 | `api` | topic `patternstudio.alerts` | Read, DescribeConfigs |

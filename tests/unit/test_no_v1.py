@@ -22,6 +22,9 @@ GONE = [
     "docker-compose.yml",
     "docker-compose-master.yml",
     "docker-compose-slave.yml",
+    # the files of 2.x for several machines: docker-compose.ha.yml and its profile "worker" replace them
+    "docker-compose.cluster.yml",
+    "docker-compose.worker.yml",
     "docs/v1-compat-notes.md",
     "patternstudio/ir/compat_v1.py",
     "tests/legacy",
@@ -58,8 +61,6 @@ GONE = [
     "tests/benchmarks/static_benchmark_250.csv",
     "tests/benchmarks/static_rules_250.json",
 ]
-# Task 21 of 3.0 deletes these two; until then they are only kept out of the packages
-GONE_IN_TASK_21 = ["docker-compose.cluster.yml", "docker-compose.worker.yml"]
 
 # the semantics that version 1 did not have, as rules of docs/runtime.md
 KEPT = [
@@ -124,7 +125,7 @@ def test_v1_paths_are_gone() -> None:
 
 
 def test_v1_paths_are_not_in_sdist_or_wheel(built: Built) -> None:
-    gone = GONE + GONE_IN_TASK_21
+    gone = GONE
     assert [n for n in built.names if starts_with_any(n, gone)] == []
     include = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["hatch"][
         "build"

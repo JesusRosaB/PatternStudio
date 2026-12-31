@@ -4,10 +4,11 @@ Skipped unless ``PATTERNSTUDIO_MOVE=1``. It needs Docker with about 5 GB of memo
 
     PATTERNSTUDIO_MOVE=1 python -m pytest -m integration tests/integration/test_move_to_three_brokers.py -s
 
-The one broker is ``docker-compose.runtime.yml`` of this tree, whose API keeps the rules in SQLite. The three are three
-nodes of ``docker-compose.ha.yml``, as ``ha.HaStack`` starts them: TLS, passwords and permissions. Both use images built
-once from this tree, removed at the end. Names begin with ``PATTERNSTUDIO_MOVE_PREFIX`` (``t39``), and every port is a
-free one on 127.0.0.1. The events go through the APIs, one request each, as clients send them.
+The one broker is ``docker-compose.runtime.yml`` of this tree, from a copy of it (``runtime_stack.py``), whose API keeps the
+rules in SQLite. The three are three nodes of ``docker-compose.ha.yml``, as ``ha.HaStack`` starts them. Both have TLS,
+passwords and permissions, and use images built once from this tree, removed at the end. Names begin with
+``PATTERNSTUDIO_MOVE_PREFIX`` (``t39``), and every port is a free one on 127.0.0.1. The events go through the APIs, one request
+each, as clients send them.
 
 - ``test_move``: the producers stop, the workers catch up (lag 0), the SQLite file of the API is imported into the new
   cluster, and the producers send there. Every alert of a sequence or window that ended before the move or began
@@ -46,6 +47,7 @@ pytest.importorskip("confluent_kafka")
 httpx = pytest.importorskip("httpx")
 
 from ha import BOOTSTRAP, REPO, HaStack, docker
+from runtime_stack import RuntimeStack, fresh_clone
 
 sys.path.insert(0, str(REPO))
 from scripts import compare_alerts as cmp
@@ -202,11 +204,8 @@ def _judge(
 # ------------------------------------------------------------------------------------------- the one broker
 OLD_OVERRIDE = """\
 services:
-  kafka:
-    ports: !override ["127.0.0.1:{port}:{port}"]
-    environment:
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:{port}
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:{port}
+  init:
+    image: {images}-runtime
   worker-1:
     image: {images}-runtime
     ports: !override ["127.0.0.1::9100"]
@@ -222,28 +221,53 @@ services:
 
 
 class OneBroker:
-    """``docker-compose.runtime.yml`` of this tree, the commands of the guide as ``old``."""
+    """``docker-compose.runtime.yml`` of this tree, the commands of the guide as ``old``. Its Kafka on a free port of
+    127.0.0.1, which the judge reads as the user broker."""
 
     def __init__(self, directory: Path, name: str, images: str) -> None:
         self.directory = directory
         self.name = name
         self.images = images
         self.port = _free_port()
-        self.override = directory / "old-override.yml"
+        self.stack: RuntimeStack | None = None
         self.http: Any = None
+        self.broker_password = ""
 
     def start(self) -> None:
-        text = OLD_OVERRIDE.format(port=self.port, images=self.images, token=TOKEN)
-        self.override.write_text(text, encoding="utf-8")
+        clone = fresh_clone(self.directory / "one-broker")
+        override = "old-override.yml"
+        text = OLD_OVERRIDE.format(images=self.images, token=TOKEN)
+        (clone / override).write_text(text, encoding="utf-8")
+        self.stack = RuntimeStack(
+            clone, self.name, {"PATTERNSTUDIO_KAFKA_PORT": str(self.port)},
+            files=("docker-compose.runtime.yml", override), runtime_image=f"{self.images}-runtime",
+        )  # fmt: skip
         self.compose("up", "-d", "--no-build")
         out = self.compose("port", "api", "8000").stdout.strip().splitlines()[-1]
         self.http = httpx.Client(
-            base_url=f"http://127.0.0.1:{out.rpartition(':')[2]}",
+            base_url=f"https://127.0.0.1:{out.rpartition(':')[2]}",
+            verify=str(clone / "secrets" / "ca" / "api-ca.pem"),
             headers={"Authorization": f"Bearer {TOKEN}"},
             timeout=60,
             limits=ONE_USE,
         )
         _wait(self._answers, "the API of the one broker answers")
+        # the password of the user broker; its file belongs to the user of Kafka
+        users = self.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "--entrypoint",
+            "cat",
+            "kafka-init",
+            "/certs/users.env",
+        )
+        [self.broker_password] = [
+            line.partition("=")[2].strip()
+            for line in users.stdout.splitlines()
+            if line.startswith("PATTERNSTUDIO_BROKER_PASSWORD=")
+        ]
 
     def _answers(self) -> bool:
         try:
@@ -252,29 +276,24 @@ class OneBroker:
             return False
 
     def close(self) -> None:
+        if self.stack is None:
+            return
         if LOGS:
             Path(LOGS).mkdir(parents=True, exist_ok=True)
-            text = self.compose("logs", "--timestamps", check=False).stdout
-            (Path(LOGS) / f"{self.name}.log").write_text(text, encoding="utf-8")
-        self.compose("down", "-v", "-t", "10", check=False)
+            (Path(LOGS) / f"{self.name}.log").write_text(self.stack.logs(), encoding="utf-8")
+        self.stack.close()  # the images belong to the fixture "images"
         if self.http is not None:
             self.http.close()
 
     def compose(self, *args: str, check: bool = True) -> Any:
-        files = ("-f", str(REPO / "docker-compose.runtime.yml"), "-f", str(self.override))
-        return docker("compose", "-p", self.name, *files, *args, check=check)
+        assert self.stack is not None
+        return self.stack.compose(*args, check=check)
 
     def kafka_tool(self, tool: str, *args: str) -> str:
-        done = self.compose(
-            "exec",
-            "-T",
-            "kafka",
-            f"/opt/kafka/bin/{tool}",
-            "--bootstrap-server",
-            "localhost:9092",
-            *args,
-        )
-        return str(done.stdout)
+        """As the user broker, by the way of the guide."""
+        done = self.compose("run", "--rm", "--no-deps", "-T", "kafka-init", tool, *args)
+        lines = str(done.stdout).splitlines(keepends=True)
+        return "".join(line for line in lines if not line.startswith(" Container "))
 
     def lag(self) -> int | None:
         return _lag(self.kafka_tool("kafka-consumer-groups.sh", "--describe", "--group", GROUP))
@@ -282,9 +301,15 @@ class OneBroker:
     def dump(self, topic: str) -> list[cmp.DumpRecord]:
         from confluent_kafka import Consumer, TopicPartition
 
+        assert self.stack is not None
         consumer = Consumer(
             {
                 "bootstrap.servers": f"127.0.0.1:{self.port}",
+                "security.protocol": "SASL_SSL",
+                "sasl.mechanism": "PLAIN",
+                "sasl.username": "broker",
+                "sasl.password": self.broker_password,
+                "ssl.ca.location": str(self.stack.clone / "secrets" / "ca" / "ca.pem"),
                 "group.id": f"{PREFIX}-judge-{uuid.uuid4().hex}",
                 "enable.auto.commit": False,
                 "enable.partition.eof": True,

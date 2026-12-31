@@ -243,7 +243,7 @@ class HaStack:
     # ------------------------------------------------------------ clients
     def run(self, code: str, *args: str, user: str, password: str | None = None) -> str:
         """Python code in the container for clients, logged in as this user."""
-        secret = password or self.env[f"PATTERNSTUDIO_{user.upper()}_PASSWORD"]
+        secret = password or self.env[f"PATTERNSTUDIO_{user.upper().replace('-', '_')}_PASSWORD"]
         settings = [f"--env={k}={v}" for k, v in self.connection(user, secret).items()]
         done = docker("exec", "-i", *settings, self.client, "python", "-", *args, stdin=code)
         # the client library writes its own lines too, and they can come after this one

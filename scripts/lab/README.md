@@ -113,7 +113,7 @@ python scripts/lab/remote.py sync node1
 python scripts/lab/remote.py run node1 -- sh scripts/lab/arm64_check.sh kafka build
 ```
 
-- **kafka**: the Kafka image pinned in `docker-compose.cluster.yml` starts, creates a topic, and
+- **kafka**: the Kafka image pinned in `docker-compose.ha.yml` starts, creates a topic, and
   1000 records are written and read back, each once (their sum is 500500).
 - **build**: `Dockerfile.runtime` and `Dockerfile.api` are built natively without cache, then
   `import confluent_kafka, pydantic_core` runs in both. Packages built from source instead of from a

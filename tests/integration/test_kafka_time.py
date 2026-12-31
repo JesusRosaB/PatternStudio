@@ -3,8 +3,8 @@
 Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server and ``confluent_kafka`` is
 installed, like ``test_kafka_worker.py``::
 
-    docker compose -f docker-compose.runtime.yml up -d kafka kafka-init
-    PATTERNSTUDIO_KAFKA=127.0.0.1:29092 python -m pytest -m integration tests/integration
+    docker compose -f tests/integration/docker-compose.three.yml up -d
+    PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094 python -m pytest -m integration tests/integration
 
 Every test has its own topics, group and state, and real worker processes that are killed (no clean
 stop, no last checkpoint) once the group has committed what they read. The state is in a Kafka

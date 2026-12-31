@@ -12,7 +12,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 INTEGRATION = ROOT / "tests" / "integration"
 # the jobs that own the files of tests/integration: each file runs in one of them
-OWNERS = ("integration", "integration-tls", "upgrade", "move", "ha-faults")
+OWNERS = ("integration", "integration-tls", "upgrade", "move", "ha-faults", "stack")
 # files that no job of CI runs, only the lab or a person; each with the reason
 MANUAL_ONLY: dict[str, str] = {
     "test_v3_facts.py": "spike of version 3.0; needs the 2.1.0 tag and the HA stack, run by hand",
@@ -97,6 +97,7 @@ def test_the_jobs_of_three_nodes_keep_their_logs_when_they_fail() -> None:
         "upgrade",
         "move",
         "ha-faults",
+        "stack",
     ):
         uploads = [
             s

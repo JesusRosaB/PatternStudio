@@ -350,41 +350,70 @@ flow: in our test every worker had a change in about 0.2 s. An alert can arrive 
 In processing time a rule counts by the moment at which Kafka stored an event, so events that wait while a worker is
 down count when they were stored, not when they are read.
 
-**Everything with Docker:** one broker, two workers and the API, reachable from your computer only. Stop the
-server of the quick start first, because both use port 8000. The first start builds the images.
+**Everything with Docker:** one broker, two workers and the API, reachable from your computer only. Every connection to
+Kafka has TLS and a password, and the workers, the API and your producers each log in as a user that may do only its
+own part. The first start builds the images and writes the certificates and passwords into the directory `secrets`,
+which git ignores. Stop the server of the quick start first, because both use port 8000.
+
+<!-- quick-start kafka -->
+```bash
+mkdir -p secrets
+export PATTERNSTUDIO_API_TOKENS=dev-token
+docker compose -f docker-compose.runtime.yml up -d --build --wait
+```
+
+The API serves HTTPS with a certificate of its own CA, `secrets/ca/api-ca.pem`. Create a rule, send two events and read
+the alert:
 
 ```bash
-export PATTERNSTUDIO_API_TOKENS=dev-token
-docker compose -f docker-compose.runtime.yml up -d --build
+curl --cacert secrets/ca/api-ca.pem -X POST https://localhost:8000/v2/rules \
+  -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
+  -d '{"ir_version": 3, "id": "hot", "name": "Hot sensor", "severity": "critical",
+       "partition_by": ["sensor_id"],
+       "pattern": {"kind": "event",
+                   "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
+sleep 5
+curl --cacert secrets/ca/api-ca.pem -X POST https://localhost:8000/v2/events \
+  -H "Authorization: Bearer dev-token" -H "Content-Type: application/json" \
+  -d '{"stream": "default", "events": [{"sensor_id": "s1", "temp": 91}, {"sensor_id": "s2", "temp": 60}]}'
+sleep 5
+curl --cacert secrets/ca/api-ca.pem https://localhost:8000/v2/alerts -H "Authorization: Bearer dev-token"
 ```
+<!-- /quick-start kafka -->
 
 ```powershell
+New-Item -ItemType Directory -Force secrets | Out-Null
 $env:PATTERNSTUDIO_API_TOKENS = "dev-token"
-docker compose -f docker-compose.runtime.yml up -d --build
+docker compose -f docker-compose.runtime.yml up -d --build --wait
 ```
 
-The console is at <http://127.0.0.1:8000/ui/>, and the commands of the [previous section](#2-one-server) work here
-too. Keep their pauses: the workers get a new rule a moment after the API has answered, and an event that comes before it raises no
-alert, not even later. The alerts take a moment as well: if the list is empty, ask for them again. This stack splits
-events by `sensor_id`, so each rule needs `sensor_id` in its `partition_by`;
-`PATTERNSTUDIO_API_EVENT_KEY_FIELDS` changes that field. Its events topic holds several streams, so a rule may join
-them. The alerts are in a topic as well:
+In Git Bash on Windows, curl also needs `--ssl-no-revoke`, because this CA publishes no revocation list. The console is
+at <https://localhost:8000/ui/>; your browser trusts it once you import `secrets/ca/api-ca.pem`. The other commands of
+the [previous section](#2-one-server) work here too, with `https://localhost:8000` and that CA: the Python client takes
+`Client("https://localhost:8000", "dev-token", verify="secrets/ca/api-ca.pem")`. Keep the pauses: the workers get a new
+rule a moment after the API has answered, and an event that comes before it raises no alert, not even later. The alerts
+take a moment as well: if the list is empty, ask for them again. This stack splits events by `sensor_id`, so each rule
+needs `sensor_id` in its `partition_by`; `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` changes that field. Its events topic holds
+several streams, so a rule may join them. The alerts are in a topic as well, which a tool of Kafka reads as the
+administrator:
 
 ```
-docker compose -f docker-compose.runtime.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic patternstudio.alerts --from-beginning --max-messages 1
+docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-consumer.sh --topic patternstudio.alerts --from-beginning --max-messages 1
 ```
 
-Stop it with the first command, or with the second one to delete its data as well:
+Your programs on this computer reach Kafka at `127.0.0.1:29092` as the user `producer`, which may only write events:
+`secrets/producer.properties` holds its login, for `PATTERNSTUDIO_KAFKA_CONFIG_FILE` or any Kafka client.
+
+Stop it with the first command, or with the second one to delete its data as well. Both keep `secrets`:
 
 ```
 docker compose -f docker-compose.runtime.yml down
 docker compose -f docker-compose.runtime.yml down -v
 ```
 
-**On several machines:** `docker-compose.cluster.yml` opens Kafka on the first machine, with TLS and a password, and
-`docker-compose.worker.yml` runs workers on the others. A partition moves between machines with its open
-sequences and windows. If the first machine stops, everything waits for it. The steps, for bash and PowerShell, are in
-[Workers on several machines](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#workers-on-several-machines).
+**On several machines:** use the three machines of `docker-compose.ha.yml`, below. Its profile `worker` adds workers on
+further machines, which log in as a user of their own. A partition moves between machines with its open sequences and
+windows.
 
 **With your own Kafka:** create four topics. Replace `127.0.0.1:29092` by the address of your broker, and use
 `--replication-factor 3` if you have three brokers or more. The events topic gets the time at which the broker
@@ -529,8 +558,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - **Access.** A token has scopes, per route (`read`, `ingest`, `write`, `metrics`, `admin`); there are no users or
   per-rule rights. The server listens on `127.0.0.1` with plain HTTP. On another address it needs a certificate
-  (`--tls-cert` or `--tls-self-signed`), or `--insecure-http` behind a reverse proxy with TLS. The Kafka broker of `docker-compose.runtime.yml` has no password; that of the three machines
-  has TLS, passwords and permissions.
+  (`--tls-cert` or `--tls-self-signed`), or `--insecure-http` behind a reverse proxy with TLS. Every Kafka listener of `docker-compose.runtime.yml` and of the three machines has TLS,
+  passwords and permissions.
 - **Memory.** With one server, recent alerts, webhooks and open windows and sequences are lost when it stops. With
   Kafka, alerts stay in their topic and workers save their state; with `--config-topic` webhooks survive a restart too.
 - **At least once.** After a failure an alert can arrive twice, with the same `match_id`, and a client that sends
