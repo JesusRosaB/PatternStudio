@@ -1078,7 +1078,7 @@ export interface components {
              * Op
              * @enum {string}
              */
-            op: ">" | "<" | ">=" | "<=" | "==" | "!=" | "between" | "in" | "contains" | "starts_with" | "ends_with" | "regex" | "exists";
+            op: ">" | "<" | ">=" | "<=" | "==" | "!=" | "between";
             /**
              * Stream
              * @default default

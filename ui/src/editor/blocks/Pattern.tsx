@@ -9,13 +9,13 @@ import {
   CONTIGUITIES,
   EMITS,
   type EventNode,
-  OPS,
   type Path,
   PATTERN_KINDS,
   type PatternNode,
   type Quantifier,
   type SequenceNode,
   type Step,
+  WINDOW_OPS,
   WINDOW_TYPES,
   type WindowNode,
 } from "../../rule/model";
@@ -271,7 +271,7 @@ function WindowFields({ node, path }: { node: WindowNode; path: Path }) {
         <Select
           label={t("condition.op")}
           value={node.op}
-          options={OPS.map((op) => ({ value: op, label: t(`operator.${op}`) }))}
+          options={WINDOW_OPS.map((op) => ({ value: op, label: t(`operator.${op}`) }))}
           onChange={(op) => choose(`${path.join(".")} op`, (from) => withOp(from, path, op))}
         />
         <ValueInput

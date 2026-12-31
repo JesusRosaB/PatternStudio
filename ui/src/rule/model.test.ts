@@ -31,6 +31,7 @@ import {
   type Step,
   STEP_MODES,
   TIME_SEMANTICS,
+  WINDOW_OPS,
   WINDOW_TYPES,
   type WindowNode,
   type WindowSpec,
@@ -81,7 +82,7 @@ test("the types and the choices are those of the Python model", () => {
   expect(kinds.sort()).toEqual([...PATTERN_KINDS, ...PREDICATE_KINDS].sort());
   expect(model.choices).toEqual({
     "Cmp.op": OPS,
-    "WindowNode.op": OPS,
+    "WindowNode.op": WINDOW_OPS,
     "WindowNode.agg": AGGREGATORS,
     "Step.mode": STEP_MODES,
     "Step.contiguity": CONTIGUITIES,

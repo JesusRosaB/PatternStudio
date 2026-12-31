@@ -39,7 +39,10 @@ def test_prompt_states_the_semantics_that_change_a_rule() -> None:
     """Each statement is checked against the engine in ``test_prompt_engine.py``."""
     p = SYSTEM_PROMPT_V2
     for text in (
-        "checked on EVERY event",  # windows, not at their close
+        "alerts ONCE, when the window closes",  # tumbling and session windows by default
+        '"fewer than N" is decided at the end',
+        "an empty window never alerts",
+        "checked on EVERY event",  # every_event and sliding windows
         '"fewer than N" is true at the first event',
         "cooldown_ms",
         "min and max both default to 1",

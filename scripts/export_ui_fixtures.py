@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from patternstudio.api.templates import build_templates
 from patternstudio.ir import models
-from patternstudio.ir.models import AGGREGATORS, Op, Rule
+from patternstudio.ir.models import AGGREGATORS, Op, Rule, WindowOp
 from patternstudio.ir.validate import WINDOW_OPS
 from patternstudio.nl.prompt import EXAMPLES
 
@@ -206,6 +206,8 @@ def model() -> Json:
                 else {"default": info.get_default(call_default_factory=True)}
             )
             literals = _literals(info.annotation)
+            if (name, field) == ("WindowNode", "op"):
+                literals = list(get_args(WindowOp))  # validation refuses the others (R10)
             if len(literals) > 1:
                 choices[f"{name}.{field}"] = literals
     return {"fields": fields, "choices": choices}

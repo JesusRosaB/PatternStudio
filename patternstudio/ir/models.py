@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -31,6 +31,11 @@ Op = Literal[
     ">", "<", ">=", "<=", "==", "!=", "between", "in", "contains",
     "starts_with", "ends_with", "regex", "exists",
 ]  # fmt: skip
+
+WindowOp = Literal[">", "<", ">=", "<=", "==", "!=", "between"]
+"""The operators that can compare the aggregate of a window, a number. ``WindowNode.op`` keeps the
+type ``Op``, so that validation names any other one as ``invalid_literal`` at ``pattern.op``; the
+OpenAPI document, and so the console, offer only these."""
 
 AGGREGATORS = (
     "avg", "sum", "max", "min", "count", "stddev", "variance",
@@ -122,7 +127,7 @@ class WindowNode(_Base):
     window: WindowSpec
     field: str
     agg: str  # one of AGGREGATORS
-    op: Op
+    op: Op = Field(json_schema_extra={"enum": list(get_args(WindowOp))})  # validated: WindowOp
     value: Any
     emit: Literal["on_close", "every_event"] = "on_close"
     """When the window alerts: once when it closes, or at every event that meets the condition.

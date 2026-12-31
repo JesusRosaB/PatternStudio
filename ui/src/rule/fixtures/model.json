@@ -255,13 +255,7 @@
       "<=",
       "==",
       "!=",
-      "between",
-      "in",
-      "contains",
-      "starts_with",
-      "ends_with",
-      "regex",
-      "exists"
+      "between"
     ],
     "WindowNode.emit": [
       "on_close",

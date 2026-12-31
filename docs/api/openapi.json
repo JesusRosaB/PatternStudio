@@ -1569,13 +1569,7 @@
               "<=",
               "==",
               "!=",
-              "between",
-              "in",
-              "contains",
-              "starts_with",
-              "ends_with",
-              "regex",
-              "exists"
+              "between"
             ],
             "title": "Op",
             "type": "string"

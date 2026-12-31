@@ -9,6 +9,8 @@ export const OPS = [
   ">", "<", ">=", "<=", "==", "!=", "between", "in", "contains",
   "starts_with", "ends_with", "regex", "exists",
 ] as const;
+/** The operators that can compare the aggregate of a window, a number; the server refuses the others. */
+export const WINDOW_OPS = [">", "<", ">=", "<=", "==", "!=", "between"] as const;
 export const AGGREGATORS = [
   "avg", "sum", "max", "min", "count", "stddev", "variance",
   "p50", "p90", "p95", "p99", "rate", "delta", "first", "last", "distinct_count",
@@ -24,6 +26,7 @@ export const PATTERN_KINDS = ["event", "sequence", "window", "all_of", "any_of"]
 export const PREDICATE_KINDS = ["cmp", "and", "or", "not"] as const;
 
 export type Op = (typeof OPS)[number];
+export type WindowOp = (typeof WINDOW_OPS)[number];
 export type Aggregator = (typeof AGGREGATORS)[number];
 export type StepMode = (typeof STEP_MODES)[number];
 export type Contiguity = (typeof CONTIGUITIES)[number];
@@ -114,7 +117,7 @@ export interface WindowNode {
   window: WindowSpec;
   field: string;
   agg: Aggregator;
-  op: Op;
+  op: WindowOp;
   value: Json;
   /** When it alerts: once when the window closes, or at every event. A sliding window has only `every_event`. */
   emit?: Emit;
@@ -221,7 +224,7 @@ const pattern = byKind({
     }),
     field: isString,
     agg: oneOf(AGGREGATORS),
-    op: oneOf(OPS),
+    op: oneOf(WINDOW_OPS),
     value: isPresent,
     emit: missingOr(oneOf(EMITS)),
   }),

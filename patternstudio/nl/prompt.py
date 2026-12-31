@@ -279,13 +279,14 @@ min is reached. until: a predicate; the first event that matches it ends the rep
 repetition; false: it moves to the next step. A "not" step takes no quantifier. \
 The bounds of a sequence add up to at most 1000 events, and one with "max":null holds 200 events \
 at most: count larger numbers with a window.
-- "window": window {{type "tumbling"|"sliding"|"session", size_ms | gap_ms}}, field, agg, op, \
-value, where. \
-Aggregators (even count and distinct_count) only see events where "field" is present and \
-numeric (numbers or numeric strings): to count events, "field" must be a numeric field that \
-every counted event carries. A window is checked on EVERY event, with the events it holds so \
-far, never when it closes: "avg > 75" alerts again on each event while it holds, and "fewer than \
-N" is true at the first event. Set cooldown_ms (for example to size_ms) against repeated alerts. \
+- "window": window {{type "tumbling"|"sliding"|"session", size_ms | gap_ms}}, field, agg, op \
+(> >= < <= == != between), value, where, emit. Aggregators (even count and distinct_count) only \
+see events where "field" holds a JSON number: to count events, "field" must be a numeric field \
+that every counted event carries. emit "on_close" (default of tumbling and session) alerts ONCE, \
+when the window closes, if its final value meets the condition: "fewer than N" is decided at the \
+end, and an empty window never alerts. emit "every_event" (sliding windows always) is checked on \
+EVERY event: "avg > 75" alerts again on each event while it holds, "fewer than N" is true at the \
+first event; set cooldown_ms against repeated alerts. \
 For "no X for some time" use a sequence with a trailing "not" step, not a window.
 - "all_of": items, within_ms. "any_of": items. Give EVERY all_of child event a unique "alias" \
 (unaliased ones overwrite each other in the alert); in any_of an alias tells which one matched.

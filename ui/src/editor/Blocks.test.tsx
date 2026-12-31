@@ -2,7 +2,7 @@ import { fireEvent, screen, within } from "@testing-library/react";
 import { beforeEach, expect, test } from "vitest";
 import { getAt, newNode, setAt } from "../rule/edit";
 import { fixtures } from "../rule/test-rules";
-import { isRule, type Path, PATTERN_KINDS, type PatternNode, type Rule } from "../rule/model";
+import { isRule, type Path, PATTERN_KINDS, type PatternNode, type Rule, WINDOW_OPS } from "../rule/model";
 import { loadDraft } from "../state/draft";
 import { convert } from "./blocks/edits";
 import { button, freshTab, openApp, reply, RULE, storedOut } from "./test-app";
@@ -313,4 +313,10 @@ test("a window alerts when it closes, a sliding one at every event", async () =>
   await user.selectOptions(screen.getByLabelText("Kind of window"), "session");
   expect(at("emit")).toBe("on_close");
   expect(isRule(loadDraft())).toBe(true);
+});
+
+test("a window offers only the comparisons that the server takes for a number", async () => {
+  await openRule(withPattern(newNode("window")));
+  const options = within(screen.getByLabelText("Comparison")).getAllByRole("option");
+  expect(options.map((o) => (o as HTMLOptionElement).value)).toEqual([...WINDOW_OPS]);
 });

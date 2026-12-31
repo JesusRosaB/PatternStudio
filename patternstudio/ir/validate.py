@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import ValidationError
 
@@ -26,6 +26,7 @@ from patternstudio.ir.models import (
     SequenceNode,
     Step,
     WindowNode,
+    WindowOp,
 )
 
 MAX_SEQUENCE_EVENTS = 1000
@@ -65,7 +66,7 @@ NUMERIC_OPS = frozenset({">", ">=", "<", "<="})
 TEXT_OPS = frozenset({"contains", "starts_with", "ends_with", "regex"})
 """Operators that read texts: their literal must be a text."""
 
-WINDOW_OPS = NUMERIC_OPS | {"==", "!=", "between"}
+WINDOW_OPS = frozenset(get_args(WindowOp))
 """Operators that can compare the aggregate of a window, a number."""
 
 
