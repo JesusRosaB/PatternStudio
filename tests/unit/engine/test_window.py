@@ -219,12 +219,21 @@ def test_non_finite_values_are_not_counted() -> None:
     assert _matches(body, [(T0, 10), (T0 + 1000, float("nan")), (T0 + 2000, 10**400)]) == []
 
 
-@EMITS
-def test_a_tumbling_window_forgets_older_buckets(emit: str) -> None:
-    """An event late for a bucket that has closed starts nothing there."""
-    body = window_rule("tumbling", "value", "sum", ">=", 10, size_ms=10_000, emit=emit)
+def test_a_tumbling_window_forgets_older_buckets() -> None:
+    """At every event: an event out of order, older than the last two, opens a fresh bucket."""
+    body = window_rule("tumbling", "value", "sum", ">=", 10, size_ms=10_000, emit="every_event")
     events = [(T0, 5), (T0 + 25_000, 1), (T0 + 26_000, 1), (T0 + 3000, 5)]
     assert _matches(body, events) == []
+
+
+def test_a_closed_bucket_opened_again_by_a_step_back_starts_empty() -> None:
+    """At close: the bucket of 0 s closed (sum 5, no alert) and kept nothing, so the event of 3 s
+    after the clock went back opens it again with its own value only; it closes again at 10 s."""
+    body = window_rule("tumbling", "value", "sum", ">=", 10, size_ms=10_000, emit="on_close")
+    events = [(T0, 5), (T0 + 25_000, 1), (T0 + 26_000, 1)]
+    assert _matches(body, events + [(T0 + 3000, 5)]) == []  # not 5 + 5
+    assert _matches(body, events + [(T0 + 3000, 10)]) == [T0 + 10_000]
+    assert _matches(body, [(T0, 5), (T0 + 3000, 5)]) == [T0 + 10_000]  # without the close: 5 + 5
 
 
 @EMITS

@@ -556,8 +556,15 @@ end; an event exactly at the end of a session still joins it. In broker time a q
 (see Broker time), and the embedded server fires it on its watermark tick. In event time it fires when the watermark
 reaches end + `allowed_lateness_ms`; later events of the window are late and counted in `late_dropped`. An open window
 is kept until it closes, also by `--state-ttl-ms`, and a snapshot lists the open windows in `closes`. In processing time
-an event that the clock puts into a window that has already closed (the clock was set back) opens it again; it closes
-once the clock has passed the watermark again. Tests: `tests/unit/engine/test_window_close.py`,
+an event that the clock puts into a window that has already closed (the clock was set back) opens it again, empty of
+what it held before its close; it closes once the clock has passed the watermark again. A step back delays the close
+alert of a window that is open by the size of the step, because the window ends at a time of the clock: with a bucket
+that ends at 10 s, a clock set back from 5 s to 0 s gives the alert when it shows 10 s again, 5 s later than without the
+step (the watermark stays at 5 s meanwhile, so nothing closes early or twice). In
+event time, a partition that delivers no events closes its windows once `--idle-timeout-ms` moves its watermark.
+Tests: `tests/unit/engine/test_window_close.py`, `test_a_closed_bucket_opened_again_by_a_step_back_starts_empty` in
+`tests/unit/engine/test_window.py`, `test_a_step_back_delays_a_close_by_its_size` and
+`test_an_idle_event_time_partition_closes_its_window` in `tests/unit/runtime/test_watermarks.py`,
 `test_quiet_partition_requests_a_marker_for_the_close` in `tests/unit/runtime/test_markers.py`, and
 `test_close_on_a_quiet_partition_fires_within_marker_latency` in `tests/integration/test_kafka_time.py`.
 

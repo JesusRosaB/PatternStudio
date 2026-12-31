@@ -258,6 +258,71 @@ def test_idle_partition_with_timeout_advances_and_without_timeout_does_not() -> 
     assert run(EventTimeWatermark(max_out_of_orderness_ms=100)) == []
 
 
+def _close_rule(semantics: str = "processing") -> Rule:
+    """A tumbling window of 10 s that alerts once, at its close, if it counted an event."""
+    return Rule.model_validate(
+        {
+            "id": "close",
+            "name": "close",
+            "pattern": {
+                "kind": "window",
+                "window": {"type": "tumbling", "size_ms": 10_000},
+                "field": "t",
+                "agg": "count",
+                "op": ">=",
+                "value": 1,
+                "emit": "on_close",
+            },
+            "partition_by": ["k"],
+            "time_semantics": semantics,
+        }
+    )
+
+
+def test_an_idle_event_time_partition_closes_its_window() -> None:
+    """R8 of 3.0: in event time the idle timeout fires a close, as it fires an absence."""
+
+    def run(policy: EventTimeWatermark) -> list[Match]:
+        broker = _broker(_close_rule("event"), partitions=2)
+        clock = ManualClock(0)
+        sink = MemorySink()
+        w = _worker(broker, clock, sink, cfg=_cfg(watermark=policy))
+        broker.produce("t", b"a", _val(t=1, k="x", timestamp=1000))  # bucket [0 s, 10 s)
+        _drain(w)
+        clock.advance(60_000)  # no event follows
+        _drain(w)
+        return sink.matches
+
+    fired = run(EventTimeWatermark(max_out_of_orderness_ms=100, idle_timeout_ms=5000))
+    assert [(m.rule_id, m.ts_ms, m.details["count"]) for m in fired] == [("close", 10_000, 1)]
+    assert run(EventTimeWatermark(max_out_of_orderness_ms=100)) == []  # without it: never
+
+
+def test_a_step_back_delays_a_close_by_its_size() -> None:
+    """Processing time: the clock goes back from 5 s to 0 s while the bucket of [0 s, 10 s) is
+    open. The close fires when the clock shows 10 s again: 10 s after the step, where it would
+    have come 5 s after it without the step. The watermark stays at 5 s meanwhile."""
+    broker = _broker(_close_rule())
+    clock = ManualClock(4000)
+    sink = MemorySink()
+    w = _worker(broker, clock, sink, cfg=_cfg(watermark=ProcessingTimeWatermark(tick_ms=1)))
+    broker.produce("t", None, _val(t=1, k="x"))  # arrives at 4 s
+    _drain(w)
+    clock.set(5000)
+    _drain(w)
+    rt = w.partition_runtimes[("t", 0)]
+    assert rt.watermark == 5000
+    clock.set(0)  # the step back
+    _drain(w)
+    assert rt.watermark == 5000
+    clock.set(9999)
+    _drain(w)
+    assert sink.matches == []
+    clock.set(10_000)
+    _drain(w)
+    assert [(m.rule_id, m.ts_ms) for m in sink.matches] == [("close", 10_000)]
+
+
 def test_watermark_matches_deduped_and_carry_ids_of_bound_events() -> None:
     broker = _broker(_absent_rule())
     broker.produce("t", b"k", _val(t="A", k="x"), ts_ms=0)
