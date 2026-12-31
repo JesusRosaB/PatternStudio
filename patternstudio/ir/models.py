@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 IR_VERSION: Final = 2
 """The ``ir_version`` that this release reads and writes."""
+UNKNOWN_RULE_FORMAT: Final = f"unknown rule format: a rule needs ir_version: {IR_VERSION}"
+"""Why a document in another format (a rule of 1.x included) is refused."""
+
+
+def is_current_ir(doc: Mapping[str, Any]) -> bool:
+    """Whether ``doc`` says it is in the format of this release (``ir_version`` 2, not ``true``)."""
+    version = doc.get("ir_version")
+    return version == IR_VERSION and not isinstance(version, bool)
+
 
 Op = Literal[
     ">", "<", ">=", "<=", "==", "!=", "between", "in", "contains",

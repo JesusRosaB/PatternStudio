@@ -16,7 +16,7 @@ from patternstudio.api.shape import check_payload_shape
 from patternstudio.api.store import InvalidRule, StoredRule
 from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.explain import Lang
-from patternstudio.ir.models import IR_VERSION, Rule
+from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule, is_current_ir
 from patternstudio.ir.validate import RuleValidationError
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
@@ -112,13 +112,8 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
     if size > settings.max_rule_bytes:
         raise ApiError(413, "rule_too_large", f"rule JSON exceeds {settings.max_rule_bytes} bytes")
     try:
-        version = payload.get("ir_version")
-        if version != IR_VERSION or isinstance(version, bool):
-            raise ApiError(
-                422,
-                "unknown_rule_format",
-                f"unknown rule format: a rule needs ir_version: {IR_VERSION}",
-            )
+        if not is_current_ir(payload):
+            raise ApiError(422, "unknown_rule_format", UNKNOWN_RULE_FORMAT)
         rule = Rule.model_validate(payload)
     except ValidationError as exc:
         raise _invalid(_details(exc)) from None

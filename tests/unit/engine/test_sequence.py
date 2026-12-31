@@ -1,7 +1,10 @@
 import json
+import os
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from patternstudio.engine import sequence
 from patternstudio.engine.engine import Engine
@@ -476,6 +479,74 @@ def test_start_ts_per_run() -> None:
     e = _engine(Rule.model_validate(rule))
     (m,) = _actions(e, [(0, "u", "A"), (8000, "u", "A"), (11_000, "u", "B")])
     assert _ts(m) == [8000, 11_000]
+
+
+def test_a_run_from_time_zero_expires_like_any_other() -> None:
+    rule = sequence_rule(
+        cmp("action", "==", "A"), cmp("action", "==", "B"), within_ms=10_000, id="ab",
+        partition_by=["sensor_id"],
+    )  # fmt: skip
+    e = _engine(Rule.model_validate(rule))
+    assert _actions(e, [(0, "u", "A"), (100_000, "u", "B")]) == []
+
+
+# --------------------------------------------------- a brute-force model of a relaxed sequence
+_CHECKS = [("value", ">", 70), ("status", "in", ["warn", "error"]), ("value", "<", 30)]
+
+
+def _holds(event: dict[str, Any], check: tuple[str, str, Any]) -> bool:
+    field, op, value = check
+    if field not in event:
+        return False
+    if op == "in":
+        return bool(event[field] in value)
+    return bool(event[field] > value if op == ">" else event[field] < value)
+
+
+def _model(within_ms: int, events: list[dict[str, Any]], ts: list[int]) -> list[int]:
+    """Written from the documented semantics, not from the engine: relaxed steps, at most one
+    step per run and event; each event that holds step 0 starts a run (also after it advanced
+    others); runs older than ``within_ms`` are dropped first; the first completion emits one
+    match at that event and drops every run (``skip_past_last``)."""
+    runs: list[list[int]] = []  # [start_ts, next step]
+    out: list[int] = []
+    for e, t in zip(events, ts, strict=True):
+        hits = [_holds(e, c) for c in _CHECKS]
+        runs = [r for r in runs if t - r[0] <= within_ms]
+        done = False
+        for r in runs:
+            if hits[r[1]]:
+                r[1] += 1
+                done = done or r[1] == len(_CHECKS)
+        if hits[0]:
+            runs.append([t, 1])
+        if done:
+            out.append(t)
+            runs = []
+    return out
+
+
+_EVENT = st.fixed_dictionaries(
+    {},
+    optional={
+        "value": st.one_of(st.integers(0, 100), st.floats(0, 100, allow_nan=False)),
+        "status": st.sampled_from(["ok", "warn", "error"]),
+    },
+)
+
+
+@settings(max_examples=int(os.environ.get("SEQUENCE_EXAMPLES", "300")), deadline=None)
+@given(
+    st.lists(st.tuples(_EVENT, st.one_of(st.just(0), st.integers(1, 20_000))), max_size=60),
+    st.sampled_from([15_000, 3_600_000]),
+)
+def test_sequence_equals_the_model(items: list[tuple[dict[str, Any], int]], within: int) -> None:
+    rule = sequence_rule(*(cmp(*c) for c in _CHECKS), within_ms=within)
+    e = _engine(Rule.model_validate(rule))
+    ts = [1_700_000_000_000 + sum(gap for _, gap in items[: i + 1]) for i in range(len(items))]
+    events = [ev for ev, _ in items]
+    got = [m.ts_ms for ev, t in zip(events, ts, strict=True) for m in e.on_event(ev, t)]
+    assert got == _model(within, events, ts)
 
 
 # --- final review G: the completing event and step 0 ------------------------

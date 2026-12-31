@@ -3,6 +3,7 @@
 from patternstudio.ir.models import (
     AGGREGATORS,
     IR_VERSION,
+    UNKNOWN_RULE_FORMAT,
     AllOf,
     And,
     AnyOf,
@@ -20,12 +21,14 @@ from patternstudio.ir.models import (
     Step,
     WindowNode,
     WindowSpec,
+    is_current_ir,
 )
 from patternstudio.ir.validate import RuleValidationError, validate_rule
 
 __all__ = [
     "AGGREGATORS",
     "IR_VERSION",
+    "UNKNOWN_RULE_FORMAT",
     "AllOf",
     "And",
     "AnyOf",
@@ -44,5 +47,6 @@ __all__ = [
     "Step",
     "WindowNode",
     "WindowSpec",
+    "is_current_ir",
     "validate_rule",
 ]

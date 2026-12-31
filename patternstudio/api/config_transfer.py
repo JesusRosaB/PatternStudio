@@ -88,7 +88,7 @@ from patternstudio.api.limits import MAX_STRING_LEN
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.store import SCHEMA_VERSION, SqliteRuleStore, UnreadableRule
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
-from patternstudio.ir.models import IR_VERSION
+from patternstudio.ir.models import is_current_ir
 
 log = logging.getLogger("patternstudio.api")
 
@@ -376,8 +376,7 @@ def _units(
         if document is None:
             skipped[0].append(rule_id)
             continue
-        version_of = document.get("ir_version")
-        if version_of != IR_VERSION or isinstance(version_of, bool):
+        if not is_current_ir(document):
             skipped[0].append(rule_id)
             invalid.append((rule_id, "unknown_rule_format"))
             continue

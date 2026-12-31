@@ -19,7 +19,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from patternstudio.explain import Explanation, explain
-from patternstudio.ir.models import IR_VERSION, Rule
+from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule, is_current_ir
 from patternstudio.ir.validate import RuleValidationError
 from patternstudio.nl.prompt import SYSTEM_PROMPT_REFINE, SYSTEM_PROMPT_V2
 from patternstudio.nl.provider import NLProvider, RuleRejected
@@ -160,9 +160,8 @@ def _messages_of(exc: Exception) -> list[str]:
 
 
 def _default_validator(payload: dict[str, Any]) -> Rule:
-    version = payload.get("ir_version")
-    if version != IR_VERSION or isinstance(version, bool):
-        raise RuleRejected([f"unknown rule format: a rule needs ir_version: {IR_VERSION}"])
+    if not is_current_ir(payload):
+        raise RuleRejected([UNKNOWN_RULE_FORMAT])
     return Rule.model_validate(payload)
 
 

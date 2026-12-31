@@ -89,8 +89,9 @@ def test_validate_says_the_format_is_unknown(c: TestClient, body: dict[str, Any]
 
 def test_the_message_is_translated(c: TestClient) -> None:
     r = c.post("/v2/rules", json=V1_BODIES[0], headers={"Accept-Language": "es"})
-    assert f"ir_version: {IR_VERSION}" in r.json()["error"]["message"]
-    assert "rule" not in r.json()["error"]["message"]
+    assert r.json()["error"]["message"] == (
+        f"No se conoce este formato de regla: una regla lleva ir_version: {IR_VERSION}."
+    )
 
 
 def test_nl_answer_in_v1_shape_is_refused() -> None:

@@ -211,7 +211,7 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from patternstudio.engine.match import Match
-from patternstudio.ir.models import IR_VERSION, Rule
+from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule, is_current_ir
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.contracts import (
     CommitFailedError,
@@ -1038,9 +1038,8 @@ def _reject_constant(name: str) -> NoReturn:
 def parse_rule_document(doc: Mapping[str, Any]) -> Rule:
     """An IR v2 rule from ``doc`` (``ir_version`` 2, or a ``pattern`` without ``ir_version``).
     Raises ``ValueError`` for anything else, a rule of 1.x included."""
-    version = doc.get("ir_version", IR_VERSION if "pattern" in doc else None)
-    if version != IR_VERSION or isinstance(version, bool):
-        raise ValueError(f"unknown rule format: a rule needs ir_version: {IR_VERSION}")
+    if not (is_current_ir(doc) or ("ir_version" not in doc and "pattern" in doc)):
+        raise ValueError(UNKNOWN_RULE_FORMAT)
     return Rule.model_validate(dict(doc))
 
 

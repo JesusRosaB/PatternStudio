@@ -1,9 +1,12 @@
 import json
 from typing import Any
 
+import pytest
+
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
 from patternstudio.ir.models import Rule
+from tests.rules import window as window_rule
 
 
 def _rule(
@@ -107,7 +110,7 @@ def test_missing_field_evaluates_existing_history_only() -> None:
     assert len(e.on_event({"sensor_id": "s1"}, 3000)) == 1  # history non-empty
 
 
-def test_rate_counts_non_numeric_timestamps_like_v1() -> None:
+def test_rate_spans_entries_with_non_numeric_values() -> None:
     e = Engine()
     e.add_rule(_rule({"type": "sliding", "size_ms": 100_000}, agg="rate", op=">", value=0))
     _feed(e, [(0, "x")])
@@ -186,3 +189,39 @@ def test_sum_overflow_to_inf_is_no_match() -> None:
     out = _feed(e, [(0, 1e308), (1, 1e308)])
     assert [m.details["value"] for m in out[0]] == [1e308]
     assert out[1] == []  # sum is inf: never emitted (details must stay strict JSON)
+
+
+# ------------------------------------------------- order and values that a window leaves out
+T0 = 1_700_000_000_000  # ms
+
+
+def _matches(body: dict[str, Any], events: list[tuple[int, Any]]) -> list[int]:
+    """The times of the matches of ``body`` on ``(ms after T0, value)`` events of one sensor."""
+    e = Engine()
+    e.add_rule(Rule.model_validate(body | {"partition_by": ["sensor_id"]}))
+    return [m.ts_ms for ts, v in events for m in e.on_event({"sensor_id": "s1", "value": v}, ts)]
+
+
+def test_non_finite_values_are_not_counted() -> None:
+    body = window_rule("sliding", "value", "count", ">=", 2, size_ms=60_000)
+    assert _matches(body, [(T0, 10), (T0 + 1000, "nan"), (T0 + 2000, "inf")]) == []
+
+
+def test_a_tumbling_window_forgets_older_buckets() -> None:
+    """An event late for a bucket that has closed starts nothing there."""
+    body = window_rule("tumbling", "value", "sum", ">=", 10, size_ms=10_000)
+    events = [(T0, 5), (T0 + 25_000, 1), (T0 + 26_000, 1), (T0 + 3000, 5)]
+    assert _matches(body, events) == []
+
+
+def test_a_session_from_time_zero_is_an_ordinary_session() -> None:
+    body = window_rule("session", "value", "count", ">=", 2, gap_ms=10_000)
+    assert _matches(body, [(0, 1), (100_000, 1)]) == []  # the gap closed the first session
+    assert _matches(body, [(0, 1), (5000, 1)]) == [5000]
+
+
+@pytest.mark.parametrize("kind", ["sliding", "session"])
+def test_an_event_older_than_the_window_is_left_out(kind: str) -> None:
+    size = {"size_ms": 10_000} if kind == "sliding" else {"gap_ms": 10_000}
+    body = window_rule(kind, "value", "count", ">=", 2, **size)
+    assert _matches(body, [(T0 + 100_000, 5), (T0, 5)]) == []
