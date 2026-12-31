@@ -523,7 +523,7 @@ def test_cli_rule_catchup_timeout_exits_5_and_health_says_starting(tmp_path: Pat
         monotonic=lambda: now[0],
     )
     assert code == EXIT_RULES_TIMEOUT
-    assert seen[0] == (503, "starting\n")
+    assert seen[0] == (503, '{"status": "starting", "reasons": []}\n')
     assert seen[1][1].startswith("# patternstudio worker starting")
     assert len(consumers) == 1  # the event consumer was never created
     assert consumers[0].closed

@@ -13,8 +13,9 @@
 #
 # Every connection to Kafka uses TLS and a password, those between brokers and controllers too, and Kafka
 # refuses what deploy/ha/init.sh does not allow. Other machines reach the ports 9094 (Kafka) and 9093
-# (controllers) of PATTERNSTUDIO_BIND_ADDRESS, and the API serves HTTPS with the certificate of the machine on
-# port 8000 of the same address (or of PATTERNSTUDIO_API_BIND_ADDRESS). The metrics of the workers are on 127.0.0.1 only.
+# (controllers) of PATTERNSTUDIO_BIND_ADDRESS, and the API serves HTTPS on port 8000 of the same address (or of
+# PATTERNSTUDIO_API_BIND_ADDRESS) with a certificate of its own, api.crt, which no broker trusts: the API never
+# holds the key of a broker. The metrics of the workers are on 127.0.0.1 only, and need the token in metrics.token.
 
 name: patternstudio-ha
 
@@ -196,6 +197,7 @@ services:
       - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --metrics-token-file=/certs/metrics.token  # /healthz says why only with it, and /metrics nothing without
       - --consumer-config=session.timeout.ms=10000
       - --certificate=/certs/node.crt  # of the broker of this machine: its days left in the metrics
     volumes:
@@ -203,6 +205,10 @@ services:
       - type: bind
         source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.crt
         target: /certs/node.crt
+        read_only: true
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/metrics.token
+        target: /certs/metrics.token
         read_only: true
     ports:
       - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics
@@ -225,10 +231,10 @@ services:
     pids_limit: 2048  # threads count too, about 500 at a peak (estimated: docs/high-availability.md); a fork bomb in a dry-run ends here
     logging: *logging
     # /v2/ready, not /v2/health: "docker compose ps" names an instance that load balancers leave out, for
-    # instance one that cannot confirm its state for 30 s. Docker does not restart it for that. The certificate
-    # names the address of the machine, not 127.0.0.1: the check trusts the CA, without the name
+    # instance one that cannot confirm its state for 30 s. Docker does not restart it for that. The check asks
+    # 127.0.0.1 in the container, which no certificate names, and the certificate may be of any CA: it checks none
     healthcheck:
-      test: ["CMD", "python", "-c", "import ssl, urllib.request as u; c = ssl.create_default_context(cafile='/certs/ca.pem'); c.check_hostname = False; u.urlopen('https://127.0.0.1:8000/v2/ready', timeout=4, context=c)"]
+      test: ["CMD", "python", "-c", "import ssl, urllib.request as u; c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE; u.urlopen('https://127.0.0.1:8000/v2/ready', timeout=4, context=c)"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -249,8 +255,8 @@ services:
       - serve
       - --host=0.0.0.0
       - --port=8000
-      - --tls-cert=/certs/node.crt  # read at the start: a renewed certificate needs "ha restart api"
-      - --tls-key=/certs/node.key
+      - --tls-cert=/certs/api.crt  # read at the start: a renewed certificate needs "ha restart api"
+      - --tls-key=/certs/api.key
       - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
       - --config-topic=patternstudio.config
       - --shared-events-topic=patternstudio.events=default
@@ -258,14 +264,15 @@ services:
       - --alerts-topic=patternstudio.alerts
     volumes:
       - *ca
-      # one by one, as the worker does: "cp" of a new certificate onto the old file shows in the metric at once
+      # one by one, as the worker does: "cp" of a new certificate onto the old file shows in the metric at once.
+      # Of the API CA (make-certs.sh api), of a public CA or of ACME; never node.crt and node.key of the broker
       - type: bind
-        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.crt
-        target: /certs/node.crt
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/api.crt
+        target: /certs/api.crt
         read_only: true
       - type: bind
-        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/node.key
-        target: /certs/node.key
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/api.key
+        target: /certs/api.key
         read_only: true
     ports:
       - "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000"

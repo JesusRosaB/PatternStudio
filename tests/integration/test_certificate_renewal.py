@@ -33,7 +33,7 @@ pytestmark = pytest.mark.integration
 if os.environ.get("PATTERNSTUDIO_HA") != "1":
     pytest.skip("PATTERNSTUDIO_HA is not 1", allow_module_level=True)
 
-from ha import BOOTSTRAP, NODES, REPO, HaStack, docker, wait
+from ha import BOOTSTRAP, METRICS, NODES, REPO, HaStack, docker, wait
 from test_ha_stack import HOT, _is_back
 
 DAY_S = 86_400
@@ -50,9 +50,6 @@ RULE = {
     },
 }
 PROBE = {**HOT, "id": "renewal-probe", "name": "renewal-probe"}
-METRICS = (
-    "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
-)
 
 
 # ------------------------------------------------------------ the files
@@ -262,11 +259,8 @@ def test_new_certificates_while_events_arrive(ha_stack: HaStack) -> None:
             assert abs(_days_left_of_the_broker(stack, node) - expected) < 0.0005
             stack.compose(node, "restart", "kafka")
             _is_back(stack, node)
-            # the API reads its certificate at the start: the old one until "ha restart api"
-            assert _served(stack, node) == _file(stack, f"/pki/old{node}/node.crt")
-            stack.compose(node, "restart", "api")
-            wait(partial(_healthy, stack, node, "api"), f"api of node {node} is healthy", 240)
-            assert _served(stack, node) == _file(stack, f"/pki/new/node{node}/node.crt")
+            # the API has a certificate of its own CA, which the renewal of the brokers leaves alone
+            assert _served(stack, node) == _file(stack, f"/pki/old{node}/api.crt")
         # 3. clients with a certificate of their own would get theirs now; those here have only passwords
         # 4. the old CA out of every trust file
         _trust(stack, "new")

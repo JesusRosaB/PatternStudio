@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 
+import httpx
 import pytest
 
 pytestmark = pytest.mark.integration
@@ -18,7 +20,7 @@ pytestmark = pytest.mark.integration
 if os.environ.get("PATTERNSTUDIO_HA") != "1":
     pytest.skip("PATTERNSTUDIO_HA is not 1", allow_module_level=True)
 
-from ha import BOOTSTRAP, JOIN, NODES, STRANGER, WRITE, HaStack, docker, wait
+from ha import BOOTSTRAP, JOIN, METRICS, NODES, STRANGER, WRITE, HaStack, docker, wait
 
 REFUSED = "TOPIC_AUTHORIZATION_FAILED"
 ACL_CASES = [
@@ -83,10 +85,9 @@ def test_a_node_starts_and_an_alert_arrives(ha_stack: HaStack) -> None:
 def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) -> None:
     _rule(ha_stack)
     _alerts_arrive(ha_stack, 2, 3, "second")
-    code = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
 
     def owned(node: int) -> int:
-        metrics = ha_stack.compose(node, "exec", "-T", "worker", "python", "-c", code).stdout
+        metrics = ha_stack.compose(node, "exec", "-T", "worker", "python", "-c", METRICS).stdout
         assert "patternstudio_topics_not_durable 0" in metrics
         return int(
             float(re.findall(r"^patternstudio_partitions_owned (\S+)$", metrics, re.MULTILINE)[0])
@@ -99,6 +100,58 @@ def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) 
         if re.search("AUTHORI[SZ]ATION|not authori[sz]ed|no permission", line, re.IGNORECASE)
     ]
     assert refused == []
+
+
+def test_the_api_serves_a_certificate_of_the_api_ca(ha_stack: HaStack) -> None:
+    """Not the one of the broker (R17): its issuer is the API CA, which a client of the API trusts and Kafka does not."""
+    api_ca = (ha_stack.directory / "api-ca.pem").as_posix()
+    for node in NODES:
+        trusted = ssl.create_default_context(cafile=api_ca)
+        trusted.check_hostname = False  # it names node1.test, not 127.0.0.1
+        with ha_stack.http(node, verify=trusted) as http:
+            assert http.get("/v2/health").status_code == 200
+        brokers = ssl.create_default_context(cafile=(ha_stack.directory / "ca.pem").as_posix())
+        brokers.check_hostname = False
+        with (
+            ha_stack.http(node, verify=brokers) as http,
+            pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"),
+        ):
+            http.get("/v2/health")
+
+
+# from inside the worker's container, as Prometheus from the machine would
+ASK = """
+import json, sys, urllib.error, urllib.request as u
+headers = {} if sys.argv[1] == "none" else {"Authorization": "Bearer " + (
+    open("/certs/metrics.token").read().strip() if sys.argv[1] == "token" else "wrong")}
+said = []
+for path in ("/metrics", "/healthz"):
+    try:
+        with u.urlopen(u.Request("http://127.0.0.1:9100" + path, headers=headers), timeout=10) as r:
+            said.append([r.status, r.read().decode()])
+    except urllib.error.HTTPError as e:
+        said.append([e.code, e.read().decode()])
+print(json.dumps(said))
+"""
+
+
+def test_worker_metrics_need_the_token(ha_stack: HaStack) -> None:
+    """R20: 401 without the token or with another one, and /healthz without the reasons, with the same status."""
+    for node in NODES:
+        said = {
+            who: json.loads(
+                ha_stack.compose(
+                    node, "exec", "-T", "worker", "python", "-c", ASK, who
+                ).stdout.splitlines()[-1]
+            )
+            for who in ("none", "wrong", "token")
+        }
+        assert [said[who][0][0] for who in ("none", "wrong", "token")] == [401, 401, 200]
+        assert "patternstudio_partitions_owned" in said["token"][0][1]
+        assert "patternstudio_" not in said["none"][0][1] + said["wrong"][0][1]
+        assert said["none"][1][0] == said["token"][1][0]
+        assert set(json.loads(said["none"][1][1])) == {"status"}
+        assert set(json.loads(said["token"][1][1])) == {"status", "reasons"}
 
 
 def test_the_brokers_refuse_nothing_and_write_no_log_files(ha_stack: HaStack) -> None:

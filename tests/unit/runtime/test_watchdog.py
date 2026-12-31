@@ -139,7 +139,8 @@ def test_a_client_call_that_never_returns_ends_the_worker_and_fails_its_health_c
         end=end,
     )
     assert code == EXIT_OK and codes == [EXIT_STUCK]
-    assert health[0] == "ok" and health[-1].startswith("503 no progress for ")
+    assert health[0] == "ok"
+    assert health[-1].startswith('503 {"status": "unhealthy", "reasons": ["no progress for ')
 
 
 def test_waiting_for_a_broker_at_startup_is_not_a_hang(tmp_path: Path) -> None:

@@ -10,9 +10,10 @@ import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 HA = ROOT / "deploy" / "ha"
@@ -111,12 +112,79 @@ def test_only_kafka_and_the_api_with_tls_are_published_on_the_network() -> None:
     # the address of the machine unless another is given
     assert "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000" in ports
     api = _service("api")
-    assert (
-        "      - --tls-cert=/certs/node.crt" in api and "      - --tls-key=/certs/node.key\n" in api
-    )
-    for name in ("node.crt", "node.key"):
+    assert re.search(r"^      - --tls-cert=/certs/api.crt(  #.*)?$", api, re.MULTILINE)
+    assert "      - --tls-key=/certs/api.key\n" in api
+
+
+# ------------------------------------------------------------ keys (R17, R20)
+ALL_COMPOSE = sorted(
+    [*ROOT.glob("docker-compose*.yml"), *ROOT.glob("tests/**/docker-compose*.yml")]
+)
+
+
+def _expand(text: str) -> str:
+    """``${NAME:-default}`` becomes its default, any other variable its name."""
+    while "${" in text:
+        text = re.sub(
+            r"\$\{(\w+)(?::?-([^${}]*)|:?\?[^${}]*)?\}",
+            lambda m: m[2] if m[2] is not None else m[1],
+            text,
+        )
+    return text
+
+
+def mounts(files: list[Path]) -> list[tuple[str, str, PurePosixPath]]:
+    """(file, service, path) for the source and the target of each mount of each service."""
+    found = []
+    for file in files:
+        services = yaml.safe_load(file.read_text(encoding="utf-8")).get("services") or {}
+        for service, body in services.items():
+            for volume in body.get("volumes") or []:
+                if isinstance(volume, str):
+                    paths = _expand(volume).split(":")[:2]
+                else:
+                    paths = [_expand(str(volume.get("source", ""))), str(volume["target"])]
+                found += [(file.name, service, PurePosixPath(p)) for p in paths if p]
+    return found
+
+
+def mounted(file: str, service: str) -> set[str]:
+    """The names of the files that a service mounts (targets and sources)."""
+    return {m.name for f, s, m in mounts([ROOT / file]) if s == service}
+
+
+def test_the_mounts_are_read() -> None:
+    """So that the test below cannot pass by reading nothing."""
+    assert "certs" in mounted("docker-compose.ha.yml", "kafka")  # the directory, with node.key
+    assert {"ca.pem", "node.crt"} <= mounted("docker-compose.ha.yml", "worker")
+    assert "kafka-data" in mounted("docker-compose.ha.yml", "kafka")
+    assert len(ALL_COMPOSE) >= 4
+
+
+def test_no_broker_key_outside_brokers() -> None:
+    """Whoever has the key of a broker, or of the CA of the brokers, can pretend to be a broker."""
+    assert [(f, s) for f, s, m in mounts(ALL_COMPOSE) if s != "kafka" and m.name in {"node.key", "ca.key"}] == []  # fmt: skip
+
+
+def test_api_mounts_its_own_certificate() -> None:
+    assert {"api.crt", "api.key"} <= mounted("docker-compose.ha.yml", "api")
+    api = _service("api")
+    for name in ("api.crt", "api.key"):
         mount = f"certs}}/{name}\n        target: /certs/{name}\n        read_only: true\n"
         assert mount in api, name
+    assert "api-ca.key" not in COMPOSE
+
+
+def test_the_metrics_of_the_workers_need_a_token() -> None:
+    """Inside the container they listen on 0.0.0.0, which the worker refuses without a token (R20). The
+    health check needs no token: the status code is the same."""
+    worker = _service("worker")
+    assert re.search(r"^      - --metrics-host=0.0.0.0(  #.*)?$", worker, re.MULTILINE)
+    assert re.search(
+        r"^      - --metrics-token-file=/certs/metrics.token(  #.*)?$", worker, re.MULTILINE
+    )
+    assert "--metrics-insecure" not in COMPOSE
+    assert "metrics.token" in mounted("docker-compose.ha.yml", "worker")
 
 
 def test_every_client_knows_the_three_machines() -> None:
@@ -135,6 +203,8 @@ def test_workers_have_the_same_options_as_those_of_other_machines() -> None:
         lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
         # the certificate of the broker of the same machine is no option of the partitions
         return [line for line in lines if not line.startswith(("bootstrap=", "certificate="))]
+
+    assert "      - --metrics-token-file=/certs/metrics.token" in WORKER
 
     assert options(COMPOSE) == options(WORKER)
     assert "${PATTERNSTUDIO_CLUSTER_USER:-patternstudio}" in WORKER
@@ -413,6 +483,11 @@ def test_the_env_files_of_a_new_cluster(tmp_path: Path) -> None:
     assert worker["PATTERNSTUDIO_CLUSTER_PASSWORD"] == password and len(password) == 48
     assert set(worker) == set(re.findall(r"\$\{(PATTERNSTUDIO_(?!WORKER_MEMORY)\w+)", WORKER))
     assert not any(value in done.stdout for value in nodes[0].values() if len(value) > 20)
+    # the token of the metrics of the workers, a file for /etc/patternstudio/certs of every machine
+    token = (out / "metrics.token").read_text(encoding="utf-8")
+    assert re.fullmatch(r"[0-9a-f]{48}\n", token) and token.strip() not in done.stdout
+    assert token.strip() not in nodes[0].values()
+    assert worker["PATTERNSTUDIO_METRICS_TOKEN_FILE"] == "/etc/patternstudio/certs/metrics.token"
     if sys.platform != "win32":
         assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o600}
     assert _run("new-cluster.sh", out.as_posix(), hosts).returncode == 1  # not overwritten
@@ -651,7 +726,8 @@ def test_the_api_is_healthy_when_it_is_ready() -> None:
     check = re.search(r"^    healthcheck:\n      test: (\[.*\])\n", _service("api"), re.MULTILINE)
     assert check, "the api has no healthcheck"
     code = json.loads(check[1])[-1]
-    assert "c = ssl.create_default_context(cafile='/certs/ca.pem')" in code
+    # its certificate may be of any CA, and names the machine, not 127.0.0.1 in the container
+    assert "c.check_hostname = False; c.verify_mode = ssl.CERT_NONE;" in code
     assert code.endswith("u.urlopen('https://127.0.0.1:8000/v2/ready', timeout=4, context=c)")
     assert "      - --port=8000\n" in _service("api")
 

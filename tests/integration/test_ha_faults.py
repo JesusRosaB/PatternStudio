@@ -39,7 +39,18 @@ pytestmark = pytest.mark.integration
 if os.environ.get("PATTERNSTUDIO_HA") != "1":
     pytest.skip("PATTERNSTUDIO_HA is not 1", allow_module_level=True)
 
-from ha import BOOTSTRAP, COMPOSE, EVENT_PARTITIONS, NODES, REPO, HaStack, docker, wait
+from ha import (
+    BOOTSTRAP,
+    COMPOSE,
+    EVENT_PARTITIONS,
+    METRICS,
+    NODES,
+    REPO,
+    WITH_TOKEN,
+    HaStack,
+    docker,
+    wait,
+)
 
 from patternstudio.api.kafka_backend import event_key
 from scripts.event_generator import GeneratorError, api_outcomes, generate
@@ -97,10 +108,14 @@ class Answer(NamedTuple):
     wrong: str  # the body, unless the answer was 202 with every event stored
 
 
+# the status code, and the reasons (with the token) or else the status
 HEALTHZ = (
-    "import urllib.request as u, urllib.error as e\n"
-    "try:\n    r = u.urlopen('http://127.0.0.1:9100/healthz', timeout=10); print(r.status, r.read().decode())\n"
-    "except e.HTTPError as x:\n    print(x.code, x.read().decode())\n"
+    "import json, urllib.request as u, urllib.error as e\n"
+    f"q = u.Request('http://127.0.0.1:9100/healthz', headers={WITH_TOKEN})\n"
+    "try:\n    r = u.urlopen(q, timeout=10); code, text = r.status, r.read().decode()\n"
+    "except e.HTTPError as x:\n    code, text = x.code, x.read().decode()\n"
+    "said = json.loads(text)\n"
+    "print(code, '; '.join(said.get('reasons') or [said['status']]))\n"
 )
 
 
@@ -579,7 +594,7 @@ def check_ingestion(
 # ------------------------------------------------------------ the comparison
 def _lags(stack: HaStack) -> dict[int, dict[int, float]]:
     """For each worker, the lag of each partition of the events topic that it has (its metrics)."""
-    code = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
+    code = METRICS
     lags: dict[int, dict[int, float]] = {}
     for node in NODES:
         metrics = docker(
@@ -925,7 +940,7 @@ class _AlertsAgain(threading.Thread):
 
 def _reconnects(stack: HaStack) -> dict[int, str]:
     """How often the consumer of the events of each worker connected again (Task 44)."""
-    code = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9100/metrics').read().decode())"
+    code = METRICS
     out = {}
     for node in NODES:
         text = docker(
@@ -1254,7 +1269,7 @@ def test_disk_of_one_broker_full(run: Run) -> None:
 POLL = """
 import json, ssl, sys, time, urllib.error, urllib.request
 name, seconds = sys.argv[1], float(sys.argv[2])
-tls = ssl.create_default_context(cafile="/certs/ca.pem")
+tls = ssl.create_default_context(cafile="/certs/api-ca.pem")  # that of the certificates of the APIs
 tls.check_hostname = False  # the certificates name node1.test to node3.test, not the containers
 urls = [f"https://{name}-{n}-api-1:8000/v2/ready" for n in (1, 2, 3)]
 urls += [f"https://{name}-{n}-api-1:8000/v2/health" for n in (1, 2, 3)]

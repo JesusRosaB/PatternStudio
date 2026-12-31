@@ -50,10 +50,11 @@ refused in a shared topic, unless it is the default stream there
 (:mod:`patternstudio.runtime.worker`, Shared topics). Every worker of the group must have the same
 options.
 
-**Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503
-starting`` until the worker exists, then ``200 ok``. The rule feed is then caught up
-**before** the event consumer is created, so the consumer joins its group only when the
-worker is ready to poll it (no ``max.poll.interval.ms`` risk while the rules are read).
+**Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503``
+with the status ``starting`` until the worker exists, then ``200`` (:mod:`.metrics_http`). The
+rule feed is then caught up **before** the event consumer is created, so the consumer joins its
+group only when the worker is ready to poll it (no ``max.poll.interval.ms`` risk while the rules
+are read).
 ``--rules-catchup-timeout-s`` bounds that wait (default 0: wait forever; on timeout the
 process exits 5). Metrics are rendered on the worker thread every ``--metrics-interval-ms``
 only when ``--metrics-port`` is given.
@@ -98,8 +99,13 @@ let a supervisor start the worker again.
 
 **Watchdog.** If one call hangs for ``--watchdog-s`` (120 s, or twice the ``session.timeout.ms`` if
 that is more; 0 switches it off), the process ends with exit code 6
-(:mod:`patternstudio.runtime.watchdog`). ``/healthz`` answers ``503 no progress for N s`` from half
-that time on.
+(:mod:`patternstudio.runtime.watchdog`). ``/healthz`` answers ``503`` with the reason ``no progress
+for N s`` from half that time on.
+
+**Metrics access.** ``--metrics-host`` beyond loopback needs ``--metrics-token-file`` (a bearer
+token for ``/metrics`` and for the reasons of ``/healthz``) or ``--metrics-insecure``, else the
+worker exits 2 (:func:`metrics_access`). ``--metrics-tls-cert`` with ``--metrics-tls-key`` serves
+HTTPS.
 
 **Certificates.** The certificate files of the connection (``ssl.ca.location``,
 ``ssl.certificate.location``) and those of ``--certificate`` are read at each scrape: metric
@@ -116,10 +122,12 @@ import argparse
 import logging
 import os
 import signal
+import ssl
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from patternstudio.engine.sequence import MAX_RUN_EVENTS
@@ -137,7 +145,14 @@ from patternstudio.runtime.kafka_config import (
 )
 from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
 from patternstudio.runtime.metrics import certificate_text
-from patternstudio.runtime.metrics_http import DEFAULT_METRICS_HOST, MetricsServer
+from patternstudio.runtime.metrics_http import (
+    DEFAULT_METRICS_HOST,
+    MetricsServer,
+    check_address,
+    is_loopback,
+    read_token,
+    tls_context,
+)
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
 from patternstudio.runtime.streams import SharedTopic
@@ -340,8 +355,31 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument(
         "--metrics-host",
         default=DEFAULT_METRICS_HOST,
-        help="address of the metrics endpoint, which has no authentication (default "
-        "%(default)s; a container needs 0.0.0.0)",
+        help="address of the metrics endpoint (default %(default)s; a container needs 0.0.0.0). "
+        "Another address than loopback needs --metrics-token-file or --metrics-insecure",
+    )
+    w.add_argument(
+        "--metrics-token-file",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="a file with a bearer token that /metrics needs, and /healthz to say why (read at "
+        "the start)",
+    )
+    w.add_argument(
+        "--metrics-tls-cert",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="serve the metrics over HTTPS with this certificate (and its chain), e.g. of "
+        "make-certs.sh api; with --metrics-tls-key",
+    )
+    w.add_argument("--metrics-tls-key", type=Path, default=None, metavar="FILE")
+    w.add_argument(
+        "--metrics-insecure",
+        action="store_true",
+        help="allow a --metrics-host beyond loopback without a token: anyone who reaches it "
+        "reads the metrics and why the worker is not healthy",
     )
     w.add_argument("--metrics-interval-ms", type=_positive, default=5000)
     w.add_argument(
@@ -526,6 +564,24 @@ class _PrefetchedFeed:
         return dict(metrics()) if callable(metrics) else {}
 
 
+def metrics_access(args: argparse.Namespace) -> tuple[str | None, ssl.SSLContext | None]:
+    """The token and the TLS context of the metrics endpoint, from the options. Raises
+    ``ValueError`` for a file that cannot be used, a certificate without its key, or an address
+    beyond loopback without a token or ``--metrics-insecure``."""
+    if (args.metrics_tls_cert is None) != (args.metrics_tls_key is None):
+        raise ValueError("--metrics-tls-cert and --metrics-tls-key go together")
+    if args.metrics_port is None:
+        return None, None
+    token = None if args.metrics_token_file is None else read_token(args.metrics_token_file)
+    tls = (
+        None
+        if args.metrics_tls_cert is None
+        else tls_context(args.metrics_tls_cert, args.metrics_tls_key)
+    )
+    check_address(args.metrics_host, token, args.metrics_insecure)
+    return token, tls
+
+
 def run(
     args: argparse.Namespace,
     stop: Callable[[], bool],
@@ -558,6 +614,7 @@ def run(
             )
         )
         limit_s = _watchdog_limit(args, consumer_config)
+        metrics_token, metrics_tls = metrics_access(args)
     except (ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -689,9 +746,22 @@ def run(
                 args.metrics_host,
                 args.metrics_port,
                 health=lambda: endpoint["health"](),
+                token=metrics_token,
+                tls=metrics_tls,
             )
             server.start()
-            logger.info("metrics on http://%s:%d/metrics", args.metrics_host, server.port)
+            logger.info(
+                "metrics on %s://%s:%d/metrics%s",
+                "http" if metrics_tls is None else "https",
+                args.metrics_host,
+                server.port,
+                "" if metrics_token is None else ", with a token",
+            )
+            if metrics_token is None and not is_loopback(args.metrics_host):
+                logger.warning(
+                    "--metrics-insecure: the metrics on %s have no authentication",
+                    args.metrics_host,
+                )
         prefetched: list[RuleUpdate] = []
         deadline = (
             None

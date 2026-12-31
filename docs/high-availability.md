@@ -51,7 +51,7 @@ nodes in containers that run Docker.
 - **An SSD, NVMe or eMMC for Kafka**, not an SD card: those are slow, and Kafka writes all the time, which wears them out. Kafka logs a warning
   if its data is on one.
 - **A clock that NTP keeps right** on every machine ([Clocks](#clocks)).
-- **A fourth place for the CA key**, such as your own computer ([Certificates](#certificates-and-passwords)).
+- **A fourth place for the keys of the two CAs**, such as your own computer ([Certificates](#certificates-and-passwords)).
 - The same version of PatternStudio on the three: a copy of this repository on each.
 
 These ports must be open between the machines, and only for them and for your clients:
@@ -62,18 +62,17 @@ These ports must be open between the machines, and only for them and for your cl
 | 9093 | the controllers of Kafka | the three machines |
 | 8000 | the API, HTTPS only | your clients, or your [load balancers](#load-balancers) |
 
-**The API serves HTTPS** with the certificate and key of its machine (`node.crt`, `node.key`), TLS 1.2 at least, on
+**The API serves HTTPS** with a certificate of its own (`api.crt`, `api.key`), TLS 1.2 at least, on
 `PATTERNSTUDIO_BIND_ADDRESS`, or on `PATTERNSTUDIO_API_BIND_ADDRESS` if you set that (`127.0.0.1` keeps it to this machine). Clients
-trust `ca.pem` and use an address that the certificate names. Inside its container the API listens on `0.0.0.0`, where `serve`
+trust the CA of that certificate and use an address that it names. Inside its container the API listens on `0.0.0.0`, where `serve`
 refuses plain HTTP: every command that starts it, such as the import below, gives `--tls-cert` and `--tls-key`
 ([HTTPS](api.md#https)).
 
-**A limit: the API holds the key of the broker.** `node.key` serves both Kafka and the API of a machine, with one name and one CA.
-Whoever gets code to run in the API, the part that faces your clients, can therefore pretend to be the broker of that machine
-to every Kafka client, and with a place in the network (ARP or DNS) collect their passwords, that of the user `broker` among them.
-A second certificate from the same CA would not help, because Kafka clients check only the name. Separate signers for the API and
-for the brokers are not part of this release. Until then keep the API's port behind your load balancers or firewall, and keep its
-dry-runs and its assistant to trusted users.
+**The API never holds the key of a broker.** Its certificate comes from a CA of its own, the API CA, which no Kafka client trusts; the
+brokers' `node.key` and the CA key of the brokers are mounted into Kafka only. So whoever gets code to run in the API, the part that
+faces your clients, cannot pretend to be a broker. The same CA can sign the certificates of the [metrics of the
+workers](runtime.md#metrics). A certificate of a public CA or of ACME (Let's Encrypt, for instance) works as well: put it, with its
+chain, in `api.crt` and its key in `api.key`.
 
 ## The firewall
 
@@ -184,18 +183,28 @@ deploy/ha/make-certs.sh ca pki
 deploy/ha/make-certs.sh node pki node1 192.168.1.11
 deploy/ha/make-certs.sh node pki node2 192.168.1.12
 deploy/ha/make-certs.sh node pki node3 192.168.1.13
+deploy/ha/make-certs.sh api-ca api-pki
+deploy/ha/make-certs.sh api api-pki node1 192.168.1.11
+deploy/ha/make-certs.sh api api-pki node2 192.168.1.12
+deploy/ha/make-certs.sh api api-pki node3 192.168.1.13
 deploy/ha/new-cluster.sh env 192.168.1.11,192.168.1.12,192.168.1.13
 ```
 
+`pki` is the CA of the brokers: its certificates (`node.crt`) serve Kafka, between the brokers and to every client. `api-pki` is the CA of
+the HTTP endpoints: its certificates (`api.crt`) can serve only HTTPS (extended key usage `serverAuth`), for the API and the metrics of the
+workers. Your clients of the API trust `api-pki/api-ca.pem`; Kafka clients trust `pki/ca.pem`. With a certificate of a public CA or of
+ACME for the API, skip the `api` lines and use that one as `api.crt` and `api.key` below.
+
 - **Names for a load balancer.** nginx checks the name in the certificate of each API, and it does not accept an IP address for that;
-  the examples in [Load balancers](#load-balancers) use a name for HAProxy too. If you will use one, give each machine a name that resolves
-  to it as well: `deploy/ha/make-certs.sh node pki node1 192.168.1.11,node1.example.org`.
+  the examples in [Load balancers](#load-balancers) use a name for HAProxy too. If you will use one, give each API a name that resolves
+  to its machine as well: `deploy/ha/make-certs.sh api api-pki node1 192.168.1.11 node1.example.org`.
 - A certificate is valid only for the addresses that it names, for 825 days; the CA for ten years. [Renewing the certificates](#renewing-the-certificates) says
   how to replace them without stopping. If clients reach a machine by several, give all of them, with commas:
   `192.168.1.11,node1.example.org`.
-- **`pki/ca.key` stays here**, or better on a medium that you lock away, with a copy. Whoever has it can pretend to be any broker. You need it
-  again to renew a certificate or to replace a machine.
-- `env/` holds the passwords, the token of the API and the cluster id. Keep a copy of it in a safe place too. The scripts never overwrite a file.
+- **`pki/ca.key` and `api-pki/api-ca.key` stay here**, or better on a medium that you lock away, with a copy. Whoever has `ca.key` can
+  pretend to be any broker, and whoever has `api-ca.key` any API. You need them again to renew a certificate or to replace a machine.
+- `env/` holds the passwords, the token of the API, the cluster id, and `metrics.token`, the token that the metrics of the workers ask
+  for. Keep a copy of it in a safe place too. The scripts never overwrite a file.
 - `new-cluster.sh` without arguments prints new values instead, if you prefer to write the env files yourself.
   [`deploy/ha/node.env.example`](../deploy/ha/node.env.example) explains every variable.
 
@@ -207,7 +216,8 @@ Look at the env files now. These values must be the same on the three machines, 
 Then copy to **each machine its own files**, here for the first one:
 
 ```bash
-scp -r pki/node1 env/node1.env USER@192.168.1.11:
+mkdir -p copy1/api && cp -r pki/node1 copy1/node && cp api-pki/node1/* copy1/api/ && cp env/node1.env env/metrics.token copy1/
+scp -r copy1 USER@192.168.1.11: && rm -r copy1
 ```
 
 and on that machine:
@@ -215,14 +225,16 @@ and on that machine:
 ```bash
 sudo install -d -m 755 /etc/patternstudio
 sudo install -d -m 755 /etc/patternstudio/certs
-sudo install -m 644 node1/node.crt node1/ca.pem /etc/patternstudio/certs/
-sudo install -m 600 -o 10001 node1/node.key /etc/patternstudio/certs/
-sudo install -m 600 -o "$USER" node1.env /etc/patternstudio/node.env
-rm -r node1 node1.env
+sudo install -m 644 copy1/node/node.crt copy1/node/ca.pem copy1/api/api.crt /etc/patternstudio/certs/
+sudo install -m 600 -o 10001 copy1/node/node.key copy1/api/api.key copy1/metrics.token /etc/patternstudio/certs/
+sudo install -m 600 -o "$USER" copy1/node1.env /etc/patternstudio/node.env
+sudo install -m 644 copy1/api/api-ca.pem /etc/patternstudio/       # for curl on this machine; no container uses it
+rm -r copy1
 ```
 
-The containers run as user 10001, so that user must own `node.key`. A key that it cannot read is the most common mistake: Kafka then ends with a message
-that names the file and the user.
+The containers run as user 10001, so that user must own `node.key`, `api.key` and `metrics.token`. A key that it cannot read is the most common
+mistake: Kafka or the API then ends with a message that names the file and the user. Kafka mounts the whole directory; the API mounts only
+`ca.pem`, `api.crt` and `api.key`, and the workers `ca.pem`, `node.crt` (for its days left) and `metrics.token`.
 
 To put the data of Kafka on a disk of your choice, make a directory there and name it in `/etc/patternstudio/node.env`. Without that, it is in a volume of Docker.
 
@@ -232,6 +244,25 @@ echo PATTERNSTUDIO_KAFKA_DATA=/srv/patternstudio/kafka >> /etc/patternstudio/nod
 ```
 
 Whoever may use Docker on a machine can read the passwords (`docker inspect`). Being allowed to use Docker is as good as being root anyway.
+
+### From 2.1: the certificates of the APIs
+
+In 2.1 the API served `node.crt` with the key of the broker. 3.0 needs `api.crt`, `api.key` and `metrics.token` in
+`/etc/patternstudio/certs` before its Compose file starts, and the API and the workers do not start without them. Make them in step 1
+(prepare) of the upgrade, while 2.1 still runs:
+
+1. On your own computer, with the addresses that the API certificates had (those of the machines): `deploy/ha/make-certs.sh api-ca api-pki`,
+   then `deploy/ha/make-certs.sh api api-pki node1 192.168.1.11` and so on, and `openssl rand -hex 24 > metrics.token`. Or take a
+   certificate of a public CA or of ACME for each API.
+2. Give every client of the APIs, and your load balancers, a trust file with both CAs, the old `pki/ca.pem` and the new
+   `api-pki/api-ca.pem` (`cat` them into one file), and restart those that read it only at their start. A client that trusts only
+   `ca.pem` refuses an API of 3.0: `certificate verify failed`.
+3. Install the three files on each machine as above (`api.crt` with mode 644, `api.key` and `metrics.token` of user 10001 with mode
+   600). 2.1 does not read them.
+4. Upgrade the workers, then the APIs. Once all APIs serve `api.crt`, remove `pki/ca.pem` from the trust files of the
+   clients of the API; Kafka clients keep it.
+
+Prometheus then sends the token to the workers ([Metrics](runtime.md#metrics)).
 
 ## First start
 
@@ -269,7 +300,7 @@ ha ps            # kafka, worker and api healthy
 ```bash
 token=$(sed -n 's/^PATTERNSTUDIO_API_TOKENS=//p' /etc/patternstudio/node.env)
 api=https://$(sed -n 's/^PATTERNSTUDIO_HOST=//p' /etc/patternstudio/node.env):8000/v2
-alias curl='curl --cacert /etc/patternstudio/certs/ca.pem'
+alias curl='curl --cacert /etc/patternstudio/api-ca.pem'
 curl -X POST $api/rules -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
   -d '{"ir_version": 3, "id": "first-test", "name": "First test", "partition_by": ["sensor_id"], "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}'
 sleep 5
@@ -312,7 +343,7 @@ stopped (`ha stop api` on the three machines):
 
    ```bash
    ha run --rm --no-deps -v /srv/patternstudio/import:/import:ro api serve --host=0.0.0.0 --port=8000 \
-     --tls-cert=/certs/node.crt --tls-key=/certs/node.key \
+     --tls-cert=/certs/api.crt --tls-key=/certs/api.key \
      --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
      --config-topic=patternstudio.config --shared-events-topic=patternstudio.events=default \
      --rules-topic=patternstudio.rules --alerts-topic=patternstudio.alerts --import-db=/import/rules.db
@@ -425,7 +456,7 @@ docker run -d --name worker21-1 --network $net --restart unless-stopped --read-o
   --cap-drop ALL --security-opt no-new-privileges:true --memory 512m --log-opt max-size=10m --log-opt max-file=3 \
   patternstudio-runtime:2.1 worker --bootstrap=kafka:9092 --events=patternstudio.events=default \
   --state-topic=patternstudio.state --group=patternstudio-worker --dead-letter-topic=patternstudio.dead-letter \
-  --state-ttl-ms=86400000 --metrics-port=9100 --metrics-host=0.0.0.0 --consumer-config=session.timeout.ms=10000
+  --state-ttl-ms=86400000 --metrics-port=9100 --metrics-host=0.0.0.0 --metrics-insecure --consumer-config=session.timeout.ms=10000
 kt kafka-consumer-groups.sh --describe --group patternstudio-worker --members    # it has partitions
 ```
 
@@ -684,7 +715,12 @@ ha --profile init run --rm init kafka-metadata-quorum.sh describe --status
 ha logs -f worker
 ```
 
-- **Metrics** of the workers are on `127.0.0.1`, from port 9111, on each machine: [Metrics](runtime.md#metrics).
+- **Metrics** of the workers are on `127.0.0.1`, from port 9111, on each machine, and need the token in `metrics.token`:
+  `curl -H "Authorization: Bearer $(sudo cat /etc/patternstudio/certs/metrics.token)" http://127.0.0.1:9111/metrics`. Without it `/metrics`
+  answers 401, and `/healthz` gives the status but not the reasons ([Metrics](runtime.md#metrics)). The port is of the machine alone; to
+  scrape it from elsewhere, publish it on another address and give the workers `--metrics-tls-cert` and `--metrics-tls-key` with a
+  certificate of `make-certs.sh api`, so that the token does not cross the network in clear text. The metrics of the API need a token with
+  the scope `metrics`.
 - **An update**, one machine after the other: `ha up -d --build`. Go on to the next one only when
   `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing.
 - **Stopping one machine** for maintenance: `ha stop`, later `ha up -d`. Never stop two.
@@ -697,11 +733,13 @@ ha logs -f worker
 **On the three machines:** `ha up -d --scale worker=2`. Every worker may take 512 MB (`PATTERNSTUDIO_WORKER_MEMORY`); count that before you start more.
 
 **On other machines** use `docker-compose.worker.yml` with the `env/worker.env` that `new-cluster.sh` wrote. It has the three
-addresses, so the workers go on when any one of the machines is lost. Copy it with `pki/ca.pem`, which is not secret:
+addresses, so the workers go on when any one of the machines is lost. Copy it with `pki/ca.pem`, which is not secret, and
+`env/metrics.token`:
 
 ```bash
 sudo install -d -m 755 /etc/patternstudio/certs
 sudo install -m 644 ca.pem /etc/patternstudio/certs/
+sudo install -m 600 -o 10001 metrics.token /etc/patternstudio/certs/
 sudo install -m 600 -o "$USER" worker.env /etc/patternstudio/worker.env
 docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.worker.yml up -d --build --scale worker=2
 ```
@@ -812,7 +850,7 @@ Two examples, each a complete file for the official image of Docker, on a machin
 
 Both ask `/v2/ready` every 2 s, send requests only to the APIs that answered 200, pass the frames of an alert stream at once (no buffering),
 and wait 60 s for an answer: a request that sends events can wait 30 s for Kafka, and an alert stream sends something every 15 s. They speak
-HTTPS to the APIs, check their certificates against `ca.pem` and their names (see [Names for a load
+HTTPS to the APIs, check their certificates against the API CA and their names (see [Names for a load
 balancer](#certificates-and-passwords)), and serve clients with a certificate of their own, TLS 1.2 at least. The comment at the top of each
 file says which files go where, and names the image by its digest. Change `node1.example.org` and the others to your names.
 
@@ -825,27 +863,28 @@ They also take some of the limits of the API in front of it. These numbers are s
 
 They pass `X-Forwarded-For` and `X-Forwarded-Proto`, and nginx the client's `Host`. The API does not use them yet.
 
-**The certificate of the load balancer.** Make it with the CA of the machines, or use one from a public CA if clients outside your network
-reach it. With the CA, for the address or name by which clients reach the load balancer:
+**The certificate of the load balancer.** Make it with the API CA, or use one from a public CA if clients outside your network
+reach it. With the API CA, for the addresses or names by which clients reach the load balancer:
 
 ```bash
-deploy/ha/make-certs.sh node pki lb 192.168.1.20,api.example.org
+deploy/ha/make-certs.sh api api-pki lb 192.168.1.20 api.example.org
 sudo install -d -m 755 /etc/patternstudio/lb
-sudo install -m 644 pki/lb/node.crt /etc/patternstudio/lb/lb.crt                  # nginx
-sudo install -m 600 pki/lb/node.key /etc/patternstudio/lb/lb.key                  # nginx reads it as root
-cat pki/lb/node.crt pki/lb/node.key > lb.pem
+sudo install -m 644 api-pki/lb/api.crt /etc/patternstudio/lb/lb.crt               # nginx
+sudo install -m 600 api-pki/lb/api.key /etc/patternstudio/lb/lb.key               # nginx reads it as root
+cat api-pki/lb/api.crt api-pki/lb/api.key > lb.pem
 sudo install -m 600 -o 99 lb.pem /etc/patternstudio/lb/lb.pem && rm lb.pem         # HAProxy runs as user 99
-sudo install -m 644 pki/ca.pem /etc/patternstudio/lb/ca.pem
+sudo install -m 644 api-pki/api-ca.pem /etc/patternstudio/lb/ca.pem               # what it trusts in the APIs
 ```
 
-HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the file.
+HAProxy does not start if user 99 cannot read `lb.pem`; its log then names the file. `ca.pem` in `/etc/patternstudio/lb` is the CA of the
+certificates of the APIs (with a public CA, that CA), not the CA of the brokers.
 
-**Clients** trust `ca.pem`, or the CA of the load balancer's certificate. With the SDK:
+**Clients** trust `api-ca.pem`, or the CA of the load balancer's certificate. With the SDK:
 
 ```python
 from patternstudio.sdk import Client
 
-with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/certs/ca.pem", timeout_s=40) as client:
+with Client("https://api.example.org:8443", token, verify="/etc/patternstudio/api-ca.pem", timeout_s=40) as client:
     print(client.health())
 ```
 
@@ -928,20 +967,21 @@ Until the machine is back, the loss of a second one stops everything, so repair 
 A machine whose disk is lost, or a new one in its place. **The two others must be running and in sync**, since the new one gets everything from them. It keeps the number and the address of the old one.
 
 1. Install it as in [What you need](#what-you-need) and [Clocks](#clocks).
-2. Give it the env file and the certificate of the old one. If others could have seen the old key, make a new certificate with the CA key:
-   `deploy/ha/make-certs.sh node pki node3-new 192.168.1.13`.
+2. Give it the env file, `metrics.token` and the certificates of the old one (`node.*` and `api.*`). If others could have seen the old keys,
+   make new certificates with the CA keys: `deploy/ha/make-certs.sh node pki node3-new 192.168.1.13` and
+   `deploy/ha/make-certs.sh api api-pki node3-new 192.168.1.13`.
 3. Start only Kafka, with an empty data directory: `ha up -d kafka`.
 4. Wait until `ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions` prints nothing. With many events this takes a while.
 5. Start the rest: `ha up -d --build`.
 
-**With another address**, change `PATTERNSTUDIO_HOST_1`, `_2` or `_3` in the env files of all three machines, make a certificate for the new address, and run
+**With another address**, change `PATTERNSTUDIO_HOST_1`, `_2` or `_3` in the env files of all three machines, make a certificate and an API certificate for the new address, and run
 `ha up -d` on the two old machines, one after the other, before step 3. Change `worker.env` and the producers too.
 
 ## Renewing the certificates
 
 The certificates of `make-certs.sh` are valid for 825 days, the CA for ten years. **Watch the days that are left**: every worker has the metric
 `patternstudio_certificate_days_left` with the label `file`. `/certs/node.crt` is the certificate of the broker on its machine, `/certs/ca.pem`
-the CA in the trust file that ends first; the API has both too, `/certs/node.crt` being also the certificate that it serves. Alert on `patternstudio_certificate_days_left < 30`. Below 30 days workers
+the CA in the trust file that ends first; the API has `/certs/ca.pem` and `/certs/api.crt`, the certificate that it serves. Alert on `patternstudio_certificate_days_left < 30`. Below 30 days workers
 and APIs also log a warning that names the file, at the start and once a day, and Kafka at its start. A file that cannot be read gives
 `patternstudio_certificate_unreadable{file="..."} 1` and a warning. Once the certificate of a broker has expired, Kafka does not start any more:
 `check-node: ERROR: a certificate in /certs/node.crt expired on ...`. The others would refuse it anyway. The steps below need valid
@@ -989,11 +1029,9 @@ Restart everything in turn, as above, and the producers and load balancers. Noth
 ```bash
 sudo cp node1/node.crt node1/node.key /etc/patternstudio/certs/
 ha restart kafka      # then wait as above
-ha restart api        # it serves the new certificate; wait for healthy
 ```
 
-Its worker and API show about 825 days for `/certs/node.crt` at once. Then the next machine. Workers need no restart in this step; the API
-reads its certificate only when it starts.
+Its worker shows about 825 days for `/certs/node.crt` at once. Then the next machine. Workers and APIs need no restart in this step.
 
 **3. Clients with a certificate of their own** (`ssl.certificate.location`) get theirs now. Those of this setup log in with a password and have
 none.
@@ -1014,6 +1052,14 @@ failed`. The metric shows about 3650 days for
 CA in its `ca.pem`: so step 4 only after step 2 on every machine.
 
 `ha restart worker` restarts all workers of the machine at once; with `--scale worker=2` restart them one by one with `docker restart`.
+
+### The certificates of the APIs
+
+They come from the API CA (or from a public CA), which no broker and no Kafka client uses, so they are renewed on their own, in the same
+way: with the API CA that you have, `deploy/ha/make-certs.sh api api-pki node1-2029 192.168.1.11` and the others (new names, nothing is
+overwritten); then on each machine in turn `sudo cp node1-2029/api.crt node1-2029/api.key /etc/patternstudio/certs/` and `ha restart api`.
+The API reads them only when it starts. For a new API CA, first put the new `api-ca.pem` beside the old one in the trust files of your
+clients and load balancers, then the new certificates, then the old CA out: steps 1, 2 and 4 above, for the clients of the API only.
 
 ### Already expired
 
@@ -1055,7 +1101,9 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | The log says | Reason |
 |---|---|
 | `check-node: ERROR: /certs/node.key cannot be read by user 10001` | the key belongs to somebody else: `sudo chown 10001 /etc/patternstudio/certs/node.key` |
-| `/certs/node.key cannot be read: Permission denied (user 10001); it belongs to user ...` (the API) | the same, after the start of Kafka: the permissions changed since |
+| `/certs/api.key cannot be read: Permission denied (user 10001); it belongs to user ...` (the API) | the key of the API belongs to somebody else: `sudo chown 10001 /etc/patternstudio/certs/api.key` |
+| `--metrics-token-file /certs/metrics.token cannot be read`, and the worker ends with code 2 | the same for the token of the metrics: `sudo chown 10001 /etc/patternstudio/certs/metrics.token` |
+| `--metrics-host 0.0.0.0 is reachable from other machines`, and the worker ends with code 2 | a worker started by hand with the options of 2.1: add `--metrics-token-file` ([Metrics](runtime.md#metrics)) |
 | `check-node: ERROR: ... is this the env file of another machine?` | `PATTERNSTUDIO_NODE` and `PATTERNSTUDIO_HOST` do not fit together |
 | `check-node: ERROR: /var/lib/kafka/data cannot be written by user 10001` | the same for the directory in `PATTERNSTUDIO_KAFKA_DATA` |
 | `check-node: waiting: the clock of this machine is not synchronised` | [Clocks](#clocks) |
@@ -1069,5 +1117,5 @@ for under-replicated partitions in [Everyday commands](#everyday-commands), run 
 | timeouts or `No route to host` for the address of one machine, from the other two and from itself, though its Kafka runs | `PATTERNSTUDIO_BIND_ADDRESS` is not an address of that machine. With `ip_nonlocal_bind` Docker does not complain: compare it with `ip -4 addr` |
 | timeouts to the address of the machine itself, while the other two answer | [The firewall](#the-firewall), rule 2 |
 | `is Denied` in the log of Kafka | a client asked for something that its user may not do; the line names the user |
-| `error: /certs/node.key ...` or `error: the key in /certs/node.key does not match the certificate in /certs/node.crt`, and the API ends with code 1 | the API cannot serve TLS with these files; the message names the file. The key and the certificate of one machine belong together: copy both |
+| `error: /certs/api.key ...` or `error: the key in /certs/api.key does not match the certificate in /certs/api.crt`, and the API ends with code 1 | the API cannot serve TLS with these files; the message names the file. The key and the certificate of one API belong together: copy both |
 | `init` says `only 2 of 3 brokers answer` | Kafka does not run on one machine, or a firewall closes 9094 or 9093 |

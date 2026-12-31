@@ -152,6 +152,7 @@ services:
       - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --metrics-insecure  # without a token, as the port is of this machine alone
       - --consumer-config=session.timeout.ms=10000
     ports:
       - "127.0.0.1:9101:9100"
@@ -168,6 +169,7 @@ services:
       - --state-ttl-ms=86400000  # a day; not less than your longest window (docs/runtime.md, "State TTL")
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --metrics-insecure  # without a token, as the port is of this machine alone
       - --consumer-config=session.timeout.ms=10000
     ports:
       - "127.0.0.1:9102:9100"

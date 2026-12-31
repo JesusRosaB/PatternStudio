@@ -189,13 +189,15 @@ def test_kafka_is_advertised_with_the_address_it_is_published_on(path: Path) -> 
 
 
 def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
-    """A partition can move to any of them. Idle keys are forgotten after a day."""
+    """A partition can move to any of them. Idle keys are forgotten after a day. Who may read the
+    metrics is no option of the partitions: the workers of other machines need a token."""
     options = []
     for name in ("docker-compose.runtime.yml", "docker-compose.worker.yml"):
         text = (ROOT / name).read_text(encoding="utf-8")
         for command in re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE):
             lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
-            options.append([line for line in lines if not line.startswith("bootstrap=")])
+            skip = ("bootstrap=", "metrics-insecure", "metrics-token-file=")
+            options.append([line for line in lines if not line.startswith(skip)])
     assert len(options) == 3 and options[0] == options[1] == options[2]
     assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
 

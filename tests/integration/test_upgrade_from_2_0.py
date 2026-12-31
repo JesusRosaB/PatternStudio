@@ -674,6 +674,8 @@ class Stack:
             "--state-ttl-ms=86400000",
             "--metrics-port=9100",
             "--metrics-host=0.0.0.0",
+            # this tree refuses that address without a token; the port is not published
+            *(["--metrics-insecure"] if version != "2.0.0" else []),
             "--consumer-config=session.timeout.ms=10000",
             *more,
             port=9100,

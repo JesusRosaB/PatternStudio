@@ -1135,7 +1135,8 @@ same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
-`--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--rules-catchup-timeout-s`
+`--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
+`--metrics-insecure` ([Metrics](#metrics)), `--rules-catchup-timeout-s`
 (0 = wait forever), `--watchdog-s` (120), `--dead-letter-topic`, `--kafka-config-file`,
 `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of
@@ -1179,7 +1180,7 @@ visible in the process list. OAuth works only with the methods that librdkafka r
 The lines that the Kafka library writes about connections go to the log (`patternstudio.kafka.client`), at
 most one per minute of each kind and client, with the number of lines left out.
 
-Startup: the metrics endpoint comes up first (`/healthz` is `503 starting` until the worker exists),
+Startup: the metrics endpoint comes up first (`/healthz` is 503 with the status `starting` until the worker exists),
 the rule feed is caught up **before** the event consumer joins its group, then the worker runs until
 SIGINT/SIGTERM, checkpoints every partition (flush, save, commit) and leaves the group. A new
 `--group` or a group without committed offsets reads the topic from the **earliest** offset
@@ -1215,12 +1216,20 @@ outage does not end it (tried with a broker that was down for two and a half min
 [a broker that hangs](#a-broker-that-hangs). A process that was frozen as a whole, or a computer that slept, is not
 taken for one that hangs. A worker that **starts** without a broker exits with code 1 after 60 s.
 
-From half of that time on, [`/healthz`](#is-a-worker-healthy) answers 503 with `no progress for N s`.
+From half of that time on, [`/healthz`](#is-a-worker-healthy) answers 503 with the reason `no progress for N s`.
 
 ### Is a worker healthy?
 
-`/healthz` answers 200 `ok`, or 503 and the reason. A worker tries again after nearly every failure of Kafka, so it can live and
-do nothing. It answers 503
+`/healthz` answers 200 or 503 with JSON: `{"status": "ok"}`, or `"starting"` or `"unhealthy"`, and, for a client with the
+[token](#metrics) or when the worker has none, `"reasons"`, a list with what is wrong:
+
+```json
+{"status": "unhealthy", "reasons": ["events: no progress: patternstudio.events[2] cannot be read (for 64 s)"]}
+```
+
+The status code is the same with and without the token, so a health check needs none. The reasons name topics, partitions and
+brokers, which is why a client without the token does not get them. A worker tries again after nearly every failure of Kafka, so it
+can live and do nothing. It answers 503
 
 - while it starts, and when the [watchdog](#the-watchdog) sees one call that takes too long;
 - when for 30 s it could not make sure that it has every rule change ([When a broker is cut off](#when-a-broker-is-cut-off));
@@ -1319,10 +1328,26 @@ one or two brokers no topic is listed, though the second warning can still appea
 `/healthz` tells [whether the worker does its work](#is-a-worker-healthy). Counters are named `patternstudio_<name>_total`, gauges
 `patternstudio_<name>`.
 
-The endpoint has no authentication and listens on `127.0.0.1` unless `--metrics-host` says otherwise. In a
-container that would hide it from everything outside: pass `--metrics-host 0.0.0.0` there, as the compose
-file does, and restrict who can reach the port. It serves 16 connections at once, for about 15 s each at
-most, and closes any further one.
+The endpoint listens on `127.0.0.1` unless `--metrics-host` says otherwise. In a container that would hide it from everything
+outside, so the compose files pass `--metrics-host 0.0.0.0` there and publish the port on `127.0.0.1` of the machine. It serves 16
+connections at once, for about 15 s each at most, and closes any further one.
+
+**Who may read it.** Without options, anyone who reaches the port. So a worker refuses to start (exit code 2) with a `--metrics-host`
+that is not loopback (`127.0.0.1`, `::1`, `localhost`) unless it has one of these:
+
+- `--metrics-token-file FILE`: a file with one token, read at the start (restart the worker after a change). `/metrics` then needs
+  `Authorization: Bearer TOKEN` and answers 401 without it; `/healthz` gives its reasons only with it. Make one with
+  `openssl rand -hex 24 > metrics.token`, readable only by the user of the worker. Prometheus sends it with
+  `authorization: {credentials_file: /etc/prometheus/metrics.token}` in the scrape config. `docker-compose.ha.yml` and
+  `docker-compose.worker.yml` use it.
+- `--metrics-insecure`: you know that only trusted machines reach the port, for instance because it is published on
+  `127.0.0.1` only, as in `docker-compose.runtime.yml`. The log has a `WARNING` at the start.
+
+**HTTPS.** With `--metrics-tls-cert FILE --metrics-tls-key FILE` (both, PEM, the key without a password) the endpoint speaks TLS 1.2
+or newer only; without them, plain HTTP, which shows the token to whoever can read the network. Use a certificate of the CA of
+the HTTP endpoints, `deploy/ha/make-certs.sh api DIR NAME ADDRESS...` ([Certificates and passwords](high-availability.md#certificates-and-passwords)),
+or of any other CA that Prometheus trusts (`tls_config: {ca_file: ...}`); never the certificate of a broker. The files are read at the
+start.
 
 - Counters: `records`, `events`, `matches`, `rule_updates`, `rule_rejected`, `rule_errors`,
   `rules_reconciled`, `dead_lettered`, `future_timestamps`, `dead_letter_failures`, `records_quarantined`, `unknown_topic`,
@@ -1473,7 +1498,9 @@ Get-Content .env | ForEach-Object { if ($_ -match '^([^#=]+)=(.*)$') { Set-Item 
   The second command shows whether Windows made a rule for Docker Desktop itself. Such a rule usually lets every address reach every
   port that Docker publishes, on the kinds of network under `Profile`. If yours is among them, limit or disable that rule.
 
-**3. Copy** `ca.pem` (not secret) and the password (secret) to each other machine. Put `ca.pem` next to the compose files.
+**3. Copy** `ca.pem` (not secret) and the password (secret) to each other machine. Put `ca.pem` next to the compose files, and a
+token for the [metrics](#metrics) of the workers there too, which user 10001 of the containers can read (on Linux:
+`openssl rand -hex 24 > metrics.token && sudo chown 10001 metrics.token && sudo chmod 600 metrics.token`).
 
 **4. On each other machine**, test the connection and start workers.
 
@@ -1552,7 +1579,7 @@ Invoke-RestMethod "$api/rules/remote-test" -Method Delete -Headers $auth
 The list must hold one alert. If it is empty, ask again after some seconds.
 
 On a worker machine, `docker compose -f docker-compose.worker.yml ps` shows the health of the workers and the ports of their metrics, from
-9111, on `127.0.0.1` only.
+9111, on `127.0.0.1` only: `curl -H "Authorization: Bearer $(cat metrics.token)" http://127.0.0.1:9111/metrics`.
 
 - **To add or remove a machine**, start or stop its workers. Its partitions move with their state. A machine
   that dies is noticed after `session.timeout.ms` (10 s in these files).

@@ -58,20 +58,30 @@ volumes:
 """
 
 # In a container with the scripts at /ha. Sets 1 to 3 belong to the user of the containers; "root" is what
-# somebody gets who makes the files with sudo and copies them.
+# somebody gets who makes the files with sudo and copies them. Each set has the files of the broker, of the API (of
+# their own CA) and the token of the metrics; the output is the CA of the brokers, then that of the APIs.
 MAKE_CERTS = """
 set -e
 {
 /ha/make-certs.sh ca /tmp/ca
+/ha/make-certs.sh api-ca /tmp/api-ca
+openssl rand -hex 24 > /tmp/metrics.token
 for n in 1 2 3; do
   /ha/make-certs.sh node /tmp/ca node$n node$n.test
-  cp /tmp/ca/node$n/* /certs$n/
+  /ha/make-certs.sh api /tmp/api-ca node$n node$n.test
+  cp /tmp/ca/node$n/* /tmp/api-ca/node$n/api.* /tmp/metrics.token /certs$n/
   chown -R 10001 /certs$n
 done
 cp /tmp/ca/node1/* /root-certs/
 } >&2
-cat /tmp/ca/ca.pem
+cat /tmp/ca/ca.pem /tmp/api-ca/api-ca.pem
 """
+# the token of the metrics of the workers, sent from inside a container of a node
+WITH_TOKEN = "{'Authorization': 'Bearer ' + open('/certs/metrics.token').read().strip()}"
+METRICS = (
+    "import urllib.request as u; print(u.urlopen(u.Request('http://127.0.0.1:9100/metrics', "
+    f"headers={WITH_TOKEN})).read().decode())"
+)
 
 # One record; prints "ok" or the name of the error.
 WRITE = """
@@ -143,6 +153,7 @@ class HaStack:
         self.client = f"{self.name}-client"
         self.volumes = [f"{self.name}-{v}" for v in ("certs1", "certs2", "certs3", "root")]
         self.ca = f"{directory / 'ca.pem'}:/certs/ca.pem:ro"
+        self.api_ca = f"{directory / 'api-ca.pem'}:/certs/api-ca.pem:ro"
         self.env: dict[str, str] = {}
 
     # ------------------------------------------------------------ life
@@ -167,7 +178,7 @@ class HaStack:
         self.first_init = out.stdout
         docker(
             *("run", "-d", "--init", "--name", self.client, "--network", self.name),
-            *("-v", self.ca, "--entrypoint", "sleep"),
+            *("-v", self.ca, "-v", self.api_ca, "--entrypoint", "sleep"),
             *(f"{self.images}-runtime", "infinity"),
         )
         if rest:
@@ -247,16 +258,17 @@ class HaStack:
         )
 
     def http(self, node: int, **more: Any) -> httpx.Client:
-        """``more``: other arguments of ``httpx.Client``."""
+        """``more``: other arguments of ``httpx.Client``, ``verify`` among them."""
         port = self.compose(node, "port", "api", "8000").stdout.strip().rpartition(":")[2]
         token = self.env["PATTERNSTUDIO_API_TOKENS"]
         # HTTPS with the certificate of the node. Neither its name nor its CA is checked: the port is
         # 127.0.0.1, and the renewal test changes the CA under the client (TLS itself: tests/unit/api)
         tls = ssl.create_default_context()
         tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
+        verify = more.pop("verify", tls)
         return httpx.Client(
             base_url=f"https://127.0.0.1:{port}",
-            verify=tls,
+            verify=verify,
             headers={"Authorization": f"Bearer {token}"},
             timeout=60,
             **more,
@@ -293,9 +305,12 @@ class HaStack:
         places = ("/certs1", "/certs2", "/certs3", "/root-certs")
         mounts = [f"--volume={v}:{p}" for v, p in zip(self.volumes, places, strict=True)]
         out = self._script(*mounts, MAKE_CERTS)
-        ca = self.directory / "ca.pem"
-        ca.write_text(out[out.index("-----BEGIN") :], encoding="utf-8", newline="\n")
-        ca.chmod(0o644)
+        end = "-----END CERTIFICATE-----\n"
+        brokers, api = out[out.index("-----BEGIN") :].split(end)[:2]
+        for name, text in (("ca.pem", brokers + end), ("api-ca.pem", api.lstrip() + end)):
+            path = self.directory / name
+            path.write_text(text, encoding="utf-8", newline="\n")
+            path.chmod(0o644)
         make = f"/ha/new-cluster.sh /tmp/env {','.join(HOSTS.values())} >&2 && cd /tmp/env && "
         files = self._script(make + 'for n in 1 2 3; do echo "==== $n"; cat node$n.env; done')
         extra = (

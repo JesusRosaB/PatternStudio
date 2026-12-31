@@ -4,7 +4,8 @@
 #   new-cluster.sh                      prints a cluster id, the passwords of the four users, and a token of the API
 #   new-cluster.sh DIR HOST1,HOST2,HOST3   writes them, with the addresses of the three machines, to
 #                                       DIR/node1.env, node2.env and node3.env, and to DIR/worker.env for
-#                                       machines with workers only (docker-compose.worker.yml). It prints no secret.
+#                                       machines with workers only (docker-compose.worker.yml), and the token of
+#                                       the metrics of the workers to DIR/metrics.token. It prints no secret.
 #
 # The files get mode 600 and are never overwritten. Run it once: the three machines need the same values.
 set -euo pipefail
@@ -46,7 +47,9 @@ for host in "${hosts[@]}"; do
   [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || fail "not an IPv4 address or a host name: $host"
 done
 mkdir -p "$dir"
-for file in node1 node2 node3 worker; do [ ! -e "$dir/$file.env" ] || fail "$dir/$file.env exists already"; done
+for file in node1.env node2.env node3.env worker.env metrics.token; do
+  [ ! -e "$dir/$file" ] || fail "$dir/$file exists already"
+done
 
 values=$(secrets)
 for node in 1 2 3; do
@@ -71,6 +74,10 @@ PATTERNSTUDIO_BOOTSTRAP=${hosts[0]}:9094,${hosts[1]}:9094,${hosts[2]}:9094
 PATTERNSTUDIO_CLUSTER_USER=worker
 PATTERNSTUDIO_CLUSTER_PASSWORD=$(sed -n 's/^PATTERNSTUDIO_WORKER_PASSWORD=//p' <<< "$values")
 PATTERNSTUDIO_CA_FILE=/etc/patternstudio/certs/ca.pem
+PATTERNSTUDIO_METRICS_TOKEN_FILE=/etc/patternstudio/certs/metrics.token
 ENV
 chmod 600 "$dir/worker.env"
-echo "wrote $dir/node1.env, node2.env, node3.env and worker.env; they hold passwords"
+# what Prometheus sends to the workers of every machine (docs/high-availability.md, "Everyday commands")
+password > "$dir/metrics.token"
+chmod 600 "$dir/metrics.token"
+echo "wrote $dir/node1.env, node2.env, node3.env, worker.env and metrics.token; they hold secrets"
