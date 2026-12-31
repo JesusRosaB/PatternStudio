@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.0 (not released yet)
+## 2.1.0 (2026-12-31)
 
 PatternStudio for production: it keeps working, and loses nothing that it confirmed, when one of three machines
 fails. It stays as light as 2.0: the same two images and nothing besides Kafka. Four things are new:
