@@ -92,6 +92,10 @@ class Settings:
     # so one worker does all the matching) and then only rules without partition_by run.
     event_key_fields: tuple[str, ...] = ()
     db_path: str = ":memory:"
+    # R18: the key that seals webhook secrets at rest (``api/secret_box.py``), and during a
+    # rotation the one before it, which still opens the secrets it sealed
+    secret_key_file: str = ""
+    previous_secret_key_file: str = ""
     cors_origins: tuple[str, ...] = ()
     allow_private_webhooks: bool = False  # let webhooks reach loopback and private addresses
     # True: webhooks go through http_proxy/https_proxy of the environment. This weakens the
@@ -245,6 +249,8 @@ class Settings:
             max_run_events=num("MAX_RUN_EVENTS", d.max_run_events),
             event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),
+            secret_key_file=env.get(p + "SECRET_KEY_FILE", "").strip(),
+            previous_secret_key_file=env.get(p + "PREVIOUS_SECRET_KEY_FILE", "").strip(),
             cors_origins=_csv(env.get(p + "CORS", "")),
             allow_private_webhooks=flag("ALLOW_PRIVATE_WEBHOOKS"),
             webhook_use_env_proxy=flag("WEBHOOK_USE_ENV_PROXY"),

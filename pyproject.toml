@@ -45,8 +45,9 @@ dev = [
 # 2.16.0 to 2.16.2 never return from the first transaction after a broker restart. A worker recovers,
 # but it loses 15 s each time. Before you raise the limit, run tests/integration/test_broker_restart.py
 # with the new version and look for "the Kafka client did not return" in the logs of the workers.
-kafka = ["confluent-kafka>=2.4,<2.16"]
-# cryptography: the self-signed certificate of serve --tls-self-signed
+# cryptography: the envelope of secrets at rest (AES-GCM) in the config topic and in SQLite, and
+# the self-signed certificate of serve --tls-self-signed
+kafka = ["confluent-kafka>=2.4,<2.16", "cryptography>=44"]
 api = ["fastapi>=0.120", "uvicorn>=0.30", "cryptography>=44"]
 sdk = ["httpx>=0.28.1"]
 ai = ["google-genai>=1.30"]

@@ -323,7 +323,8 @@ never lose a match this way.
 
 Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
-`WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP` and the `AI_*` ones below. A malformed value, or a limit below 1, stops
+`WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP`, `SECRET_KEY_FILE` and `PREVIOUS_SECRET_KEY_FILE` (the
+key that encrypts webhook secrets at rest, and the key before it during a rotation) and the `AI_*` ones below. A malformed value, or a limit below 1, stops
 `serve` with exit code 2.
 
 ## Errors

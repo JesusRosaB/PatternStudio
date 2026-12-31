@@ -241,7 +241,8 @@ def test_the_compose_files_publish_on_this_computer_only() -> None:
 
 def test_the_kafka_client_excludes_the_versions_that_hang_after_a_broker_restart() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project["optional-dependencies"]["kafka"] == ["confluent-kafka>=2.4,<2.16"]
+    kafka = project["optional-dependencies"]["kafka"]
+    assert [d for d in kafka if d.startswith("confluent-kafka")] == ["confluent-kafka>=2.4,<2.16"]
     for name in ("Dockerfile.runtime", "Dockerfile.api"):
         assert '"confluent-kafka==2.15.1"' in (ROOT / name).read_text(encoding="utf-8")
 
