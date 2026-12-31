@@ -309,9 +309,8 @@ def _check_window(node: WindowNode, path: str) -> None:
             f"{path}.op",
         )
     if node.op in ("==", "!=") and not is_number(node.value):
-        where = "a window"
         raise RuleValidationError(
-            f"{node.op!r} in {where} needs a number, not {_kind(node.value)}",
+            f"{node.op!r} in a window needs a number, not {_kind(node.value)}",
             "invalid_literal",
             f"{path}.value",
         )

@@ -494,7 +494,8 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
   events `{"temp": "75"}` give `[{"path": "pattern", "field": "temp", "expected": "number", "got": "string",
   "events": 2}]`. A missing or `null` field, a `ref` and a field of an earlier step (`alias.field`) are not checked.
   The field that a window aggregates is expected to be a `number`, since a window records numbers only, and comes
-  before the conditions of the window's `where`.
+  before the conditions of the window's `where`. Like every check it counts all events of the window's stream,
+  including those that its `where` leaves out.
 
 ## Alerts
 

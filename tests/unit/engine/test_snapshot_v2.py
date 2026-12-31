@@ -101,24 +101,68 @@ def test_2_1_snapshot_continues(snap: Fixture) -> None:
 
 @pytest.mark.parametrize("snap", V2_1_SNAPSHOTS, ids=lambda f: f.name)
 def test_a_converted_snapshot_continues_like_the_original(snap: Fixture) -> None:
+    """A version 2 snapshot (no conversion on restore) gives the matches of 2.1.0 itself."""
     converted = convert_v1(snap.snapshot)
     assert converted["version"] == 2
-    found = restore(converted) + snap.next_events
-    assert match_ids(found) == match_ids(restore(snap) + snap.next_events)
+    run = restore(json.loads(json.dumps(converted)))
+    found = run + snap.next_events
+    found += run.engine.on_watermark(snap.data["final_watermark_ms"])
+    assert [m.match_id for m in found] == [m["match_id"] for m in snap.data["matches_after"]]
+    assert [m.details for m in found] == [m["details"] for m in snap.data["matches_after"]]
+
+
+def test_a_hand_built_v1_snapshot_converts_and_continues() -> None:
+    window = {"type": "sliding", "size_ms": 10_000}
+    v1 = _v1_window(window, [[0, 2.0], [1000, None], [2000, 4.0]], agg="avg")
+    expected = copy.deepcopy(v1)
+    expected["partitions"]["w"][0]["state"]["history"] = [[0, 2.0], [2000, 4.0]]
+    expected |= {"version": 2, "event_seen": {}, "closes": []}
+    assert convert_v1(v1) == expected
+    run = Engine()
+    run.restore(expected)
+    (match,) = run.on_event({"temp": 6}, 3000)
+    assert match.details == {"agg": "avg", "value": 4.0, "count": 3}
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"partitions": []},
+        {"partitions": {"w": [{"key": []}]}},
+        {"partitions": {"w": [{"state": []}]}},
+        {"partitions": {"w": [{"state": {"history": [5]}}]}},
+        {"partitions": {"w": [{"state": {"history": 5}}]}},
+    ],
+    ids=["partitions-list", "no-state", "state-list", "entry-int", "history-int"],
+)
+def test_convert_v1_names_malformed_data(broken: dict[str, Any]) -> None:
+    snap = _v1_window({"type": "sliding", "size_ms": 10_000}, [[0, 1.0]])
+    snap |= broken
+    with pytest.raises(ValueError, match="invalid snapshot"):
+        convert_v1(snap)
+    with pytest.raises(ValueError, match="invalid snapshot"):
+        Engine().restore(snap)
+    with pytest.raises(ValueError, match="invalid snapshot"):
+        convert_v1([])  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------- version 2 written, 1 and 2 read
 
-engine = Engine()
+empty_engine = Engine()
 
 
 def test_writes_only_version_2() -> None:
-    assert engine.snapshot()["version"] == 2
+    e = Engine()
+    e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}))
+    e.on_event({"temp": 1}, 0)
+    snap = e.snapshot()
+    assert snap["version"] == 2 and snap["partitions"]["w"]
+    assert empty_engine.snapshot()["version"] == 2
     assert SNAPSHOT_VERSION == 2
 
 
 def test_version_2_has_the_new_sections() -> None:
-    snap = engine.snapshot()
+    snap = empty_engine.snapshot()
     assert snap["event_seen"] == {} and snap["closes"] == []
 
 
@@ -331,8 +375,40 @@ def estimate(fixture: Fixture) -> int:
     return len(json.dumps(slot, sort_keys=True))
 
 
+def _slot_after(window: dict[str, Any], values: list[Any]) -> dict[str, Any]:
+    e = Engine()
+    e.add_rule(_rule(window))
+    for i, value in enumerate(values):
+        e.on_event({"temp": value}, i * 1000)
+    (slot,) = e.snapshot()["partitions"]["w"]
+    result: dict[str, Any] = slot
+    return result
+
+
+def _bytes(slot: dict[str, Any]) -> int:
+    return len(json.dumps(slot, sort_keys=True))
+
+
+TEXTS = [1, "x", 2, "y", 3, "z"]
+
+
+def _as_2_1(slot: dict[str, Any], values: list[Any]) -> dict[str, Any]:
+    """The same slot with the history of 2.1: ``[ts, None]`` for each value that is no number."""
+    history = [[i * 1000, float(v) if isinstance(v, int) else None] for i, v in enumerate(values)]
+    return slot | {"state": slot["state"] | {"history": history}}
+
+
 def test_footprint_per_key_not_above_2_1() -> None:
     assert estimate(small_window) <= FIXTURE_2_1["small_window_bytes"]
+    sliding = _slot_after({"type": "sliding", "size_ms": 100_000}, TEXTS)
+    assert sliding["state"]["history"] == [[0, 1.0], [2000, 2.0], [4000, 3.0]]
+    assert _bytes(sliding) < _bytes(_as_2_1(sliding, TEXTS))
+
+
+def test_a_session_is_at_most_one_item_per_mark_larger_than_2_1() -> None:
+    session = _slot_after({"type": "session", "gap_ms": 5000}, TEXTS)
+    marks = sum(len(h) > 2 for h in session["state"]["history"])
+    assert _bytes(session) <= _bytes(_as_2_1(session, TEXTS)) + 2 * marks
 
 
 def test_a_version_2_entry_without_a_number_is_refused() -> None:

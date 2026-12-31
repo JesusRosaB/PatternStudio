@@ -1298,17 +1298,24 @@ def convert_v1(snap: dict[str, Any]) -> dict[str, Any]:
     it. Version 2 holds numbers only (R11 of 3.0): such an entry goes, except in a session,
     where it becomes an activity mark (``[ts, None, 1]``, as for an event without the field),
     so that the session it held together stays one. The empty ``event_seen`` and ``closes``
-    are added. A snapshot of version 2 comes back unchanged (as a copy).
+    are added. A snapshot of version 2 comes back unchanged (as a copy). Malformed data raises
+    ``ValueError("invalid snapshot: ...")``, as :meth:`Engine.restore` does.
     """
+    if not isinstance(snap, dict):
+        raise ValueError(f"invalid snapshot: not an object: {type(snap).__name__}")  # noqa: TRY004
     out: dict[str, Any] = copy.deepcopy(snap)
     if out.get("version") == SNAPSHOT_VERSION:
         return out
-    patterns = {r.get("id"): r.get("pattern") for r in out.get("rules", ()) if isinstance(r, dict)}
-    for rule_id, slots in out.get("partitions", {}).items():
-        pattern = patterns.get(rule_id)
-        if isinstance(pattern, dict):
-            for slot in slots:
-                _numeric_history(pattern, slot["state"])
+    try:
+        rules = out.get("rules", ())
+        patterns = {r.get("id"): r.get("pattern") for r in rules if isinstance(r, dict)}
+        for rule_id, slots in out.get("partitions", {}).items():
+            pattern = patterns.get(rule_id)
+            if isinstance(pattern, dict):
+                for slot in slots:
+                    _numeric_history(pattern, slot["state"])
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError(f"invalid snapshot: {type(exc).__name__}: {exc}") from exc
     out["version"] = SNAPSHOT_VERSION
     out.setdefault("event_seen", {})
     out.setdefault("closes", [])
@@ -1317,6 +1324,8 @@ def convert_v1(snap: dict[str, Any]) -> dict[str, Any]:
 
 def _numeric_history(pattern: dict[str, Any], state: dict[str, Any]) -> None:
     """Rewrite in place the window histories of ``state``, the state of ``pattern``."""
+    if not isinstance(state, dict):
+        raise TypeError(f"a state must be an object, got {type(state).__name__}")
     kind = pattern.get("kind")
     if kind in ("all_of", "any_of"):
         for item, child in zip(pattern.get("items", ()), state.get("children", ()), strict=False):

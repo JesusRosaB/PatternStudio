@@ -224,6 +224,7 @@ def test_events_for_follow_the_rule(case: tuple[dict[str, Any], list[dict[str, A
     ],
     ids=["contains", "regex", "in", "window-op", "window-eq"],
 )
-def test_upgrade_refuses_a_2_rule_that_could_never_match(doc: dict[str, Any]) -> None:
-    """2.1 accepted these; they never matched (R9), so under a ``not`` they held for everything."""
+def test_upgrade_refuses_a_2_rule_that_matched_only_by_conversion(doc: dict[str, Any]) -> None:
+    """2.1 matched these through text conversion; 3.0 does not convert (R9), so the rule is refused
+    (R10) instead of silently never matching."""
     assert reason(two(doc)) == "invalid_literal"

@@ -534,6 +534,13 @@ last of them: in 2.1 a value that was no number still counted for that time. Sli
 `"x"@0 s, 1@2 s, 1@4 s`: 1.0 per second (2.1: 0.5). Tests: `test_non_finite_values_are_not_counted` and
 `test_rate_spans_the_numeric_entries_only` in `tests/unit/engine/test_window.py`, `tests/unit/engine/test_snapshot_v2.py`.
 
+After an upgrade from 2.1, a window keeps what 2.1 stored. 2.1 stored a text such as `"75"` as the number 75, so
+such values, restored from a 2.1 snapshot, keep counting until they leave the window; only new events are read
+without conversion. The state of a key is not larger than in 2.1 for sliding and tumbling windows, and smaller when
+values are no numbers (2.1 kept `[ts, null]` for them). In a session such a value is an activity mark
+`[ts, null, 1]`, one item more than the `[ts, null]` of 2.1, and a mark is dropped once it holds no two parts of a
+session together, so a session can be at most 2 bytes per mark larger than in 2.1.
+
 ### A tumbling window keeps the recent buckets
 
 A tumbling window of a rule in processing time keeps the buckets from the older to the newer of the last two events.
@@ -583,9 +590,10 @@ event (`ref`).
 - A literal that can never match is refused with 422 `invalid_literal`, because under a `not` the condition would
   hold for every event: `contains`, `starts_with`, `ends_with` and `regex` need a text, `in` a list or a text. A
   window compares a number, so its `op` is one of `>`, `>=`, `<`, `<=`, `==`, `!=` and `between`, and its `value`
-  a number. A stored 2.x rule with such a literal is a broken version after the upgrade (kept, listed, not
-  deployed). Tests: the "literals that can never match" section of `tests/unit/ir/test_format_3.py`,
-  `test_upgrade_refuses_a_2_rule_that_could_never_match` in `tests/unit/ir/test_upgrade.py`.
+  a number. 2.1 matched these through text conversion; 3.0 does not convert, so the rule is refused instead of
+  silently never matching. A stored 2.x rule with such a literal is a broken version after the upgrade (kept,
+  listed, not deployed). Tests: the "literals that can never match" section of `tests/unit/ir/test_format_3.py`,
+  `test_upgrade_refuses_a_2_rule_that_matched_only_by_conversion` in `tests/unit/ir/test_upgrade.py`.
 
 There is no setting that converts fields, not even for a stream whose producer sends numbers as text: that producer
 must send numbers. A dry-run lists in `type_mismatches` the fields of the events whose type differs from what a
