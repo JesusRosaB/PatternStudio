@@ -28,7 +28,9 @@ the condition compares (R9 of 3.0: a ``"75"`` never matches ``> 50``). One entry
 (``path`` of the node in the rule document), field, expected and found type, with the number of
 events. A condition compares numbers (``>``, ``>=``, ``<``, ``<=``, ``between``), texts (text
 operators) or the type of its literal (``==``, ``!=``, ``in``); a missing or ``null`` field, a
-``ref`` and a field of an earlier step (``alias.field``) are not checked.
+``ref`` and a field of an earlier step (``alias.field``) are not checked. The field that a window
+aggregates is expected to be a number (R11: a window records numbers only), and is listed before
+the conditions of its ``where``.
 """
 
 from __future__ import annotations
@@ -124,6 +126,8 @@ def _checks(rule: Rule) -> list[_Check]:
     nodes: list[tuple[str, PatternNode]] = [("pattern", rule.pattern)]
     while nodes:
         path, node = nodes.pop(0)
+        if isinstance(node, WindowNode):  # the aggregated field: a number, like ``> 0``
+            found.append((path, node.stream, Cmp(field=node.field, op=">", value=0)))
         if isinstance(node, (EventNode, WindowNode)):
             found.append((path, node.stream, node.where))
             if isinstance(node, EventNode) and node.alias:

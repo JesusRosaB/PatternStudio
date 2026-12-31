@@ -492,8 +492,9 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
   the rule, such as `pattern.steps.0.event`), `field`, `expected` (`number`, `string` or `boolean`), `got` (`number`,
   `string`, `boolean`, `array` or `object`) and `events`, the number of events. Example: the rule `temp > 50` and two
   events `{"temp": "75"}` give `[{"path": "pattern", "field": "temp", "expected": "number", "got": "string",
-  "events": 2}]`. A missing or `null` field, a `ref` and a field of an earlier step (`alias.field`) are not checked;
-  nor is the field that a window aggregates.
+  "events": 2}]`. A missing or `null` field, a `ref` and a field of an earlier step (`alias.field`) are not checked.
+  The field that a window aggregates is expected to be a `number`, since a window records numbers only, and comes
+  before the conditions of the window's `where`.
 
 ## Alerts
 

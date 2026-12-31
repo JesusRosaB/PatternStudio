@@ -88,6 +88,7 @@ as before.
 
 from __future__ import annotations
 
+import copy
 import heapq
 import itertools
 import json
@@ -115,7 +116,12 @@ from patternstudio.ir.upgrade import upgrade
 PartitionKey = tuple[Any, ...]
 HeapEntry = tuple[int, int, PartitionKey]  # (deadline, unique tick, key): keys never compared
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
+"""Version of :meth:`Engine.snapshot`. ``restore`` reads 1 (2.0 and 2.1, see :func:`convert_v1`)
+and 2. Version 2 has a numeric window history (R11 of 3.0), ``event_seen`` (event dedup state)
+and ``closes`` (pending window closes); both sections are optional on read."""
+
+READ_VERSIONS = (1, 2)
 
 _SCALARS = (str, int, float, bool)
 
@@ -1105,6 +1111,8 @@ class Engine:
             "stats": dict(self.stats),
             "rules": [rule.model_dump(mode="json") for rule in self._rules.values()],
             "partitions": partitions,
+            "event_seen": {},
+            "closes": [],
         }
 
     def restore(self, snap: dict[str, Any], *, now_ms: int | None = None) -> None:
@@ -1199,9 +1207,11 @@ def _check_int(value: Any, what: str, optional: bool = False) -> None:
 
 def _build_restore(snap: dict[str, Any], ttl_ms: int | None, now_ms: int | None) -> _Restored:
     """Rebuild and validate the content of ``snap`` without touching any engine."""
-    if not isinstance(snap, dict) or snap.get("version") != SNAPSHOT_VERSION:
-        version = snap.get("version") if isinstance(snap, dict) else None
+    version = snap.get("version") if isinstance(snap, dict) else None
+    if type(version) is not int or version not in READ_VERSIONS:
         raise ValueError(f"unsupported snapshot version: {version!r}")
+    if version == 1:
+        snap = convert_v1(snap)
     watermark = snap["watermark"]
     _check_int(watermark, "watermark", optional=True)
     useless = None if now_ms is None or watermark is None else min(watermark, now_ms)
@@ -1279,3 +1289,49 @@ def _build_restore(snap: dict[str, Any], ttl_ms: int | None, now_ms: int | None)
             heapq.heapify(idle)
             idles[rule_id] = idle
     return rules, matchers, partitions, deadlines, alerts, idles, tick, watermark, stats
+
+
+def convert_v1(snap: dict[str, Any]) -> dict[str, Any]:
+    """A snapshot of version 1 (2.0 and 2.1) as version 2; ``snap`` itself is left alone.
+
+    2.x recorded a window value that was no number as ``[ts, None]``, so that ``rate`` spanned
+    it. Version 2 holds numbers only (R11 of 3.0): such an entry goes, except in a session,
+    where it becomes an activity mark (``[ts, None, 1]``, as for an event without the field),
+    so that the session it held together stays one. The empty ``event_seen`` and ``closes``
+    are added. A snapshot of version 2 comes back unchanged (as a copy).
+    """
+    out: dict[str, Any] = copy.deepcopy(snap)
+    if out.get("version") == SNAPSHOT_VERSION:
+        return out
+    patterns = {r.get("id"): r.get("pattern") for r in out.get("rules", ()) if isinstance(r, dict)}
+    for rule_id, slots in out.get("partitions", {}).items():
+        pattern = patterns.get(rule_id)
+        if isinstance(pattern, dict):
+            for slot in slots:
+                _numeric_history(pattern, slot["state"])
+    out["version"] = SNAPSHOT_VERSION
+    out.setdefault("event_seen", {})
+    out.setdefault("closes", [])
+    return out
+
+
+def _numeric_history(pattern: dict[str, Any], state: dict[str, Any]) -> None:
+    """Rewrite in place the window histories of ``state``, the state of ``pattern``."""
+    kind = pattern.get("kind")
+    if kind in ("all_of", "any_of"):
+        for item, child in zip(pattern.get("items", ()), state.get("children", ()), strict=False):
+            if isinstance(item, dict) and isinstance(child, dict):
+                _numeric_history(item, child)
+        return
+    if kind != "window":
+        return
+    if "buckets" in state:
+        for bucket in state["buckets"]:
+            bucket[1] = [h for h in bucket[1] if len(h) != 2 or h[1] is not None]
+    elif "history" in state:
+        session = (pattern.get("window") or {}).get("type") == "session"
+        state["history"] = [
+            h if len(h) != 2 or h[1] is not None else [h[0], None, window.MARK]
+            for h in state["history"]
+            if session or len(h) != 2 or h[1] is not None
+        ]

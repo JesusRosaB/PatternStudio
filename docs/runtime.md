@@ -294,6 +294,12 @@ included, then reconciled with the rule feed), or started fresh at the committed
 pending deadlines survive and fire once. Partition ownership lost without a callback (`on_lost`) is never
 saved or committed.
 
+The engine part of a snapshot has version 2 since 3.0. A worker of 3.0 reads the version 1 of 2.0 and 2.1 and
+continues it: the window entries of values that were no number are dropped (a session keeps them as activity), and
+the rules are upgraded to format 3. It writes only version 2, which 2.x cannot read: do not go back to workers of 2.x
+once a worker of 3.0 saved a partition. Tests: `tests/unit/engine/test_snapshot_v2.py`, with the snapshots
+of `tests/fixtures/v2_1/snapshots` written by 2.1.0.
+
 ## Where the state lives
 
 The new owner of a partition needs the snapshot of the previous one. Choose one place for all workers of a
@@ -519,11 +525,14 @@ timestamp 0. Tests: `test_start_ts_per_run`, `test_a_run_from_time_zero_expires_
 
 ### Windows count finite numbers only
 
-A value counts as a number for an aggregate only if `float(str(value))` is finite. `"nan"`, `"inf"` and `"-inf"` are
-recorded for `rate` like other values that are not numbers, but they do not feed `count`, `avg`, `max` and the other
-aggregates. This keeps the state of a window safe to write as JSON, and an aggregate cannot become `nan`. Sliding
-`count >= 2` over 60 s, events `10@0 s, "nan"@1 s, "inf"@2 s`: no match (the count is 1). Test:
-`test_non_finite_values_are_not_counted` in `tests/unit/engine/test_window.py`.
+A window records the field of an event only if it holds a JSON number (not a boolean) that is finite as a
+floating-point number. Any other value, the text `"75"` included, is treated as a missing field: it feeds no
+aggregate, `rate` included, and in a session it only keeps the session open. This keeps the state of a window safe to
+write as JSON, and an aggregate cannot become `nan`. Sliding `count >= 2` over 60 s, events `10@0 s, "nan"@1 s,
+"inf"@2 s`: no match (the count is 1). `rate` is the number of values divided by the time between the first and the
+last of them: in 2.1 a value that was no number still counted for that time. Sliding `rate` over 100 s, events
+`"x"@0 s, 1@2 s, 1@4 s`: 1.0 per second (2.1: 0.5). Tests: `test_non_finite_values_are_not_counted` and
+`test_rate_spans_the_numeric_entries_only` in `tests/unit/engine/test_window.py`, `tests/unit/engine/test_snapshot_v2.py`.
 
 ### A tumbling window keeps the recent buckets
 

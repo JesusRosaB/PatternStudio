@@ -13,7 +13,7 @@ from patternstudio.api.store import MemoryRuleStore
 from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.serialize import match_to_dict
-from tests.rules import cmp, sequence, threshold
+from tests.rules import cmp, sequence, threshold, window
 
 from ..timing import join_all
 from .conftest import TOKEN
@@ -456,3 +456,43 @@ def test_type_mismatches_name_each_place_and_type(c: TestClient) -> None:
     ]
     clean = c.post("/v2/dry-run", json={"rule": rule, "events": [{"kind": "order"}]}).json()
     assert clean["type_mismatches"] == []
+
+
+def test_type_mismatches_check_the_field_a_window_aggregates(c: TestClient) -> None:
+    rule = window("sliding", "temp", "avg", ">", 50, size_ms=60_000, where=cmp("zone", "==", "a"))
+    events = [
+        {"zone": "a", "temp": "75"},  # text is no number (R9, R11): the window leaves it out
+        {"zone": "a", "temp": True},
+        {"zone": 1, "temp": 60},
+        {"zone": "a", "temp": [1]},
+        {"zone": "a"},  # a missing field is not checked
+        {"zone": "a", "temp": 80},
+    ]
+    body = c.post("/v2/dry-run", json={"rule": rule, "events": events}).json()
+    keys = ("path", "field", "expected", "got", "events")
+    assert body["type_mismatches"] == [
+        dict(zip(keys, row, strict=True))
+        for row in [
+            ("pattern", "temp", "number", "string", 1),
+            ("pattern", "temp", "number", "boolean", 1),
+            ("pattern", "temp", "number", "array", 1),
+            ("pattern", "zone", "string", "number", 1),
+        ]
+    ]
+    assert [m["details"]["count"] for m in body["matches"]] == [1]
+
+
+def test_a_window_inside_a_composite_is_checked_at_its_place(c: TestClient) -> None:
+    item = window("tumbling", "temp", "sum", ">", 1000, size_ms=60_000)["pattern"]
+    rule = {
+        **threshold("temp", "between", [100, 200]),
+        "pattern": {
+            "kind": "any_of",
+            "items": [{"kind": "event", "where": cmp("temp", "between", [100, 200])}, item],
+        },
+    }
+    body = c.post("/v2/dry-run", json={"rule": rule, "events": [{"temp": "5"}]}).json()
+    assert [(m["path"], m["got"]) for m in body["type_mismatches"]] == [
+        ("pattern.items.0", "string"),
+        ("pattern.items.1", "string"),
+    ]

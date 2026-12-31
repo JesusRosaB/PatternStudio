@@ -22,11 +22,13 @@ time of the last event) therefore keeps what is within one window of the last **
 drops the rest, older or newer. One event far ahead costs nothing, and after a correction the
 window fills again from the first event, instead of waiting for time to catch up.
 
-History entries are ``[ts_ms, number | None]``: every event carrying the field is recorded in
-timestamp order (so ``rate`` spans first to last entry, non-numeric ones included), but only
-entries with a number feed the aggregate. A value is a number when ``float(str(value))``
-succeeds; booleans, lists, dicts and non-numeric strings are ignored, and so are non-finite
-results (nan/inf), to keep the state JSON-safe.
+History entries are ``[ts_ms, number]``, in timestamp order, for the events whose field holds a
+JSON number (R11 of 3.0): an ``int`` or a ``float``, not a ``bool``, that is finite as a
+``float`` (no nan/inf, nor an int too large for a float), so the state stays JSON-safe. Any other
+value (text such as ``"75"``, a boolean, a list, an object, ``null``) is recorded like a missing
+field: not at all, except as an activity mark of a session. ``rate`` therefore spans the first
+to the last numeric entry. 2.x also recorded ``[ts_ms, None]`` for the other values; restoring a
+snapshot of version 1 drops them (:func:`patternstudio.engine.engine.convert_v1`).
 
 An aggregate that cannot be computed on finite inputs (``OverflowError`` in ``fmean`` /
 ``variance`` on values near ``1e308``, ...) or whose result is not finite (``sum`` overflowing
@@ -53,13 +55,16 @@ History = list[list[Any]]
 Span = tuple[int, int | None]
 
 _TS = itemgetter(0)
-_MARK = 1  # third item of a session entry that only records activity (event without the field)
+MARK = 1  # third item of a session entry that only records activity (no number in the field)
 
 
 def _to_number(value: Any) -> float | None:
+    """``value`` as a finite ``float`` if it is a JSON number, else ``None``: text is no number."""
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return None
     try:
-        num = float(str(value))
-    except (ValueError, TypeError):
+        num = float(value)
+    except OverflowError:  # an int beyond float
         return None
     return num if math.isfinite(num) else None
 
@@ -87,7 +92,7 @@ class WindowMatcher:
         if wtype == "tumbling":
             return {"buckets": []}  # [[bucket_start, history], ...]
         if wtype == "session":
-            return {"history": []}  # also [ts, None, mark] for events without the field
+            return {"history": []}  # also [ts, None, MARK] for events without a number
         return {"history": []}
 
     @staticmethod
@@ -113,8 +118,8 @@ class WindowMatcher:
         self, state: dict[str, Any], ts_ms: int, event: dict[str, Any], ctx: MatchContext
     ) -> History:
         """Record ``event`` and return the entries of its window; prunes the state."""
-        value = event.get(self.node.field)
-        entry = None if value is None else [ts_ms, _to_number(value)]
+        number = _to_number(event.get(self.node.field))
+        entry = None if number is None else [ts_ms, number]
         spec = self.node.window
         if spec.type == "tumbling":
             return self._tumbling(state, spec.size_ms or 1, ts_ms, entry, ctx)
@@ -166,8 +171,8 @@ class WindowMatcher:
         ctx: MatchContext,
     ) -> History:
         history: History = state["history"]
-        # an event without the field is activity: it extends the session, with a mark
-        i = self._insert(history, [ts_ms, None, _MARK] if entry is None else entry)
+        # an event without a number is activity: it extends the session, with a mark
+        i = self._insert(history, [ts_ms, None, MARK] if entry is None else entry)
         lo, hi = i, i + 1
         while lo > 0 and history[lo][0] - history[lo - 1][0] <= gap:
             lo -= 1
@@ -213,9 +218,7 @@ class WindowMatcher:
         history = self._entries(state, ts_ms, event, ctx)
         if not history:
             return []
-        values = [h[1] for h in history if h[1] is not None]
-        if not values:
-            return []
+        values = [h[1] for h in history]  # numbers only (R11)
         try:
             result = aggregate(node.agg, values, [h[0] for h in history])
         except (OverflowError, ValueError, ZeroDivisionError):
@@ -277,6 +280,9 @@ class WindowMatcher:
         for history in (
             [state["history"]] if "history" in state else [b[1] for b in state["buckets"]]
         ):
+            for h in history:  # version 2 holds numbers only (convert_v1 rewrote version 1)
+                if len(h) == 2 and _to_number(h[1]) is None:
+                    raise ValueError(f"invalid snapshot: a window entry without a number: {h!r}")
             history.sort(key=_TS)  # older snapshots hold them in arrival order
         return state
 

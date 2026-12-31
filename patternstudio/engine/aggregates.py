@@ -23,10 +23,11 @@ _PERCENTILES = {"p90": 90.0, "p95": 95.0, "p99": 99.0}
 
 
 def aggregate(name: str, values: list[float], ts_ms: list[int]) -> float:
-    """Aggregate ``values``; ``ts_ms`` are the timestamps used by ``rate``.
+    """Aggregate ``values``; ``ts_ms`` are their timestamps, used by ``rate``.
 
-    ``ts_ms`` may be longer than ``values``: ``rate`` spans the first to the last history entry,
-    including entries whose value was not numeric.
+    ``rate`` is the number of values divided by the time from the first to the last of them, in
+    seconds (0.0 below two values or for a span of 0). Since 3.0 the window history holds numbers
+    only, so ``ts_ms`` has one timestamp per value.
     """
     if name == "avg":
         return statistics.fmean(values)

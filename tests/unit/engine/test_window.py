@@ -97,9 +97,10 @@ def test_non_numeric_values_ignored_never_raise() -> None:
     e.add_rule(_rule({"type": "sliding", "size_ms": 10_000}, agg="avg", op=">=", value=0))
     out = _feed(e, [(1000, "abc"), (2000, [1]), (3000, {"a": 1}), (3500, True), (3600, None)])
     assert all(m == [] for m in out)
-    out = _feed(e, [(4000, 4), (5000, "6")])
+    out = _feed(e, [(4000, 4), (5000, "6"), (6000, 6)])
     assert out[0][0].details["value"] == 4.0
-    assert out[1][0].details == {"agg": "avg", "value": 5.0, "count": 2}
+    assert out[1][0].details == {"agg": "avg", "value": 4.0, "count": 1}  # "6" is text (R9)
+    assert out[2][0].details == {"agg": "avg", "value": 5.0, "count": 2}
 
 
 def test_missing_field_evaluates_existing_history_only() -> None:
@@ -110,13 +111,13 @@ def test_missing_field_evaluates_existing_history_only() -> None:
     assert len(e.on_event({"sensor_id": "s1"}, 3000)) == 1  # history non-empty
 
 
-def test_rate_spans_entries_with_non_numeric_values() -> None:
+def test_rate_spans_the_numeric_entries_only() -> None:
     e = Engine()
     e.add_rule(_rule({"type": "sliding", "size_ms": 100_000}, agg="rate", op=">", value=0))
     _feed(e, [(0, "x")])
     out = _feed(e, [(2000, 1), (4000, 1)])
-    # 2 numeric values over history span 0 -> 4000ms = 0.5/s
-    assert out[1][0].details["value"] == 0.5
+    # 2 values over 2000 -> 4000 ms = 1.0/s; 2.1 also spanned the "x" at 0 (0.5/s), R11 of 3.0
+    assert out[1][0].details["value"] == 1.0
 
 
 def test_partitions_isolated() -> None:
@@ -205,6 +206,7 @@ def _matches(body: dict[str, Any], events: list[tuple[int, Any]]) -> list[int]:
 def test_non_finite_values_are_not_counted() -> None:
     body = window_rule("sliding", "value", "count", ">=", 2, size_ms=60_000)
     assert _matches(body, [(T0, 10), (T0 + 1000, "nan"), (T0 + 2000, "inf")]) == []
+    assert _matches(body, [(T0, 10), (T0 + 1000, float("nan")), (T0 + 2000, 10**400)]) == []
 
 
 def test_a_tumbling_window_forgets_older_buckets() -> None:
