@@ -33,6 +33,7 @@ def child_main(conn: Any, data: bytes) -> None:
             "matches": res.matches,
             "event_errors": res.event_errors,
             "stats": res.stats,
+            "type_mismatches": res.type_mismatches,
         }
     except Exception as exc:  # noqa: BLE001 - reported generically by the parent
         out = {"error": type(exc).__name__}

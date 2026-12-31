@@ -67,6 +67,36 @@ test("a rule without id or name can be tried", async () => {
   expect((bodyOf("POST", "/v2/dry-run") as { rule: Rule }).rule.id).not.toBe("");
 });
 
+test("the fields whose type the rule does not compare", async () => {
+  const mismatch = (path: string, field: string, expected: string, got: string, events: number) => ({ path, field, expected, got, events });
+  const { user } = await open({
+    "POST /v2/dry-run": () =>
+      reply({
+        matches: [],
+        event_errors: [],
+        stats: { events_processed: 3, events_rejected: 0, matches: 0 },
+        type_mismatches: [
+          mismatch("pattern", "temperature", "number", "string", 2),
+          mismatch("pattern.steps.1.event", "paid", "boolean", "number", 1),
+        ],
+      }),
+  });
+  await write(user, '{"temperature": "91"}');
+  await user.click(button("Run the test"));
+  const found = within(screen.getByRole("region", { name: "Result" }));
+  await found.findByText("Fields that the rule cannot compare");
+  expect(found.getByText("“temperature” is text in 2 events, but the rule compares a number.")).toBeTruthy();
+  expect(found.getByText("Step 2: “paid” is a number in 1 event, but the rule compares true or false.")).toBeTruthy();
+});
+
+test("no list of types when every field fits, or from an older server", async () => {
+  const { user } = await open({ "POST /v2/dry-run": result([]) });
+  await write(user, '{"temperature": 91}');
+  await user.click(button("Run the test"));
+  await screen.findByText(/raises no alert/);
+  expect(screen.queryByText("Fields that the rule cannot compare")).toBeNull();
+});
+
 test("a stored rule goes by its id", async () => {
   const { user, bodyOf } = await open({ "POST /v2/dry-run": result([]) });
   await screen.findByRole("option", { name: "Too cold" });

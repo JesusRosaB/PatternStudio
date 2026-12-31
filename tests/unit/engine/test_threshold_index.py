@@ -203,7 +203,7 @@ def test_index_respects_lateness_errors_and_alias(monkeypatch: pytest.MonkeyPatc
     assert engine.stats["rule_errors"] == 1
 
 
-class _BadFloat:
+class _BadFloat(float):  # a number (R9 reads no other type as one) whose conversion fails
     def __float__(self) -> float:
         raise RuntimeError("boom")
 
@@ -218,7 +218,7 @@ def test_index_counts_unexpected_conversion_errors_per_rule(
         linear.add_rule(rule)
     assert _threshold_groups(indexed) and not _threshold_groups(linear)
     for engine in (indexed, linear):
-        assert engine.on_event({"sensor_id": "s", "temp": _BadFloat()}, 1) == []
+        assert engine.on_event({"sensor_id": "s", "temp": _BadFloat(1.0)}, 1) == []
         assert engine.stats["rule_errors"] == 4
 
 

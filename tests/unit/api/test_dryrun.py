@@ -13,7 +13,7 @@ from patternstudio.api.store import MemoryRuleStore
 from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.serialize import match_to_dict
-from tests.rules import threshold
+from tests.rules import cmp, sequence, threshold
 
 from ..timing import join_all
 from .conftest import TOKEN
@@ -420,3 +420,39 @@ def test_each_event_can_have_its_stream(c: TestClient) -> None:
 def test_streams_that_do_not_fit_the_events(c: TestClient, more: dict[str, Any]) -> None:
     r = c.post("/v2/dry-run", json={"rule": v2(), "events": [{"t": 5}], **more})
     assert (r.status_code, r.json()["error"]["code"]) == (422, "validation_error")
+
+
+def test_dry_run_reports_type_mismatch(c: TestClient) -> None:
+    rule = threshold("temp", ">", 50)
+    body = c.post("/v2/dry-run", json={"rule": rule, "events": [{"temp": "75"}] * 2}).json()
+    assert body["matches"] == []
+    assert body["type_mismatches"] == [
+        {"path": "pattern", "field": "temp", "expected": "number", "got": "string", "events": 2}
+    ]
+
+
+def test_type_mismatches_name_each_place_and_type(c: TestClient) -> None:
+    rule = sequence(
+        cmp("kind", "==", "order"),
+        {"kind": "event", "stream": "pay", "where": cmp("paid", "==", True)},
+        {"kind": "and", "items": [cmp("code", "starts_with", "A"), cmp("n", "in", [1, 2])]},
+    )
+    events = [
+        {"kind": "order", "paid": 1, "code": 7, "n": "1"},  # paid: wrong stream for step 1
+        {"kind": 1, "code": "A1", "n": 1, "other": "x"},
+        {"kind": None, "code": None},  # null is a missing field
+        {"kind": True},
+    ]
+    body = c.post("/v2/dry-run", json={"rule": rule, "events": events}).json()
+    keys = ("path", "field", "expected", "got", "events")
+    assert body["type_mismatches"] == [
+        dict(zip(keys, row, strict=True))
+        for row in [
+            ("pattern.steps.0.event", "kind", "string", "number", 1),
+            ("pattern.steps.0.event", "kind", "string", "boolean", 1),
+            ("pattern.steps.2.event", "code", "string", "number", 1),
+            ("pattern.steps.2.event", "n", "number", "string", 1),
+        ]
+    ]
+    clean = c.post("/v2/dry-run", json={"rule": rule, "events": [{"kind": "order"}]}).json()
+    assert clean["type_mismatches"] == []

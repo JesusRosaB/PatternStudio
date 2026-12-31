@@ -11,7 +11,8 @@ from patternstudio.ir.models import And, Cmp, Not, Or, Ref
     [
         (81, ">", 80, True),
         (80, ">", 80, False),
-        ("81", ">", 80, True),
+        ("81", ">", 80, False),  # text is not a number (R9)
+        (True, ">", 0, False),  # nor is a boolean
         (5, "<", 6, True),
         (6, "<=", 6, True),
         (6, ">=", 7, False),
@@ -29,9 +30,12 @@ from patternstudio.ir.models import And, Cmp, Not, Or, Ref
         ("100.0", "==", "100", False),
         ("nan", "==", "nan", True),
         ("inf", "!=", "inf", False),
-        (True, "==", 1, True),
-        ("100.0", "==", 100, True),  # different types: compared as numbers
-        (100, "==", "100", True),
+        (True, "==", 1, False),  # different types are never equal (R9)
+        (True, "!=", 1, True),
+        ("100.0", "==", 100, False),
+        (100, "==", "100", False),
+        (100, "!=", "100", True),
+        (None, "==", None, True),
         (True, "==", "true", False),
         (1234567890123456789, "in", [1234567890123456790], False),
         ("1e5", "in", ["100000"], False),
@@ -40,13 +44,13 @@ from patternstudio.ir.models import And, Cmp, Not, Or, Ref
         ("abc", ">", 1, False),
         (3, "between", [1, 5], True),
         (6, "between", [1, 5], False),
-        (3, "between", ["1", "5"], True),
-        (6, "between", ["1", "5"], False),
+        (3, "between", ["1", "5"], False),
         (3, "between", ["1", "x"], False),
         (3, "between", [1], False),
         (3, "between", 3, False),
         ("b", "in", ["a", "b"], True),
-        (1, "in", ["1", "2"], True),
+        (1, "in", ["1", "2"], False),
+        (1, "in", [1.0, 2], True),
         ("c", "in", ["a", "b"], False),
         ("ell", "in", "hello", True),
         ("abc123", "regex", r"\d+", True),
@@ -63,7 +67,7 @@ from patternstudio.ir.models import And, Cmp, Not, Or, Ref
 )
 def test_compare(value: Any, op: str, target: Any, expected: bool) -> None:
     assert compare(value, op, target) is expected
-    if op not in ("exists", "bogus") and target != "(":
+    if op not in ("exists", "bogus") and target != "(" and value is not None:
         event = {"t": value}
         assert compile_predicate(Cmp(field="t", op=op, value=target))(event, None) is expected
 

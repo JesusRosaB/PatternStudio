@@ -1,13 +1,16 @@
 """Predicate evaluation.
 
-Numeric operators convert both sides with ``float()``, so booleans compare as numbers
-(``True == 1``, ``False < 0.5``), consistent with partition keys, where ``True``, ``1`` and
-``1.0`` share one partition (``patternstudio.engine.engine.normalize_key_part``).
+No operator converts a type (R9 of 3.0):
 
-``==`` and ``!=`` compare two texts, or two integers, exactly: through ``float()`` ids above
-2**53 would lose their last digits, and ``"1e5"`` would equal ``"100000"``. Values of different
-types are compared as numbers if both are, with a tolerance of 1e-9, else as text. ``in`` always
-compares the text of both sides.
+- ``>``, ``>=``, ``<``, ``<=`` and ``between`` hold only between JSON numbers, ``int`` or
+  ``float`` (a ``bool`` is not a number, ``"75"`` is text). Both sides are compared as
+  ``float`` (a number that ``float()`` cannot hold, such as ``10**400``, matches nothing).
+- ``==`` and ``!=`` never cross types: ``true != 1``, ``"75" != 75``, ``null == null``. Two
+  integers are equal if they are the same number; other numbers within 1e-9 (``1 == 1.0``).
+  Lists and objects are equal element by element under the same rule. ``!=`` is ``not ==``.
+- ``contains``, ``starts_with``, ``ends_with``, ``regex`` and ``in`` with a text read only
+  texts: a number is not searched as its digits.
+- ``in`` with a list holds when the value ``==`` a member.
 """
 
 from __future__ import annotations
@@ -32,9 +35,69 @@ def _regex(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def _bound(x: Any) -> Any:
-    """A bound of ``between``: numeric text is read as a number, as the other operators do."""
-    return float(x) if isinstance(x, str) else x
+def json_type(x: Any) -> str:
+    """The JSON type of ``x``: ``null``, ``boolean``, ``number``, ``string``, ``array``,
+    ``object``; ``other`` for anything else (never compared with anything)."""
+    if x is None:
+        return "null"
+    if isinstance(x, bool):
+        return "boolean"
+    if isinstance(x, (int, float)):
+        return "number"
+    if isinstance(x, str):
+        return "string"
+    if isinstance(x, list):
+        return "array"
+    return "object" if isinstance(x, dict) else "other"
+
+
+def _is_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _number_equal(a: Any, b: Any) -> bool:
+    """``a == b`` for two numbers: exact for two integers, else within 1e-9 as ``float``."""
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    try:
+        return abs(float(a) - float(b)) < _EPS
+    except OverflowError:  # an integer beyond ``float``: equal to no float
+        return False
+
+
+def json_equal(a: Any, b: Any) -> bool:
+    """``==`` of two JSON values: never across types (``true != 1``, ``"75" != 75``)."""
+    kind = json_type(a)
+    if kind != json_type(b) or kind == "other":
+        return False
+    if kind == "number":
+        return _number_equal(a, b)
+    if kind == "array":
+        return len(a) == len(b) and all(map(json_equal, a, b))
+    if kind == "object":
+        return a.keys() == b.keys() and all(json_equal(v, b[k]) for k, v in a.items())
+    return bool(a == b)  # null, boolean, string
+
+
+def _ordered(a: Any, op: str, b: Any) -> bool:
+    if not (_is_number(a) and _is_number(b)):
+        return False
+    try:
+        return _FLOAT_TESTS[op](float(a), float(b))
+    except OverflowError:
+        return False
+
+
+def _between(value: Any, target: Any) -> bool:
+    if not (isinstance(target, list) and len(target) == 2 and _is_number(value)):
+        return False
+    lo, hi = target
+    if not (_is_number(lo) and _is_number(hi)):
+        return False
+    try:
+        return bool(lo <= float(value) <= hi)
+    except OverflowError:
+        return False
 
 
 def compare(value: Any, op: str, target: Any) -> bool:
@@ -45,56 +108,31 @@ def compare(value: Any, op: str, target: Any) -> bool:
         return False
 
 
-def _same_kind(value: Any, target: Any) -> bool:
-    """Both texts or both integers: ``==`` and ``!=`` are exact."""
-    return (isinstance(value, str) and isinstance(target, str)) or (
-        isinstance(value, int) and isinstance(target, int)
-    )
-
-
 def _compare(value: Any, op: str, target: Any) -> bool:
     if op == "exists":
         return value is not None
-    if op in ("==", "!=") and _same_kind(value, target):
-        return (value == target) is (op == "==")
-    try:
-        if op in (">", "<", ">=", "<=", "==", "!="):
-            a = float(value)
-            b = float(target)
-            if op == ">":
-                return a > b
-            if op == "<":
-                return a < b
-            if op == ">=":
-                return a >= b
-            if op == "<=":
-                return a <= b
-            if op == "==":
-                return abs(a - b) < _EPS
-            return abs(a - b) >= _EPS
-        if op == "between":
-            if isinstance(target, list) and len(target) == 2:
-                return bool(_bound(target[0]) <= float(value) <= _bound(target[1]))
-            return False
-        value_s = str(value)
-        target_s = str(target)
-        if op == "regex":
-            return _regex(target_s).search(value_s) is not None
-        if op == "in":
-            if isinstance(target, list):
-                return value_s in [str(x) for x in target]
-            return value_s in target_s
-        if op == "contains":
-            return target_s in value_s
-        if op == "starts_with":
-            return value_s.startswith(target_s)
-        if op == "ends_with":
-            return value_s.endswith(target_s)
-    except (ValueError, TypeError):
-        if op == "==":
-            return str(value) == str(target)
-        if op == "!=":
-            return str(value) != str(target)
+    if op in _ORDER_OPS:
+        return _ordered(value, op, target)
+    if op == "==":
+        return json_equal(value, target)
+    if op == "!=":
+        return not json_equal(value, target)
+    if op == "between":
+        return _between(value, target)
+    if op == "in" and isinstance(target, list):
+        return any(json_equal(value, m) for m in target)
+    if not (isinstance(value, str) and isinstance(target, str)):
+        return False
+    if op == "regex":
+        return _regex(target).search(value) is not None
+    if op == "in":
+        return value in target
+    if op == "contains":
+        return target in value
+    if op == "starts_with":
+        return value.startswith(target)
+    if op == "ends_with":
+        return value.endswith(target)
     return False
 
 
@@ -202,8 +240,7 @@ Compiled = Callable[[dict[str, Any], Bindings | None], bool]
 Resolver = Callable[[dict[str, Any], Bindings], Any]
 Test = Callable[[Any], bool]
 
-_NUMERIC_OPS = frozenset({">", "<", ">=", "<=", "==", "!="})
-_CAUGHT = (ValueError, TypeError, OverflowError, re.error)  # what ``compare`` swallows
+_ORDER_OPS = frozenset({">", "<", ">=", "<="})
 
 
 def _always_true(event: dict[str, Any], bindings: Bindings | None) -> bool:
@@ -217,8 +254,8 @@ def _always_false(event: dict[str, Any], bindings: Bindings | None) -> bool:
 def compile_predicate(pred: Predicate | None) -> Compiled:
     """Compile ``pred`` once into a closure equivalent to ``evaluate(pred, ...)``.
 
-    Operator dispatch, numeric conversion of the target, its ``str()`` form and regex
-    compilation happen here, not per event. ``None`` compiles to an always-True closure.
+    Operator dispatch, the checks and conversion of the target and regex compilation happen
+    here, not per event. ``None`` compiles to an always-True closure.
     """
     if pred is None:
         return _always_true
@@ -338,22 +375,31 @@ def _generic(op: str, target: Any) -> Test:
     return test
 
 
+def _never(value: Any) -> bool:
+    return False
+
+
 def _compile_test(op: str, target: Any) -> Test:
     """``value -> compare(value, op, target)`` with the target-side work done once.
 
-    Any case whose exact semantics would be awkward to specialise (unconvertible targets,
-    unknown operators) falls back to calling ``compare`` itself. An invalid regex raises.
+    A target that its operator cannot compare gives a test that never holds (``!=``: one that
+    always does, unless the value is equal). Unknown operators fall back to calling ``compare``
+    itself. An invalid regex raises.
     """
-    if op in _NUMERIC_OPS:
-        return _compile_numeric(op, target)
+    if op in _ORDER_OPS:
+        return _compile_order(op, target)
+    if op in ("==", "!="):
+        return _compile_equality(op == "==", target)
     if op == "between":
         return _compile_between(target)
-    try:
-        target_s = str(target)
-    except _CAUGHT:
+    if op == "in" and isinstance(target, list):
+        return _compile_in_list(target)
+    if op not in _TEXT_OPS:
         return _generic(op, target)
+    if not isinstance(target, str):
+        return _never  # text operators read only texts
     if op == "regex":
-        search = check_regex(target_s).search
+        search = check_regex(target).search
 
         # A sequence evaluates a step once per open run, with the same event each time: the last
         # result is remembered, so that a slow search runs once per event and not once per run.
@@ -362,82 +408,124 @@ def _compile_test(op: str, target: Any) -> Test:
 
         def regex(value: Any) -> bool:
             nonlocal last
-            try:
-                text = str(value)
-                known = last
-                if known is not None and known[0] == text:
-                    return known[1]
-                found = search(text) is not None
-            except _CAUGHT:
+            if not isinstance(value, str):
                 return False
-            last = (text, found)
+            known = last
+            if known is not None and known[0] == value:
+                return known[1]
+            found = search(value) is not None
+            last = (value, found)
             return found
 
         return regex
     if op == "in":
-        if isinstance(target, list):
-            try:
-                members = frozenset(str(x) for x in target)
-            except _CAUGHT:
-                return _generic(op, target)
-
-            def in_list(value: Any) -> bool:
-                try:
-                    return str(value) in members
-                except _CAUGHT:
-                    return False
-
-            return in_list
 
         def in_str(value: Any) -> bool:
-            try:
-                return str(value) in target_s
-            except _CAUGHT:
-                return False
+            return isinstance(value, str) and value in target
 
         return in_str
     if op == "contains":
 
         def contains(value: Any) -> bool:
-            try:
-                return target_s in str(value)
-            except _CAUGHT:
-                return False
+            return isinstance(value, str) and target in value
 
         return contains
     if op == "starts_with":
 
         def starts_with(value: Any) -> bool:
-            try:
-                return str(value).startswith(target_s)
-            except _CAUGHT:
-                return False
+            return isinstance(value, str) and value.startswith(target)
 
         return starts_with
-    if op == "ends_with":
 
-        def ends_with(value: Any) -> bool:
-            try:
-                return str(value).endswith(target_s)
-            except _CAUGHT:
-                return False
+    def ends_with(value: Any) -> bool:
+        return isinstance(value, str) and value.endswith(target)
 
-        return ends_with
-    return _generic(op, target)
+    return ends_with
+
+
+_TEXT_OPS = frozenset({"regex", "in", "contains", "starts_with", "ends_with"})
+
+
+def _compile_order(op: str, target: Any) -> Test:
+    if not _is_number(target):
+        return _never
+    try:
+        b = float(target)
+    except OverflowError:
+        return _never
+    test = _FLOAT_TESTS[op]
+
+    def order(value: Any) -> bool:
+        if not _is_number(value):
+            return False
+        try:
+            a = float(value)
+        except OverflowError:
+            return False
+        return test(a, b)
+
+    return order
+
+
+def _compile_equality(equal: bool, target: Any) -> Test:
+    if isinstance(target, str):
+
+        def text_eq(value: Any) -> bool:
+            return (isinstance(value, str) and value == target) is equal
+
+        return text_eq
+    if isinstance(target, bool):
+
+        def bool_eq(value: Any) -> bool:
+            return (isinstance(value, bool) and value is target) is equal
+
+        return bool_eq
+    if _is_number(target):
+
+        def number_eq(value: Any) -> bool:
+            return (_is_number(value) and _number_equal(value, target)) is equal
+
+        return number_eq
+
+    def json_eq(value: Any) -> bool:
+        return json_equal(value, target) is equal
+
+    return json_eq
+
+
+def _compile_in_list(target: list[Any]) -> Test:
+    texts = frozenset(m for m in target if isinstance(m, str))
+    integers = frozenset(m for m in target if isinstance(m, int) and not isinstance(m, bool))
+    floats = tuple(m for m in target if isinstance(m, float))
+    others = tuple(m for m in target if json_type(m) not in ("string", "number"))
+
+    def in_list(value: Any) -> bool:
+        if isinstance(value, str):
+            return value in texts
+        if _is_number(value):
+            if isinstance(value, int) and value in integers:
+                return True
+            if isinstance(value, float) and any(_number_equal(value, m) for m in integers):
+                return True
+            return any(_number_equal(value, m) for m in floats)
+        return any(json_equal(value, m) for m in others)
+
+    return in_list
 
 
 def _compile_between(target: Any) -> Test:
     if not (isinstance(target, list) and len(target) == 2):
-        return _generic("between", target)  # always False, kept exact via ``compare``
-    try:
-        lo, hi = _bound(target[0]), _bound(target[1])
-    except _CAUGHT:
-        return _generic("between", target)  # always False
+        return _never
+    lo, hi = target
+    if not (_is_number(lo) and _is_number(hi)):
+        return _never
 
     def between(value: Any) -> bool:
+        if not _is_number(value):
+            return False
         try:
             return bool(lo <= float(value) <= hi)
-        except _CAUGHT:
+        except OverflowError:
             return False
 
     return between
@@ -448,72 +536,4 @@ _FLOAT_TESTS: dict[str, Callable[[float, float], bool]] = {
     "<": lambda a, b: a < b,
     ">=": lambda a, b: a >= b,
     "<=": lambda a, b: a <= b,
-    "==": lambda a, b: abs(a - b) < _EPS,
-    "!=": lambda a, b: abs(a - b) >= _EPS,
 }
-
-
-def _compile_numeric(op: str, target: Any) -> Test:
-    equality = op in ("==", "!=")
-    try:
-        b = float(target)
-        target_s = str(target) if equality else ""
-    except (ValueError, TypeError):
-        if equality:
-            return _compile_string_equality(op, target)
-        return _generic(op, target)  # always False, kept exact via ``compare``
-    except Exception:  # noqa: BLE001 - e.g. OverflowError: keep ``compare``'s exact path
-        return _generic(op, target)
-    test = _FLOAT_TESTS[op]
-    if equality:
-        equal = op == "=="
-        exact = str if isinstance(target, str) else int if isinstance(target, int) else ()
-
-        def numeric_eq(value: Any) -> bool:
-            if isinstance(value, exact):  # as ``_same_kind``
-                return (value == target) is equal
-            try:
-                a = float(value)
-            except (ValueError, TypeError):  # non-numeric value: string (in)equality
-                try:
-                    return (str(value) == target_s) is equal
-                except _CAUGHT:
-                    return False
-            except OverflowError:
-                return False
-            return test(a, b)
-
-        return numeric_eq
-
-    def numeric(value: Any) -> bool:
-        try:
-            a = float(value)
-        except _CAUGHT:
-            return False
-        return test(a, b)
-
-    return numeric
-
-
-def _compile_string_equality(op: str, target: Any) -> Test:
-    """``==``/``!=`` against a target ``float()`` rejects: ``_compare`` ends up comparing
-    ``str()`` forms unless ``float(value)`` overflows first."""
-    try:
-        target_s = str(target)
-    except _CAUGHT:
-        return _generic(op, target)
-    equal = op == "=="
-
-    def string_eq(value: Any) -> bool:
-        try:
-            float(value)
-        except (ValueError, TypeError):
-            pass
-        except OverflowError:
-            return False
-        try:
-            return (str(value) == target_s) is equal
-        except _CAUGHT:
-            return False
-
-    return string_eq

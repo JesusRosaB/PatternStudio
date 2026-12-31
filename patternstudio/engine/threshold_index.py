@@ -5,8 +5,10 @@ threshold) on the same field are answered with one ``float()`` of the event valu
 ``bisect`` per operator instead of one predicate call per rule.
 
 Exactness with :func:`patternstudio.engine.predicates.compare`: ``compare`` computes
-``float(value) OP float(threshold)``. :func:`event_number` performs the same ``float(value)``
-(``None`` for a missing/``None`` value and for every error ``compare`` swallows), and
+``float(value) OP float(threshold)`` when both are JSON numbers (``int`` or ``float``, not
+``bool``) and is false otherwise (R9: no text or boolean is read as a number).
+:func:`event_number` performs the same ``float(value)`` (``None`` for a value that is not a
+number and when ``float()`` overflows), and
 :meth:`ThresholdIndex.matching` answers ``value OP t`` for every entry with the same IEEE
 comparisons (``bisect`` only uses ``<``): ties follow ``>``/``>=`` exactly, ``-0.0 == 0.0``,
 ``inf``/``-inf`` values compare as usual and ``NaN`` matches nothing.
@@ -19,7 +21,6 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from typing import Any
 
-from patternstudio.engine.predicates import _CAUGHT  # what ``compare`` swallows
 from patternstudio.ir.models import Cmp, Predicate
 
 INDEX_ENABLED = True
@@ -49,16 +50,17 @@ def index_term(pred: Predicate | None) -> tuple[str, str, float] | None:
 
 
 def event_number(value: Any) -> float | None:
-    """``float(value)`` as ``compare`` computes it; ``None`` when no comparison can hold.
+    """``float(value)`` as ``compare`` computes it; ``None`` when no comparison can hold: the
+    value is not a JSON number (text, ``bool``, ``None``...) or ``float()`` overflows.
 
     Exceptions ``compare`` does not swallow propagate (the engine counts them as rule
     errors, as the predicate path does).
     """
-    if value is None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
         return float(value)
-    except _CAUGHT:
+    except OverflowError:
         return None
 
 

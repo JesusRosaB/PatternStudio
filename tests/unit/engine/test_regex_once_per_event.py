@@ -70,6 +70,7 @@ def test_one_search_per_event_with_many_open_runs(searched: dict[str, _Counting]
 def test_the_remembered_result_belongs_to_the_text() -> None:
     test = compile_predicate(Cmp(field="m", op="regex", value="^1$"))
     events: list[Any] = ["1", 1, "2", "1", 1.0, True, None, "1"]
+    # a number is not searched as text (R9)
     assert [test({"m": v}, None) for v in events] == [
-        True, True, False, True, False, False, False, True,
+        True, False, False, True, False, False, False, True,
     ]  # fmt: skip

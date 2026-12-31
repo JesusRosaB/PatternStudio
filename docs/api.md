@@ -487,6 +487,13 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
 - Time advances once, to `final_watermark_ms`, after the last event. Without it a trailing absence
   ("no payment within 10 minutes") cannot fire, and `stats.hint` says so.
 - The time limit bounds time only: there is no memory limit on the child.
+- `type_mismatches` lists the fields of the events whose JSON type differs from what a condition compares, because no
+  comparison converts a type ([runtime](runtime.md#no-comparison-converts-a-type)). Each item has `path` (the node of
+  the rule, such as `pattern.steps.0.event`), `field`, `expected` (`number`, `string` or `boolean`), `got` (`number`,
+  `string`, `boolean`, `array` or `object`) and `events`, the number of events. Example: the rule `temp > 50` and two
+  events `{"temp": "75"}` give `[{"path": "pattern", "field": "temp", "expected": "number", "got": "string",
+  "events": 2}]`. A missing or `null` field, a `ref` and a field of an earlier step (`alias.field`) are not checked;
+  nor is the field that a window aggregates.
 
 ## Alerts
 

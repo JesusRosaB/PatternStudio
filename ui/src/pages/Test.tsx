@@ -74,10 +74,48 @@ function RejectedEvents({ items, cut = false }: { items: Refusal[]; cut?: boolea
 
 /* --- the result --- */
 
+/** Events whose field has another type than a condition of the rule compares */
+interface Mismatch {
+  /** The node of the rule, such as `pattern.steps.0.event` */
+  path: string;
+  field: string;
+  expected: string;
+  got: string;
+  events: number;
+}
+
 interface DryRun {
   matches: Alert[];
   event_errors: Refusal[];
   stats: Record<string, unknown>;
+  /** Left out by a server older than 3.0 */
+  type_mismatches?: Mismatch[];
+}
+
+const TYPES = ["number", "string", "boolean", "array", "object"] as const;
+
+function TypeMismatches({ items }: { items: Mismatch[] }) {
+  const t = useT();
+  const lang = useLang();
+  if (items.length === 0) return null;
+  const type = (name: string) =>
+    (TYPES as readonly string[]).includes(name) ? t(`test.type.${name as (typeof TYPES)[number]}`) : name;
+  return (
+    <div className="problems warning">
+      <h3>{t("test.mismatch")}</h3>
+      <p>{t("test.mismatch.text")}</p>
+      <ul>
+        {items.map(({ path, field, expected, got, events }, i) => {
+          const values = { field, expected: type(expected), got: type(got), n: formatNumber(lang, events) };
+          const text = t(events === 1 ? "test.mismatch.one" : "test.mismatch.many", values);
+          const step = /^pattern\.steps\.(\d+)\./.exec(path)?.[1];
+          return (
+            <li key={i}>{step === undefined ? text : t("test.mismatch.step", { n: Number(step) + 1, text })}</li>
+          );
+        })}
+      </ul>
+    </div>
+  );
 }
 
 type Outcome = { kind: "result"; result: DryRun } | { kind: "error"; error: ApiError } | { kind: "tooMany"; n: number; max: number };
@@ -88,7 +126,7 @@ function Result({ result }: { result: DryRun }) {
   const t = useT();
   const lang = useLang();
   const [count, setCount] = useState(FIRST_ALERTS);
-  const { matches, event_errors, stats } = result;
+  const { matches, event_errors, stats, type_mismatches = [] } = result;
   const n = matches.length;
   return (
     <>
@@ -116,6 +154,7 @@ function Result({ result }: { result: DryRun }) {
         <Notice tone="warning">{t("test.result.truncated")}</Notice>
       )}
       <RejectedEvents items={event_errors} cut={stats.event_errors_truncated === true} />
+      <TypeMismatches items={type_mismatches} />
       {n > 0 && (
         <ol className="list plain alerts">
           {matches.slice(0, count).map((alert, i) => (

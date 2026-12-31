@@ -69,7 +69,7 @@ KEPT = [
     "### Sliding and session windows place an event by its timestamp",
     "### `between` needs two ordered numbers",
     "### An invalid regular expression is refused",
-    "### `==` and `!=` compare two texts, or two integers, exactly",
+    "### No comparison converts a type",
 ]
 
 

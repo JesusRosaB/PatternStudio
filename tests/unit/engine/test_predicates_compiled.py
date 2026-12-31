@@ -125,8 +125,8 @@ def test_compiled_equals_evaluate_edge_cases(event: dict[str, Any]) -> None:
 def test_an_invalid_regex_does_not_compile(pattern: Any) -> None:
     """As a false condition it would hold for every event under ``not``."""
     pred = Cmp(field="t", op="regex", value=pattern)
-    if pattern == 5.0:  # any literal is read as text
-        assert compile_predicate(pred)({"t": "5.0"}, None) is True
+    if pattern == 5.0:  # not a text: never matches, not even "5.0" (R9)
+        assert compile_predicate(pred)({"t": "5.0"}, None) is False
         return
     for p in (pred, Not(item=pred)):
         with pytest.raises(RuleValidationError, match="invalid regex"):
