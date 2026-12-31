@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Query, Request, Response
@@ -26,8 +26,9 @@ from patternstudio.api.schemas import (
     RuleId,
     StoredRuleOut,
     VersionOut,
-    parse_rule_payload,
+    parse_rule_body,
     stored_out,
+    with_upgrade,
 )
 from patternstudio.api.store import (
     InvalidVersion,
@@ -55,6 +56,7 @@ class ExplainOut(TypedDict):
     summary: str
     steps: list[str]
     notes: list[str]
+    upgraded_from: NotRequired[int]
 
 
 class ExplainBody(BaseModel):
@@ -84,12 +86,15 @@ def _version_out(v: RuleVersion | InvalidVersion, lang: Lang) -> VersionOut:
     }
 
 
-def _changed(done: Done[StoredRule], response: Response) -> RuleChangeOut:
+def _changed(
+    done: Done[StoredRule], response: Response, upgraded: int | None = None
+) -> RuleChangeOut:
     """The answer of a rule change. ``rules_position`` can be compared with
     ``patternstudio_rule_feed_position`` of the workers; ``None`` when nothing was written to the
-    rules topic, or without one."""
+    rules topic, or without one. ``upgraded``: see :func:`with_upgrade`."""
     response.headers.update(position_headers(done))
-    return {**stored_out(done.value), "rules_position": done.rules_position}
+    out = cast(RuleChangeOut, {**stored_out(done.value), "rules_position": done.rules_position})
+    return with_upgrade(out, upgraded)
 
 
 def build_rules_router(ctx: ApiContext) -> APIRouter:
@@ -98,7 +103,9 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
     @router.post("/rules", status_code=201, response_model=RuleChangeOut)
     def create_rule(payload: Payload, response: Response) -> RuleChangeOut:
-        rule = parse_rule_payload(payload, ctx.settings)
+        """Store a rule of format 3, or of format 2, which is upgraded: the answer then says
+        ``"upgraded_from": 2``."""
+        rule, upgraded = parse_rule_body(payload, ctx.settings)
         ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
@@ -114,7 +121,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
 
         done = ctx.changes.run(work)
         response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
-        return _changed(done, response)
+        return _changed(done, response, upgraded)
 
     @router.get("/rules", response_model=RuleListOut, dependencies=reads)
     def list_rules(
@@ -137,9 +144,9 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     @router.post("/explain", response_model=ExplainOut)
     def explain_payload(body: ExplainBody) -> ExplainOut:
         """Read-only: parses like validate (same hardening), never stores or deploys."""
-        rule = parse_rule_payload(body.rule, ctx.settings)
+        rule, upgraded = parse_rule_body(body.rule, ctx.settings)
         ensure_safe_regex(rule, ctx.settings)
-        return _explain_out(explain(rule, body.lang))
+        return with_upgrade(_explain_out(explain(rule, body.lang)), upgraded)
 
     @router.get("/rules/{rule_id}/explain", response_model=ExplainOut, dependencies=reads)
     def explain_stored(
@@ -183,8 +190,9 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         expected_updated_at_ms: Annotated[int | None, Query(ge=0, le=_INT64)] = None,
     ) -> RuleChangeOut:
         """Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from
-        the stored rule, only if it has not changed since: else 409 ``version_conflict``."""
-        rule = parse_rule_payload(payload, ctx.settings)
+        the stored rule, only if it has not changed since: else 409 ``version_conflict``. A body
+        of format 2 is upgraded, as on create."""
+        rule, upgraded = parse_rule_body(payload, ctx.settings)
         if rule.id != rule_id:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
         ensure_safe_regex(rule, ctx.settings)
@@ -198,7 +206,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 stored = change.rules.replace(rule)
             return change.publish(stored)
 
-        return _changed(ctx.changes.run(work), response)
+        return _changed(ctx.changes.run(work), response, upgraded)
 
     @router.delete("/rules/{rule_id}", status_code=204, response_class=Response)
     def delete_rule(rule_id: RuleId) -> Response:

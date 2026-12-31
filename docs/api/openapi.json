@@ -112,6 +112,211 @@
         "title": "AlertsOut",
         "type": "object"
       },
+      "AllOf": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "all_of": "#/components/schemas/AllOf",
+                  "any_of": "#/components/schemas/AnyOf",
+                  "event": "#/components/schemas/EventNode",
+                  "sequence": "#/components/schemas/SequenceNode",
+                  "window": "#/components/schemas/WindowNode"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/EventNode"
+                },
+                {
+                  "$ref": "#/components/schemas/SequenceNode"
+                },
+                {
+                  "$ref": "#/components/schemas/WindowNode"
+                },
+                {
+                  "$ref": "#/components/schemas/AllOf"
+                },
+                {
+                  "$ref": "#/components/schemas/AnyOf"
+                }
+              ]
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "kind": {
+            "const": "all_of",
+            "default": "all_of",
+            "title": "Kind",
+            "type": "string"
+          },
+          "within_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Within Ms"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "AllOf",
+        "type": "object"
+      },
+      "And": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "and": "#/components/schemas/And",
+                  "cmp": "#/components/schemas/Cmp",
+                  "not": "#/components/schemas/Not",
+                  "or": "#/components/schemas/Or"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Cmp"
+                },
+                {
+                  "$ref": "#/components/schemas/And"
+                },
+                {
+                  "$ref": "#/components/schemas/Or"
+                },
+                {
+                  "$ref": "#/components/schemas/Not"
+                }
+              ]
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "kind": {
+            "const": "and",
+            "default": "and",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "And",
+        "type": "object"
+      },
+      "AnyOf": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "all_of": "#/components/schemas/AllOf",
+                  "any_of": "#/components/schemas/AnyOf",
+                  "event": "#/components/schemas/EventNode",
+                  "sequence": "#/components/schemas/SequenceNode",
+                  "window": "#/components/schemas/WindowNode"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/EventNode"
+                },
+                {
+                  "$ref": "#/components/schemas/SequenceNode"
+                },
+                {
+                  "$ref": "#/components/schemas/WindowNode"
+                },
+                {
+                  "$ref": "#/components/schemas/AllOf"
+                },
+                {
+                  "$ref": "#/components/schemas/AnyOf"
+                }
+              ]
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "kind": {
+            "const": "any_of",
+            "default": "any_of",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "AnyOf",
+        "type": "object"
+      },
+      "Cmp": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "kind": {
+            "const": "cmp",
+            "default": "cmp",
+            "title": "Kind",
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              ">",
+              "<",
+              ">=",
+              "<=",
+              "==",
+              "!=",
+              "between",
+              "in",
+              "contains",
+              "starts_with",
+              "ends_with",
+              "regex",
+              "exists"
+            ],
+            "title": "Op",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Ref"
+              },
+              {}
+            ],
+            "default": null,
+            "title": "Value"
+          }
+        },
+        "required": [
+          "field",
+          "op"
+        ],
+        "title": "Cmp",
+        "type": "object"
+      },
       "DryRunBody": {
         "additionalProperties": false,
         "properties": {
@@ -134,7 +339,15 @@
             "title": "Final Watermark Ms"
           },
           "rule": {
-            "title": "Rule"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `\"upgraded_from\": 2`."
           },
           "rule_id": {
             "anyOf": [
@@ -236,6 +449,70 @@
         "title": "EventBatch",
         "type": "object"
       },
+      "EventNode": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Alias"
+          },
+          "kind": {
+            "const": "event",
+            "default": "event",
+            "title": "Kind",
+            "type": "string"
+          },
+          "stream": {
+            "default": "default",
+            "title": "Stream",
+            "type": "string"
+          },
+          "where": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "and": "#/components/schemas/And",
+                    "cmp": "#/components/schemas/Cmp",
+                    "not": "#/components/schemas/Not",
+                    "or": "#/components/schemas/Or"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Cmp"
+                  },
+                  {
+                    "$ref": "#/components/schemas/And"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Or"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Not"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Where"
+          }
+        },
+        "title": "EventNode",
+        "type": "object"
+      },
       "ExplainBody": {
         "additionalProperties": false,
         "properties": {
@@ -249,7 +526,8 @@
             "type": "string"
           },
           "rule": {
-            "title": "Rule"
+            "$ref": "#/components/schemas/Rule",
+            "description": "A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `\"upgraded_from\": 2`."
           }
         },
         "required": [
@@ -277,6 +555,10 @@
           "summary": {
             "title": "Summary",
             "type": "string"
+          },
+          "upgraded_from": {
+            "title": "Upgraded From",
+            "type": "integer"
           }
         },
         "required": [
@@ -374,6 +656,168 @@
         "title": "LimitsOut",
         "type": "object"
       },
+      "Not": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "discriminator": {
+              "mapping": {
+                "and": "#/components/schemas/And",
+                "cmp": "#/components/schemas/Cmp",
+                "not": "#/components/schemas/Not",
+                "or": "#/components/schemas/Or"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Cmp"
+              },
+              {
+                "$ref": "#/components/schemas/And"
+              },
+              {
+                "$ref": "#/components/schemas/Or"
+              },
+              {
+                "$ref": "#/components/schemas/Not"
+              }
+            ],
+            "title": "Item"
+          },
+          "kind": {
+            "const": "not",
+            "default": "not",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "title": "Not",
+        "type": "object"
+      },
+      "Or": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "and": "#/components/schemas/And",
+                  "cmp": "#/components/schemas/Cmp",
+                  "not": "#/components/schemas/Not",
+                  "or": "#/components/schemas/Or"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Cmp"
+                },
+                {
+                  "$ref": "#/components/schemas/And"
+                },
+                {
+                  "$ref": "#/components/schemas/Or"
+                },
+                {
+                  "$ref": "#/components/schemas/Not"
+                }
+              ]
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "kind": {
+            "const": "or",
+            "default": "or",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Or",
+        "type": "object"
+      },
+      "Quantifier": {
+        "additionalProperties": false,
+        "properties": {
+          "greedy": {
+            "default": true,
+            "title": "Greedy",
+            "type": "boolean"
+          },
+          "max": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 1,
+            "title": "Max"
+          },
+          "max_run_events": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Run Events"
+          },
+          "min": {
+            "default": 1,
+            "title": "Min",
+            "type": "integer"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "and": "#/components/schemas/And",
+                    "cmp": "#/components/schemas/Cmp",
+                    "not": "#/components/schemas/Not",
+                    "or": "#/components/schemas/Or"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Cmp"
+                  },
+                  {
+                    "$ref": "#/components/schemas/And"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Or"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Not"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Until"
+          }
+        },
+        "title": "Quantifier",
+        "type": "object"
+      },
       "ReadyOut": {
         "properties": {
           "ready": {
@@ -385,6 +829,20 @@
           "ready"
         ],
         "title": "ReadyOut",
+        "type": "object"
+      },
+      "Ref": {
+        "additionalProperties": false,
+        "properties": {
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "title": "Ref",
         "type": "object"
       },
       "Rejection": {
@@ -405,8 +863,129 @@
         "title": "Rejection",
         "type": "object"
       },
+      "Rule": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_lateness_ms": {
+            "default": 0,
+            "title": "Allowed Lateness Ms",
+            "type": "integer"
+          },
+          "cooldown_ms": {
+            "default": 0,
+            "title": "Cooldown Ms",
+            "type": "integer"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "ir_version": {
+            "const": 3,
+            "default": 3,
+            "title": "Ir Version",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "partition_by": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Partition By",
+            "type": "array"
+          },
+          "pattern": {
+            "discriminator": {
+              "mapping": {
+                "all_of": "#/components/schemas/AllOf",
+                "any_of": "#/components/schemas/AnyOf",
+                "event": "#/components/schemas/EventNode",
+                "sequence": "#/components/schemas/SequenceNode",
+                "window": "#/components/schemas/WindowNode"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EventNode"
+              },
+              {
+                "$ref": "#/components/schemas/SequenceNode"
+              },
+              {
+                "$ref": "#/components/schemas/WindowNode"
+              },
+              {
+                "$ref": "#/components/schemas/AllOf"
+              },
+              {
+                "$ref": "#/components/schemas/AnyOf"
+              }
+            ],
+            "title": "Pattern"
+          },
+          "severity": {
+            "default": "info",
+            "enum": [
+              "info",
+              "warning",
+              "critical"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "skip": {
+            "default": "skip_past_last",
+            "enum": [
+              "no_skip",
+              "skip_past_last",
+              "skip_to_next"
+            ],
+            "title": "Skip",
+            "type": "string"
+          },
+          "tags": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "time_semantics": {
+            "default": "processing",
+            "enum": [
+              "processing",
+              "event"
+            ],
+            "title": "Time Semantics",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "pattern"
+        ],
+        "title": "Rule",
+        "type": "object"
+      },
       "RuleChangeOut": {
-        "description": "The answer of a rule change: ``rules_position`` is the offset after the change in the rules\ntopic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing\nwas written there, or there is no rules topic.",
+        "description": "The answer of a rule change: ``rules_position`` is the offset after the change in the rules\ntopic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing\nwas written there, or there is no rules topic. ``upgraded_from``: 2 when the body was a rule\nof format 2, which was upgraded; absent for a body of format 3.",
         "properties": {
           "created_at_ms": {
             "title": "Created At Ms",
@@ -458,6 +1037,10 @@
             "title": "Updated At Ms",
             "type": "integer"
           },
+          "upgraded_from": {
+            "title": "Upgraded From",
+            "type": "integer"
+          },
           "version": {
             "title": "Version",
             "type": "integer"
@@ -502,6 +1085,84 @@
           "next_after"
         ],
         "title": "RuleListOut",
+        "type": "object"
+      },
+      "SequenceNode": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "sequence",
+            "default": "sequence",
+            "title": "Kind",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "within_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Within Ms"
+          }
+        },
+        "required": [
+          "steps"
+        ],
+        "title": "SequenceNode",
+        "type": "object"
+      },
+      "Step": {
+        "additionalProperties": false,
+        "properties": {
+          "contiguity": {
+            "default": "relaxed",
+            "enum": [
+              "strict",
+              "relaxed",
+              "any"
+            ],
+            "title": "Contiguity",
+            "type": "string"
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventNode"
+          },
+          "mode": {
+            "default": "match",
+            "enum": [
+              "match",
+              "not"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "quantifier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Quantifier"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "title": "Step",
         "type": "object"
       },
       "StoredRuleOut": {
@@ -658,6 +1319,10 @@
               }
             ],
             "title": "Rule"
+          },
+          "upgraded_from": {
+            "title": "Upgraded From",
+            "type": "integer"
           },
           "valid": {
             "title": "Valid",
@@ -868,6 +1533,150 @@
           "webhooks"
         ],
         "title": "WebhooksOut",
+        "type": "object"
+      },
+      "WindowNode": {
+        "additionalProperties": false,
+        "properties": {
+          "agg": {
+            "title": "Agg",
+            "type": "string"
+          },
+          "emit": {
+            "default": "on_close",
+            "enum": [
+              "on_close",
+              "every_event"
+            ],
+            "title": "Emit",
+            "type": "string"
+          },
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "kind": {
+            "const": "window",
+            "default": "window",
+            "title": "Kind",
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              ">",
+              "<",
+              ">=",
+              "<=",
+              "==",
+              "!=",
+              "between",
+              "in",
+              "contains",
+              "starts_with",
+              "ends_with",
+              "regex",
+              "exists"
+            ],
+            "title": "Op",
+            "type": "string"
+          },
+          "stream": {
+            "default": "default",
+            "title": "Stream",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value"
+          },
+          "where": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "and": "#/components/schemas/And",
+                    "cmp": "#/components/schemas/Cmp",
+                    "not": "#/components/schemas/Not",
+                    "or": "#/components/schemas/Or"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Cmp"
+                  },
+                  {
+                    "$ref": "#/components/schemas/And"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Or"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Not"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Where"
+          },
+          "window": {
+            "$ref": "#/components/schemas/WindowSpec"
+          }
+        },
+        "required": [
+          "window",
+          "field",
+          "agg",
+          "op",
+          "value"
+        ],
+        "title": "WindowNode",
+        "type": "object"
+      },
+      "WindowSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "gap_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Gap Ms"
+          },
+          "size_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Size Ms"
+          },
+          "type": {
+            "enum": [
+              "tumbling",
+              "sliding",
+              "session"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "WindowSpec",
         "type": "object"
       }
     },
@@ -1953,15 +2762,17 @@
         ]
       },
       "post": {
+        "description": "Store a rule of format 3, or of format 2, which is upgraded: the answer then says\n``\"upgraded_from\": 2``.",
         "operationId": "create_rule_v2_rules_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "title": "Payload"
+                "$ref": "#/components/schemas/Rule"
               }
             }
           },
+          "description": "A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `\"upgraded_from\": 2`.",
           "required": true
         },
         "responses": {
@@ -2080,16 +2891,17 @@
     },
     "/v2/rules/validate": {
       "post": {
-        "description": "Never stores or deploys; reports problems in ``errors`` instead of failing.",
+        "description": "Never stores or deploys; reports problems in ``errors`` instead of failing. A rule of\nformat 2 is upgraded: ``rule`` is format 3 and ``\"upgraded_from\": 2`` says so.",
         "operationId": "validate_rule_v2_rules_validate_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "title": "Payload"
+                "$ref": "#/components/schemas/Rule"
               }
             }
           },
+          "description": "A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `\"upgraded_from\": 2`.",
           "required": true
         },
         "responses": {
@@ -2410,7 +3222,7 @@
         ]
       },
       "put": {
-        "description": "Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from\nthe stored rule, only if it has not changed since: else 409 ``version_conflict``.",
+        "description": "Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from\nthe stored rule, only if it has not changed since: else 409 ``version_conflict``. A body\nof format 2 is upgraded, as on create.",
         "operationId": "replace_rule_v2_rules__rule_id__put",
         "parameters": [
           {
@@ -2464,10 +3276,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "title": "Payload"
+                "$ref": "#/components/schemas/Rule"
               }
             }
           },
+          "description": "A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `\"upgraded_from\": 2`.",
           "required": true
         },
         "responses": {

@@ -4,3 +4,4 @@
 *.ico binary
 # The built web console is committed byte for byte: CI compares it with a fresh build.
 patternstudio/api/ui/** -text
+*.sqlite binary

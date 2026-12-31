@@ -46,7 +46,7 @@ from patternstudio.api.config_writer import (
     WriterUnavailable,
 )
 from patternstudio.api.store import UnreadableRule
-from patternstudio.ir.models import Rule
+from patternstudio.ir.upgrade import upgrade
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 
 log = logging.getLogger("patternstudio.api")
@@ -363,8 +363,9 @@ def _record_of(head: RuleHead) -> tuple[bytes | None, bool]:
 def _equal(found: bytes | None, expected: bytes | None) -> bool:
     if found is None or expected is None or found == expected:
         return found == expected
-    try:  # another release may write fields that this one does not know, or leave some out
-        return Rule.model_validate(json.loads(found)).model_dump_json().encode() == expected
+    try:  # another release may write fields that this one does not know, or leave some out,
+        # or the format 2 of 2.x: equal once upgraded
+        return upgrade(json.loads(found)).model_dump_json().encode() == expected
     except (ValueError, RecursionError):
         return False
 

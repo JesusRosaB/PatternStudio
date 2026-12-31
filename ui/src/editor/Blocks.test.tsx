@@ -302,3 +302,15 @@ test("every pattern can become every other kind, and keeps what fits", () => {
   const group = convert(convert(RULE, ["pattern"], "all_of"), ["pattern"], "any_of");
   expect(group.pattern).toEqual({ kind: "any_of", items: [event] });
 });
+
+test("a window alerts when it closes, a sliding one at every event", async () => {
+  const { user } = await openRule(withPattern(newNode("window")));
+  expect(at("emit")).toBe("on_close");
+  await user.selectOptions(screen.getByLabelText("Alerts"), "every_event");
+  expect(at("emit")).toBe("every_event");
+  await user.selectOptions(screen.getByLabelText("Kind of window"), "sliding");
+  expect([at("emit"), screen.queryByLabelText("Alerts")]).toEqual(["every_event", null]);
+  await user.selectOptions(screen.getByLabelText("Kind of window"), "session");
+  expect(at("emit")).toBe("on_close");
+  expect(isRule(loadDraft())).toBe(true);
+});

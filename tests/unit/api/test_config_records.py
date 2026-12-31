@@ -34,6 +34,7 @@ from patternstudio.api.streams import StreamSchema
 
 def document(rule_id: str = "r1", **kw: Any) -> dict[str, Any]:
     data: dict[str, Any] = {
+        "ir_version": 3,
         "id": rule_id,
         "name": f"name-{rule_id} ünï ✓",
         "severity": "warning",

@@ -14,7 +14,7 @@ export const fail = (status: number, code: string, details: unknown = null) =>
   json({ error: { code, message: `${code} message`, details } }, status);
 
 export const RULE: Rule = {
-  ir_version: 2,
+  ir_version: 3,
   id: "hot",
   name: "Too hot",
   description: "",
@@ -32,7 +32,6 @@ export const RULE: Rule = {
   allowed_lateness_ms: 0,
   skip: "skip_past_last",
   cooldown_ms: 0,
-  output: null,
 };
 
 export const storedOut = (rule: unknown, version = 1, updated = 1000) => ({

@@ -1,0 +1,426 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "device": "d2",
+    "temp": 85
+   },
+   "stream": "sensors",
+   "ts_ms": 24000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 92
+   },
+   "stream": "sensors",
+   "ts_ms": 28000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 99
+   },
+   "stream": "sensors",
+   "ts_ms": 32000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 20
+   },
+   "stream": "sensors",
+   "ts_ms": 36000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 65
+   },
+   "stream": "sensors",
+   "ts_ms": 40000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 75
+   },
+   "stream": "sensors",
+   "ts_ms": 44000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 88
+   },
+   "stream": "sensors",
+   "ts_ms": 48000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 91
+   },
+   "stream": "sensors",
+   "ts_ms": 52000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 50
+   },
+   "stream": "sensors",
+   "ts_ms": 56000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 45
+   },
+   "stream": "sensors",
+   "ts_ms": 60000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "device": "d2",
+    "temp": 40
+   },
+   "stream": "sensors",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 55
+   },
+   "stream": "sensors",
+   "ts_ms": 4000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 60
+   },
+   "stream": "sensors",
+   "ts_ms": 8000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 95
+   },
+   "stream": "sensors",
+   "ts_ms": 12000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 70
+   },
+   "stream": "sensors",
+   "ts_ms": 16000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 30
+   },
+   "stream": "sensors",
+   "ts_ms": 20000
+  }
+ ],
+ "final_watermark_ms": 180000,
+ "first_event_number": 6,
+ "matches_after": [
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 61.666666666666664
+   },
+   "event_ids": [
+    "t:0:6"
+   ],
+   "match_id": "f1d86479d08b2c7bda7ea0753a5b8e765e96ca5d",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 24000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 69.0
+   },
+   "event_ids": [
+    "t:0:7"
+   ],
+   "match_id": "436cf2e7ae1022e21419f0f1e6505993911eb54f",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 28000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 92.0
+   },
+   "event_ids": [
+    "t:0:8"
+   ],
+   "match_id": "2b271b61436c631b782980d180b6d25c4fe4432e",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 32000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 70.33333333333333
+   },
+   "event_ids": [
+    "t:0:9"
+   ],
+   "match_id": "41b62e2b7e19f0215c90b06d16cb295a064bafad",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 36000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 61.333333333333336
+   },
+   "event_ids": [
+    "t:0:10"
+   ],
+   "match_id": "82f4cb558c65721ba91fdf8598337f9d833a3507",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 40000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 53.333333333333336
+   },
+   "event_ids": [
+    "t:0:11"
+   ],
+   "match_id": "89689662a88713718c47836525cbe4d4efa986d5",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 44000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 76.0
+   },
+   "event_ids": [
+    "t:0:12"
+   ],
+   "match_id": "6b2944b7bb869449599fb076d2e4bb1e1784a408",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 48000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 84.66666666666667
+   },
+   "event_ids": [
+    "t:0:13"
+   ],
+   "match_id": "63211c1caa474afde512e310399c29f34c0ad720",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 52000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 76.33333333333333
+   },
+   "event_ids": [
+    "t:0:14"
+   ],
+   "match_id": "49010f33677515dc5c6123995a5b5fd4759a5a23",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 56000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 62.0
+   },
+   "event_ids": [
+    "t:0:15"
+   ],
+   "match_id": "f1bd8311433082008d2943fbf92bdcf8a29e9a41",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 60000
+  }
+ ],
+ "matches_before": [
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 51.666666666666664
+   },
+   "event_ids": [
+    "t:0:2"
+   ],
+   "match_id": "c175e9749dc685c8bd15deee1798e8042d41044a",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 8000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 70.0
+   },
+   "event_ids": [
+    "t:0:3"
+   ],
+   "match_id": "6a22e836af1cbf0b03b2c2f1f8390d30abd3bc79",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 12000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 75.0
+   },
+   "event_ids": [
+    "t:0:4"
+   ],
+   "match_id": "9786f23344617f52cb655de5224d89fec2d7f5cd",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 16000
+  },
+  {
+   "details": {
+    "agg": "avg",
+    "count": 3,
+    "value": 65.0
+   },
+   "event_ids": [
+    "t:0:5"
+   ],
+   "match_id": "ecd9aab8eb6bad123e679f9a706c48efa0b020f9",
+   "partition_key": [],
+   "rule_id": "r-slide",
+   "ts_ms": 20000
+  }
+ ],
+ "rule": {
+  "id": "r-slide",
+  "ir_version": 2,
+  "name": "name r-slide",
+  "pattern": {
+   "agg": "avg",
+   "field": "temp",
+   "kind": "window",
+   "op": ">",
+   "stream": "sensors",
+   "value": 50,
+   "window": {
+    "size_ms": 10000,
+    "type": "sliding"
+   }
+  }
+ },
+ "snapshot": {
+  "partitions": {
+   "r-slide": [
+    {
+     "key": [],
+     "last_match_ts": 20000,
+     "last_seen_ts": 20000,
+     "state": {
+      "at": 20000,
+      "history": [
+       [
+        8000,
+        60.0
+       ],
+       [
+        12000,
+        95.0
+       ],
+       [
+        16000,
+        70.0
+       ],
+       [
+        20000,
+        30.0
+       ]
+      ]
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-slide",
+    "ir_version": 2,
+    "name": "name r-slide",
+    "output": null,
+    "partition_by": [],
+    "pattern": {
+     "agg": "avg",
+     "field": "temp",
+     "kind": "window",
+     "op": ">",
+     "stream": "sensors",
+     "value": 50,
+     "where": null,
+     "window": {
+      "gap_ms": null,
+      "size_ms": 10000,
+      "type": "sliding"
+     }
+    },
+    "severity": "info",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 6,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 4,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

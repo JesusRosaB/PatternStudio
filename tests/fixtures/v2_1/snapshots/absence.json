@@ -1,0 +1,366 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "order": "o5"
+   },
+   "stream": "orders",
+   "ts_ms": 100000
+  },
+  {
+   "event": {
+    "order": "o5"
+   },
+   "stream": "payments",
+   "ts_ms": 105000
+  },
+  {
+   "event": {
+    "order": "o6"
+   },
+   "stream": "orders",
+   "ts_ms": 120000
+  },
+  {
+   "event": {
+    "order": "o7"
+   },
+   "stream": "orders",
+   "ts_ms": 140000
+  },
+  {
+   "event": {
+    "order": "o7"
+   },
+   "stream": "payments",
+   "ts_ms": 145000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "order": "o0"
+   },
+   "stream": "orders",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "order": "o1"
+   },
+   "stream": "orders",
+   "ts_ms": 20000
+  },
+  {
+   "event": {
+    "order": "o1"
+   },
+   "stream": "payments",
+   "ts_ms": 25000
+  },
+  {
+   "event": {
+    "order": "o2"
+   },
+   "stream": "orders",
+   "ts_ms": 40000
+  },
+  {
+   "event": {
+    "order": "o3"
+   },
+   "stream": "orders",
+   "ts_ms": 60000
+  },
+  {
+   "event": {
+    "order": "o3"
+   },
+   "stream": "payments",
+   "ts_ms": 65000
+  },
+  {
+   "event": {
+    "order": "o4"
+   },
+   "stream": "orders",
+   "ts_ms": 80000
+  }
+ ],
+ "final_watermark_ms": 265000,
+ "first_event_number": 7,
+ "matches_after": [
+  {
+   "details": {
+    "absent": true,
+    "duration_ms": 30000
+   },
+   "event_ids": [
+    "t:0:0"
+   ],
+   "match_id": "408e9168c8f3ce03130a88349e38b52a4b278b0f",
+   "partition_key": [
+    "o0"
+   ],
+   "rule_id": "r-absence",
+   "ts_ms": 30000
+  },
+  {
+   "details": {
+    "absent": true,
+    "duration_ms": 30000
+   },
+   "event_ids": [
+    "t:0:3"
+   ],
+   "match_id": "befa071968c5f3b26672851e1c84bc99a3b69b77",
+   "partition_key": [
+    "o2"
+   ],
+   "rule_id": "r-absence",
+   "ts_ms": 70000
+  },
+  {
+   "details": {
+    "absent": true,
+    "duration_ms": 30000
+   },
+   "event_ids": [
+    "t:0:6"
+   ],
+   "match_id": "949f4092199ecbec194c265987efb04634be76bb",
+   "partition_key": [
+    "o4"
+   ],
+   "rule_id": "r-absence",
+   "ts_ms": 110000
+  },
+  {
+   "details": {
+    "absent": true,
+    "duration_ms": 30000
+   },
+   "event_ids": [
+    "t:0:9"
+   ],
+   "match_id": "99ab3354220bcb64c5d99ab59916c3e58b93eed7",
+   "partition_key": [
+    "o6"
+   ],
+   "rule_id": "r-absence",
+   "ts_ms": 150000
+  }
+ ],
+ "matches_before": [],
+ "rule": {
+  "id": "r-absence",
+  "ir_version": 2,
+  "name": "name r-absence",
+  "partition_by": [
+   "order"
+  ],
+  "pattern": {
+   "kind": "sequence",
+   "steps": [
+    {
+     "event": {
+      "alias": "order",
+      "kind": "event",
+      "stream": "orders"
+     }
+    },
+    {
+     "event": {
+      "kind": "event",
+      "stream": "payments"
+     },
+     "mode": "not"
+    }
+   ],
+   "within_ms": 30000
+  }
+ },
+ "snapshot": {
+  "partitions": {
+   "r-absence": [
+    {
+     "key": [
+      "o0"
+     ],
+     "last_match_ts": null,
+     "last_seen_ts": 0,
+     "state": {
+      "runs": [
+       {
+        "count": 0,
+        "end_ts": 0,
+        "events": {
+         "order": [
+          {
+           "order": "o0"
+          }
+         ]
+        },
+        "fresh": true,
+        "ids": {
+         "order": [
+          "t:0:0"
+         ]
+        },
+        "last_seq": 1,
+        "last_ts": 0,
+        "pending": true,
+        "start_seq": 1,
+        "start_ts": 0,
+        "step": 1,
+        "ts": {
+         "order": [
+          0
+         ]
+        }
+       }
+      ],
+      "seq": 1
+     }
+    },
+    {
+     "key": [
+      "o2"
+     ],
+     "last_match_ts": null,
+     "last_seen_ts": 40000,
+     "state": {
+      "runs": [
+       {
+        "count": 0,
+        "end_ts": 40000,
+        "events": {
+         "order": [
+          {
+           "order": "o2"
+          }
+         ]
+        },
+        "fresh": true,
+        "ids": {
+         "order": [
+          "t:0:3"
+         ]
+        },
+        "last_seq": 1,
+        "last_ts": 40000,
+        "pending": true,
+        "start_seq": 1,
+        "start_ts": 40000,
+        "step": 1,
+        "ts": {
+         "order": [
+          40000
+         ]
+        }
+       }
+      ],
+      "seq": 1
+     }
+    },
+    {
+     "key": [
+      "o4"
+     ],
+     "last_match_ts": null,
+     "last_seen_ts": 80000,
+     "state": {
+      "runs": [
+       {
+        "count": 0,
+        "end_ts": 80000,
+        "events": {
+         "order": [
+          {
+           "order": "o4"
+          }
+         ]
+        },
+        "fresh": true,
+        "ids": {
+         "order": [
+          "t:0:6"
+         ]
+        },
+        "last_seq": 1,
+        "last_ts": 80000,
+        "pending": true,
+        "start_seq": 1,
+        "start_ts": 80000,
+        "step": 1,
+        "ts": {
+         "order": [
+          80000
+         ]
+        }
+       }
+      ],
+      "seq": 1
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-absence",
+    "ir_version": 2,
+    "name": "name r-absence",
+    "output": null,
+    "partition_by": [
+     "order"
+    ],
+    "pattern": {
+     "kind": "sequence",
+     "steps": [
+      {
+       "contiguity": "relaxed",
+       "event": {
+        "alias": "order",
+        "kind": "event",
+        "stream": "orders",
+        "where": null
+       },
+       "mode": "match",
+       "quantifier": null
+      },
+      {
+       "contiguity": "relaxed",
+       "event": {
+        "alias": null,
+        "kind": "event",
+        "stream": "payments",
+        "where": null
+       },
+       "mode": "not",
+       "quantifier": null
+      }
+     ],
+     "within_ms": 30000
+    },
+    "severity": "info",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 7,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 0,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

@@ -173,7 +173,7 @@ def test_nan_in_output_rejected() -> None:
 def test_unsafe_regex_rejected_through_injected_validator() -> None:
     from patternstudio.api.context import ensure_safe_regex
     from patternstudio.api.errors import ApiError
-    from patternstudio.api.schemas import parse_rule_payload
+    from patternstudio.api.schemas import parse_rule_body
     from patternstudio.api.settings import Settings
     from patternstudio.nl.provider import RuleRejected
 
@@ -181,7 +181,7 @@ def test_unsafe_regex_rejected_through_injected_validator() -> None:
 
     def validator(payload: dict[str, Any]) -> Rule:
         try:
-            rule = parse_rule_payload(payload, settings)
+            rule, _ = parse_rule_body(payload, settings)
             ensure_safe_regex(rule, settings)
         except ApiError as exc:
             raise RuleRejected([exc.message]) from None
@@ -203,7 +203,7 @@ def test_unsafe_regex_rejected_through_injected_validator() -> None:
 def test_deeply_nested_output_rejected_fast() -> None:
     from patternstudio.api.context import ensure_safe_regex
     from patternstudio.api.errors import ApiError
-    from patternstudio.api.schemas import parse_rule_payload
+    from patternstudio.api.schemas import parse_rule_body
     from patternstudio.api.settings import Settings
     from patternstudio.nl.provider import RuleRejected
 
@@ -211,7 +211,7 @@ def test_deeply_nested_output_rejected_fast() -> None:
 
     def validator(payload: dict[str, Any]) -> Rule:
         try:
-            rule = parse_rule_payload(payload, settings)
+            rule, _ = parse_rule_body(payload, settings)
             ensure_safe_regex(rule, settings)
         except ApiError as exc:
             raise RuleRejected([exc.message]) from None

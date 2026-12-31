@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from patternstudio.api.app import create_app
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.settings import Settings
-from patternstudio.ir import Rule
+from patternstudio.ir import Rule, upgrade
 from patternstudio.sdk import (
     ApiClientError,
     ApiConnectionError,
@@ -1143,6 +1143,29 @@ def test_a_retried_put_with_expected_version_that_meets_its_own_change_is_a_succ
         out = c.rules.replace(v2("r1", name="new"), expected_version=1)
     assert out["version"] == 2 and out["rule"]["name"] == "new"
     assert seen == [("PUT", "a.test"), ("PUT", "b.test"), ("GET", "b.test")]
+
+
+def test_a_retried_put_of_a_2_rule_that_meets_its_own_upgraded_change_is_a_success(
+    sleeps: Sleeps,
+) -> None:
+    """The server stores a body of format 2 upgraded (D1): the SDK compares it upgraded too."""
+    seen: list[tuple[str, str]] = []
+    document = v2("r1", name="new") | {
+        "ir_version": 2,
+        "pattern": {
+            "kind": "window",
+            "window": {"type": "tumbling", "size_ms": 1000},
+            "field": "t",
+            "agg": "count",
+            "op": ">",
+            "value": 2,
+        },
+    }
+    stored = upgrade(document).model_dump(mode="json")
+    assert stored["pattern"]["emit"] == "every_event"
+    with multi_client(conflict_on_retry(stored, seen), sleeps) as c:
+        out = c.rules.replace(document, expected_version=1)
+    assert out["version"] == 2 and out["rule"] == stored
 
 
 def test_a_retried_put_that_meets_another_change_is_the_conflict(sleeps: Sleeps) -> None:

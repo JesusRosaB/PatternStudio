@@ -132,6 +132,9 @@ function Result({ result }: { result: DryRun }) {
   );
 }
 
+/** The codes of a refused rule whose details name the places of its problems */
+const RULE_PROBLEMS = ["invalid_rule", "invalid_literal"];
+
 function Failure({ outcome, rule }: { outcome: Exclude<Outcome, { kind: "result" }>; rule: Rule }) {
   const t = useT();
   const lang = useLang();
@@ -145,7 +148,7 @@ function Failure({ outcome, rule }: { outcome: Exclude<Outcome, { kind: "result"
   }
   const { error } = outcome;
   const problems =
-    error.code === "invalid_rule" && Array.isArray(error.details)
+    RULE_PROBLEMS.includes(error.code) && Array.isArray(error.details)
       ? toProblems(t, rule, error.details as Record<string, string>[])
       : [];
   return (

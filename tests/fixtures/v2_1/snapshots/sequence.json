@@ -1,0 +1,306 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 25000
+  },
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 30000
+  },
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 35000
+  },
+  {
+   "event": {
+    "ok": true,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 40000
+  },
+  {
+   "event": {
+    "ok": true,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 45000
+  },
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 50000
+  },
+  {
+   "event": {
+    "ok": true,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 55000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 5000
+  },
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 10000
+  },
+  {
+   "event": {
+    "ok": true,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 15000
+  },
+  {
+   "event": {
+    "ok": false,
+    "user": "u1"
+   },
+   "stream": "logins",
+   "ts_ms": 20000
+  }
+ ],
+ "final_watermark_ms": 175000,
+ "first_event_number": 5,
+ "matches_after": [
+  {
+   "details": {
+    "duration_ms": 20000
+   },
+   "event_ids": [
+    "t:0:4",
+    "t:0:5",
+    "t:0:6",
+    "t:0:7",
+    "t:0:8"
+   ],
+   "match_id": "7748d697aebd13acb3ec00d28eb6c2ee994deed2",
+   "partition_key": [
+    "u1"
+   ],
+   "rule_id": "r-seq",
+   "ts_ms": 40000
+  }
+ ],
+ "matches_before": [
+  {
+   "details": {
+    "duration_ms": 15000
+   },
+   "event_ids": [
+    "t:0:0",
+    "t:0:1",
+    "t:0:2",
+    "t:0:3"
+   ],
+   "match_id": "3938d95d33599d30918e34d3b1c774c90e3eb4f0",
+   "partition_key": [
+    "u1"
+   ],
+   "rule_id": "r-seq",
+   "ts_ms": 15000
+  }
+ ],
+ "rule": {
+  "id": "r-seq",
+  "ir_version": 2,
+  "name": "name r-seq",
+  "partition_by": [
+   "user"
+  ],
+  "pattern": {
+   "kind": "sequence",
+   "steps": [
+    {
+     "event": {
+      "alias": "fail",
+      "kind": "event",
+      "stream": "logins",
+      "where": {
+       "field": "ok",
+       "kind": "cmp",
+       "op": "==",
+       "value": false
+      }
+     },
+     "quantifier": {
+      "max": null,
+      "min": 3
+     }
+    },
+    {
+     "event": {
+      "alias": "ok",
+      "kind": "event",
+      "stream": "logins",
+      "where": {
+       "field": "ok",
+       "kind": "cmp",
+       "op": "==",
+       "value": true
+      }
+     }
+    }
+   ],
+   "within_ms": 60000
+  }
+ },
+ "snapshot": {
+  "partitions": {
+   "r-seq": [
+    {
+     "key": [
+      "u1"
+     ],
+     "last_match_ts": null,
+     "last_seen_ts": 20000,
+     "state": {
+      "runs": [
+       {
+        "count": 1,
+        "end_ts": 20000,
+        "events": {
+         "fail": [
+          {
+           "ok": false,
+           "user": "u1"
+          }
+         ]
+        },
+        "fresh": true,
+        "ids": {
+         "fail": [
+          "t:0:4"
+         ]
+        },
+        "last_seq": 1,
+        "last_ts": 20000,
+        "pending": false,
+        "start_seq": 1,
+        "start_ts": 20000,
+        "step": 0,
+        "ts": {
+         "fail": [
+          20000
+         ]
+        }
+       }
+      ],
+      "seq": 1
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-seq",
+    "ir_version": 2,
+    "name": "name r-seq",
+    "output": null,
+    "partition_by": [
+     "user"
+    ],
+    "pattern": {
+     "kind": "sequence",
+     "steps": [
+      {
+       "contiguity": "relaxed",
+       "event": {
+        "alias": "fail",
+        "kind": "event",
+        "stream": "logins",
+        "where": {
+         "field": "ok",
+         "kind": "cmp",
+         "op": "==",
+         "value": false
+        }
+       },
+       "mode": "match",
+       "quantifier": {
+        "greedy": true,
+        "max": null,
+        "min": 3,
+        "until": null
+       }
+      },
+      {
+       "contiguity": "relaxed",
+       "event": {
+        "alias": "ok",
+        "kind": "event",
+        "stream": "logins",
+        "where": {
+         "field": "ok",
+         "kind": "cmp",
+         "op": "==",
+         "value": true
+        }
+       },
+       "mode": "match",
+       "quantifier": null
+      }
+     ],
+     "within_ms": 60000
+    },
+    "severity": "info",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 5,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 1,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

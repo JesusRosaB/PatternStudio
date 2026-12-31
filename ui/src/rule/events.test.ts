@@ -6,7 +6,7 @@ import { regexSample } from "./regex";
 import { fixture, fixtures } from "./test-rules";
 
 const NOW = 1_700_000_000_000;
-const BASE: Rule = { ir_version: 2, id: "r", name: "R", pattern: { kind: "event" } };
+const BASE: Rule = { ir_version: 3, id: "r", name: "R", pattern: { kind: "event" } };
 const ruleOf = (pattern: PatternNode, more: Partial<Rule> = {}): Rule => ({ ...BASE, pattern, ...more });
 const only = (where: Predicate, more: Partial<Rule> = {}) => {
   const { events, sure } = exampleEvents(ruleOf({ kind: "event", where }, more), NOW);

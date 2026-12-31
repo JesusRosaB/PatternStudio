@@ -7,6 +7,7 @@ import {
   type AllOf,
   type AnyOf,
   CONTIGUITIES,
+  EMITS,
   type EventNode,
   OPS,
   type Path,
@@ -290,9 +291,21 @@ function WindowFields({ node, path }: { node: WindowNode; path: Path }) {
             const { size_ms = null, gap_ms = null } = node.window;
             const ms = size_ms ?? gap_ms ?? 60_000;
             const sizes = next === "session" ? { size_ms: null, gap_ms: ms } : { size_ms: ms, gap_ms: null };
-            edit(setAt(rule, [...path, "window"], { ...node.window, type: next, ...sizes }));
+            // a sliding window alerts at every event only; leaving it, the window alerts when it closes
+            const emit = next === "sliding" ? "every_event" : type === "sliding" ? "on_close" : node.emit;
+            const window = { ...node.window, type: next, ...sizes };
+            const changed = setAt(setAt(rule, [...path, "window"], window), [...path, "emit"], emit);
+            edit(changed);
           }}
         />
+        {type !== "sliding" && (
+          <Select
+            label={t("window.emit")}
+            value={node.emit ?? "on_close"}
+            options={EMITS.map((value) => ({ value, label: t(`window.emit.${value}`) }))}
+            onChange={(emit) => edit(setAt(rule, [...path, "emit"], emit))}
+          />
+        )}
         <Duration
           label={t(type === "session" ? "window.gap" : "window.size")}
           value={node.window[length]}

@@ -211,4 +211,4 @@ def test_reasons_of_the_assistant_in_spanish() -> None:
     bad = '{"ir_version": 3, "pattern": {"kind": "sequence", "steps": []}}'
     c, _ = mk_ai(Fake(bad), ai_max_attempts=1)
     out = c.post("/v2/ai-generate", json={"text": "hola"}, headers=ES).json()
-    assert out["errors"] == ["$: La secuencia no tiene pasos."]
+    assert out["errors"] == ["pattern.steps: La secuencia no tiene pasos."]

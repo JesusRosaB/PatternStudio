@@ -1,0 +1,333 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "open": false
+   },
+   "stream": "doors",
+   "ts_ms": 35000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 41000
+  },
+  {
+   "event": {
+    "open": true
+   },
+   "stream": "doors",
+   "ts_ms": 42000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 42000
+  },
+  {
+   "event": {
+    "open": false
+   },
+   "stream": "doors",
+   "ts_ms": 49000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 52000
+  },
+  {
+   "event": {
+    "open": true
+   },
+   "stream": "doors",
+   "ts_ms": 56000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 62000
+  },
+  {
+   "event": {
+    "open": false
+   },
+   "stream": "doors",
+   "ts_ms": 63000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 63000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "open": true
+   },
+   "stream": "doors",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "open": false
+   },
+   "stream": "doors",
+   "ts_ms": 7000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 10000
+  },
+  {
+   "event": {
+    "open": true
+   },
+   "stream": "doors",
+   "ts_ms": 14000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 20000
+  },
+  {
+   "event": {
+    "open": false
+   },
+   "stream": "doors",
+   "ts_ms": 21000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 21000
+  },
+  {
+   "event": {
+    "open": true
+   },
+   "stream": "doors",
+   "ts_ms": 28000
+  },
+  {
+   "event": {
+    "zone": "a"
+   },
+   "stream": "motion",
+   "ts_ms": 31000
+  }
+ ],
+ "final_watermark_ms": 183000,
+ "first_event_number": 10,
+ "matches_after": [
+  {
+   "details": {
+    "branches": 2,
+    "duration_ms": 1000
+   },
+   "event_ids": [
+    "t:0:11"
+   ],
+   "match_id": "460c5795fbec7b7855875387ac8d75d170f58eee",
+   "partition_key": [],
+   "rule_id": "r-join",
+   "ts_ms": 42000
+  },
+  {
+   "details": {
+    "branches": 2,
+    "duration_ms": 4000
+   },
+   "event_ids": [
+    "t:0:15"
+   ],
+   "match_id": "1fbe68799e7cfcd540974181cb94b4b62f0060eb",
+   "partition_key": [],
+   "rule_id": "r-join",
+   "ts_ms": 56000
+  }
+ ],
+ "matches_before": [
+  {
+   "details": {
+    "branches": 2,
+    "duration_ms": 0
+   },
+   "event_ids": [
+    "t:0:1"
+   ],
+   "match_id": "e7e5aa5ed9a6431296affe74f084ff5559496e07",
+   "partition_key": [],
+   "rule_id": "r-join",
+   "ts_ms": 0
+  },
+  {
+   "details": {
+    "branches": 2,
+    "duration_ms": 4000
+   },
+   "event_ids": [
+    "t:0:3"
+   ],
+   "match_id": "252bd34b1c3ca5f9e7c4cbc0d7b7d20bea03da82",
+   "partition_key": [],
+   "rule_id": "r-join",
+   "ts_ms": 14000
+  },
+  {
+   "details": {
+    "branches": 2,
+    "duration_ms": 7000
+   },
+   "event_ids": [
+    "t:0:7"
+   ],
+   "match_id": "7918becf46b835e8e1cb076361f1221305a9f554",
+   "partition_key": [],
+   "rule_id": "r-join",
+   "ts_ms": 28000
+  }
+ ],
+ "rule": {
+  "id": "r-join",
+  "ir_version": 2,
+  "name": "name r-join",
+  "pattern": {
+   "items": [
+    {
+     "kind": "event",
+     "stream": "doors",
+     "where": {
+      "field": "open",
+      "kind": "cmp",
+      "op": "==",
+      "value": true
+     }
+    },
+    {
+     "kind": "event",
+     "stream": "motion"
+    }
+   ],
+   "kind": "all_of",
+   "within_ms": 10000
+  }
+ },
+ "snapshot": {
+  "partitions": {
+   "r-join": [
+    {
+     "key": [],
+     "last_match_ts": null,
+     "last_seen_ts": 31000,
+     "state": {
+      "children": [
+       {},
+       {}
+      ],
+      "last": [
+       null,
+       {
+        "details": {},
+        "event_ids": {
+         "_": [
+          "t:0:9"
+         ]
+        },
+        "event_ts": {
+         "_": [
+          31000
+         ]
+        },
+        "events": {
+         "_": [
+          {
+           "zone": "a"
+          }
+         ]
+        },
+        "ts": 31000
+       }
+      ]
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-join",
+    "ir_version": 2,
+    "name": "name r-join",
+    "output": null,
+    "partition_by": [],
+    "pattern": {
+     "items": [
+      {
+       "alias": null,
+       "kind": "event",
+       "stream": "doors",
+       "where": {
+        "field": "open",
+        "kind": "cmp",
+        "op": "==",
+        "value": true
+       }
+      },
+      {
+       "alias": null,
+       "kind": "event",
+       "stream": "motion",
+       "where": null
+      }
+     ],
+     "kind": "all_of",
+     "within_ms": 10000
+    },
+    "severity": "info",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 10,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 3,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

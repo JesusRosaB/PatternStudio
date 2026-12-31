@@ -50,11 +50,11 @@ the error only. uvicorn's access log is off, because it would show query strings
 access log (logger ``patternstudio.api.access``, one JSON object per line, no prefix) has none.
 
 **Import and export.** ``serve --config-topic ... --import-db FILE`` imports the rules, versions and
-streams of a SQLite database of 2.0 at the start, once (:mod:`patternstudio.api.config_transfer`);
+streams of a SQLite database of 2.x at the start, once (:mod:`patternstudio.api.config_transfer`);
 the file is only read. Live rules of the rules topic that the file does not hold refuse the import,
 unless ``--import-allow-removals`` takes them away. ``export-db --bootstrap ... --config-topic TOPIC
-FILE`` writes the config topic into a new database that the API of 2.0 opens, and never over an
-existing file::
+FILE`` writes the config topic into a new database, never over an existing file. Its rules are in
+format 3; a rule that this release refuses is copied as it is stored, and the log lists it::
 
     python -m patternstudio.api export-db --bootstrap k1:9092 --config-topic patternstudio.config \\
         backup.db

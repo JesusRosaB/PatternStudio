@@ -109,6 +109,7 @@ export function newNode(kind: PatternKind): PatternNode {
         agg: "avg",
         op: ">",
         value: 0,
+        emit: "on_close",
       } satisfies WindowNode;
     case "all_of":
       return { kind, items: [newNode("event")], within_ms: null } satisfies AllOf;
@@ -120,7 +121,7 @@ export function newNode(kind: PatternKind): PatternNode {
 /** The rule an empty editor starts with: any event. The server refuses it until it has an `id`. */
 export function newRule(): Rule {
   return {
-    ir_version: 2,
+    ir_version: 3,
     id: "",
     name: "",
     description: "",
@@ -133,7 +134,6 @@ export function newRule(): Rule {
     allowed_lateness_ms: 0,
     skip: "skip_past_last",
     cooldown_ms: 0,
-    output: null,
   };
 }
 

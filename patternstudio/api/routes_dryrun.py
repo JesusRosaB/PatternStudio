@@ -11,7 +11,7 @@ from patternstudio.api.context import ApiContext, ensure_safe_regex, store_error
 from patternstudio.api.errors import ApiError
 from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.sandbox import DryRunSandbox
-from patternstudio.api.schemas import RULE_ID_PATTERN, parse_rule_payload
+from patternstudio.api.schemas import RULE_ID_PATTERN, parse_rule_body
 
 _INT64 = 2**63 - 1
 
@@ -55,11 +55,12 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
                 raise ApiError(422, "validation_error", "provide stream or streams, not both")
             if len(body.streams) != len(body.events):
                 raise ApiError(422, "validation_error", "streams must have one name per event")
+        upgraded = None
         if body.rule_id is not None:
             with store_errors():
                 rule = ctx.store.get(body.rule_id).rule
         else:
-            rule = parse_rule_payload(body.rule, ctx.settings)
+            rule, upgraded = parse_rule_body(body.rule, ctx.settings)
         ensure_safe_regex(rule, ctx.settings)
         out = sandbox.run(
             rule=rule.model_dump(mode="json"),
@@ -76,6 +77,8 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
         stats = out.get("stats")
         if isinstance(stats, dict) and isinstance(stats.get("hint"), str):
             stats["hint"] = translate(stats["hint"], lang)
+        if upgraded is not None:
+            out["upgraded_from"] = upgraded  # a rule of format 2 was upgraded
         return out
 
     return router

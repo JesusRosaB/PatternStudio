@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from patternstudio.api.errors import ApiError
-from patternstudio.api.schemas import parse_rule_payload
+from patternstudio.api.schemas import parse_rule_body
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore, SqliteRuleStore
 from patternstudio.api.streams import (
@@ -36,15 +36,15 @@ WINDOW: dict[str, Any] = window(
 
 def _err(payload: Any, settings: Settings = S) -> ApiError:
     with pytest.raises(ApiError) as ei:
-        parse_rule_payload(payload, settings)
+        parse_rule_body(payload, settings)
     return ei.value
 
 
 def test_event_and_window_payloads_parse() -> None:
-    assert parse_rule_payload(V2, S).id == "r1"
-    r = parse_rule_payload(WINDOW, S)
-    assert r.ir_version == 3 and r.partition_by == ["sensor_id"]
-    r = parse_rule_payload(WINDOW | {"partition_by": ["device"]}, S)
+    assert parse_rule_body(V2, S)[0].id == "r1"
+    r, upgraded = parse_rule_body(WINDOW, S)
+    assert r.ir_version == 3 and r.partition_by == ["sensor_id"] and upgraded is None
+    r, _ = parse_rule_body(WINDOW | {"partition_by": ["device"]}, S)
     assert r.partition_by == ["device"]
 
 
@@ -59,7 +59,7 @@ def test_unknown_format_and_non_object() -> None:
 def test_size_is_utf8_length_not_ascii_escaped() -> None:
     # 60 chars of "é" = 120 UTF-8 bytes (but 360 bytes ASCII-escaped): under a 300-byte cap
     payload = V2 | {"description": "é" * 60}
-    assert parse_rule_payload(payload, Settings(max_rule_bytes=300)).description == "é" * 60
+    assert parse_rule_body(payload, Settings(max_rule_bytes=300))[0].description == "é" * 60
 
 
 def test_oversize_413() -> None:
@@ -112,7 +112,7 @@ def test_bad_window_payloads_are_422() -> None:
 def test_bad_rule_id_rejected() -> None:
     assert _err(V2 | {"id": "has space"}).code == "invalid_rule"
     assert _err(V2 | {"id": "x" * 129}).code == "invalid_rule"
-    assert parse_rule_payload(V2 | {"id": "A-b_c.d:e"}, S).id == "A-b_c.d:e"
+    assert parse_rule_body(V2 | {"id": "A-b_c.d:e"}, S)[0].id == "A-b_c.d:e"
 
 
 @pytest.mark.parametrize("payload", [V2, WINDOW], ids=["event", "window"])
@@ -125,7 +125,7 @@ def test_rule_id_that_a_url_cannot_hold_is_refused(payload: dict[str, Any], rule
 
 def test_rule_id_of_other_dots_is_accepted() -> None:
     for rule_id in ("...", ".a", "a."):
-        assert parse_rule_payload(V2 | {"id": rule_id}, S).id == rule_id
+        assert parse_rule_body(V2 | {"id": rule_id}, S)[0].id == rule_id
 
 
 def test_deeply_nested_payload_is_422_not_crash() -> None:

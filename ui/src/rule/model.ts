@@ -1,6 +1,7 @@
 /**
- * The rule format (IR v2), field for field as in `patternstudio/ir/models.py`. Fields with a default
- * may be missing in a rule that a person wrote; the API returns all of them.
+ * The rule format 3, field for field as in `patternstudio/ir/models.py`. Fields with a default
+ * may be missing in a rule that a person wrote; the API returns all of them. The server also takes a
+ * rule of format 2 (2.x) and upgrades it; the console writes format 3 only.
  */
 import { isNumeric, type LosslessNumber } from "../api/json";
 
@@ -15,6 +16,7 @@ export const AGGREGATORS = [
 export const STEP_MODES = ["match", "not"] as const;
 export const CONTIGUITIES = ["strict", "relaxed", "any"] as const;
 export const WINDOW_TYPES = ["tumbling", "sliding", "session"] as const;
+export const EMITS = ["on_close", "every_event"] as const;
 export const SEVERITIES = ["info", "warning", "critical"] as const;
 export const TIME_SEMANTICS = ["processing", "event"] as const;
 export const SKIPS = ["no_skip", "skip_past_last", "skip_to_next"] as const;
@@ -26,6 +28,7 @@ export type Aggregator = (typeof AGGREGATORS)[number];
 export type StepMode = (typeof STEP_MODES)[number];
 export type Contiguity = (typeof CONTIGUITIES)[number];
 export type WindowType = (typeof WINDOW_TYPES)[number];
+export type Emit = (typeof EMITS)[number];
 export type Severity = (typeof SEVERITIES)[number];
 export type TimeSemantics = (typeof TIME_SEMANTICS)[number];
 export type Skip = (typeof SKIPS)[number];
@@ -81,6 +84,8 @@ export interface Quantifier {
   max?: Num | null;
   greedy?: boolean;
   until?: Predicate | null;
+  /** Of a repetition without `max`: how many events one run may hold. `null`: the server default. */
+  max_run_events?: Num | null;
 }
 
 export interface Step {
@@ -111,6 +116,8 @@ export interface WindowNode {
   agg: Aggregator;
   op: Op;
   value: Json;
+  /** When it alerts: once when the window closes, or at every event. A sliding window has only `every_event`. */
+  emit?: Emit;
 }
 
 export interface AllOf {
@@ -127,7 +134,7 @@ export interface AnyOf {
 export type PatternNode = EventNode | SequenceNode | WindowNode | AllOf | AnyOf;
 
 export interface Rule {
-  ir_version: 2;
+  ir_version: 3;
   id: string;
   name: string;
   description?: string;
@@ -140,7 +147,6 @@ export interface Rule {
   allowed_lateness_ms?: Num;
   skip?: Skip;
   cooldown_ms?: Num;
-  output?: { [key: string]: Json } | null;
 }
 
 type Check = (value: unknown) => boolean;
@@ -197,6 +203,7 @@ const step = shape({
       max: nullOr(isNumeric),
       greedy: missingOr(isBoolean),
       until: nullOr(isPredicate),
+      max_run_events: nullOr(isNumeric),
     }),
   ),
 });
@@ -216,13 +223,14 @@ const pattern = byKind({
     agg: oneOf(AGGREGATORS),
     op: oneOf(OPS),
     value: isPresent,
+    emit: missingOr(oneOf(EMITS)),
   }),
   all_of: shape({ items: listOf(isPattern), within_ms: nullOr(isNumeric) }),
   any_of: shape({ items: listOf(isPattern) }),
 });
 
 const rule = shape({
-  ir_version: oneOf([2]),
+  ir_version: oneOf([3]),
   id: isString,
   name: isString,
   description: missingOr(isString),
@@ -235,7 +243,6 @@ const rule = shape({
   allowed_lateness_ms: missingOr(isNumeric),
   skip: missingOr(oneOf(SKIPS)),
   cooldown_ms: missingOr(isNumeric),
-  output: nullOr(isObject),
 });
 
 /**

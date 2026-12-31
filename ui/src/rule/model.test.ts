@@ -12,6 +12,7 @@ import {
   type AnyOf,
   type Cmp,
   CONTIGUITIES,
+  EMITS,
   type EventNode,
   isRef,
   isRule,
@@ -85,6 +86,7 @@ test("the types and the choices are those of the Python model", () => {
     "Step.mode": STEP_MODES,
     "Step.contiguity": CONTIGUITIES,
     "WindowSpec.type": WINDOW_TYPES,
+    "WindowNode.emit": EMITS,
     "Rule.severity": SEVERITIES,
     "Rule.time_semantics": TIME_SEMANTICS,
     "Rule.skip": SKIPS,
@@ -104,9 +106,9 @@ test("a reference has only the key ref, with a text", () => {
 
 test("every fixture is a rule, also with only the fields that have no default", () => {
   for (const [id, rule] of Object.entries(fixtures())) expect(isRule(rule), id).toBe(true);
-  const small = '{"ir_version":2,"id":"a","name":"","pattern":{"kind":"event"}}';
+  const small = '{"ir_version":3,"id":"a","name":"","pattern":{"kind":"event"}}';
   expect(isRule(parseJson(small))).toBe(true);
-  for (const text of ["null", "[]", "1.0", "{}", small.replace("event", "x"), small.replace("2", "3")]) {
+  for (const text of ["null", "[]", "1.0", "{}", small.replace("event", "x"), small.replace("3", "2"), small.replace("3", "4")]) {
     expect(isRule(parseJson(text)), text).toBe(false);
   }
 });
@@ -133,14 +135,14 @@ test("whatever isRule accepts can be drawn", () => {
 
 test("a window needs a value, which can be null", () => {
   const window = (rest: string) =>
-    parseJson(`{"ir_version":2,"id":"a","name":"","pattern":{"kind":"window","field":"f",
+    parseJson(`{"ir_version":3,"id":"a","name":"","pattern":{"kind":"window","field":"f",
       "agg":"avg","op":">","window":{"type":"tumbling","size_ms":1000}${rest}}}`);
   expect(isRule(window(""))).toBe(false);
   expect(isRule(window(',"value":null'))).toBe(true);
 });
 
 test("readRule fills in the kind that the event of a step may leave out", () => {
-  const text = `{"ir_version":2,"id":"a","name":"","pattern":{"kind":"any_of","items":[
+  const text = `{"ir_version":3,"id":"a","name":"","pattern":{"kind":"any_of","items":[
     {"kind":"sequence","steps":[{"event":{"stream":"s"}},{"event":{"kind":"event"}}]}]}}`;
   expect(isRule(parseJson(text))).toBe(false);
   const rule = readRule(parseJson(text))!;
@@ -161,6 +163,6 @@ test("readRule gives a complete rule back as it is and refuses the rest", () => 
 test("readRule refuses what is nested deeper than the server takes", () => {
   let where: object = { kind: "cmp", field: "f", op: "exists" };
   for (let i = 0; i < 20_000; i++) where = { kind: "not", item: where };
-  const deep = { ir_version: 2, id: "a", name: "", pattern: { kind: "event", where } };
+  const deep = { ir_version: 3, id: "a", name: "", pattern: { kind: "event", where } };
   expect(readRule(deep)).toBeNull();
 });

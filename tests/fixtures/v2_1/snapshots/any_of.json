@@ -1,0 +1,311 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "device": "d1",
+    "temp": 99
+   },
+   "stream": "sensors",
+   "ts_ms": 32000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 20
+   },
+   "stream": "sensors",
+   "ts_ms": 36000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 65
+   },
+   "stream": "sensors",
+   "ts_ms": 40000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 75
+   },
+   "stream": "sensors",
+   "ts_ms": 44000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 88
+   },
+   "stream": "sensors",
+   "ts_ms": 48000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 91
+   },
+   "stream": "sensors",
+   "ts_ms": 52000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 50
+   },
+   "stream": "sensors",
+   "ts_ms": 56000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 45
+   },
+   "stream": "sensors",
+   "ts_ms": 60000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "device": "d2",
+    "temp": 40
+   },
+   "stream": "sensors",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 55
+   },
+   "stream": "sensors",
+   "ts_ms": 4000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 60
+   },
+   "stream": "sensors",
+   "ts_ms": 8000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 95
+   },
+   "stream": "sensors",
+   "ts_ms": 12000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 70
+   },
+   "stream": "sensors",
+   "ts_ms": 16000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 30
+   },
+   "stream": "sensors",
+   "ts_ms": 20000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 85
+   },
+   "stream": "sensors",
+   "ts_ms": 24000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 92
+   },
+   "stream": "sensors",
+   "ts_ms": 28000
+  }
+ ],
+ "final_watermark_ms": 180000,
+ "first_event_number": 8,
+ "matches_after": [
+  {
+   "details": {
+    "agg": "sum",
+    "branch": 1,
+    "count": 15,
+    "value": 1015.0
+   },
+   "event_ids": [
+    "t:0:14"
+   ],
+   "match_id": "79f3e5acf03618e1743c1c16b98b0b6e77427ed9",
+   "partition_key": [],
+   "rule_id": "r-any",
+   "ts_ms": 56000
+  }
+ ],
+ "matches_before": [],
+ "rule": {
+  "id": "r-any",
+  "ir_version": 2,
+  "name": "name r-any",
+  "pattern": {
+   "items": [
+    {
+     "kind": "event",
+     "stream": "sensors",
+     "where": {
+      "field": "temp",
+      "kind": "cmp",
+      "op": "between",
+      "value": [
+       100,
+       200
+      ]
+     }
+    },
+    {
+     "agg": "sum",
+     "field": "temp",
+     "kind": "window",
+     "op": ">",
+     "stream": "sensors",
+     "value": 1000,
+     "window": {
+      "size_ms": 60000,
+      "type": "tumbling"
+     }
+    }
+   ],
+   "kind": "any_of"
+  }
+ },
+ "snapshot": {
+  "partitions": {
+   "r-any": [
+    {
+     "key": [],
+     "last_match_ts": null,
+     "last_seen_ts": 28000,
+     "state": {
+      "children": [
+       {},
+       {
+        "at": 28000,
+        "buckets": [
+         [
+          0,
+          [
+           [
+            0,
+            40.0
+           ],
+           [
+            4000,
+            55.0
+           ],
+           [
+            8000,
+            60.0
+           ],
+           [
+            12000,
+            95.0
+           ],
+           [
+            16000,
+            70.0
+           ],
+           [
+            20000,
+            30.0
+           ],
+           [
+            24000,
+            85.0
+           ],
+           [
+            28000,
+            92.0
+           ]
+          ]
+         ]
+        ]
+       }
+      ],
+      "last": [
+       null,
+       null
+      ]
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-any",
+    "ir_version": 2,
+    "name": "name r-any",
+    "output": null,
+    "partition_by": [],
+    "pattern": {
+     "items": [
+      {
+       "alias": null,
+       "kind": "event",
+       "stream": "sensors",
+       "where": {
+        "field": "temp",
+        "kind": "cmp",
+        "op": "between",
+        "value": [
+         100,
+         200
+        ]
+       }
+      },
+      {
+       "agg": "sum",
+       "field": "temp",
+       "kind": "window",
+       "op": ">",
+       "stream": "sensors",
+       "value": 1000,
+       "where": null,
+       "window": {
+        "gap_ms": null,
+        "size_ms": 60000,
+        "type": "tumbling"
+       }
+      }
+     ],
+     "kind": "any_of"
+    },
+    "severity": "info",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 8,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 0,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

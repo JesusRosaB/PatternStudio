@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Annotated, Any, TypedDict
+from collections.abc import Mapping
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from fastapi import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -18,6 +19,7 @@ from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.explain import Lang
 from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
 from patternstudio.ir.upgrade import UpgradeError, upgrade
+from patternstudio.ir.validate import RuleValidationError
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
 _RULE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -39,9 +41,11 @@ class StoredRuleOut(TypedDict):
 class RuleChangeOut(StoredRuleOut):
     """The answer of a rule change: ``rules_position`` is the offset after the change in the rules
     topic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing
-    was written there, or there is no rules topic."""
+    was written there, or there is no rules topic. ``upgraded_from``: 2 when the body was a rule
+    of format 2, which was upgraded; absent for a body of format 3."""
 
     rules_position: int | None
+    upgraded_from: NotRequired[int]
 
 
 class VersionOut(TypedDict):
@@ -86,22 +90,41 @@ def _invalid(details: list[dict[str, str]]) -> ApiError:
 
 def _details(exc: ValidationError) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    # include_input/include_url False: never echo the caller's values; ctx is not copied either
-    for e in exc.errors(include_input=False, include_url=False, include_context=False)[
-        :MAX_DETAILS
-    ]:
+    # include_input/include_url False: never echo the caller's values; of ctx only the error
+    for e in exc.errors(include_input=False, include_url=False)[:MAX_DETAILS]:
+        cause = e.get("ctx", {}).get("error")
+        if isinstance(cause, RuleValidationError):  # a check of the rule names its place
+            out.append({"path": cause.path, "message": str(cause)})
+            continue
         path = ".".join(str(p) for p in e.get("loc", ())) or "$"
         msg = str(e.get("msg", "invalid")).removeprefix("Value error, ")
         out.append({"path": path, "message": msg})
     return out
 
 
+def _refused(exc: UpgradeError) -> ApiError:
+    """422 with the reason of ``exc`` as the code: ``invalid_literal`` (R10), ``regex_unsupported``
+    or ``invalid_rule``; ``unknown_rule_format`` for anything that is not format 2 or 3."""
+    if exc.reason == "unknown_rule_format":
+        return ApiError(422, "unknown_rule_format", UNKNOWN_RULE_FORMAT)
+    cause = exc.__cause__
+    if isinstance(cause, ValidationError):
+        details = _details(cause)
+    elif isinstance(cause, RuleValidationError):
+        details = [{"path": cause.path, "message": str(cause)}]
+    else:
+        details = [{"path": "$", "message": exc.detail}]
+    return ApiError(422, exc.reason, "rule is invalid", cap_details(details))
+
+
 _GENERIC = (ValueError, TypeError, OverflowError, RecursionError, AttributeError, KeyError)
 
 
-def parse_rule_payload(payload: object, settings: Settings) -> Rule:
-    """Rule JSON with ``ir_version`` 3, or 2 (upgraded) -> validated ``Rule``; raises ``ApiError``.
-    Anything else, a rule of 1.x included, is ``unknown_rule_format``."""
+def parse_rule_body(payload: object, settings: Settings) -> tuple[Rule, int | None]:
+    """The one intake of a rule body (P8): JSON with ``ir_version`` 3, or 2 (upgraded, R6 and D1)
+    -> the validated ``Rule`` and ``upgraded_from`` (2, or ``None`` for a body of format 3).
+    Raises ``ApiError``: anything else, a rule of 1.x included, is ``unknown_rule_format``; a value
+    that its operator cannot compare is ``invalid_literal`` (R10)."""
     if not isinstance(payload, dict):
         raise ApiError(422, "invalid_rule", "rule must be a JSON object")
     check_payload_shape(payload)  # iterative, bounded: must precede anything recursive
@@ -114,18 +137,27 @@ def parse_rule_payload(payload: object, settings: Settings) -> Rule:
     try:
         rule = upgrade(payload)
     except UpgradeError as exc:
-        if exc.reason == "unknown_rule_format":
-            raise ApiError(422, "unknown_rule_format", UNKNOWN_RULE_FORMAT) from None
-        if isinstance(exc.__cause__, ValidationError):
-            raise _invalid(_details(exc.__cause__)) from None
-        raise _invalid([{"path": "$", "message": exc.detail}]) from None
+        raise _refused(exc) from None
     except _GENERIC:
         raise _invalid([{"path": "$", "message": "rule could not be processed"}]) from None
     if _RULE_ID_RE.fullmatch(rule.id) is None:
         raise _invalid([{"path": "id", "message": "id must match [A-Za-z0-9_.:-]{1,128}"}])
     if rule.id in (".", ".."):  # a browser resolves them in a URL: /v2/rules/.. is /v2
         raise _invalid([{"path": "id", "message": "id must not be '.' or '..'"}])
-    return rule
+    return rule, upgraded_from(payload)
+
+
+def upgraded_from(payload: Mapping[str, Any]) -> int | None:
+    """2 for a body of format 2 (which :func:`parse_rule_body` took), else ``None``."""
+    version = payload.get("ir_version")
+    return 2 if type(version) is int and version == 2 else None
+
+
+def with_upgrade[T: Mapping[str, Any]](answer: T, upgraded: int | None) -> T:
+    """``answer`` with ``"upgraded_from"`` when the body was upgraded; as it is otherwise."""
+    if upgraded is None:
+        return answer
+    return {**answer, "upgraded_from": upgraded}  # type: ignore[return-value]
 
 
 class StreamBody(BaseModel):

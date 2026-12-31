@@ -137,15 +137,15 @@ describe("the views", () => {
     const { user } = await openApp("#/rules/hot");
     await screen.findByDisplayValue("Too hot");
     await user.click(view("JSON"));
-    write('{"ir_version": 2,');
-    expect(jsonBox().value).toBe('{"ir_version": 2,');
+    write('{"ir_version": 3,');
+    expect(jsonBox().value).toBe('{"ir_version": 3,');
     expect(screen.getByRole("alert").textContent).toContain("not JSON yet");
     expect(loadDraft()).toEqual(RULE);
     expect(button("Save and activate")).toHaveProperty("disabled", true);
     await user.click(view("Blocks"));
     expect(screen.getByText(/what you wrote there is not in the rule/)).toBeTruthy();
     await user.click(view("JSON"));
-    expect(jsonBox().value).toBe('{"ir_version": 2,');
+    expect(jsonBox().value).toBe('{"ir_version": 3,');
     await user.click(button("Discard this text"));
     expect(jsonBox().value).toBe(toJson(RULE, 2));
   });

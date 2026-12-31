@@ -2,10 +2,11 @@
 
 Two implementations of :class:`RuleStore`: :class:`MemoryRuleStore` (tests, embedding) and
 :class:`SqliteRuleStore` (stdlib ``sqlite3``). Rules are stored as
-``rule.model_dump(mode="json")`` text and re-validated on read. The checks of a newer release can
-refuse a stored rule: reading it alone raises :class:`UnreadableRule`, and the lists hold an
-:class:`InvalidRule` or :class:`InvalidVersion` in its place. Of each rule the newest
-``max_versions`` versions are kept, the current one included; a write drops the older ones.
+``rule.model_dump(mode="json")`` text (format 3) and upgraded on read
+(:func:`~patternstudio.ir.upgrade`): a row of 2.x holds format 2 and is never rewritten. The checks
+of a newer release can refuse a stored rule: reading it alone raises :class:`UnreadableRule`, and
+the lists hold an :class:`InvalidRule` or :class:`InvalidVersion` in its place. Of each rule the
+newest ``max_versions`` versions are kept, the current one included; a write drops the older ones.
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ from typing import Any, Literal, Protocol
 from pydantic import ValidationError
 
 from patternstudio.ir.models import Rule
-from patternstudio.ir.validate import refusal
+from patternstudio.ir.upgrade import Reason, UpgradeError, upgrade
+from patternstudio.ir.validate import RuleValidationError, refusal
 
 DeployStatus = Literal["pending", "deployed", "failed"]
 _DEPLOY_STATUSES: tuple[str, ...] = ("pending", "deployed", "failed")
@@ -38,12 +40,17 @@ class StoreError(Exception):
 
 class UnreadableRule(StoreError):
     """The stored text is no valid rule. ``refused``: it is well formed, but ``validate_rule``
-    refuses it (it was stored by a release with fewer checks); ``reason`` then says why."""
+    refuses it (it was stored by a release with fewer checks); ``reason`` then says why, for
+    people. ``code`` is the reason of :class:`~patternstudio.ir.upgrade.UpgradeError`
+    (``invalid_literal``, ``regex_unsupported``, ``invalid_rule``, ``unknown_rule_format``)."""
 
-    def __init__(self, rule_id: str, reason: str, *, refused: bool) -> None:
+    def __init__(
+        self, rule_id: str, reason: str, *, refused: bool, code: Reason = "invalid_rule"
+    ) -> None:
         super().__init__(f"stored rule {rule_id!r} is unreadable ({reason})")
         self.reason = reason
         self.refused = refused
+        self.code: Reason = code
 
 
 class RuleExists(StoreError):
@@ -94,6 +101,8 @@ class InvalidRule:
     updated_at_ms: int
     deploy_status: DeployStatus
     deploy_error: str | None
+    code: Reason = "invalid_rule"
+    """As :attr:`UnreadableRule.code`."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +112,8 @@ class InvalidVersion:
     reason: str
     created_at_ms: int
     note: str
+    code: Reason = "invalid_rule"
+    """As :attr:`UnreadableRule.code`."""
 
 
 class RuleStore(Protocol):
@@ -432,14 +443,32 @@ _RULE_COLS = (
 
 
 def _parse_rule(text: str, rule_id: str) -> Rule:
+    """The stored ``text`` (format 2 or 3) as a rule of format 3; raises :class:`UnreadableRule`."""
     try:
-        return Rule.model_validate_json(text)
-    except ValidationError as exc:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        raise UnreadableRule(rule_id, "not JSON", refused=False) from None
+    try:
+        return upgrade(document)
+    except UpgradeError as exc:
         # Do not chain or echo the pydantic text: it embeds snippets of the stored input.
-        kinds = sorted({str(e["type"]) for e in exc.errors(include_input=False)})
-        why = refusal(exc)
-        reason = why or f"{exc.error_count()} errors: {kinds}"
-        raise UnreadableRule(rule_id, reason, refused=why is not None) from None
+        reason, refused = _why(exc)
+        raise UnreadableRule(rule_id, reason, refused=refused, code=exc.reason) from None
+
+
+def _why(exc: UpgradeError) -> tuple[str, bool]:
+    """Why ``upgrade`` refused a stored rule, for people, and whether it is well formed (only the
+    checks refuse it)."""
+    cause = exc.__cause__
+    if isinstance(cause, RuleValidationError):
+        return str(cause), True
+    if isinstance(cause, ValidationError):
+        why = refusal(cause)
+        if why is not None:
+            return why, True
+        kinds = sorted({str(e["type"]) for e in cause.errors(include_input=False)})
+        return f"{cause.error_count()} errors: {kinds}", False
+    return exc.detail, exc.reason != "unknown_rule_format"
 
 
 def _document(text: str, rule_id: str, exc: UnreadableRule) -> dict[str, Any]:
@@ -529,6 +558,7 @@ class SqliteRuleStore:
                 int(updated),  # type: ignore[call-overload]
                 _check_status(str(status)),
                 None if error is None else str(error),
+                exc.code,
             )
 
     @staticmethod
@@ -538,7 +568,7 @@ class SqliteRuleStore:
             return RuleVersion(version, _parse_rule(text, rule_id), created, note)
         except UnreadableRule as exc:
             document = _document(text, rule_id, exc)
-            return InvalidVersion(version, document, exc.reason, created, note)
+            return InvalidVersion(version, document, exc.reason, created, note, exc.code)
 
     def _get_unlocked(self, rule_id: str) -> StoredRule:
         row = self._conn.execute(

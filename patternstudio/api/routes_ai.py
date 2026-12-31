@@ -2,7 +2,7 @@
 
 With ``rule`` in the body the text says what to change in that rule.
 
-The model output is untrusted: it goes through the same ``parse_rule_payload`` +
+The model output is untrusted: it goes through the same ``parse_rule_body`` +
 ``ensure_safe_regex`` pipeline as user-submitted rules. Prompts, rules, model output, feedback and
 provider exception messages are never logged (only token id, attempts, validity, duration and
 the error class and the provider's HTTP status, a number).
@@ -25,7 +25,7 @@ from patternstudio.api.errors import ApiError
 from patternstudio.api.messages import lang_of, translate_line
 from patternstudio.api.ratelimit import TokenBucket
 from patternstudio.api.routes_rules import ExplainOut
-from patternstudio.api.schemas import parse_rule_payload
+from patternstudio.api.schemas import parse_rule_body
 from patternstudio.ir.models import Rule
 from patternstudio.nl.gemini import GeminiProvider
 from patternstudio.nl.generate import MAX_CURRENT_CHARS, current_rule_json, generate_rule
@@ -98,7 +98,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
         raise ApiError(503, "ai_not_configured", "no AI provider is configured")
 
     def current_rule(payload: dict[str, Any]) -> Rule:
-        rule = parse_rule_payload(payload, s)
+        rule, _ = parse_rule_body(payload, s)
         ensure_safe_regex(rule, s)
         # the reply is the whole rule: a longer one is cut every time, and every attempt is paid
         if len(current_rule_json(rule)) > MAX_CURRENT_CHARS:
@@ -112,7 +112,7 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
     def validator(payload: dict[str, Any]) -> Rule:
         """The user-rule pipeline (shape guards, size limit, format, regex safety)."""
         try:
-            rule = parse_rule_payload(payload, s)
+            rule, _ = parse_rule_body(payload, s)
             ensure_safe_regex(rule, s)
         except ApiError as exc:
             raise RuleRejected(_rejected_messages(exc)) from None

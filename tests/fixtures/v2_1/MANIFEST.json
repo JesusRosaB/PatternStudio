@@ -1,0 +1,14 @@
+{
+ "config_records.jsonl": "patternstudio 2.1.0",
+ "export.sqlite": "patternstudio 2.1.0",
+ "rules_topic.jsonl": "patternstudio 2.1.0",
+ "snapshots/absence.json": "patternstudio 2.1.0",
+ "snapshots/all_of.json": "patternstudio 2.1.0",
+ "snapshots/any_of.json": "patternstudio 2.1.0",
+ "snapshots/sequence.json": "patternstudio 2.1.0",
+ "snapshots/session.json": "patternstudio 2.1.0",
+ "snapshots/sliding.json": "patternstudio 2.1.0",
+ "snapshots/tumbling.json": "patternstudio 2.1.0",
+ "store.sqlite": "patternstudio 2.1.0",
+ "store_2_0.sqlite": "patternstudio 2.0.0"
+}

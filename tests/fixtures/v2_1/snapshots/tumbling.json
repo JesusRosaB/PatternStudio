@@ -1,0 +1,447 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "device": "d1",
+    "temp": 92
+   },
+   "stream": "sensors",
+   "ts_ms": 28000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 99
+   },
+   "stream": "sensors",
+   "ts_ms": 32000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 20
+   },
+   "stream": "sensors",
+   "ts_ms": 36000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 65
+   },
+   "stream": "sensors",
+   "ts_ms": 40000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 75
+   },
+   "stream": "sensors",
+   "ts_ms": 44000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 88
+   },
+   "stream": "sensors",
+   "ts_ms": 48000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 91
+   },
+   "stream": "sensors",
+   "ts_ms": 52000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 50
+   },
+   "stream": "sensors",
+   "ts_ms": 56000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 45
+   },
+   "stream": "sensors",
+   "ts_ms": 60000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "device": "d2",
+    "temp": 40
+   },
+   "stream": "sensors",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 55
+   },
+   "stream": "sensors",
+   "ts_ms": 4000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 60
+   },
+   "stream": "sensors",
+   "ts_ms": 8000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 95
+   },
+   "stream": "sensors",
+   "ts_ms": 12000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 70
+   },
+   "stream": "sensors",
+   "ts_ms": 16000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 30
+   },
+   "stream": "sensors",
+   "ts_ms": 20000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 85
+   },
+   "stream": "sensors",
+   "ts_ms": 24000
+  }
+ ],
+ "final_watermark_ms": 180000,
+ "first_event_number": 7,
+ "matches_after": [
+  {
+   "details": {
+    "agg": "count",
+    "count": 5,
+    "value": 5.0
+   },
+   "event_ids": [
+    "t:0:7"
+   ],
+   "match_id": "23ee0065d80cac17ac9b37c3b77ce489d63ce78e",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 28000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 6,
+    "value": 6.0
+   },
+   "event_ids": [
+    "t:0:8"
+   ],
+   "match_id": "141f2e8b111580603dffff94f58d891c85450084",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 32000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 4,
+    "value": 4.0
+   },
+   "event_ids": [
+    "t:0:9"
+   ],
+   "match_id": "f02d3f91e55af5ccfe765f2d7bc30252eab99228",
+   "partition_key": [
+    "d2"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 36000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 7,
+    "value": 7.0
+   },
+   "event_ids": [
+    "t:0:10"
+   ],
+   "match_id": "ad61afa254217a2f5fa3f0284806a79c76f164af",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 40000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 8,
+    "value": 8.0
+   },
+   "event_ids": [
+    "t:0:11"
+   ],
+   "match_id": "6ab89978977ff66bdb9a6bd91c2236931e5b16c0",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 44000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 5,
+    "value": 5.0
+   },
+   "event_ids": [
+    "t:0:12"
+   ],
+   "match_id": "7357f3845f5e5de3a78fa3be003ddbb6c583556a",
+   "partition_key": [
+    "d2"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 48000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 9,
+    "value": 9.0
+   },
+   "event_ids": [
+    "t:0:13"
+   ],
+   "match_id": "d8192536f505e02a1eff45fdd9d531020959d748",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 52000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 10,
+    "value": 10.0
+   },
+   "event_ids": [
+    "t:0:14"
+   ],
+   "match_id": "9dde71a522212ddebb1dd0b85e149feaeb51f2fd",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 56000
+  }
+ ],
+ "matches_before": [
+  {
+   "details": {
+    "agg": "count",
+    "count": 3,
+    "value": 3.0
+   },
+   "event_ids": [
+    "t:0:4"
+   ],
+   "match_id": "f398e9a2796bdb421f45e717d9ba2c9d882630c1",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 16000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 4,
+    "value": 4.0
+   },
+   "event_ids": [
+    "t:0:5"
+   ],
+   "match_id": "6ad0ac9b0adfd4f6657b6fc434b3e0ce96875dc5",
+   "partition_key": [
+    "d1"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 20000
+  },
+  {
+   "details": {
+    "agg": "count",
+    "count": 3,
+    "value": 3.0
+   },
+   "event_ids": [
+    "t:0:6"
+   ],
+   "match_id": "d78f3257cea0f3b86bfaf4e1f275ecb861ea21a3",
+   "partition_key": [
+    "d2"
+   ],
+   "rule_id": "r-tumble",
+   "ts_ms": 24000
+  }
+ ],
+ "rule": {
+  "id": "r-tumble",
+  "ir_version": 2,
+  "name": "name r-tumble",
+  "partition_by": [
+   "device"
+  ],
+  "pattern": {
+   "agg": "count",
+   "field": "temp",
+   "kind": "window",
+   "op": ">=",
+   "stream": "sensors",
+   "value": 3,
+   "window": {
+    "size_ms": 60000,
+    "type": "tumbling"
+   }
+  }
+ },
+ "snapshot": {
+  "partitions": {
+   "r-tumble": [
+    {
+     "key": [
+      "d2"
+     ],
+     "last_match_ts": 24000,
+     "last_seen_ts": 24000,
+     "state": {
+      "at": 24000,
+      "buckets": [
+       [
+        0,
+        [
+         [
+          0,
+          40.0
+         ],
+         [
+          12000,
+          95.0
+         ],
+         [
+          24000,
+          85.0
+         ]
+        ]
+       ]
+      ]
+     }
+    },
+    {
+     "key": [
+      "d1"
+     ],
+     "last_match_ts": 20000,
+     "last_seen_ts": 20000,
+     "state": {
+      "at": 20000,
+      "buckets": [
+       [
+        0,
+        [
+         [
+          4000,
+          55.0
+         ],
+         [
+          8000,
+          60.0
+         ],
+         [
+          16000,
+          70.0
+         ],
+         [
+          20000,
+          30.0
+         ]
+        ]
+       ]
+      ]
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-tumble",
+    "ir_version": 2,
+    "name": "name r-tumble",
+    "output": null,
+    "partition_by": [
+     "device"
+    ],
+    "pattern": {
+     "agg": "count",
+     "field": "temp",
+     "kind": "window",
+     "op": ">=",
+     "stream": "sensors",
+     "value": 3,
+     "where": null,
+     "window": {
+      "gap_ms": null,
+      "size_ms": 60000,
+      "type": "tumbling"
+     }
+    },
+    "severity": "info",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 7,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 3,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

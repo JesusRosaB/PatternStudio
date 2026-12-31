@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
 from patternstudio.api.context import CONFIG_POSITION, RULES_POSITION, STALE
+from patternstudio.ir.models import Rule
 
 ERROR_REF = {"$ref": "#/components/schemas/ErrorResponse"}
 ERROR_SCHEMAS: dict[str, Any] = {
@@ -113,6 +114,38 @@ STALE_HEADERS = {
     }
 }
 BODY_METHODS = {"post", "put", "patch"}
+RULE_REF = {"$ref": "#/components/schemas/Rule"}
+RULE_BODY = (
+    "A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and "
+    'upgraded; the answer then holds `"upgraded_from": 2`.'
+)
+RULE_BODIES = {
+    ("post", "/v2/rules"),
+    ("put", "/v2/rules/{rule_id}"),
+    ("post", "/v2/rules/validate"),
+}
+"""Routes whose whole body is a rule; ``DryRunBody`` and ``ExplainBody`` hold one in ``rule``."""
+
+
+def _rule_schemas() -> dict[str, Any]:
+    """``Rule`` (format 3, R6) and the models it is made of, as components."""
+    schema = Rule.model_json_schema(ref_template="#/components/schemas/{model}")
+    found: dict[str, Any] = schema.pop("$defs", {})
+    return found | {"Rule": schema}
+
+
+def _document_rules(schema: dict[str, Any]) -> None:
+    """The rule bodies, which the routes take as any JSON (so that a body of format 2, or one that
+    is no rule, gets the answers of :func:`~patternstudio.api.schemas.parse_rule_body`)."""
+    schemas = schema["components"]["schemas"]
+    schemas.update(_rule_schemas())
+    for method, path in RULE_BODIES:
+        body = schema["paths"][path][method]["requestBody"]
+        body["description"] = RULE_BODY
+        body["content"]["application/json"]["schema"] = RULE_REF
+    for name, required in (("DryRunBody", False), ("ExplainBody", True)):
+        rule = RULE_REF if required else {"anyOf": [RULE_REF, {"type": "null"}]}
+        schemas[name]["properties"]["rule"] = rule | {"description": RULE_BODY}
 
 
 def _error(code: str, headers: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -135,6 +168,7 @@ def build_openapi(app: FastAPI) -> dict[str, Any]:
     components.setdefault("schemas", {}).update(ERROR_SCHEMAS)
     for name in ("HTTPValidationError", "ValidationError"):
         components["schemas"].pop(name, None)  # the real 422 body is ErrorResponse
+    _document_rules(schema)
     schema["security"] = [{"bearerAuth": []}]
     for path, item in schema["paths"].items():
         for method, op in item.items():

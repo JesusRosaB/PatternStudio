@@ -459,7 +459,7 @@ def test_corrupt_store_row_is_500_store_corrupt_and_logged(caplog: Any) -> None:
     store = SqliteRuleStore(":memory:")
     c, _ = mk(store=store)
     c.post("/v2/rules", json=v2("a"))
-    bad = '{"id":"a","TOPSECRET":1}'
+    bad = '{"ir_version":3,"id":"a","TOPSECRET":1}'
     store._conn.execute("UPDATE rules SET rule_json = ? WHERE id = 'a'", (bad,))
     store._conn.execute("UPDATE rule_versions SET rule_json = ? WHERE rule_id = 'a'", (bad,))
     with caplog.at_level(logging.ERROR, logger="patternstudio.api"):

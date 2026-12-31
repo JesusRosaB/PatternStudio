@@ -1,0 +1,433 @@
+{
+ "event_id": "t:0:<number of the event, from 0>",
+ "events_after": [
+  {
+   "event": {
+    "device": "d2",
+    "temp": 20
+   },
+   "stream": "sensors",
+   "ts_ms": 36000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 65
+   },
+   "stream": "sensors",
+   "ts_ms": 40000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 75
+   },
+   "stream": "sensors",
+   "ts_ms": 44000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 88
+   },
+   "stream": "sensors",
+   "ts_ms": 48000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 91
+   },
+   "stream": "sensors",
+   "ts_ms": 52000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 50
+   },
+   "stream": "sensors",
+   "ts_ms": 56000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 45
+   },
+   "stream": "sensors",
+   "ts_ms": 60000
+  }
+ ],
+ "events_before": [
+  {
+   "event": {
+    "device": "d2",
+    "temp": 40
+   },
+   "stream": "sensors",
+   "ts_ms": 0
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 55
+   },
+   "stream": "sensors",
+   "ts_ms": 4000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 60
+   },
+   "stream": "sensors",
+   "ts_ms": 8000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 95
+   },
+   "stream": "sensors",
+   "ts_ms": 12000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 70
+   },
+   "stream": "sensors",
+   "ts_ms": 16000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 30
+   },
+   "stream": "sensors",
+   "ts_ms": 20000
+  },
+  {
+   "event": {
+    "device": "d2",
+    "temp": 85
+   },
+   "stream": "sensors",
+   "ts_ms": 24000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 92
+   },
+   "stream": "sensors",
+   "ts_ms": 28000
+  },
+  {
+   "event": {
+    "device": "d1",
+    "temp": 99
+   },
+   "stream": "sensors",
+   "ts_ms": 32000
+  }
+ ],
+ "final_watermark_ms": 180000,
+ "first_event_number": 9,
+ "matches_after": [
+  {
+   "details": {
+    "agg": "max",
+    "count": 10,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:9"
+   ],
+   "match_id": "d7dd5f4fc88dc633635fd55583d29607ae12878b",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 36000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 11,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:10"
+   ],
+   "match_id": "f5a103ec58ea56acfdd6bba421df283abc2de24f",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 40000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 12,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:11"
+   ],
+   "match_id": "72bf8aa222da232d3f05e6e96dc4bfe018c80cba",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 44000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 13,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:12"
+   ],
+   "match_id": "1729ba47418888e542d2c136208b24c52a0b579d",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 48000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 14,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:13"
+   ],
+   "match_id": "0c1872ba1fa461dd85a2d212d771a0756bd6a312",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 52000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 15,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:14"
+   ],
+   "match_id": "241244c35924e85bcbfe8ac8bd2dcf75d7b69373",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 56000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 16,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:15"
+   ],
+   "match_id": "b49647058767bb6c1276b2424b30cf8c7bc0e63e",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 60000
+  }
+ ],
+ "matches_before": [
+  {
+   "details": {
+    "agg": "max",
+    "count": 4,
+    "value": 95.0
+   },
+   "event_ids": [
+    "t:0:3"
+   ],
+   "match_id": "d6b86dd92c318b378d51da74f709d1024f4f7fc1",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 12000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 5,
+    "value": 95.0
+   },
+   "event_ids": [
+    "t:0:4"
+   ],
+   "match_id": "6cd8b9488d61e00b0476f2cb87c3143d9d0eb3ca",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 16000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 6,
+    "value": 95.0
+   },
+   "event_ids": [
+    "t:0:5"
+   ],
+   "match_id": "a0369e5b8a5f924e0a1ce7b4922b673443bf191c",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 20000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 7,
+    "value": 95.0
+   },
+   "event_ids": [
+    "t:0:6"
+   ],
+   "match_id": "22922a7c50a4ffd80d32c1468171202edcbcf2c9",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 24000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 8,
+    "value": 95.0
+   },
+   "event_ids": [
+    "t:0:7"
+   ],
+   "match_id": "77caa95832ac9f6cb48ef33485e608d6f4178c60",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 28000
+  },
+  {
+   "details": {
+    "agg": "max",
+    "count": 9,
+    "value": 99.0
+   },
+   "event_ids": [
+    "t:0:8"
+   ],
+   "match_id": "a632734e1402e4893b2f48918bec380075c9a014",
+   "partition_key": [],
+   "rule_id": "r-session",
+   "ts_ms": 32000
+  }
+ ],
+ "rule": {
+  "id": "r-session",
+  "ir_version": 2,
+  "name": "name r-session",
+  "pattern": {
+   "agg": "max",
+   "field": "temp",
+   "kind": "window",
+   "op": ">",
+   "stream": "sensors",
+   "value": 90,
+   "window": {
+    "gap_ms": 5000,
+    "type": "session"
+   }
+  },
+  "severity": "critical"
+ },
+ "snapshot": {
+  "partitions": {
+   "r-session": [
+    {
+     "key": [],
+     "last_match_ts": 32000,
+     "last_seen_ts": 32000,
+     "state": {
+      "at": 32000,
+      "history": [
+       [
+        0,
+        40.0
+       ],
+       [
+        4000,
+        55.0
+       ],
+       [
+        8000,
+        60.0
+       ],
+       [
+        12000,
+        95.0
+       ],
+       [
+        16000,
+        70.0
+       ],
+       [
+        20000,
+        30.0
+       ],
+       [
+        24000,
+        85.0
+       ],
+       [
+        28000,
+        92.0
+       ],
+       [
+        32000,
+        99.0
+       ]
+      ]
+     }
+    }
+   ]
+  },
+  "rules": [
+   {
+    "allowed_lateness_ms": 0,
+    "cooldown_ms": 0,
+    "description": "",
+    "enabled": true,
+    "id": "r-session",
+    "ir_version": 2,
+    "name": "name r-session",
+    "output": null,
+    "partition_by": [],
+    "pattern": {
+     "agg": "max",
+     "field": "temp",
+     "kind": "window",
+     "op": ">",
+     "stream": "sensors",
+     "value": 90,
+     "where": null,
+     "window": {
+      "gap_ms": 5000,
+      "size_ms": null,
+      "type": "session"
+     }
+    },
+    "severity": "critical",
+    "skip": "skip_past_last",
+    "tags": [],
+    "time_semantics": "processing"
+   }
+  ],
+  "stats": {
+   "events": 9,
+   "evicted_partitions": 0,
+   "late_dropped": 0,
+   "matches": 6,
+   "rule_errors": 0
+  },
+  "version": 1,
+  "watermark": null
+ }
+}

@@ -79,11 +79,12 @@ def _rule_payload(rule: Any) -> JsonDict:
 
 
 def _canonical(document: Any) -> str:
-    """A rule as the server compares it: with its defaults, as text (``true`` is not ``1``)."""
+    """A rule as the server compares it: upgraded to format 3, with its defaults, as text (``true``
+    is not ``1``)."""
     try:
-        from patternstudio.ir import Rule
+        from patternstudio.ir import upgrade
 
-        return Rule.model_validate(document).model_dump_json()
+        return upgrade(document).model_dump_json()
     except Exception:  # noqa: BLE001 - not a rule this release reads: compare it as it is
         return json.dumps(document, sort_keys=True, separators=(",", ":"))
 

@@ -255,19 +255,23 @@ itself.
 | 405 | `method_not_allowed` |
 | 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
-| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
+| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `invalid_literal`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
 | 503 | `backend_unavailable`, `ingest_busy` (with `Retry-After`), `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `outcome_unknown` (the change may have been made or not, see [Several instances](#several-instances)), `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
-For `invalid_rule` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at most 20
-entries. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
+For `invalid_rule`, `invalid_literal` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at
+most 20 entries; `path` names the place in the rule, such as `pattern.where.value`. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
 
 ## Rules
 
-A rule is a document of format 3 (`"ir_version": 3`). A document of format 2, as 2.x wrote it, is read
-too and upgraded to 3 (`patternstudio.ir.upgrade`). Any other body, a rule of 1.x (`window_type`, `logic`,
+A rule is a document of format 3 (`"ir_version": 3`). The API, the SDK, the console, the assistant, the templates
+and `export-db` write only format 3. A body of format 2, as 2.x wrote it, is taken too, by create, replace,
+validate, dry-run and explain: it is upgraded to 3 (`patternstudio.ir.upgrade`), the answer holds the rule of
+format 3 and `"upgraded_from": 2`, so scripts written for 2.x keep working. An answer to a body of format 3 has no
+`upgraded_from`. The upgrade gives every window `"emit": "every_event"`, the alerts of 2.x, and drops the empty
+`output`. Any other body, a rule of 1.x (`window_type`, `logic`,
 `conditions`) included, gets 422 `unknown_rule_format` with the message
 `unknown rule format: a rule needs ir_version: 3`; `POST /v2/rules/validate` gives the same message in `errors`, and
 so does the assistant for a reply in another format. `serve --import-db` does not import a row in another format and
@@ -284,8 +288,14 @@ URL.
              "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}}}
 ```
 
-A rule of format 3 has no field `output`: a rule that has one is refused. The upgrade of a format 2 rule drops
-its empty `output`.
+A rule of format 3 has no field `output`: a rule that has one is refused. `>`, `>=`, `<`, `<=` and `between` need
+numbers (a boolean is no number): any other value gets 422 `invalid_literal`, with the place in `details`.
+
+**Rules stored by 2.x** (in the SQLite file, the config topic or the rules topic) are read and upgraded each time,
+never rewritten. A stored rule that format 3 refuses, such as `"op": ">", "value": "75"`, which never matched in
+2.x, is listed with `invalid` saying why, is not deployed, and reading it alone answers 409 `stored_rule_invalid`:
+replace or delete it. The other rules start as before. `export-db` writes the rules and versions in format 3;
+one that this release refuses is copied as it is stored and named in the log.
 
 **Two people, one rule.** A `PUT` wins over a change that somebody else made in the meantime. To avoid that,
 send back what you read of the stored rule, as `?expected_version=3&expected_updated_at_ms=1766660000000`: if it

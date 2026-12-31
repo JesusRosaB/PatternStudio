@@ -231,7 +231,11 @@ export interface paths {
          */
         get: operations["list_rules_v2_rules_get"];
         put?: never;
-        /** Create Rule */
+        /**
+         * Create Rule
+         * @description Store a rule of format 3, or of format 2, which is upgraded: the answer then says
+         *     ``"upgraded_from": 2``.
+         */
         post: operations["create_rule_v2_rules_post"];
         delete?: never;
         options?: never;
@@ -250,7 +254,8 @@ export interface paths {
         put?: never;
         /**
          * Validate Rule
-         * @description Never stores or deploys; reports problems in ``errors`` instead of failing.
+         * @description Never stores or deploys; reports problems in ``errors`` instead of failing. A rule of
+         *     format 2 is upgraded: ``rule`` is format 3 and ``"upgraded_from": 2`` says so.
          */
         post: operations["validate_rule_v2_rules_validate_post"];
         delete?: never;
@@ -271,7 +276,8 @@ export interface paths {
         /**
          * Replace Rule
          * @description Replace the rule. With ``expected_version`` or ``expected_updated_at_ms``, as read from
-         *     the stored rule, only if it has not changed since: else 409 ``version_conflict``.
+         *     the stored rule, only if it has not changed since: else 409 ``version_conflict``. A body
+         *     of format 2 is upgraded, as on create.
          */
         put: operations["replace_rule_v2_rules__rule_id__put"];
         post?: never;
@@ -543,14 +549,69 @@ export interface components {
             /** Latest Seq */
             latest_seq?: number;
         };
+        /** AllOf */
+        AllOf: {
+            /** Items */
+            items: (components["schemas"]["EventNode"] | components["schemas"]["SequenceNode"] | components["schemas"]["WindowNode"] | components["schemas"]["AllOf"] | components["schemas"]["AnyOf"])[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "all_of";
+            /**
+             * Within Ms
+             * @default null
+             */
+            within_ms: number | null;
+        };
+        /** And */
+        And: {
+            /** Items */
+            items: (components["schemas"]["Cmp"] | components["schemas"]["And"] | components["schemas"]["Or"] | components["schemas"]["Not"])[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "and";
+        };
+        /** AnyOf */
+        AnyOf: {
+            /** Items */
+            items: (components["schemas"]["EventNode"] | components["schemas"]["SequenceNode"] | components["schemas"]["WindowNode"] | components["schemas"]["AllOf"] | components["schemas"]["AnyOf"])[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "any_of";
+        };
+        /** Cmp */
+        Cmp: {
+            /** Field */
+            field: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "cmp";
+            /**
+             * Op
+             * @enum {string}
+             */
+            op: ">" | "<" | ">=" | "<=" | "==" | "!=" | "between" | "in" | "contains" | "starts_with" | "ends_with" | "regex" | "exists";
+            /**
+             * Value
+             * @default null
+             */
+            value: components["schemas"]["Ref"] | unknown;
+        };
         /** DryRunBody */
         DryRunBody: {
             /** Events */
             events: unknown[];
             /** Final Watermark Ms */
             final_watermark_ms?: number | null;
-            /** Rule */
-            rule?: unknown;
+            /** @description A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `"upgraded_from": 2`. */
+            rule?: components["schemas"]["Rule"] | null;
             /** Rule Id */
             rule_id?: string | null;
             /**
@@ -593,6 +654,29 @@ export interface components {
              */
             stream: string;
         };
+        /** EventNode */
+        EventNode: {
+            /**
+             * Alias
+             * @default null
+             */
+            alias: string | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "event";
+            /**
+             * Stream
+             * @default default
+             */
+            stream: string;
+            /**
+             * Where
+             * @default null
+             */
+            where: (components["schemas"]["Cmp"] | components["schemas"]["And"] | components["schemas"]["Or"] | components["schemas"]["Not"]) | null;
+        };
         /** ExplainBody */
         ExplainBody: {
             /**
@@ -601,8 +685,8 @@ export interface components {
              * @enum {string}
              */
             lang: "en" | "es";
-            /** Rule */
-            rule: unknown;
+            /** @description A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `"upgraded_from": 2`. */
+            rule: components["schemas"]["Rule"];
         };
         /** ExplainOut */
         ExplainOut: {
@@ -612,6 +696,8 @@ export interface components {
             steps: string[];
             /** Summary */
             summary: string;
+            /** Upgraded From */
+            upgraded_from?: number;
         };
         /** HealthOut */
         HealthOut: {
@@ -643,10 +729,63 @@ export interface components {
             /** Max Ingest Batch */
             max_ingest_batch: number;
         };
+        /** Not */
+        Not: {
+            /** Item */
+            item: components["schemas"]["Cmp"] | components["schemas"]["And"] | components["schemas"]["Or"] | components["schemas"]["Not"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "not";
+        };
+        /** Or */
+        Or: {
+            /** Items */
+            items: (components["schemas"]["Cmp"] | components["schemas"]["And"] | components["schemas"]["Or"] | components["schemas"]["Not"])[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "or";
+        };
+        /** Quantifier */
+        Quantifier: {
+            /**
+             * Greedy
+             * @default true
+             */
+            greedy: boolean;
+            /**
+             * Max
+             * @default 1
+             */
+            max: number | null;
+            /**
+             * Max Run Events
+             * @default null
+             */
+            max_run_events: number | null;
+            /**
+             * Min
+             * @default 1
+             */
+            min: number;
+            /**
+             * Until
+             * @default null
+             */
+            until: (components["schemas"]["Cmp"] | components["schemas"]["And"] | components["schemas"]["Or"] | components["schemas"]["Not"]) | null;
+        };
         /** ReadyOut */
         ReadyOut: {
             /** Ready */
             ready: boolean;
+        };
+        /** Ref */
+        Ref: {
+            /** Ref */
+            ref: string;
         };
         /** Rejection */
         Rejection: {
@@ -655,11 +794,75 @@ export interface components {
             /** Reason */
             reason: string;
         };
+        /** Rule */
+        Rule: {
+            /**
+             * Allowed Lateness Ms
+             * @default 0
+             */
+            allowed_lateness_ms: number;
+            /**
+             * Cooldown Ms
+             * @default 0
+             */
+            cooldown_ms: number;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Ir Version
+             * @default 3
+             * @constant
+             */
+            ir_version: 3;
+            /** Name */
+            name: string;
+            /**
+             * Partition By
+             * @default []
+             */
+            partition_by: string[];
+            /** Pattern */
+            pattern: components["schemas"]["EventNode"] | components["schemas"]["SequenceNode"] | components["schemas"]["WindowNode"] | components["schemas"]["AllOf"] | components["schemas"]["AnyOf"];
+            /**
+             * Severity
+             * @default info
+             * @enum {string}
+             */
+            severity: "info" | "warning" | "critical";
+            /**
+             * Skip
+             * @default skip_past_last
+             * @enum {string}
+             */
+            skip: "no_skip" | "skip_past_last" | "skip_to_next";
+            /**
+             * Tags
+             * @default []
+             */
+            tags: string[];
+            /**
+             * Time Semantics
+             * @default processing
+             * @enum {string}
+             */
+            time_semantics: "processing" | "event";
+        };
         /**
          * RuleChangeOut
          * @description The answer of a rule change: ``rules_position`` is the offset after the change in the rules
          *     topic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing
-         *     was written there, or there is no rules topic.
+         *     was written there, or there is no rules topic. ``upgraded_from``: 2 when the body was a rule
+         *     of format 2, which was upgraded; absent for a body of format 3.
          */
         RuleChangeOut: {
             /** Created At Ms */
@@ -678,6 +881,8 @@ export interface components {
             rules_position: number | null;
             /** Updated At Ms */
             updated_at_ms: number;
+            /** Upgraded From */
+            upgraded_from?: number;
             /** Version */
             version: number;
         };
@@ -687,6 +892,39 @@ export interface components {
             next_after: string | null;
             /** Rules */
             rules: components["schemas"]["StoredRuleOut"][];
+        };
+        /** SequenceNode */
+        SequenceNode: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "sequence";
+            /** Steps */
+            steps: components["schemas"]["Step"][];
+            /**
+             * Within Ms
+             * @default null
+             */
+            within_ms: number | null;
+        };
+        /** Step */
+        Step: {
+            /**
+             * Contiguity
+             * @default relaxed
+             * @enum {string}
+             */
+            contiguity: "strict" | "relaxed" | "any";
+            event: components["schemas"]["EventNode"];
+            /**
+             * Mode
+             * @default match
+             * @enum {string}
+             */
+            mode: "match" | "not";
+            /** @default null */
+            quantifier: components["schemas"]["Quantifier"] | null;
         };
         /** StoredRuleOut */
         StoredRuleOut: {
@@ -748,6 +986,8 @@ export interface components {
             rule: {
                 [key: string]: unknown;
             } | null;
+            /** Upgraded From */
+            upgraded_from?: number;
             /** Valid */
             valid: boolean;
             /** Warnings */
@@ -816,6 +1056,60 @@ export interface components {
         WebhooksOut: {
             /** Webhooks */
             webhooks: components["schemas"]["WebhookOut"][];
+        };
+        /** WindowNode */
+        WindowNode: {
+            /** Agg */
+            agg: string;
+            /**
+             * Emit
+             * @default on_close
+             * @enum {string}
+             */
+            emit: "on_close" | "every_event";
+            /** Field */
+            field: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "window";
+            /**
+             * Op
+             * @enum {string}
+             */
+            op: ">" | "<" | ">=" | "<=" | "==" | "!=" | "between" | "in" | "contains" | "starts_with" | "ends_with" | "regex" | "exists";
+            /**
+             * Stream
+             * @default default
+             */
+            stream: string;
+            /** Value */
+            value: unknown;
+            /**
+             * Where
+             * @default null
+             */
+            where: (components["schemas"]["Cmp"] | components["schemas"]["And"] | components["schemas"]["Or"] | components["schemas"]["Not"]) | null;
+            window: components["schemas"]["WindowSpec"];
+        };
+        /** WindowSpec */
+        WindowSpec: {
+            /**
+             * Gap Ms
+             * @default null
+             */
+            gap_ms: number | null;
+            /**
+             * Size Ms
+             * @default null
+             */
+            size_ms: number | null;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "tumbling" | "sliding" | "session";
         };
     };
     responses: never;
@@ -1566,9 +1860,10 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
+        /** @description A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `"upgraded_from": 2`. */
         requestBody: {
             content: {
-                "application/json": unknown;
+                "application/json": components["schemas"]["Rule"];
             };
         };
         responses: {
@@ -1666,9 +1961,10 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
+        /** @description A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `"upgraded_from": 2`. */
         requestBody: {
             content: {
-                "application/json": unknown;
+                "application/json": components["schemas"]["Rule"];
             };
         };
         responses: {
@@ -1820,9 +2116,10 @@ export interface operations {
             };
             cookie?: never;
         };
+        /** @description A rule of format 3. A rule of format 2 (`ir_version: 2`, as 2.x wrote it) is taken too and upgraded; the answer then holds `"upgraded_from": 2`. */
         requestBody: {
             content: {
-                "application/json": unknown;
+                "application/json": components["schemas"]["Rule"];
             };
         };
         responses: {

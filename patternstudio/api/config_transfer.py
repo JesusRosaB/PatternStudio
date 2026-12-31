@@ -42,8 +42,10 @@ cut short.
 **Records too large** for a topic stop the import before anything is written, naming the rule.
 
 **Export** (``export-db``): reads the config topic and writes a new file with the schema of the
-SQLite store (2), which the API of 2.0.0 opens. Every rule is ``deployed`` there: the rules topic
-holds them. It never writes over a file.
+SQLite store (2). Every rule is ``deployed`` there: the rules topic holds them. It never writes over
+a file. Rules and versions are written in format 3, upgraded from what the topic holds (P9); one
+that this release refuses is copied as it is stored and listed in :attr:`ExportReport.broken`. So
+the API of 2.x cannot read the export: going back to 2.x imports an export made with 2.x.
 """
 
 from __future__ import annotations
@@ -89,6 +91,7 @@ from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.store import SCHEMA_VERSION, SqliteRuleStore, UnreadableRule
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
 from patternstudio.ir.models import is_current_ir
+from patternstudio.ir.upgrade import UpgradeError, upgrade
 
 log = logging.getLogger("patternstudio.api")
 
@@ -150,6 +153,9 @@ class ExportReport:
     """Rules whose records in the config topic cannot be read."""
     webhooks: int
     """In the topic, but not in the file: a database of 2.0 keeps none."""
+    broken: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    """Rules (``id``) and versions (``id vN``) that this release refuses, copied as stored, with
+    the reason of :class:`~patternstudio.ir.upgrade.UpgradeError`."""
 
 
 class _AlreadyDone(Exception):
@@ -786,6 +792,11 @@ def export_db(path: Path, reader: ConfigFollower) -> ExportReport:
             "rules whose records in config topic %r cannot be read are not exported (%d): %s",
             *(reader.topic, len(report.left_out), _some(report.left_out)),
         )
+    if report.broken:
+        log.warning(
+            "rules and versions that this release refuses are exported as they are stored (%d): %s",
+            *(len(report.broken), _some([f"{name} ({why})" for name, why in report.broken])),
+        )
     if report.webhooks:
         log.warning(
             "%d webhooks are not exported: a database keeps none. Register them again",
@@ -838,18 +849,20 @@ def _write(path: Path, state: KeepingState) -> ExportReport:
     SqliteRuleStore(str(path)).close()  # the schema of the store, as it makes it
     SqliteStreamRegistry(str(path)).close()
     left_out = sorted(str(key[1]) for key in state.broken if key[0] == "rule")
+    broken: list[tuple[str, str]] = []
     rules = versions = 0
     conn = sqlite3.connect(path)
     try:
         with conn:
             for head in state.rules():
-                tags = head.document.get("tags")
+                document = _upgraded(head.document, head.rule_id, broken)
+                tags = document.get("tags")
                 conn.execute(
                     "INSERT INTO rules (id, name, rule_json, enabled, tags_json, version,"
                     " created_at_ms, updated_at_ms, deploy_status, deploy_error, generation)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'deployed', NULL, ?)",
                     (
-                        *(head.rule_id, head.name, _text(head.document), int(head.enabled)),
+                        *(head.rule_id, head.name, _text(document), int(head.enabled)),
                         json.dumps(tags if isinstance(tags, list) else []),
                         *(head.version, head.created_at_ms, head.updated_at_ms, head.generation),
                     ),
@@ -859,13 +872,14 @@ def _write(path: Path, state: KeepingState) -> ExportReport:
                     found = state.version(head.rule_id, number)
                     if found is None:
                         continue
+                    name = f"{head.rule_id} v{number}"
                     conn.execute(
                         "INSERT INTO rule_versions (rule_id, version, rule_json, created_at_ms,"
                         " note) VALUES (?, ?, ?, ?, ?)",
                         (
                             head.rule_id,
                             number,
-                            _text(found.document),
+                            _text(_upgraded(found.document, name, broken)),
                             found.created_at_ms,
                             found.note,
                         ),
@@ -882,7 +896,17 @@ def _write(path: Path, state: KeepingState) -> ExportReport:
         raise ExportRefused(f"the rules do not fit into a database: {exc}") from None
     finally:
         conn.close()
-    return ExportReport(rules, versions, len(streams), left_out, len(state.webhooks()))
+    return ExportReport(rules, versions, len(streams), left_out, len(state.webhooks()), broken)
+
+
+def _upgraded(document: dict[str, Any], name: str, broken: list[tuple[str, str]]) -> dict[str, Any]:
+    """``document`` in format 3 (P9); as it is, and named in ``broken``, if this release refuses
+    it."""
+    try:
+        return upgrade(document).model_dump(mode="json")
+    except UpgradeError as exc:
+        broken.append((name, exc.reason))
+        return document
 
 
 def _text(document: dict[str, Any]) -> str:

@@ -326,6 +326,7 @@ def stored_rule(head: RuleHead) -> StoredRule | InvalidRule:
             head.updated_at_ms,
             "deployed",
             None,
+            exc.code,
         )
 
 
@@ -342,7 +343,7 @@ def stored_version(record: VersionRecord) -> RuleVersion | InvalidVersion:
         text = json.dumps(record.document, ensure_ascii=False)
         document = _document(text, record.rule_id, exc)
         return InvalidVersion(
-            record.version, document, exc.reason, record.created_at_ms, record.note
+            record.version, document, exc.reason, record.created_at_ms, record.note, exc.code
         )
 
 
