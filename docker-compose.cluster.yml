@@ -67,5 +67,16 @@ services:
     ports:
       - "${PATTERNSTUDIO_BIND_ADDRESS:-127.0.0.1}:9094:9094"
 
+  # the API signs every rule, so that the workers of the other machines run only its rules
+  # (docs/runtime.md, "Workers on several machines")
+  api:
+    environment:
+      PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE: /run/rules-signing.key
+    volumes:
+      - type: bind  # fails if the file is missing, instead of making a directory
+        source: ${PATTERNSTUDIO_RULES_SIGNING_KEY_FILE:-./rules-signing.key}
+        target: /run/rules-signing.key
+        read_only: true
+
 volumes:
   kafka-certs:

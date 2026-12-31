@@ -51,7 +51,7 @@ from patternstudio.api.config_records import (
     encode_key,
 )
 from patternstudio.api.store import VersionNotFound
-from patternstudio.runtime.contracts import SourceError, TopicPartition
+from patternstudio.runtime.contracts import Headers, SourceError, TopicPartition
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
     CONSUMER_TOLERATED,
@@ -125,7 +125,7 @@ class Followed(Protocol):
         """The topic was read up to ``position``."""
         ...
 
-    def apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+    def apply(self, offset: int, key: bytes, value: bytes | None, headers: Headers = ()) -> None:
         """Raises :class:`ConfigRecordError` if nothing after this record can be understood."""
         ...
 
@@ -513,7 +513,7 @@ class TopicFollower[S: Followed]:
                 self._newest = (offset, value)
                 self.state.advance(offset + 1)
             else:
-                self._apply(offset, key, value)
+                self._apply(offset, key, value, _headers(msg))
         elif _code(err) == ERR_PARTITION_EOF:
             self.state.advance(msg.offset())
         elif _code(err) == _NO_GROUP:
@@ -525,9 +525,9 @@ class TopicFollower[S: Followed]:
         else:
             raise _ClientError(_error_text(err))
 
-    def _apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+    def _apply(self, offset: int, key: bytes, value: bytes | None, headers: Headers = ()) -> None:
         try:
-            self.state.apply(offset, key, value)
+            self.state.apply(offset, key, value, headers)
         except ConfigRecordError as exc:
             raise _StopForGood(f"the record at offset {offset} cannot be used: {exc}") from exc
 
@@ -666,6 +666,15 @@ class ConfigFollower(TopicFollower[ConfigState]):
             return None
         found, value = decode(msg.key() or b"", msg.value())
         return value if found == key else None
+
+
+def _headers(msg: Any) -> Headers:
+    """The headers of a record; none if they cannot be read."""
+    try:
+        return tuple(msg.headers() or ())
+    except Exception:
+        logger.debug("the headers of a record cannot be read", exc_info=True)
+        return ()
 
 
 def _read_batch(client: Any, timeout_s: float) -> list[Any]:

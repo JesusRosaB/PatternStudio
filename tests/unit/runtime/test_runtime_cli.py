@@ -572,3 +572,81 @@ def test_metrics_endpoint_health_callable() -> None:
         assert _get(url)[0] == 200
     finally:
         server.stop()
+
+
+# ------------------------------------------------------------------------------ signed rules (R19)
+def _public_key_file(path: Path, key: Any) -> str:
+    from cryptography.hazmat.primitives import serialization
+
+    path.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    return str(path)
+
+
+def test_cli_runs_only_signed_rules_with_a_public_key(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from patternstudio.runtime.rule_signing import HEADER, public_key_id, sign_record
+
+    keys = [Ed25519PrivateKey.generate() for _ in range(3)]
+    files = [_public_key_file(tmp_path / f"k{n}.pub", key) for n, key in enumerate(keys)]
+    cluster = FakeCluster()
+    value = _rule_json("a")
+    cluster.produce("rules", 0, b"a", value, headers=[(HEADER, sign_record(keys[0], "rules", b"a", value))])  # fmt: skip
+    cluster.produce("rules", 0, b"b", _rule_json("b"))  # unsigned: skipped
+    cluster.produce("t", 0, b"k", _ev(t="A", n=1))
+    consumer_factory, producer_factory, _, producers = _factories(cluster)
+    argv = ["worker", "--bootstrap", "b:1", "--state-dir", str(tmp_path / "state"), "--events",
+            "t=default", "--group", "g1", "--rules-topic", "rules",
+            "--rules-public-key", files[0], "--rules-public-key", files[1]]  # fmt: skip
+    steps = iter(range(20))
+    made: list[Worker] = []
+    real = Worker.__init__
+
+    def keep(self: Worker, *args: Any, **kw: Any) -> None:
+        real(self, *args, **kw)
+        made.append(self)
+
+    monkeypatch.setattr(Worker, "__init__", keep)
+    with caplog.at_level(logging.INFO):
+        code = run(
+            build_parser().parse_args(argv),
+            lambda: next(steps) >= 10,
+            consumer_factory=consumer_factory,
+            producer_factory=producer_factory,
+            clock=ManualClock(0),
+            idle_sleep=lambda s: None,
+        )
+    assert code == EXIT_OK
+    assert {json.loads(v)["rule_id"] for _, _, v in producers[0].delivered} == {"a"}
+    # the count reaches the metrics of the worker, through the feed that it wraps at the start
+    [worker] = made
+    exported = Metrics.from_worker(worker).render_prometheus()
+    assert 'patternstudio_rule_records_invalid_total{reason="signature"} 1' in exported
+    ids = " and ".join(public_key_id(k.public_key()) for k in keys[:2])
+    assert f"rules are verified with the public keys {ids}" in caplog.text
+    assert "rule=b offset=1 reason=signature" in caplog.text
+    # three keys, a private key, or the same key twice: usage errors that name no key material
+    private = tmp_path / "api.key"
+    private.write_bytes(
+        keys[0].private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    for wrong in ([*files], [str(private)], [files[0], files[0]]):
+        options = [x for f in wrong for x in ("--rules-public-key", f)]
+        assert run(_args("--events", "t=default", *options), lambda: True) == EXIT_USAGE
+    said = capsys.readouterr().err
+    assert "at most 2" in said and "holds a private key" in said and "same key twice" in said
+    assert "BEGIN" not in said

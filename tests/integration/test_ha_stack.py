@@ -223,6 +223,39 @@ def test_a_producer_cannot_read_events(ha_stack: HaStack) -> None:
     assert "AUTHORIZATION_FAILED" in said
 
 
+def _signature_refusals(stack: HaStack, node: int) -> int:
+    metrics = stack.compose(node, "exec", "-T", "worker", "python", "-c", METRICS).stdout
+    found = re.findall(
+        r'^patternstudio_rule_records_invalid_total\{reason="signature"\} (\S+)$',
+        metrics,
+        re.MULTILINE,
+    )
+    return int(float(found[0])) if found else -1
+
+
+def test_a_rule_without_a_signature_is_refused(ha_stack: HaStack) -> None:
+    """R19: the user api may write the rules topic, but only the APIs hold the private key. A record that it
+    writes by hand, without a signature, runs on no worker; the rules of the APIs go on."""
+    _rule(ha_stack)
+    before = {node: _signature_refusals(ha_stack, node) for node in NODES}
+    assert all(n >= 0 for n in before.values()), before
+    forged = {**HOT, "id": "forged", "name": "forged"}
+    said = ha_stack.run(WRITE, "patternstudio.rules", "forged", json.dumps(forged), user="api")
+    assert said == "ok"
+    wait(
+        lambda: all(_signature_refusals(ha_stack, node) > before[node] for node in NODES),
+        "every worker refuses the record",
+    )
+    assert "rule=forged offset=" in ha_stack.logs("worker") and "reason=signature" in ha_stack.logs(
+        "worker"
+    )
+    _alerts_arrive(ha_stack, 3, 1, "unsigned")
+    with ha_stack.http(1) as http:
+        alerts = http.get("/v2/alerts", params={"rule_id": "forged", "limit": 10}).json()
+    assert alerts.get("alerts") == [], alerts
+    assert "rules are not verified" not in ha_stack.logs("worker")
+
+
 def test_wrong_password_names_the_user(ha_stack: HaStack) -> None:
     done = ha_stack.worker_with(BOOTSTRAP, "worker", "not-the-password")
     assert done.returncode == 1

@@ -2,7 +2,8 @@
 # The first machine runs docker-compose.runtime.yml with docker-compose.cluster.yml. The steps are in
 # docs/runtime.md, "Workers on several machines".
 #
-#   # ca.pem, copied from the first machine, and metrics.token, the token of the metrics, are next to this file
+#   # ca.pem, copied from the first machine, metrics.token, the token of the metrics, and rules-signing.pub, the
+#   # public key of the rules (docs/runtime.md, "Workers on several machines"), are next to this file
 #   export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
 #   export PATTERNSTUDIO_CLUSTER_PASSWORD=...           # the one of the first machine
 #   docker compose -f docker-compose.worker.yml up -d --build --scale worker=2
@@ -67,6 +68,7 @@ services:
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
       - --metrics-token-file=/certs/metrics.token  # /healthz says why only with it, and /metrics nothing without
       - --consumer-config=session.timeout.ms=10000
+      - --rules-public-key=/certs/rules-signing.pub  # runs only the rules that the API signed
     volumes:
       - type: bind  # fails if the file is missing, instead of making a directory
         source: ${PATTERNSTUDIO_CA_FILE:-./ca.pem}
@@ -76,6 +78,11 @@ services:
       - type: bind
         source: ${PATTERNSTUDIO_METRICS_TOKEN_FILE:-./metrics.token}
         target: /certs/metrics.token
+        read_only: true
+      # the public key of the rules: the API of the first machine signs them with the private one
+      - type: bind
+        source: ${PATTERNSTUDIO_RULES_PUBLIC_KEY_FILE:-./rules-signing.pub}
+        target: /certs/rules-signing.pub
         read_only: true
     ports:
       - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics

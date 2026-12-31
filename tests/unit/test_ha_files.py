@@ -187,6 +187,25 @@ def test_api_mounts_the_secret_key() -> None:
     assert "api-secret.key" not in _service("worker") + _service("kafka")
 
 
+def test_ha_files() -> None:
+    """R19: only the APIs hold the private key of the rules, the workers the public one, and they
+    run only signed rules; on other machines too (docker-compose.worker.yml)."""
+    private = [(f, s) for f, s, m in mounts(ALL_COMPOSE) if m.name == "rules-signing.key"]
+    assert sorted(set(private)) == [("docker-compose.cluster.yml", "api"), ("docker-compose.ha.yml", "api")]  # fmt: skip
+    assert "rules-signing.key" not in _service("worker") + _service("kafka") + WORKER
+    assert "rules-signing.pub" in mounted("docker-compose.ha.yml", "worker")
+    assert "rules-signing.pub" in mounted("docker-compose.worker.yml", "worker")
+    assert "rules-signing.pub" not in _service("api")
+    option = r"^      - --rules-public-key=/certs/rules-signing.pub(  #.*)?$"
+    assert re.search(option, _service("worker"), re.MULTILINE)
+    assert re.search(option, WORKER, re.MULTILINE)
+    assert (
+        _settings("api")["PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"] == "/certs/rules-signing.key"
+    )
+    mount = "certs}/rules-signing.key\n        target: /certs/rules-signing.key\n        read_only: true\n"
+    assert mount in _service("api")
+
+
 def test_the_metrics_of_the_workers_need_a_token() -> None:
     """Inside the container they listen on 0.0.0.0, which the worker refuses without a token (R20). The
     health check needs no token: the status code is the same."""
@@ -502,8 +521,26 @@ def test_the_env_files_of_a_new_cluster(tmp_path: Path) -> None:
     assert worker["PATTERNSTUDIO_METRICS_TOKEN_FILE"] == "/etc/patternstudio/certs/metrics.token"
     key = (out / "api-secret.key").read_bytes()  # the secret key of the APIs: 32 raw bytes
     assert len(key) == 32 and key.hex() not in done.stdout
+    # the key pair of the rules (R19): the private one of the APIs, the public one of the workers
+    private = (out / "rules-signing.key").read_text(encoding="ascii")
+    public = (out / "rules-signing.pub").read_text(encoding="ascii")
+    assert "BEGIN PRIVATE KEY" in private and "BEGIN PUBLIC KEY" in public
+    assert (
+        worker["PATTERNSTUDIO_RULES_PUBLIC_KEY_FILE"]
+        == "/etc/patternstudio/certs/rules-signing.pub"
+    )
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    loaded = serialization.load_pem_private_key(private.encode(), password=None)
+    assert isinstance(loaded, Ed25519PrivateKey)
+    signature = loaded.sign(b"rule")
+    serialization.load_pem_public_key(public.encode()).verify(signature, b"rule")  # type: ignore[union-attr,call-arg]
+    assert private.splitlines()[1] not in done.stdout + done.stderr
     if sys.platform != "win32":
-        assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o600}
+        modes = {p.name: p.stat().st_mode & 0o777 for p in out.iterdir()}
+        assert modes.pop("rules-signing.pub") == 0o644  # no secret
+        assert set(modes.values()) == {0o600}
     assert _run("new-cluster.sh", out.as_posix(), hosts).returncode == 1  # not overwritten
     for wrong in ("10.0.0.1,10.0.0.2", "10.0.0.1,10.0.0.1,10.0.0.2", "a,b,c d"):
         assert _run("new-cluster.sh", (tmp_path / "x").as_posix(), wrong).returncode == 1
@@ -519,6 +556,12 @@ class Node:
         for name in ("certs", "data", "bin", "sys"):
             (path / name).mkdir()
         for name in ("node.key", "node.crt", "ca.pem"):
+            (path / "certs" / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
+        for name in (
+            "api-secret.key",
+            "rules-signing.key",
+            "rules-signing.pub",
+        ):  # of the API and the workers
             (path / "certs" / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
         self.mountinfo = "1 0 0:1 / / rw - overlay overlay rw\n"
         self.clock("0 (clock synchronized)")
@@ -602,6 +645,15 @@ def test_a_missing_certificate_file_is_named(node: Node, name: str) -> None:
     done = node.check("echo", "kafka starts")
     assert (done.returncode, done.stdout) == (1, "")
     assert f"/certs/{name} does not exist" in done.stderr
+
+
+@pytest.mark.parametrize("name", ["api-secret.key", "rules-signing.key", "rules-signing.pub"])
+def test_a_missing_key_of_the_api_or_the_workers_is_a_warning(node: Node, name: str) -> None:
+    """Kafka does not use them: it starts, and says why the API or the workers will not."""
+    (node.path / "certs" / name).unlink()
+    done = node.check("echo", "kafka starts")
+    assert (done.returncode, done.stdout) == (0, "kafka starts\n")
+    assert f"WARNING: {(node.path / 'certs' / name).as_posix()} does not exist" in done.stderr
 
 
 def test_a_certificate_that_ends_soon_gives_a_warning(node: Node) -> None:

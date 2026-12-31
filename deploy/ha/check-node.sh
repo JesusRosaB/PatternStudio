@@ -5,6 +5,7 @@
 #   * a certificate file is missing, or this user cannot read it;
 #   * the data directory cannot be written;
 #   * node.crt has expired (a certificate that ends within 30 days, or an expired one in ca.pem, gives a warning).
+# A missing key file of the API or of the workers of this machine, which Kafka does not use, gives a warning.
 # While the clock is not synchronised it waits, because the brokers' clocks decide when an event happened. With
 # PATTERNSTUDIO_CLOCK_CHECK=warn it only warns. A data directory on an SD card gives a warning too.
 set -u
@@ -32,6 +33,11 @@ for file in node.key node.crt ca.pem; do
   [ -r "$path" ] || fail \
     "$path cannot be read by user $(id -u); it belongs to user $(stat -c '%u, mode %a' "$path"). On the machine: sudo chown $(id -u) node.key"
   [ -s "$path" ] || fail "$path is empty"
+done
+# Kafka does not read them, but the API and the workers of this machine do not start without them
+for file in api-secret.key rules-signing.key rules-signing.pub; do
+  [ -e "$CERTS/$file" ] || say \
+    "WARNING: $CERTS/$file does not exist: the API and the workers of this machine do not start without it (docs/high-availability.md, \"Certificates and passwords\")"
 done
 [ -w "$DATA" ] || fail "$DATA cannot be written by user $(id -u). For a directory of the machine: sudo chown $(id -u) DIRECTORY"
 

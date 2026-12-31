@@ -107,6 +107,9 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
     rule stays active. It is counted by reason (``invalid_reasons``, the metric
     ``patternstudio_rule_records_invalid_total{reason}``) and logged as ``rule record invalid:
     rule=<id> offset=<n> reason=<r>``. The reasons (:data:`INVALID_RULE_REASONS`):
+    ``signature`` (with ``public_keys``: a record, a tombstone included, without a valid signature
+    of one of them, :mod:`patternstudio.runtime.rule_signing`; without them every record is taken,
+    and the feed says once at the start that rules are not verified);
     ``no_ir_version`` (the key is missing); ``unknown_rule_format`` (an ``ir_version`` other
     than 2 or 3, ``null`` included); ``not_json`` (a value that is not UTF-8 or not JSON);
     ``invalid_literal`` and ``regex_unsupported`` (the checks of 3.0); ``invalid_rule``
@@ -215,9 +218,9 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from patternstudio.engine.match import Match
 from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
@@ -239,6 +242,9 @@ from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
 from patternstudio.runtime.kafka_probe import View
 from patternstudio.runtime.serialize import match_to_json, match_to_truncated_json
 from patternstudio.runtime.streams import STREAM_HEADER
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 logger = logging.getLogger(__name__)
 
@@ -1046,6 +1052,7 @@ def _reject_constant(name: str) -> NoReturn:
 
 
 INVALID_RULE_REASONS = (
+    "signature",
     "no_ir_version",
     "unknown_rule_format",
     "not_json",
@@ -1124,7 +1131,19 @@ class KafkaRuleFeed:
         consumer_factory: ClientFactory | None = None,
         topic_partition: TopicPartitionFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        public_keys: Sequence[Ed25519PublicKey] = (),
     ) -> None:
+        self._keys = _verifying_keys(public_keys)
+        if self._keys:
+            ids = " and ".join(self._keys)
+            plural = "s" if len(self._keys) > 1 else ""
+            logger.info("rules are verified with the public key%s %s", plural, ids)
+        else:
+            logger.warning(
+                "rules are not verified: without --rules-public-key this worker runs every rule "
+                "record of topic %r, also one that the API did not write",
+                topic,
+            )
         conf = _merge_config(
             {
                 "bootstrap.servers": bootstrap,
@@ -1499,6 +1518,11 @@ class KafkaRuleFeed:
         version = msg.offset()
         self._last[rule_id] = max(version, self._last.get(rule_id, version))
         value = msg.value()
+        if self._keys:
+            why = self._unsigned(msg, key, value)
+            if why is not None:
+                self._invalid(msg, rule_id, "signature", why)
+                return None
         if not value:
             return RuleUpdate(rule_id, None, version)
         try:
@@ -1517,8 +1541,39 @@ class KafkaRuleFeed:
             self._invalid(msg, rule_id, _reason(exc), f"{type(exc).__name__}: {exc}")
             return None
 
+    def _unsigned(self, msg: Any, key: bytes, value: bytes | None) -> str | None:
+        """Why the record is not signed by one of the keys; ``None`` if it is."""
+        from patternstudio.runtime.rule_signing import (
+            SignatureInvalid,
+            signature_of,
+            verify_record,
+        )
+
+        try:
+            headers = msg.headers()
+        except Exception:  # noqa: BLE001 - as no header: the record is refused
+            headers = None
+        try:
+            header = signature_of(headers)
+            verify_record(self._keys, self.topic, bytes(key), value, header)
+        except SignatureInvalid as exc:
+            return str(exc)
+        return None
+
     def close(self) -> None:
         self._consumer.close()
+
+
+def _verifying_keys(keys: Sequence[Ed25519PublicKey]) -> dict[str, Ed25519PublicKey]:
+    """Key id to key. Raises ``ValueError`` for more than two (one before and one after a
+    rotation)."""
+    if not keys:
+        return {}
+    from patternstudio.runtime.rule_signing import MAX_PUBLIC_KEYS, public_key_id
+
+    if len(keys) > MAX_PUBLIC_KEYS:
+        raise ValueError(f"at most {MAX_PUBLIC_KEYS} public keys of the rules, not {len(keys)}")
+    return {public_key_id(key): key for key in keys}
 
 
 # ------------------------------------------------------------------------------------ sink

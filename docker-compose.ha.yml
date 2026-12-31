@@ -16,6 +16,8 @@
 # (controllers) of PATTERNSTUDIO_BIND_ADDRESS, and the API serves HTTPS on port 8000 of the same address (or of
 # PATTERNSTUDIO_API_BIND_ADDRESS) with a certificate of its own, api.crt, which no broker trusts: the API never
 # holds the key of a broker. The metrics of the workers are on 127.0.0.1 only, and need the token in metrics.token.
+# The APIs sign every rule with the private key rules-signing.key, and the workers run only signed rules: they hold
+# only the public key, rules-signing.pub (docs/high-availability.md, "Signed rules").
 
 name: patternstudio-ha
 
@@ -200,6 +202,7 @@ services:
       - --metrics-token-file=/certs/metrics.token  # /healthz says why only with it, and /metrics nothing without
       - --consumer-config=session.timeout.ms=10000
       - --certificate=/certs/node.crt  # of the broker of this machine: its days left in the metrics
+      - --rules-public-key=/certs/rules-signing.pub  # runs only the rules that the APIs signed
     volumes:
       - *ca
       - type: bind
@@ -209,6 +212,11 @@ services:
       - type: bind
         source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/metrics.token
         target: /certs/metrics.token
+        read_only: true
+      # the public key of the rules; the private one is the API's alone
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/rules-signing.pub
+        target: /certs/rules-signing.pub
         read_only: true
     ports:
       - "127.0.0.1:9111-9120:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9111/metrics
@@ -246,6 +254,7 @@ services:
       PATTERNSTUDIO_API_TOKENS: ${PATTERNSTUDIO_API_TOKENS:?the same on the three machines}
       PATTERNSTUDIO_API_EVENT_KEY_FIELDS: ${PATTERNSTUDIO_API_EVENT_KEY_FIELDS-sensor_id}  # the same on the three machines
       PATTERNSTUDIO_API_SECRET_KEY_FILE: /certs/api-secret.key  # the same file on the three machines
+      PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE: /certs/rules-signing.key  # the same file on the three machines
       PATTERNSTUDIO_API_INGEST_TIMEOUT_S: 30  # most requests outlast the change of a partition leader
       # the bodies of the requests that wait for Kafka, together: each byte takes up to about 6 in memory
       PATTERNSTUDIO_API_MAX_INGEST_BYTES: 33554432  # 32 MiB
@@ -279,6 +288,11 @@ services:
       - type: bind
         source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/api-secret.key
         target: /certs/api-secret.key
+        read_only: true
+      # signs every record of the rules topic (docs/high-availability.md, "Signed rules"); no worker mounts it
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/rules-signing.key
+        target: /certs/rules-signing.key
         read_only: true
     ports:
       - "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000"

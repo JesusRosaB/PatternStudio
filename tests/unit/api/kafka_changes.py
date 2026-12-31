@@ -19,6 +19,7 @@ from patternstudio.api.config_store import (
 from patternstudio.api.config_writer import ConfigWriter
 from patternstudio.api.replica import Replica
 from patternstudio.api.secret_box import SecretBox, key_id
+from patternstudio.runtime.rule_signing import RuleSigner
 
 from .fake_log import BOOTSTRAP, FakeLog
 
@@ -60,14 +61,17 @@ def replica(
     *,
     monotonic: Callable[[], float] | None = None,
     box: SecretBox | None = BOX,
+    signer: RuleSigner | None = None,
     **kw: Any,
 ) -> Replica:
     """One instance, not started. ``monotonic`` is the clock of its config reader; ``box`` holds
-    its secret keys."""
+    its secret keys, ``signer`` the key of the rules."""
     options = {"max_versions": 100, "timeout_s": 5.0, "load_timeout_s": 3.0, "tend_every_s": 0.01}
     clock = {} if monotonic is None else {"monotonic": monotonic, "look": log.probe(monotonic)}
     reader = ConfigFollower(BOOTSTRAP, CONFIG, ConfigState(box), **(follower_options(log) | clock))
-    writer = ConfigWriter(BOOTSTRAP, CONFIG, RULES, reader, producer_factory=log.producer)
+    writer = ConfigWriter(
+        *(BOOTSTRAP, CONFIG, RULES, reader), producer_factory=log.producer, signer=signer
+    )
     return Replica(reader, rules_follower(log), writer, expected, **(options | kw))
 
 
@@ -80,6 +84,7 @@ class Instance:
         max_versions: int = 100,
         timeout_s: float = 60.0,
         box: SecretBox | None = BOX,
+        signer: RuleSigner | None = None,
     ) -> None:
         self.state = ConfigState(box)
         self.reader = ConfigFollower(
@@ -87,7 +92,7 @@ class Instance:
             **follower_options(log),
         )
         self.writer = ConfigWriter(
-            BOOTSTRAP, CONFIG, RULES, self.reader, producer_factory=log.producer
+            *(BOOTSTRAP, CONFIG, RULES, self.reader), producer_factory=log.producer, signer=signer
         )
         more = {} if clock is None else {"clock": clock}
         self.changes = KafkaChanges(

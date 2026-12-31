@@ -10,7 +10,8 @@ visible. So a change is:
 3. Wait until the own reader has reached the offset of the barrier. Everything that was committed
    before is in the state then, and nobody can add to it without fencing this writer.
 4. Let ``work`` decide, against that state, what to write.
-5. Write the rules, then the config records, which contain the offsets of the rules.
+5. Write the rules, each with its signature if the writer has a key (R19), then the config records,
+   which contain the offsets of the rules.
 6. Commit, and wait until the reader has applied it.
 
 **Again.** After any failure except an error of ``work`` the producer is replaced and the change
@@ -52,7 +53,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from patternstudio.api.config_reader import ConfigFollower
 from patternstudio.api.config_records import (
@@ -80,6 +81,9 @@ from patternstudio.runtime.kafka import (
 from patternstudio.runtime.kafka_calls import BoundedCalls, ClientHungError
 from patternstudio.runtime.kafka_config import principal
 from patternstudio.runtime.kafka_logs import LogLimit, left_out, shared_writer_logger
+
+if TYPE_CHECKING:
+    from patternstudio.runtime.rule_signing import RuleSigner
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +119,7 @@ CONCURRENT_TRANSACTIONS = 51
 _BARRIER = encode_key(("barrier",))
 _Record = tuple[bytes, bytes | None]
 _Report = tuple[Any, int]  # error or None, offset
+_Headers = Callable[[str, bytes, bytes | None], list[tuple[str, bytes]]]
 
 
 class RulesBusy(Exception):
@@ -189,8 +194,9 @@ class _Change[T]:
 
 class ConfigWriter:
     """See the module doc. ``reader`` must have been started. ``client_config`` holds connection
-    options, ``producer_factory`` replaces ``confluent_kafka.Producer`` in tests. For any thread:
-    the changes of one instance wait for each other."""
+    options, ``producer_factory`` replaces ``confluent_kafka.Producer`` in tests. ``signer`` signs
+    every record of the rules topic (R19). For any thread: the changes of one instance wait for each
+    other."""
 
     def __init__(
         self,
@@ -203,9 +209,11 @@ class ConfigWriter:
         producer_factory: ClientFactory | None = None,
         grace_s: float = 0.5,
         monotonic: Callable[[], float] = time.monotonic,
+        signer: RuleSigner | None = None,
     ) -> None:
         self.config_topic = config_topic
         self.rules_topic = rules_topic
+        self.signer = signer
         self.transactional_id = f"{config_topic}-writer"
         self._reader = reader
         self._monotonic = monotonic
@@ -383,7 +391,8 @@ class ConfigWriter:
             return Written(value, barrier, None)
 
         rules = [(rule_id.encode(), document) for rule_id, document in draft.rules]
-        offsets = self._store(change, self.rules_topic, rules)
+        sign = None if self.signer is None else self.signer.headers
+        offsets = self._store(change, self.rules_topic, rules, sign=sign)
         if offsets and min(offsets) <= newest and not change.rules_topic_may_be_new:
             raise self._created_again(
                 *(f"rules topic {self.rules_topic!r}", min(offsets)),
@@ -512,9 +521,16 @@ class ConfigWriter:
         return _Failed(f"{what}: {text}")
 
     def _store(
-        self, change: _Change[Any], topic: str, records: Sequence[_Record], *, begin: bool = False
+        self,
+        change: _Change[Any],
+        topic: str,
+        records: Sequence[_Record],
+        *,
+        begin: bool = False,
+        sign: _Headers | None = None,
     ) -> list[int]:
-        """Write the records and wait until they are stored; their offsets."""
+        """Write the records, with the headers that ``sign`` gives each, and wait until they are
+        stored; their offsets."""
         if not records:
             return []
         if begin:
@@ -522,7 +538,7 @@ class ConfigWriter:
         self._open = True
         producer = self._producer
         reports: dict[int, _Report] = self._call(
-            partial(_send, producer, topic, records, begin), change.share()
+            partial(_send, producer, topic, records, begin, sign), change.share()
         )
         failed = {i: error for i, (error, _) in reports.items() if error is not None}
         for i, error in failed.items():
@@ -621,7 +637,12 @@ def _kafka_error(exc: BaseException) -> Any | None:
 
 
 def _send(
-    producer: Any, topic: str, records: Sequence[_Record], begin: bool, timeout_s: float
+    producer: Any,
+    topic: str,
+    records: Sequence[_Record],
+    begin: bool,
+    sign: _Headers | None,
+    timeout_s: float,
 ) -> dict[int, _Report]:
     """The delivery report of each record, by its place; those that did not come are missing."""
     until = time.monotonic() + timeout_s
@@ -633,9 +654,12 @@ def _send(
     if begin:
         producer.begin_transaction()
     for i, (key, value) in enumerate(records):
+        more = {} if sign is None else {"headers": sign(topic, key, value)}
         while True:
             try:
-                producer.produce(topic, key=key, value=value, on_delivery=partial(report, i))
+                producer.produce(
+                    topic, key=key, value=value, on_delivery=partial(report, i), **more
+                )
                 break
             except BufferError:  # the queue of the client is full
                 if time.monotonic() >= until:

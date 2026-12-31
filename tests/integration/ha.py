@@ -5,7 +5,8 @@ they are, with one project per node. Only what one computer cannot have three ti
 reach each other as ``node1.test`` to ``node3.test`` over a network of Docker instead of published ports. So
 the ports, the address they are bound to and the firewall are not under test. The services of one node share one
 volume of certificates, and the names begin with ``PATTERNSTUDIO_HA_PREFIX`` (``ps-ha``). With ``PATTERNSTUDIO_HA_LOGS=DIRECTORY``
-the logs of all containers are written there at the end. The
+the logs of all containers are written there at the end. With ``PATTERNSTUDIO_TEST_PORT_FROM=N`` the API of
+node ``n`` is published on port ``N + n`` of 127.0.0.1, else on a port that Docker chooses. The
 secrets and certificates are made for each run, by the scripts of ``deploy/ha``, in volumes: files that a
 container reads as another user do not work the same from a directory of Windows.
 """
@@ -35,6 +36,7 @@ STRANGER = "other.test"  # leads to node 1, but is not in its certificate
 BOOTSTRAP = ",".join(f"{host}:9094" for host in HOSTS.values())
 EVENT_PARTITIONS = 3
 START_S = 180.0
+PORT_FROM = int(os.environ.get("PATTERNSTUDIO_TEST_PORT_FROM", "0"))
 
 OVERRIDE = """\
 services:
@@ -49,7 +51,7 @@ services:
     volumes: !override ["certs:/certs:ro"]
   api:
     image: {images}-api
-    ports: !override ["127.0.0.1::8000"]
+    ports: !override ["127.0.0.1:{api_port}:8000"]
     volumes: !override ["certs:/certs:ro"]
 networks:
   default: !override {{external: true, name: {name}}}
@@ -59,7 +61,8 @@ volumes:
 
 # In a container with the scripts at /ha. Sets 1 to 3 belong to the user of the containers; "root" is what
 # somebody gets who makes the files with sudo and copies them. Each set has the files of the broker, of the API (of
-# their own CA), the token of the metrics and the secret key of the APIs; the output is the CA of the brokers, then that of the APIs.
+# their own CA), the token of the metrics, the secret key of the APIs and the key pair of the rules; the output is the CA of
+# the brokers, then that of the APIs.
 MAKE_CERTS = """
 set -e
 {
@@ -67,10 +70,13 @@ set -e
 /ha/make-certs.sh api-ca /tmp/api-ca
 openssl rand -hex 24 > /tmp/metrics.token
 openssl rand 32 > /tmp/api-secret.key
+openssl genpkey -algorithm ed25519 -out /tmp/rules-signing.key 2> /dev/null
+openssl pkey -in /tmp/rules-signing.key -pubout -out /tmp/rules-signing.pub
 for n in 1 2 3; do
   /ha/make-certs.sh node /tmp/ca node$n node$n.test
   /ha/make-certs.sh api /tmp/api-ca node$n node$n.test
   cp /tmp/ca/node$n/* /tmp/api-ca/node$n/api.* /tmp/metrics.token /tmp/api-secret.key /certs$n/
+  cp /tmp/rules-signing.key /tmp/rules-signing.pub /certs$n/
   chown -R 10001 /certs$n
 done
 cp /tmp/ca/node1/* /root-certs/
@@ -170,7 +176,10 @@ class HaStack:
         self._make_secrets()
         for node in NODES:
             aliases = HOSTS[node] + (f", {STRANGER}" if node == 1 else "")
-            text = OVERRIDE.format(name=self.name, images=self.images, node=node, aliases=aliases)
+            api_port = str(PORT_FROM + node) if PORT_FROM else ""
+            text = OVERRIDE.format(
+                name=self.name, images=self.images, node=node, aliases=aliases, api_port=api_port
+            )
             (self.directory / f"override{node}.yml").write_text(text, encoding="utf-8")
         for node in NODES:
             self.compose(node, "up", "-d", "kafka")

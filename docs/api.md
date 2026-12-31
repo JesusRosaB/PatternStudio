@@ -151,6 +151,12 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   new key in `PATTERNSTUDIO_API_SECRET_KEY_FILE` and the old one in `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`
   (or `serve --previous-secret-key-file FILE`). The steps, the old plain values of 2.1 and the loss of the key:
   [Secret key](high-availability.md#secret-key). Without `--config-topic` the two variables are not used yet.
+- **Signed rules.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` (an Ed25519 private key in PEM, mode 600, the same
+  file on every instance) the API signs every record that it writes into the rules topic, with or without
+  `--config-topic`; workers with `--rules-public-key` run only those. At the start an instance writes again, signed and
+  as `ir_version` 3, every rule whose record in the rules topic is not signed with its key (the first start of 3.0, or
+  after a new key). Without the variable the records are not signed and the log says so at the start. The key
+  pair, the rotation and what the workers do: [Signed rules](high-availability.md#signed-rules).
 - **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
   writes them into the topic, and they cannot be changed afterwards, with [one exception](#from-one-stream-to-a-shared-topic). One with other settings ends with code 1, and
   its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.
@@ -335,7 +341,7 @@ never lose a match this way.
 Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
 `WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP`, `SECRET_KEY_FILE` and `PREVIOUS_SECRET_KEY_FILE` (see
-"Secrets at rest" below) and the `AI_*` ones below. A malformed value, or a limit below 1, stops `serve` with
+"Secrets at rest" below), `RULES_SIGNING_KEY_FILE` (see "Signed rules" below) and the `AI_*` ones below. A malformed value, or a limit below 1, stops `serve` with
 exit code 2.
 
 ## Errors

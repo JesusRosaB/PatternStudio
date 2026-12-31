@@ -41,6 +41,7 @@ from patternstudio.api.store import (
     _parse_rule,
 )
 from patternstudio.api.streams import StreamSchema
+from patternstudio.runtime.contracts import Headers
 from patternstudio.runtime.webhook_signing import ROTATION_OVERLAP_MS, active_secrets
 
 log = logging.getLogger(__name__)
@@ -522,7 +523,8 @@ class ConfigState:
         with self._lock:
             self._position = max(self._position, position)
 
-    def apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+    def apply(self, offset: int, key: bytes, value: bytes | None, headers: Headers = ()) -> None:
+        """``headers`` are not used: the records of this topic are not signed."""
         found: Key | None = None
         decoded: Any = None
         error: ConfigRecordError | None = None

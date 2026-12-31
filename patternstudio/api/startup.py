@@ -11,7 +11,9 @@ PAGE = 200
 
 
 def republish_rules(ctx: ApiContext) -> None:
-    """Deploy every enabled stored rule and record the outcome; never raises.
+    """Deploy every enabled stored rule and record the outcome; never raises. With the Kafka backend
+    each one is written again as ``ir_version`` 3, signed if the API has a rules signing key (R19):
+    so the first start of 3.0 replaces the unsigned records of 2.1.
 
     First it repeats the removals of deleted rules that the runtime did not confirm.
 

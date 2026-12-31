@@ -4,7 +4,8 @@ The workers are ``python -m patternstudio.runtime worker`` processes (``docs/run
 read the same three topics. ``confluent_kafka`` is imported when a backend is built without
 injected client factories, never when this module is imported.
 
-**Rules** go to the compacted rules topic: key = rule id, value = IR v2 JSON, no value = removal.
+**Rules** go to the compacted rules topic: key = rule id, value = IR v3 JSON, no value = removal.
+With ``signer`` each record carries its signature (R19, :mod:`patternstudio.runtime.rule_signing`).
 Rule changes and removals wait for the broker's delivery report for at most
 ``delivery_timeout_s``; no report or a failed one raises :class:`BackendError`. "Deployed" means
 the broker has the rule: each worker applies it a moment later, and reports its own rejections.
@@ -87,7 +88,7 @@ import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from patternstudio.api.alert_log import AlertLog, AlertLogReader, bounded, parse_alert
 from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
@@ -128,6 +129,9 @@ from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.kafka_probe import KafkaProbe, View, ask_broker
 from patternstudio.runtime.streams import STREAM_HEADER
 from patternstudio.runtime.topics import split_streams, unnamable_streams
+
+if TYPE_CHECKING:
+    from patternstudio.runtime.rule_signing import RuleSigner
 
 log = logging.getLogger("patternstudio.api")
 
@@ -760,6 +764,7 @@ class KafkaBackend:
         look: Callable[[Collection[TopicPartition]], View] | None = None,
         look_every_s: float = 10.0,
         empty_s: float = EMPTY_S,
+        signer: RuleSigner | None = None,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -827,6 +832,8 @@ class KafkaBackend:
                 queue_kbytes=max(1, 2 * max_ingest_bytes // 1024) if of_events else None,
             )
 
+        self._signer = signer
+        self._rules_topic = rules_topic
         self._of_state = None if rules_from is None else _RulesOfState(rules_from)
         # two producers, so that a full queue of events cannot delay a rule change
         self._rules = (
@@ -953,16 +960,22 @@ class KafkaBackend:
         fields = regex_fields_of(rule)
         # until the broker confirms the change either version may be running
         self._set_regex_fields(rule.id, fields | self._rule_regex_fields.get(rule.id, frozenset()))
-        publisher.send([(rule.id.encode(), rule.model_dump_json().encode(), ())])
+        publisher.send([self._rule_record(rule.id, rule.model_dump_json().encode())])
         self._set_regex_fields(rule.id, fields)
         with self._lock:
             self._loaded.add(rule.id)
 
     def remove_rule(self, rule_id: str) -> None:
-        self._rules_publisher().send([(rule_id.encode(), None, ())])
+        self._rules_publisher().send([self._rule_record(rule_id, None)])
         self._set_regex_fields(rule_id, None)
         with self._lock:
             self._loaded.discard(rule_id)
+
+    def _rule_record(self, rule_id: str, value: bytes | None) -> Message:
+        key = rule_id.encode()
+        if self._signer is None:
+            return key, value, ()
+        return key, value, tuple(self._signer.headers(self._rules_topic, key, value))
 
     def _rules_publisher(self) -> _Publisher:
         if self._rules is None:

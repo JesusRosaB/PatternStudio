@@ -17,6 +17,8 @@ one of three: [From one broker to three](#from-one-broker-to-three) moves to a n
 - [Upgrade from 2.0](#upgrade-from-20)
 - [From one broker to three](#from-one-broker-to-three)
 - [Everyday commands](#everyday-commands)
+- [Secret key](#secret-key)
+- [Signed rules](#signed-rules)
 - [Adding workers](#adding-workers)
 - [Producers that write to Kafka](#producers-that-write-to-kafka)
 - [Kafka that you have already](#kafka-that-you-have-already)
@@ -30,7 +32,8 @@ one of three: [From one broker to three](#from-one-broker-to-three) moves to a n
 
 **What was tested.** `tests/integration/test_ha_stack.py` starts three nodes of this file on one computer (amd64), with TLS, the
 passwords and the permissions. It checks the start in the order below, alerts from one node to another, the permissions, what the log
-says about a wrong password, a wrong address and a key that cannot be read, a node that is killed, and one that comes back empty.
+says about a wrong password, a wrong address and a key that cannot be read, that a rule written into the rules topic with the
+password of the APIs but without a signature runs on no worker, a node that is killed, and one that comes back empty.
 `tests/integration/test_certificate_renewal.py` follows [Renewing the certificates](#renewing-the-certificates) on the same three nodes while 20 events a second
 arrive, and compares the events topic and the alerts with what was sent. It then checks that a broker with its old certificate does not
 start, or, with the old CA still in its `ca.pem`, that a client refuses the handshake, and it follows [Already expired](#already-expired)
@@ -204,8 +207,9 @@ ACME for the API, skip the `api` lines and use that one as `api.crt` and `api.ke
 - **`pki/ca.key` and `api-pki/api-ca.key` stay here**, or better on a medium that you lock away, with a copy. Whoever has `ca.key` can
   pretend to be any broker, and whoever has `api-ca.key` any API. You need them again to renew a certificate or to replace a machine.
 - `env/` holds the passwords, the token of the API, the cluster id, `metrics.token`, the token that the metrics of the workers ask
-  for, and `api-secret.key`, the key that encrypts the secrets of the webhooks ([Secret key](#secret-key)). Keep a copy of it in a
-  safe place too. The scripts never overwrite a file.
+  for, `api-secret.key`, the key that encrypts the secrets of the webhooks ([Secret key](#secret-key)), and the key pair of the
+  rules: `rules-signing.key`, with which the APIs sign every rule, and `rules-signing.pub`, with which the workers check them
+  ([Signed rules](#signed-rules)). Keep a copy of it in a safe place too. The scripts never overwrite a file.
 - `new-cluster.sh` without arguments prints new values instead, if you prefer to write the env files yourself.
   [`deploy/ha/node.env.example`](../deploy/ha/node.env.example) explains every variable.
 
@@ -218,6 +222,7 @@ Then copy to **each machine its own files**, here for the first one:
 
 ```bash
 mkdir -p copy1/api && cp -r pki/node1 copy1/node && cp api-pki/node1/* copy1/api/ && cp env/node1.env env/metrics.token env/api-secret.key copy1/
+cp env/rules-signing.key env/rules-signing.pub copy1/
 scp -r copy1 USER@192.168.1.11: && rm -r copy1
 ```
 
@@ -226,17 +231,19 @@ and on that machine:
 ```bash
 sudo install -d -m 755 /etc/patternstudio
 sudo install -d -m 755 /etc/patternstudio/certs
-sudo install -m 644 copy1/node/node.crt copy1/node/ca.pem copy1/api/api.crt /etc/patternstudio/certs/
+sudo install -m 644 copy1/node/node.crt copy1/node/ca.pem copy1/api/api.crt copy1/rules-signing.pub /etc/patternstudio/certs/
 sudo install -m 600 -o 10001 copy1/node/node.key copy1/api/api.key copy1/metrics.token copy1/api-secret.key /etc/patternstudio/certs/
+sudo install -m 600 -o 10001 copy1/rules-signing.key /etc/patternstudio/certs/
 sudo install -m 600 -o "$USER" copy1/node1.env /etc/patternstudio/node.env
 sudo install -m 644 copy1/api/api-ca.pem /etc/patternstudio/       # for curl on this machine; no container uses it
 rm -r copy1
 ```
 
-The containers run as user 10001, so that user must own `node.key`, `api.key`, `metrics.token` and `api-secret.key`. A key that it cannot
-read is the most common mistake: Kafka or the API then ends with a message that names the file and the user. Kafka mounts the whole
-directory; the API mounts only `ca.pem`, `api.crt`, `api.key` and `api-secret.key`, and the workers `ca.pem`, `node.crt` (for its days
-left) and `metrics.token`.
+The containers run as user 10001, so that user must own `node.key`, `api.key`, `metrics.token`, `api-secret.key` and `rules-signing.key`.
+A key that it cannot read is the most common mistake: Kafka or the API then ends with a message that names the file and the user.
+Kafka mounts the whole directory, and warns at its start about a missing file of the API or of the workers; the API mounts only
+`ca.pem`, `api.crt`, `api.key`, `api-secret.key` and `rules-signing.key`, and the workers `ca.pem`, `node.crt` (for its days left),
+`metrics.token` and `rules-signing.pub`. No worker holds the private key of the rules.
 
 To put the data of Kafka on a disk of your choice, make a directory there and name it in `/etc/patternstudio/node.env`. Without that, it is in a volume of Docker.
 
@@ -249,20 +256,21 @@ Whoever may use Docker on a machine can read the passwords (`docker inspect`). B
 
 ### From 2.1: the certificates of the APIs
 
-In 2.1 the API served `node.crt` with the key of the broker. 3.0 needs `api.crt`, `api.key`, `metrics.token` and `api-secret.key` in
-`/etc/patternstudio/certs` before its Compose file starts, and the API and the workers do not start without them. Make them in step 1
+In 2.1 the API served `node.crt` with the key of the broker. 3.0 needs `api.crt`, `api.key`, `metrics.token`, `api-secret.key` and the
+key pair of the rules in `/etc/patternstudio/certs` before its Compose file starts, and the API and the workers do not start without them. Make them in step 1
 (prepare) of the upgrade, while 2.1 still runs:
 
 1. On your own computer, with the addresses that the API certificates had (those of the machines): `deploy/ha/make-certs.sh api-ca api-pki`,
    then `deploy/ha/make-certs.sh api api-pki node1 192.168.1.11` and so on, `openssl rand -hex 24 > metrics.token` and
-   `openssl rand 32 > api-secret.key` (one key for the three machines). Or take a certificate of a public CA or of ACME for each API.
+   `openssl rand 32 > api-secret.key` (one key for the three machines), and the key pair of the rules as in [Signed rules](#signed-rules).
+   Or take a certificate of a public CA or of ACME for each API.
 2. Give every client of the APIs, and your load balancers, a trust file with both CAs, the old `pki/ca.pem` and the new
    `api-pki/api-ca.pem` (`cat` them into one file), and restart those that read it only at their start. A client that trusts only
    `ca.pem` refuses an API of 3.0: `certificate verify failed`.
-3. Install the four files on each machine as above (`api.crt` with mode 644, `api.key`, `metrics.token` and `api-secret.key` of user
-   10001 with mode 600). 2.1 does not read them.
-4. Upgrade the workers, then the APIs. Once all APIs serve `api.crt`, remove `pki/ca.pem` from the trust files of the
-   clients of the API; Kafka clients keep it.
+3. Install the files on each machine as above (`api.crt` and `rules-signing.pub` with mode 644, `api.key`, `metrics.token`,
+   `api-secret.key` and `rules-signing.key` of user 10001 with mode 600). 2.1 does not read them.
+4. Upgrade the workers, then the APIs, in the order of [Signed rules](#signed-rules), "From 2.1". Once all APIs serve
+   `api.crt`, remove `pki/ca.pem` from the trust files of the clients of the API; Kafka clients keep it.
 
 Prometheus then sends the token to the workers ([Metrics](runtime.md#metrics)).
 
@@ -781,17 +789,76 @@ Keep a copy of `env/api-secret.key` with the other secrets. If it is lost all th
 3. Make a new key, and start the APIs with it on a new, empty config topic, one of them with `--import-db` of that file.
 4. Register the webhooks again. They get new ids and signing secrets: give these to the receivers.
 
+## Signed rules
+
+A worker runs whatever it finds in `patternstudio.rules`, so whoever may write that topic could make the workers run rules of their
+own. Therefore the APIs sign every record that they write there (Ed25519), with the private key `rules-signing.key`
+(`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`), and the workers of `docker-compose.ha.yml` and `docker-compose.worker.yml` run only
+records with a valid signature: `--rules-public-key /certs/rules-signing.pub`. A worker holds only the public key, so not even a
+worker can make a rule. The signature covers the name of the topic, the id of the rule and the whole record, and the deletion of
+a rule is signed too: a copied, changed or unsigned record, or an unsigned deletion, changes nothing. The permissions of Kafka
+stay as they are ([Kafka that you have already](#kafka-that-you-have-already)).
+
+`new-cluster.sh` makes the pair. By hand, with openssl 1.1.1 or newer:
+
+```bash
+(umask 077; openssl genpkey -algorithm ed25519 -out rules-signing.key)
+openssl pkey -in rules-signing.key -pubout -out rules-signing.pub
+```
+
+**The three machines need the same pair**: `rules-signing.key` of user 10001 with mode 600 (the API warns at its start about a key
+file that other users can read), `rules-signing.pub` with mode 644, and the public key on every machine with workers. The log of an
+API names the id of its key at the start, `the records of the rules topic are signed with the key 1a2b3c4d5e6f7a8b` (the first 8
+bytes of the SHA-256 of the public key, in hex), and so does that of a worker: `rules are verified with the public key 1a2b...`.
+Neither ever logs a key.
+
+**What a worker does with a record that is not signed.** It skips it, keeps the version of the rule that it had, and counts it in
+`patternstudio_rule_records_invalid_total{reason="signature"}`; the log says `rule record invalid: rule=ID offset=N reason=signature`
+with the cause: `missing` (no signature), `unknown_key` (another key, whose id it names) or `bad`. A rising count means that
+something other than the APIs writes the rules topic, or that an API runs with another key: look at the key ids in the logs.
+A worker started without `--rules-public-key` runs every record, and says once at its start `rules are not verified`.
+
+**Each start of an API** compares the rules topic with the config topic, and writes again, signed and as `ir_version` 3, every rule
+whose record is not signed with its key. Its log counts them: `rules topic 'patternstudio.rules' holds records that are not signed
+with the key ...; they are written again, signed`. An API without the key file signs nothing, and warns at its start.
+
+**From 2.1.** The rules that 2.1 wrote are not signed, and a worker with the public key would skip all of them. So, as in the
+upgrade order of the design:
+
+1. Install the key pair on the three machines (above). 2.1 does not read it.
+2. Start the workers of 3.0 **without** `--rules-public-key`: in a file of your own, for instance `/etc/patternstudio/upgrade.yml`,
+   give the service `worker` the `command` of `docker-compose.ha.yml` without that line, and run
+   `ha -f /etc/patternstudio/upgrade.yml up -d --build --no-deps worker` on each machine. They read the rules of 2.1 and keep
+   their open windows and sequences.
+3. Start the APIs of 3.0. The first one writes every rule again, signed; the workers find each one equal to the one that they run,
+   and keep its state.
+4. On each machine, one after the other, start the workers with the public key: `ha up -d --no-deps worker`. Check that
+   `reason="signature"` stays at 0.
+
+**A new key pair**, without stopping:
+
+1. Make the new pair and install it next to the old one, for instance as `rules-signing.next.key` and `rules-signing.next.pub`.
+2. Give every worker both public keys, one after the other: a second `--rules-public-key` and a bind mount of the new public
+   key, in a Compose file of your own that extends the service `worker` (and those of `docker-compose.worker.yml`).
+3. Give the APIs the new private key, one after the other. Each one writes every rule again at its start, signed with the new key.
+   While both keys run, the workers take the records of either.
+4. Once every API runs with the new key, replace `rules-signing.pub` with the new public key everywhere and restart the workers
+   with one key again.
+
+If the private key may have been seen by others, do this at once: until the workers drop the old public key, a record signed with
+it still runs.
+
 ## Adding workers
 
 **On the three machines:** `ha up -d --scale worker=2`. Every worker may take 512 MB (`PATTERNSTUDIO_WORKER_MEMORY`); count that before you start more.
 
 **On other machines** use `docker-compose.worker.yml` with the `env/worker.env` that `new-cluster.sh` wrote. It has the three
-addresses, so the workers go on when any one of the machines is lost. Copy it with `pki/ca.pem`, which is not secret, and
-`env/metrics.token`:
+addresses, so the workers go on when any one of the machines is lost. Copy it with `pki/ca.pem` and `env/rules-signing.pub`, which
+are not secret, and `env/metrics.token`:
 
 ```bash
 sudo install -d -m 755 /etc/patternstudio/certs
-sudo install -m 644 ca.pem /etc/patternstudio/certs/
+sudo install -m 644 ca.pem rules-signing.pub /etc/patternstudio/certs/
 sudo install -m 600 -o 10001 metrics.token /etc/patternstudio/certs/
 sudo install -m 600 -o "$USER" worker.env /etc/patternstudio/worker.env
 docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.worker.yml up -d --build --scale worker=2
@@ -1020,7 +1087,7 @@ Until the machine is back, the loss of a second one stops everything, so repair 
 A machine whose disk is lost, or a new one in its place. **The two others must be running and in sync**, since the new one gets everything from them. It keeps the number and the address of the old one.
 
 1. Install it as in [What you need](#what-you-need) and [Clocks](#clocks).
-2. Give it the env file, `metrics.token`, `api-secret.key` and the certificates of the old one (`node.*` and `api.*`). If others could have seen the old keys,
+2. Give it the env file, `metrics.token`, `api-secret.key`, `rules-signing.key`, `rules-signing.pub` and the certificates of the old one (`node.*` and `api.*`). If others could have seen the old keys,
    make new certificates with the CA keys: `deploy/ha/make-certs.sh node pki node3-new 192.168.1.13` and
    `deploy/ha/make-certs.sh api api-pki node3-new 192.168.1.13`.
 3. Start only Kafka, with an empty data directory: `ha up -d kafka`.

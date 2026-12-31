@@ -107,6 +107,13 @@ token for ``/metrics`` and for the reasons of ``/healthz``) or ``--metrics-insec
 worker exits 2 (:func:`metrics_access`). ``--metrics-tls-cert`` with ``--metrics-tls-key`` serves
 HTTPS.
 
+**Signed rules.** With ``--rules-public-key FILE`` (PEM, at most twice, for a rotation) the worker
+runs only rule records that carry a valid signature of one of these keys, a tombstone included
+(:mod:`patternstudio.runtime.rule_signing`); any other record is skipped and counted
+(``rule_records_invalid{reason="signature"}``). Without it every record is run, and the log says
+once at the start that rules are not verified. A file that holds no Ed25519 public key, or a third
+key, exits 2.
+
 **Certificates.** The certificate files of the connection (``ssl.ca.location``,
 ``ssl.certificate.location``) and those of ``--certificate`` are read at each scrape: metric
 ``certificate_days_left{file=...}`` (:mod:`patternstudio.runtime.certificates`). Below 30 days the
@@ -161,6 +168,8 @@ from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 from patternstudio.runtime.worker import Worker, WorkerConfig
 
 if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     from patternstudio.runtime.topic_checks import Describe
 
 logger = logging.getLogger("patternstudio.runtime.cli")
@@ -286,6 +295,15 @@ def build_parser() -> argparse.ArgumentParser:
     state.add_argument("--state-dir", help="snapshot directory, the same for all workers")
     w.add_argument("--group", default="patternstudio-worker", help="consumer group id")
     w.add_argument("--rules-topic", default="patternstudio.rules")
+    w.add_argument(
+        "--rules-public-key",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="run only rule records that the API signed with the private key of this public key "
+        "(PEM); give it twice during a rotation. Without it every record is run",
+    )
     w.add_argument("--alerts-topic", default="patternstudio.alerts")
     w.add_argument(
         "--dead-letter-topic",
@@ -563,6 +581,12 @@ class _PrefetchedFeed:
         metrics = getattr(self._feed, "metrics", None)
         return dict(metrics()) if callable(metrics) else {}
 
+    @property
+    def invalid_reasons(self) -> Mapping[str, int] | None:
+        """Of the feed: the metric ``rule_records_invalid{reason}``."""
+        reasons = getattr(self._feed, "invalid_reasons", None)
+        return reasons if isinstance(reasons, Mapping) else None
+
 
 def metrics_access(args: argparse.Namespace) -> tuple[str | None, ssl.SSLContext | None]:
     """The token and the TLS context of the metrics endpoint, from the options. Raises
@@ -580,6 +604,24 @@ def metrics_access(args: argparse.Namespace) -> tuple[str | None, ssl.SSLContext
     )
     check_address(args.metrics_host, token, args.metrics_insecure)
     return token, tls
+
+
+def rules_public_keys(files: Sequence[Path]) -> list[Ed25519PublicKey]:
+    """The keys of ``--rules-public-key``. Raises ``ValueError`` for more than two, or a file that
+    holds no Ed25519 public key; ``ImportError`` without ``cryptography``."""
+    if not files:
+        return []
+    from patternstudio.runtime.rule_signing import MAX_PUBLIC_KEYS, load_public_key, public_key_id
+
+    if len(files) > MAX_PUBLIC_KEYS:
+        raise ValueError(
+            f"--rules-public-key is given {len(files)} times: at most {MAX_PUBLIC_KEYS}, the key "
+            "before and the key after a rotation"
+        )
+    keys = [load_public_key(path) for path in files]
+    if len({public_key_id(key) for key in keys}) < len(keys):
+        raise ValueError("--rules-public-key names the same key twice")
+    return keys
 
 
 def run(
@@ -615,6 +657,10 @@ def run(
         )
         limit_s = _watchdog_limit(args, consumer_config)
         metrics_token, metrics_tls = metrics_access(args)
+        public_keys = rules_public_keys(args.rules_public_key)
+    except ImportError:
+        print("error: --rules-public-key needs pip install patternstudio[kafka]", file=sys.stderr)
+        return EXIT_NO_KAFKA
     except (ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -653,6 +699,7 @@ def run(
             args.rules_topic,
             config=rules_config,
             consumer_factory=consumer_factory,
+            public_keys=public_keys,
         )
         kafka_sink = KafkaSink(
             args.bootstrap,

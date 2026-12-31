@@ -383,7 +383,8 @@ than this worker has, the partition waits until this worker has read them too. T
 feed says its rule set is authoritative (`RuleFeed.authoritative()`, default true); a feed whose
 topic is missing is not, so restored rules are kept (`rules_reconcile_skipped`, logged). Invalid messages are skipped (the
 previous version of the rule stays active), logged as `rule record invalid: rule=<id> offset=<n> reason=<reason>` and
-counted in `patternstudio_rule_records_invalid_total{reason}`. The reasons: `no_ir_version` (the key is missing), `unknown_rule_format` (an
+counted in `patternstudio_rule_records_invalid_total{reason}`. The reasons: `signature` (with `--rules-public-key`: no valid signature of the API, a
+tombstone included; [Signed rules](high-availability.md#signed-rules)), `no_ir_version` (the key is missing), `unknown_rule_format` (an
 `ir_version` other than 2 or 3, `null` included), `not_json`, `invalid_literal` and `regex_unsupported` (the checks of 3.0, a rule of 2.1
 that compares a text with `>` for example), `invalid_rule` (anything else, a key that is not the rule's `id` included).
 A rejected update is counted
@@ -1136,7 +1137,8 @@ same options. Common options:
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
-`--metrics-insecure` ([Metrics](#metrics)), `--rules-catchup-timeout-s`
+`--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
+[Signed rules](high-availability.md#signed-rules)), `--rules-catchup-timeout-s`
 (0 = wait forever), `--watchdog-s` (120), `--dead-letter-topic`, `--kafka-config-file`,
 `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of
@@ -1436,6 +1438,16 @@ Each machine needs Docker (28 or newer) and a copy of this repository, of the sa
 has the address 192.168.1.10. The variables last until you close the terminal.
 
 **1. On the first machine**, start the stack. Use its address as the others see it (IPv4, or a name that they can resolve).
+First make the key pair with which the API signs the rules: the workers of the other machines run only rules signed with it
+([Signed rules](high-availability.md#signed-rules)). `rules-signing.key` is secret and stays on this machine, next to the
+compose files; `rules-signing.pub` goes to the others in step 3. On Linux the containers run as user 10001, which must read the
+key; in PowerShell use the `openssl.exe` of Git for Windows (`C:\Program Files\Git\usr\bin\openssl.exe`), with the same arguments:
+
+```bash
+(umask 077; openssl genpkey -algorithm ed25519 -out rules-signing.key)
+openssl pkey -in rules-signing.key -pubout -out rules-signing.pub
+sudo chown 10001 rules-signing.key                             # Linux only
+```
 
 With bash:
 
@@ -1498,7 +1510,8 @@ Get-Content .env | ForEach-Object { if ($_ -match '^([^#=]+)=(.*)$') { Set-Item 
   The second command shows whether Windows made a rule for Docker Desktop itself. Such a rule usually lets every address reach every
   port that Docker publishes, on the kinds of network under `Profile`. If yours is among them, limit or disable that rule.
 
-**3. Copy** `ca.pem` (not secret) and the password (secret) to each other machine. Put `ca.pem` next to the compose files, and a
+**3. Copy** `ca.pem` and `rules-signing.pub` (not secret) and the password (secret) to each other machine. Put `ca.pem` and
+`rules-signing.pub` next to the compose files, and a
 token for the [metrics](#metrics) of the workers there too, which user 10001 of the containers can read (on Linux:
 `openssl rand -hex 24 > metrics.token && sudo chown 10001 metrics.token && sudo chmod 600 metrics.token`).
 

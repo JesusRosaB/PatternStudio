@@ -5,10 +5,13 @@
 #   new-cluster.sh DIR HOST1,HOST2,HOST3   writes them, with the addresses of the three machines, to
 #                                       DIR/node1.env, node2.env and node3.env, and to DIR/worker.env for
 #                                       machines with workers only (docker-compose.worker.yml), and the token of
-#                                       the metrics of the workers to DIR/metrics.token, and the key that encrypts
-#                                       the secrets of the webhooks to DIR/api-secret.key. It prints no secret.
+#                                       the metrics of the workers to DIR/metrics.token, the key that encrypts
+#                                       the secrets of the webhooks to DIR/api-secret.key, and the key pair that
+#                                       signs the rules to DIR/rules-signing.key (of the APIs) and
+#                                       DIR/rules-signing.pub (of the workers). It prints no secret.
 #
-# The files get mode 600 and are never overwritten. Run it once: the three machines need the same values.
+# The files get mode 600, but for the public key (644), and are never overwritten. Run it once: the three
+# machines need the same values.
 set -euo pipefail
 umask 077
 
@@ -48,7 +51,7 @@ for host in "${hosts[@]}"; do
   [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || fail "not an IPv4 address or a host name: $host"
 done
 mkdir -p "$dir"
-for file in node1.env node2.env node3.env worker.env metrics.token api-secret.key; do
+for file in node1.env node2.env node3.env worker.env metrics.token api-secret.key rules-signing.key rules-signing.pub; do
   [ ! -e "$dir/$file" ] || fail "$dir/$file exists already"
 done
 
@@ -76,6 +79,7 @@ PATTERNSTUDIO_CLUSTER_USER=worker
 PATTERNSTUDIO_CLUSTER_PASSWORD=$(sed -n 's/^PATTERNSTUDIO_WORKER_PASSWORD=//p' <<< "$values")
 PATTERNSTUDIO_CA_FILE=/etc/patternstudio/certs/ca.pem
 PATTERNSTUDIO_METRICS_TOKEN_FILE=/etc/patternstudio/certs/metrics.token
+PATTERNSTUDIO_RULES_PUBLIC_KEY_FILE=/etc/patternstudio/certs/rules-signing.pub
 ENV
 chmod 600 "$dir/worker.env"
 # what Prometheus sends to the workers of every machine (docs/high-availability.md, "Everyday commands")
@@ -84,4 +88,10 @@ chmod 600 "$dir/metrics.token"
 # 32 random bytes: the APIs keep the secrets of the webhooks encrypted with it (docs/high-availability.md, "Secret key")
 openssl rand 32 > "$dir/api-secret.key"
 chmod 600 "$dir/api-secret.key"
-echo "wrote $dir/node1.env, node2.env, node3.env, worker.env, metrics.token and api-secret.key; they hold secrets"
+# Ed25519: the APIs sign every rule with the private key, the workers check it with the public one
+# (docs/high-availability.md, "Signed rules"). openssl reports progress on stderr: shown only if it fails
+said=$(openssl genpkey -algorithm ed25519 -out "$dir/rules-signing.key" 2>&1) || fail "no key pair: $said"
+chmod 600 "$dir/rules-signing.key"
+openssl pkey -in "$dir/rules-signing.key" -pubout -out "$dir/rules-signing.pub" 2> /dev/null || fail "no public key"
+chmod 644 "$dir/rules-signing.pub"  # no secret
+echo "wrote $dir/node1.env, node2.env, node3.env, worker.env, metrics.token, api-secret.key and rules-signing.key; they hold secrets, rules-signing.pub does not"

@@ -78,6 +78,11 @@ takes the old key from those two variables::
     python -m patternstudio.api rotate-secret-key --bootstrap k1:9092 \\
         --config-topic patternstudio.config --new new.key
 
+**Signed rules.** With ``PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`` (an Ed25519 private key in PEM)
+every record of the rules topic is signed (:mod:`patternstudio.runtime.rule_signing`), and at the
+start the rules whose records are not signed with it are written again; a file that holds no such
+key is exit code 2. Without it the log warns at the start that the records are not signed.
+
 Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
 the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
 """
@@ -87,6 +92,7 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import os
 import re
 import signal
 import sys
@@ -113,6 +119,7 @@ if TYPE_CHECKING:
     from patternstudio.api.server import ApiServer
     from patternstudio.api.webhook_delivery import WebhookDelivery
     from patternstudio.runtime.certificates import CertificateWatch
+    from patternstudio.runtime.rule_signing import RuleSigner
 
 log = logging.getLogger("patternstudio.api")
 
@@ -417,7 +424,9 @@ def topic_problem(args: argparse.Namespace, settings: Settings) -> str | None:
     return None
 
 
-def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | None:
+def build_replica(
+    args: argparse.Namespace, settings: Settings, signer: RuleSigner | None = None
+) -> Replica | None:
     """What keeps the state in Kafka, or ``None`` without ``--config-topic``."""
     if args.config_topic is None:
         return None
@@ -441,6 +450,7 @@ def build_replica(args: argparse.Namespace, settings: Settings) -> Replica | Non
         import_allow_removals=args.import_allow_removals,
         max_text_len=settings.max_event_string_len,
         box=box,
+        signer=signer,
     )
 
 
@@ -477,8 +487,38 @@ def secret_box(settings: Settings) -> SecretBox:
     return SecretBox(current, previous)
 
 
+RULES_KEY_VARIABLE = "PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"
+
+
+def rule_signer(settings: Settings) -> RuleSigner | None:
+    """What signs the records of the rules topic (R19); ``None`` without a key file. Raises
+    ``ValueError`` naming the file, never a byte of it."""
+    if not settings.rules_signing_key_file:
+        return None
+    from patternstudio.runtime.rule_signing import KeyFileError, RuleSigner, load_private_key
+
+    path = Path(settings.rules_signing_key_file)
+    try:
+        signer = RuleSigner(load_private_key(path))
+    except KeyFileError as exc:
+        raise ValueError(f"{RULES_KEY_VARIABLE}: {exc}") from None
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        mode = 0
+    if os.name != "nt" and mode & 0o077:
+        log.warning(
+            "%s %s can be read by other users than its owner (mode %o): chmod 600 it",
+            *(RULES_KEY_VARIABLE, path, mode & 0o777),
+        )
+    return signer
+
+
 def build_backend(
-    args: argparse.Namespace, settings: Settings, replica: Replica | None = None
+    args: argparse.Namespace,
+    settings: Settings,
+    replica: Replica | None = None,
+    signer: RuleSigner | None = None,
 ) -> Backend | None:
     """The Kafka backend, or ``None`` for the embedded one that ``create_app`` makes."""
     if args.embedded:
@@ -503,6 +543,7 @@ def build_backend(
         max_ingest_bytes=settings.max_ingest_bytes,
         client_config=connection_config(args.kafka_config_file),
         rules_from=None if replica is None else replica.state,
+        signer=signer,
     )
 
 
@@ -676,8 +717,17 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         if not args.embedded:  # the brokers' answer to a wrong password does not say whose it is
             user = principal(connection_config(args.kafka_config_file))
             log.info("connecting to Kafka at %s as %s", args.bootstrap, user)
-        replica = build_replica(args, settings)
-        backend = build_backend(args, settings, replica)
+        signer = None if args.embedded else rule_signer(settings)
+        if signer is not None:
+            log.info("the records of the rules topic are signed with the key %s", signer.key_id)
+        elif not args.embedded:
+            log.warning(
+                "the records of the rules topic are not signed: workers with --rules-public-key "
+                "refuse them. Give the private key in %s",
+                RULES_KEY_VARIABLE,
+            )
+        replica = build_replica(args, settings, signer)
+        backend = build_backend(args, settings, replica, signer)
         delivery = build_delivery(args, settings, replica, backend)
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)

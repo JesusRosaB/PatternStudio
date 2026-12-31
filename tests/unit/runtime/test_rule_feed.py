@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from patternstudio.engine.engine import Engine
 from patternstudio.ir import Rule
@@ -24,17 +25,18 @@ from patternstudio.runtime.contracts import RuleUpdate
 from patternstudio.runtime.kafka import INVALID_RULE_REASONS, KafkaRuleFeed
 from patternstudio.runtime.metrics import Metrics
 from patternstudio.runtime.partition import PartitionRuntime
+from patternstudio.runtime.rule_signing import HEADER, public_key_id, sign_record
 
 from .fakes import FakeCluster, FakeConsumer
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "v2_1"
 
 
-def _feed(cluster: FakeCluster) -> KafkaRuleFeed:
+def _feed(cluster: FakeCluster, keys: tuple[Ed25519PublicKey, ...] = ()) -> KafkaRuleFeed:
     def factory(conf: dict[str, Any]) -> FakeConsumer:
         return FakeConsumer(conf, cluster)
 
-    return KafkaRuleFeed("broker:9092", "rules", consumer_factory=factory)
+    return KafkaRuleFeed("broker:9092", "rules", consumer_factory=factory, public_keys=keys)
 
 
 def _doc(version: int | None, value: Any = 1, rule_id: str = "r1") -> dict[str, Any]:
@@ -232,3 +234,130 @@ def test_a_newer_rule_that_changes_1_to_true_replaces_it_on_a_partition() -> Non
     assert rt.engine.state_size() == 0
     active = rt.engine.snapshot()["rules"]
     assert [r["pattern"]["where"]["value"] for r in active] == [True]
+
+
+# --------------------------------------------------------------------------- signatures (R19)
+API_KEY = Ed25519PrivateKey.generate()
+NEXT_KEY = Ed25519PrivateKey.generate()
+STRANGER = Ed25519PrivateKey.generate()
+
+
+def _signed(
+    key: Ed25519PrivateKey, rule_key: bytes, value: bytes | None, topic: str = "rules"
+) -> list[tuple[str, bytes | None]]:
+    return [(HEADER, sign_record(key, topic, rule_key, value))]
+
+
+def _signed_worker(
+    cluster: FakeCluster, keys: tuple[Ed25519PrivateKey, ...] = (API_KEY,)
+) -> Worker:
+    feed = _feed(cluster, tuple(key.public_key() for key in keys))
+    return Worker(
+        MemoryBroker().join("g", "w1"),
+        feed,
+        MemorySink(),
+        MemorySnapshotStore(),
+        ManualClock(),
+        WorkerConfig(topics={"t": "default"}),
+    )
+
+
+def _first(cluster: FakeCluster, key: Ed25519PrivateKey = API_KEY) -> None:
+    value = _bytes(_doc(3, 1))
+    cluster.produce("rules", 0, b"r1", value, headers=_signed(key, b"r1", value))
+
+
+def test_signed_record_is_accepted() -> None:
+    cluster = FakeCluster()
+    _first(cluster)
+    worker = _signed_worker(cluster)
+    worker.step()
+    assert "r1" in worker.rules
+    assert not any(_invalid(worker).values())
+
+
+def test_rotation_with_two_keys() -> None:
+    """The workers get the new public key beside the old one; then the API signs with the new."""
+    cluster = FakeCluster()
+    _first(cluster, API_KEY)
+    value = _bytes(_doc(3, 2, rule_id="r2"))
+    cluster.produce("rules", 0, b"r2", value, headers=_signed(NEXT_KEY, b"r2", value))
+    worker = _signed_worker(cluster, (API_KEY, NEXT_KEY))
+    worker.step()
+    assert set(worker.rules) == {"r1", "r2"}
+    only_old = _signed_worker(cluster, (API_KEY,))
+    only_old.step()
+    assert set(only_old.rules) == {"r1"} and _invalid(only_old)["signature"] == 1
+
+
+def _changed(change: str) -> tuple[bytes, list[tuple[str, bytes | None]] | None]:
+    value = _bytes(_doc(3, 5))
+    if change == "value byte":
+        return value.replace(b"5", b"6"), _signed(API_KEY, b"r1", value)
+    if change == "key":
+        return value, _signed(API_KEY, b"r2", value)
+    if change == "topic":
+        return value, _signed(API_KEY, b"r1", value, topic="other")
+    if change == "no header":
+        return value, None
+    return value, _signed(STRANGER, b"r1", value)
+
+
+@pytest.mark.parametrize("change", ["value byte", "key", "topic", "no header", "other key"])
+def test_refused(change: str, caplog: pytest.LogCaptureFixture) -> None:
+    cluster = FakeCluster()
+    _first(cluster)
+    worker = _signed_worker(cluster)
+    worker.step()
+    old = worker.rules["r1"]
+    value, headers = _changed(change)
+    assert cluster.produce("rules", 0, b"r1", value, headers=headers) == 1
+    with caplog.at_level(logging.WARNING, logger="patternstudio.runtime.kafka"):
+        worker.step()
+    invalid = _invalid(worker)
+    assert invalid["signature"] == 1 and sum(invalid.values()) == 1
+    assert worker.rules["r1"] is old
+    assert "rule record invalid: rule=r1 offset=1 reason=signature" in caplog.text
+    if headers:  # the log names the key id, never the signature
+        signature = headers[0][1] or b""
+        assert signature.rpartition(b":")[2].decode() not in caplog.text
+
+
+def test_unsigned_tombstone_does_not_remove() -> None:
+    cluster = FakeCluster()
+    _first(cluster)
+    worker = _signed_worker(cluster)
+    worker.step()
+    cluster.produce("rules", 0, b"r1", None)
+    value = _bytes(_doc(3, 1))  # a signature of the rule does not make a tombstone of it
+    cluster.produce("rules", 0, b"r1", None, headers=_signed(API_KEY, b"r1", value))
+    worker.step()
+    assert "r1" in worker.rules and _invalid(worker)["signature"] == 2
+    cluster.produce("rules", 0, b"r1", None, headers=_signed(API_KEY, b"r1", None))
+    worker.step()
+    assert "r1" not in worker.rules
+
+
+def test_without_public_key_accepts_and_says_so_once(caplog: pytest.LogCaptureFixture) -> None:
+    cluster = FakeCluster()
+    _first(cluster)
+    cluster.produce("rules", 0, b"r2", _bytes(_doc(3, 2, rule_id="r2")))  # unsigned
+    cluster.produce("rules", 0, b"r3", _bytes(_doc(3, 2, rule_id="r3")), headers=[(HEADER, b"x")])
+    with caplog.at_level(logging.INFO, logger="patternstudio.runtime.kafka"):
+        worker = _signed_worker(cluster, ())
+        for _ in range(3):
+            worker.step()
+    assert set(worker.rules) == {"r1", "r2", "r3"}
+    assert not any(_invalid(worker).values())
+    lines = [r for r in caplog.records if "rules are not verified" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].levelno == logging.WARNING
+
+
+def test_with_public_keys_the_start_names_their_ids(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="patternstudio.runtime.kafka"):
+        _feed(FakeCluster(), (API_KEY.public_key(), NEXT_KEY.public_key()))
+    ids = [public_key_id(k.public_key()) for k in (API_KEY, NEXT_KEY)]
+    assert f"rules are verified with the public keys {ids[0]} and {ids[1]}" in caplog.text
+    assert "rules are not verified" not in caplog.text
+    with pytest.raises(ValueError, match="at most 2"):
+        _feed(FakeCluster(), (API_KEY.public_key(),) * 3)

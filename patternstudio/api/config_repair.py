@@ -14,6 +14,11 @@ A rule that is switched off and has no record is right too: Kafka removes old to
 that this release refuses, the record holds the document as it is stored: each worker decides
 whether it can run it. A rule whose own record in the config topic cannot be read is left alone.
 
+**Signed records (R19).** With a writer that signs, a record is right only if it is signed with the
+key of this instance. At the start every other one is written again, signed and in the format of
+this release (``ir_version`` 3): so the first instance of 3.0 signs the rules that 2.1 wrote, and an
+instance with a new key the rules of the old one. They are counted apart from foreign records.
+
 **What is compared must be of the same time.** The rules topic is read after the state was noted
 (``known``); a rule that was changed since then is skipped, as that change wrote both topics.
 """
@@ -27,6 +32,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from patternstudio.api.config_reader import ConfigFollower, TopicFollower
@@ -49,7 +55,9 @@ from patternstudio.api.config_writer import (
 from patternstudio.api.secret_box import SecretBox, key_id
 from patternstudio.api.store import UnreadableRule
 from patternstudio.ir.upgrade import upgrade
+from patternstudio.runtime.contracts import Headers
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
+from patternstudio.runtime.rule_signing import HEADER, RuleSigner
 
 log = logging.getLogger("patternstudio.api")
 
@@ -74,6 +82,8 @@ NAMED = 10  # ids in one line of the log
 
 NewestRules = Mapping[str, tuple[int, bytes | None]]
 """Rule id to the offset and the value of its newest record; ``None`` is a tombstone."""
+Signatures = Mapping[str, tuple[int, bytes | None]]
+"""Rule id to the offset and the signature header of its newest record; ``None``: it has none."""
 
 
 class StartRefused(Exception):
@@ -106,6 +116,7 @@ class RulesTopic:
         self._lock = threading.Lock()
         self._position = 0
         self._newest: dict[str, tuple[int, bytes | None]] = {}
+        self._signatures: dict[str, tuple[int, bytes | None]] = {}
 
     @property
     def position(self) -> int:
@@ -115,7 +126,7 @@ class RulesTopic:
         with self._lock:
             self._position = max(self._position, position)
 
-    def apply(self, offset: int, key: bytes, value: bytes | None) -> None:
+    def apply(self, offset: int, key: bytes, value: bytes | None, headers: Headers = ()) -> None:
         with self._lock:
             self._position = max(self._position, offset + 1)
             try:
@@ -124,12 +135,21 @@ class RulesTopic:
                 rule_id = ""
             if rule_id:
                 self._newest[rule_id] = (offset, value or None)
+                found = [v for name, v in headers if name == HEADER]
+                # several are as good as none: the workers refuse such a record
+                self._signatures[rule_id] = (offset, found[0] if len(found) == 1 else None)
             else:  # the workers skip it as well
                 log.warning("record at offset %d of the rules topic names no rule", offset)
 
     def newest(self) -> dict[str, tuple[int, bytes | None]]:
         with self._lock:
             return dict(self._newest)
+
+    def signatures(self) -> dict[str, tuple[int, bytes | None]]:
+        """Of the newest record of each rule. Read after :meth:`newest`, they may be of newer
+        records: :func:`repair` takes a signature only of the record that it compares."""
+        with self._lock:
+            return dict(self._signatures)
 
     def offsets(self) -> dict[str, int]:
         """Of the newest records; those of tombstones negative, as ``-1 - offset``."""
@@ -343,10 +363,12 @@ def _some(ids: Sequence[str]) -> str:
 @dataclass(frozen=True)
 class RepairReport:
     """Rule ids. ``published``: a record was written, for a rule that is off or gone a tombstone.
-    ``foreign``: the record that was there did not come through the config topic."""
+    ``foreign``: the record that was there did not come through the config topic. ``unsigned``: it
+    did, but it was not signed with the key of this instance (R19)."""
 
     published: list[str]
     foreign: list[str]
+    unsigned: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -364,15 +386,28 @@ def repair(
     known: Mapping[str, RuleStamp] | None = None,
     end: int | None = None,
     timeout_s: float = 60.0,
+    signatures: Signatures | None = None,
 ) -> RepairReport:
     """Write every rule again whose newest record is wrong. ``newest_rules`` was read after
     ``known`` was noted (by default: the state now); ``end`` is the end of the rules topic at that
-    time, which tells a topic that was made again. Nothing is written if nothing is wrong.
+    time, which tells a topic that was made again. With ``signatures`` of the same records and a
+    writer that signs, a record that is not signed with its key is wrong too. Nothing is written if
+    nothing is wrong.
 
     Raises what :meth:`ConfigWriter.run` raises if that does not work for ``timeout_s``."""
     state = reader.state
     known = state.rule_stamps() if known is None else known
-    fixes, foreign = _compare(state, newest_rules, known, end)
+    signer = writer.signer
+    signed: Callable[[str, int, bytes | None], bool] | None = None
+    if signer is not None and signatures is not None:
+        signed = partial(_signed, signer, writer.rules_topic, signatures)
+    fixes, foreign, unsigned = _compare(state, newest_rules, known, end, signed)
+    if unsigned:
+        log.warning(
+            "rules topic %r holds records that are not signed with the key %s of this instance; "
+            "they are written again, signed (%d): %s",
+            *(writer.rules_topic, signer.key_id if signer else "-", len(unsigned), _some(unsigned)),
+        )
     if foreign:
         log.warning(
             "rules topic %r holds records that did not come through the config topic; they are "
@@ -398,7 +433,20 @@ def repair(
             "(%d): %s",
             *(writer.rules_topic, len(published), _some(published)),
         )
-    return RepairReport(published, foreign)
+    return RepairReport(published, foreign, unsigned)
+
+
+def _signed(
+    signer: RuleSigner,
+    topic: str,
+    signatures: Signatures,
+    rule_id: str,
+    offset: int,
+    value: bytes | None,
+) -> bool:
+    """Whether the record of ``rule_id`` at ``offset`` is signed with the key of ``signer``."""
+    at, header = signatures.get(rule_id, (None, None))
+    return at == offset and signer.signed(topic, rule_id.encode(), value, header)
 
 
 def _compare(
@@ -406,11 +454,13 @@ def _compare(
     newest_rules: NewestRules,
     known: Mapping[str, RuleStamp],
     end: int | None,
-) -> tuple[list[_Fix], list[str]]:
+    signed: Callable[[str, int, bytes | None], bool] | None = None,
+) -> tuple[list[_Fix], list[str], list[str]]:
     now = state.rule_stamps()
     broken = {str(key[1]) for key in state.broken if key[0] == "rule"}
     fixes: list[_Fix] = []
     foreign: list[str] = []
+    unsigned: list[str] = []
     for rule_id in sorted((now.keys() | newest_rules.keys()) - broken):
         stamp = now.get(rule_id)
         if stamp != known.get(rule_id):
@@ -432,10 +482,13 @@ def _compare(
             right = named and (refused or _equal(found, value))
             if not right:
                 foreign.append(rule_id)
+            elif signed is not None and not signed(rule_id, at, found):
+                right = False
+                unsigned.append(rule_id)
         old_topic = end is not None and head.rules_offset is not None and head.rules_offset >= end
         if not right or old_topic:
             fixes.append(_Fix(rule_id, head, value))
-    return fixes, foreign
+    return fixes, foreign, unsigned
 
 
 def _record_of(head: RuleHead) -> tuple[bytes | None, bool]:

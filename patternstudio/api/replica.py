@@ -83,6 +83,7 @@ from patternstudio.runtime.kafka_logs import client_logger
 
 if TYPE_CHECKING:
     from patternstudio.api.webhook_delivery import WebhookDelivery, WebhookStats
+    from patternstudio.runtime.rule_signing import RuleSigner
 
 log = logging.getLogger("patternstudio.api")
 
@@ -252,6 +253,7 @@ class Replica:
             if not self._rules_reader.wait_confirmed(limit):
                 raise StartRefused(self._not_read(self._rules_reader))
             end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
+            signatures = self._rules_reader.state.signatures()
             try:
                 settle_meta(
                     self._writer, self.expected, newest, rules_changed=changed, timeout_s=limit
@@ -263,7 +265,13 @@ class Replica:
             # else a rule that was made and deleted meanwhile looks like a foreign one
             if self.state.rules_changed == changed:
                 break
-        report = repair(self._writer, self._reader, newest, known=known, end=end, timeout_s=limit)
+        report = repair(
+            *(self._writer, self._reader, newest),
+            known=known,
+            end=end,
+            timeout_s=limit,
+            signatures=signatures,
+        )
         self._foreign.add(len(report.foreign))
 
     def _settle_after_import(self) -> None:
@@ -558,15 +566,19 @@ def connect(
     import_allow_removals: bool = False,
     max_text_len: int = MAX_STRING_LEN,
     box: SecretBox,
+    signer: RuleSigner | None = None,
 ) -> Replica:
     """An instance that is ready to start. ``client_config`` holds connection options; ``box``
-    seals and opens the secrets of the webhooks, and its current key is that of the topic."""
+    seals and opens the secrets of the webhooks, and its current key is that of the topic;
+    ``signer`` signs the records of the rules topic (R19)."""
     config = dict(client_config or {})
     reader = ConfigFollower(bootstrap, config_topic, ConfigState(box), config=config)
     return Replica(
         reader,
         RulesFollower(bootstrap, rules_topic, RulesTopic(), config=config),
-        ConfigWriter(bootstrap, config_topic, rules_topic, reader, client_config=config),
+        ConfigWriter(
+            *(bootstrap, config_topic, rules_topic, reader), client_config=config, signer=signer
+        ),
         Meta(
             FORMAT,
             tuple(event_key_fields),
