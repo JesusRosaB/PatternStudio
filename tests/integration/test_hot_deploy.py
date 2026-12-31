@@ -245,7 +245,9 @@ class _Hot(_Run):
         again = {rule: sum(c.values()) - len(c) for rule, c in found.items()}
         print(f"\n{n} orders, {6 * n - len(unpaid)} events; alerts sent more than once: {again}")
         for what, answered, applied in self.times:
-            print(f"  {what:<22} API {answered * 1000:4.0f} ms, all workers {applied * 1000:4.0f} ms")
+            print(
+                f"  {what:<22} API {answered * 1000:4.0f} ms, all workers {applied * 1000:4.0f} ms"
+            )
         return found
 
 

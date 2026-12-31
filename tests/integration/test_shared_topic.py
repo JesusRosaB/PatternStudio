@@ -267,7 +267,7 @@ def _key_value(random: random.Random) -> Any:
     return random.choice(
         [
             lambda: f"user-{random.randrange(10**6)}",
-            lambda: "".join(random.choices("añÑ中文😀 \"\\/\n\t\x01\x7f\u2028<é", k=8)),
+            lambda: "".join(random.choices('añÑ中文😀 "\\/\n\t\x01\x7f\u2028<é', k=8)),
             lambda: random.choice(["", "null", "1", "[1]", "0.5"]),
             lambda: random.randrange(-(10**6), 10**6),
             lambda: random.choice([-1, 1]) * random.getrandbits(80),

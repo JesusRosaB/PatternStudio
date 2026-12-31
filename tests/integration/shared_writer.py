@@ -76,7 +76,9 @@ def write(producer: Any, topic: str, key: bytes, value: bytes) -> tuple[Call, in
     """Write one record and wait for its delivery report: the answer, and the offset (or -1)."""
     reports: list[tuple[Any, int]] = []
     try:
-        producer.produce(topic, value, key, on_delivery=lambda e, m: reports.append((e, m.offset())))
+        producer.produce(
+            topic, value, key, on_delivery=lambda e, m: reports.append((e, m.offset()))
+        )
     except ck.KafkaException as exc:
         return _call("produce", exc.args[0]), -1
     try:
