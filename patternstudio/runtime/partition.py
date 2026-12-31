@@ -25,7 +25,9 @@ partition that enters broker time starts again without one.
 holds the wall time it stands for (``saved_at_ms``); :attr:`stopped_ms` of the restored runtime is
 that time, and :meth:`start_timers` moves the open runs of processing-time rules by what has passed
 since then. Until it is called the runtime is asleep: nothing may advance its watermark or offer it
-an event, and a snapshot of it still stands for the old time.
+an event, and a snapshot of it still stands for the old time. Windows do not move: a window that
+alerts at its close (``emit: on_close``) and ended while the partition slept closes at its first
+watermark, with the time of its end.
 
 **Broker time.** From :meth:`PartitionRuntime.enter_broker_time` on, the time of the partition is
 the append time of its records (:attr:`PartitionRuntime.clock`), for good. :meth:`advance_to` then

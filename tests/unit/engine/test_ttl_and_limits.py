@@ -26,6 +26,7 @@ def _window(size_ms: int, kind: str = "sliding") -> dict[str, Any]:
         "agg": "count",
         "op": ">=",
         "value": 2,
+        "emit": "every_event",
     }
 
 

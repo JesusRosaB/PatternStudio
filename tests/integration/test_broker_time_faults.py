@@ -85,6 +85,30 @@ def _paired(within_ms: int) -> dict[str, Any]:
     return _rule("paired", _pair(within_ms))
 
 
+WINDOW_MS = 5000
+EMITS = pytest.mark.parametrize("emit", ["on_close", "every_event"])
+"""The tests of 2.1 design 4.7 with a window that alerts at its close (3.0) or at every event (2.1)."""
+
+
+def _window(emit: str) -> dict[str, Any]:
+    """Two events of an order in one window of 5 s, A and B mostly."""
+    pattern = {
+        "kind": "window",
+        "window": {"type": "tumbling", "size_ms": WINDOW_MS},
+        "field": "o",
+        "agg": "count",
+        "op": ">=",
+        "value": 2,
+        "emit": emit,
+    }
+    return _rule("window", pattern)
+
+
+def _until_closed() -> None:
+    """Until every window of the events sent so far has closed, and its marker has been read."""
+    time.sleep(WINDOW_MS / 1000 + 4)
+
+
 class _Timed(_Run):
     """The topics of :class:`_Run`, with an events topic whose records get append times."""
 
@@ -176,13 +200,15 @@ def _confirmed_at_ms(run: _Timed, t: str, order: int) -> int:
     return int(time.time() * 1000)
 
 
+@EMITS
 @pytest.mark.parametrize("pause_s", [10, 60])
-def test_worker_paused_with_traffic(timed: _Timed, pause_s: int) -> None:
+def test_worker_paused_with_traffic(timed: _Timed, pause_s: int, emit: str) -> None:
     """Events keep coming while the only worker is stopped for longer than ``within_ms`` and than
     the session of its group; after it goes on, the alerts are those of the log."""
     within = 5000
     timed.rule(_absent(within))
     timed.rule(_paired(within))
+    timed.rule(_window(emit))
     worker = timed.start()
     timed.wait_metric(worker, "partitions_owned", 1)
     timed.events("A", range(10))
@@ -204,14 +230,17 @@ def test_worker_paused_with_traffic(timed: _Timed, pause_s: int) -> None:
     absent = [n for n in range(40) if n % 2]
     timed.wait_orders("absent", absent)
     assert timed.orders("paired") == [n for n in range(40) if n % 2 == 0]
+    _until_closed()
+    assert timed.orders("window"), "no window alerted"
     rules, dump, alerts = timed.finish()
     report = compare(replay(rules, dump), alerts, LATE_MS)
     assert not report.missing and not report.false, report
     assert not report.differs, report
 
 
+@EMITS
 def test_owner_killed_between_save_and_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, emit: str
 ) -> None:
     """With the state in a directory a snapshot and the commit of its offset are two steps. The
     worker dies between them; the next one starts from the snapshot, not from the commit."""
@@ -227,6 +256,7 @@ def test_owner_killed_between_save_and_commit(
         within = 8000
         run.rule(_absent(within))
         run.rule(_paired(within))
+        run.rule(_window(emit))
         worker = run.start(None, *QUICK_REBALANCE)
         run.wait_metric(worker, "partitions_owned", 1)
         run.events("A", range(5))
@@ -243,6 +273,7 @@ def test_owner_killed_between_save_and_commit(
         run.events("B", [5])
         run.wait_orders("absent", [2, 3, 4, 6])
         assert run.orders("paired") == [0, 1, 5]
+        _until_closed()
         rules, dump, alerts = run.finish()
         report = compare(replay(rules, dump), alerts, LATE_MS)
         assert not report.missing and not report.false, report

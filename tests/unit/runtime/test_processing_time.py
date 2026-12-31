@@ -34,7 +34,10 @@ def _seq(within_ms: int, *steps: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "sequence", "within_ms": within_ms, "steps": list(steps)}
 
 
-def _window(agg: str, op: str, value: float, kind: str = "sliding") -> dict[str, Any]:
+def _window(
+    agg: str, op: str, value: float, kind: str = "sliding", emit: str | None = None
+) -> dict[str, Any]:
+    """``emit`` left out: the default of the window type (``on_close`` for tumbling and session)."""
     window = {"type": kind, "gap_ms": 60_000} if kind == "session" else {"type": kind}
     window.setdefault("size_ms", 60_000)
     if kind == "session":
@@ -46,6 +49,7 @@ def _window(agg: str, op: str, value: float, kind: str = "sliding") -> dict[str,
         "agg": agg,
         "op": op,
         "value": value,
+        **({} if emit is None else {"emit": emit}),
     }
 
 
@@ -564,7 +568,7 @@ def test_events_replayed_after_a_sink_outage_still_cancel() -> None:
 @pytest.mark.parametrize("kind", ["sliding", "tumbling", "session"])
 @pytest.mark.parametrize("back", [90_000, HOUR])
 def test_windows_go_on_after_the_clock_is_corrected_backwards(kind: str, back: int) -> None:
-    d = _Deployment(_window("count", ">=", 3, kind))
+    d = _Deployment(_window("count", ">=", 3, kind, "every_event"))
     d.start()
     d.produce(0, v=1)
     d.run()
@@ -579,10 +583,21 @@ def test_windows_go_on_after_the_clock_is_corrected_backwards(kind: str, back: i
     assert len(d.alerts) >= (24 if kind == "tumbling" else 26)
 
 
-@pytest.mark.parametrize("kind", ["sliding", "tumbling", "session"])
-def test_one_event_ahead_does_not_blind_the_windows_of_an_event_time_worker(kind: str) -> None:
+@pytest.mark.parametrize(
+    ("kind", "emit"),
+    [
+        ("sliding", "every_event"),
+        ("tumbling", "every_event"),
+        ("session", "every_event"),
+        ("tumbling", "on_close"),
+        ("session", "on_close"),
+    ],
+)
+def test_one_event_ahead_does_not_blind_the_windows_of_an_event_time_worker(
+    kind: str, emit: str
+) -> None:
     def alerts(ahead: bool) -> list[int]:
-        d = _Deployment(_window("count", ">=", 2, kind))
+        d = _Deployment(_window("count", ">=", 2, kind, emit))
         d.start(watermark=EventTimeWatermark())
         d.clock.set(T0 + 20_000)
         for i in range(20):
@@ -595,8 +610,14 @@ def test_one_event_ahead_does_not_blind_the_windows_of_an_event_time_worker(kind
         d.run()
         return d.alerts
 
-    assert alerts(True) == alerts(False)
-    assert len(alerts(True)) >= 18
+    if emit == "every_event":
+        assert alerts(True) == alerts(False)
+        assert len(alerts(True)) >= 18
+        return
+    # A close is a deadline: the watermark that the event ahead moved closes the window of the
+    # first ten events, as it would fire an absence. Without it the 20 s stay open.
+    assert alerts(False) == []
+    assert alerts(True) == [-T0 % 60_000 if kind == "tumbling" else 9000 + 60_000]
 
 
 def test_a_cooldown_does_not_outlast_a_clock_correction() -> None:

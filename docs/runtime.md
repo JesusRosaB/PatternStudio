@@ -541,9 +541,29 @@ values are no numbers (2.1 kept `[ts, null]` for them). In a session such a valu
 `[ts, null, 1]`, one item more than the `[ts, null]` of 2.1, and a mark is dropped once it holds no two parts of a
 session together, so a session can be at most 2 bytes per mark larger than in 2.1.
 
+### Tumbling and session windows alert once, when they close
+
+A window has `emit`: `"on_close"` or `"every_event"`. A new tumbling or session window gets `on_close`: it gives at most
+one alert, when it closes, and only if its final value meets the condition. The alert has `ts_ms` = the end of the
+window (tumbling: start of the bucket + `size_ms`; session: last event + `gap_ms`), and binds the last event of the
+window, so its `match_id` is that of one window. Tumbling 60 s, `avg > 50`, events `80@1 s, 70@2 s, 30@3 s, 0@4 s,
+20@5 s`: no alert (the average is 40 at the end); `every_event` alerts at 1 s, 2 s and 3 s. A sliding window has only
+`every_event`, and `on_close` on it is refused. Rules of format 2 are upgraded with `every_event`, so they keep the
+alerts of 2.1.
+
+The close is a deadline that can alert, like an absence. In processing time the watermark fires it when it reaches the
+end; an event exactly at the end of a session still joins it. In broker time a quiet partition gets a time marker for it
+(see Broker time), and the embedded server fires it on its watermark tick. In event time it fires when the watermark
+reaches end + `allowed_lateness_ms`; later events of the window are late and counted in `late_dropped`. An open window
+is kept until it closes, also by `--state-ttl-ms`, and a snapshot lists the open windows in `closes`. In processing time
+an event that the clock puts into a window that has already closed (the clock was set back) opens it again; it closes
+once the clock has passed the watermark again. Tests: `tests/unit/engine/test_window_close.py`,
+`test_quiet_partition_requests_a_marker_for_the_close` in `tests/unit/runtime/test_markers.py`, and
+`test_close_on_a_quiet_partition_fires_within_marker_latency` in `tests/integration/test_kafka_time.py`.
+
 ### A tumbling window keeps the recent buckets
 
-A tumbling window of a rule in processing time keeps the buckets from the older to the newer of the last two events.
+A tumbling window of a rule in processing time that alerts at every event keeps the buckets from the older to the newer of the last two events.
 An event of any other bucket opens a fresh one, so the state of a key does not grow without bound; only events out of
 order are affected. A rule in event time keeps every bucket that an event accepted by its `allowed_lateness_ms` can still
 fall in. Tumbling 10 s, `sum >= 10`, events `5@0 s, 1@25 s, 1@26 s, 5@3 s`: no match (bucket 0 does not hold 5 + 5).
@@ -776,7 +796,8 @@ begins after the check and ends before the alert is sent is not noticed.
 The state of a rule for a key goes away by itself when nothing in it can matter any more:
 
 - a sequence or absence, when it alerts, is cancelled or reaches its `within_ms`;
-- a window, when its last event has left it. In processing time it stays a little longer, as long as the window but at most a minute, in case the
+- a window that alerts at its close, when it has closed;
+- a window that alerts at every event, when its last event has left it. In processing time it stays a little longer, as long as the window but at most a minute, in case the
   clock is corrected backwards; in event time, for the allowed lateness;
 - a cooldown, when it is over (and as much longer as a window).
 
@@ -810,7 +831,7 @@ Measured in the image of the workers (x86-64, Python 3.12, one rule, events with
 | a counting window with 3 events | 1.2 KB | 10 to 20 µs |
 | an open sequence with 1 event | 2.5 KB | 40 to 50 µs |
 
-Longer events, and more of them in each window or sequence, need more: a sequence keeps whole events, a window only the time and the number.
+Longer events, and more of them in each window or sequence, need more: a sequence keeps whole events, a window only the time and the number (and, when it alerts at its close, its last event).
 
 - **Memory.** A worker without state takes about 60 MB. While it saves a partition it needs 1.3 times the state of that partition on top. So with
   the limit of 512 MB of the compose files and two partitions of equal size, some 180 000 keys of such a window fit in one worker, or 90 000 open

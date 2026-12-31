@@ -27,7 +27,9 @@ def _ev(t: str, **extra: Any) -> dict[str, Any]:
     return {"kind": "event", "where": where, **extra}
 
 
-def _window(size_ms: int, kind: str = "sliding", value: int = 3) -> dict[str, Any]:
+def _window(
+    size_ms: int, kind: str = "sliding", value: int = 3, emit: str = "every_event"
+) -> dict[str, Any]:
     window = {"type": kind, "gap_ms" if kind == "session" else "size_ms": size_ms}
     return {
         "kind": "window",
@@ -37,6 +39,7 @@ def _window(size_ms: int, kind: str = "sliding", value: int = 3) -> dict[str, An
         "agg": "count",
         "op": ">=",
         "value": value,
+        "emit": emit,
     }
 
 
@@ -102,16 +105,27 @@ def test_state_without_a_limit_stays_until_the_ttl(pattern: dict[str, Any]) -> N
     assert engine.stats["evicted_partitions"] == 1
 
 
-@pytest.mark.parametrize("kind", ["sliding", "tumbling", "session"])
-def test_an_event_time_window_waits_for_the_late_events(kind: str) -> None:
-    rule = _rule("r", _window(HOUR, kind, 2), time_semantics="event", allowed_lateness_ms=10 * MIN)
+@pytest.mark.parametrize(
+    ("kind", "emit"),
+    [
+        ("sliding", "every_event"),
+        ("tumbling", "every_event"),
+        ("session", "every_event"),
+        ("tumbling", "on_close"),
+        ("session", "on_close"),
+    ],
+)
+def test_an_event_time_window_waits_for_the_late_events(kind: str, emit: str) -> None:
+    pattern = _window(HOUR, kind, 2, emit)
+    rule = _rule("r", pattern, time_semantics="event", allowed_lateness_ms=10 * MIN)
     engine = _engine(rule)
     start = START  # the start of a bucket too
     engine.on_event({"o": 1, "t": "C", "v": 1}, start)
-    engine.on_watermark(start + HOUR + 10 * MIN - 1)
+    assert engine.on_watermark(start + HOUR + 10 * MIN - 1) == []
     assert engine.state_size() == 1
-    assert len(engine.on_event({"o": 1, "t": "C", "v": 1}, start + HOUR - 1)) == 1
-    engine.on_watermark(start + 2 * HOUR + 10 * MIN)
+    late = engine.on_event({"o": 1, "t": "C", "v": 1}, start + HOUR - 1)
+    closed = engine.on_watermark(start + 2 * HOUR + 10 * MIN)
+    assert (len(late), len(closed)) == ((1, 0) if emit == "every_event" else (0, 1))
     assert engine.state_size() == 0
 
 

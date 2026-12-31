@@ -43,13 +43,19 @@ def _rule(rule_id: str, pattern: dict[str, Any], **extra: Any) -> Rule:
     return Rule.model_validate({"id": rule_id, "name": rule_id, "pattern": pattern, **extra})
 
 
-def _mixed() -> list[Rule]:
-    """Everything that depends on time, for each ``o``."""
-    session = _window("count", ">=", 3, "session")
+EMITS = ["on_close", "every_event"]
+"""The tests of 2.1 design 4.7 run with windows that alert at their close (the default of 3.0) and
+with windows that alert at every event (2.1 rules after the upgrade)."""
+
+
+def _mixed(emit: str = "on_close") -> list[Rule]:
+    """Everything that depends on time, for each ``o``; ``emit`` of the tumbling and session
+    windows."""
+    session = _window("count", ">=", 3, "session", emit)
     return [
         _rule("absence", ABSENCE, partition_by=["o"]),
         _rule("pair", PAIR, partition_by=["o"], cooldown_ms=15_000),
-        _rule("tumbling", _window("count", ">=", 4, "tumbling")),
+        _rule("tumbling", _window("count", ">=", 4, "tumbling", emit)),
         _rule("rate", _window("rate", ">", 0.6)),
         _rule("session", session, partition_by=["o"]),
     ]
@@ -146,9 +152,11 @@ def _traffic(minutes: int) -> list[Entry]:
     return log
 
 
-def _paused(log: Sequence[Entry], pause: int, *, down: bool = False) -> _World:
+def _paused(
+    log: Sequence[Entry], pause: int, *, down: bool = False, emit: str = "on_close"
+) -> _World:
     """The worker stands still, or is stopped, from 33 s on; the log goes on."""
-    world = _World(*_mixed())
+    world = _World(*_mixed(emit))
     world.start()
     todo = list(log)
     end = max(log[-1][0], 33_000 + pause) + 5000
@@ -166,13 +174,15 @@ def _paused(log: Sequence[Entry], pause: int, *, down: bool = False) -> _World:
     return world
 
 
+@pytest.mark.parametrize("emit", EMITS)
 @pytest.mark.parametrize("down", [False, True], ids=["stalled", "restarted"])
 @pytest.mark.parametrize("pause_ms", [10_000, 60_000, 600_000])
-def test_a_pause_changes_nothing(pause_ms: int, down: bool) -> None:
+def test_a_pause_changes_nothing(pause_ms: int, down: bool, emit: str) -> None:
     log = _traffic(12)
-    without, paused = _paused(log, 0), _paused(log, pause_ms, down=down)
+    without = _paused(log, 0, emit=emit)
+    paused = _paused(log, pause_ms, down=down, emit=emit)
     assert _ids(paused.sink.matches) == _ids(without.sink.matches)
-    assert {m.rule_id for m in without.sink.matches} == {r.id for r in _mixed()}
+    assert {m.rule_id for m in without.sink.matches} == {r.id for r in _mixed(emit)}
     if not down:
         assert paused.worker.metrics["stalls"] == 1
         assert paused.source.confirmations == 1
@@ -338,15 +348,22 @@ def _read_late(world: _World, case: str) -> None:
         world.sink.matches = world.sink.matches[len(first) :]
 
 
+def _window_alerts(emit: str, start: int, at: list[int]) -> list[int]:
+    """The alerts of three windows of a minute from ``start`` that hold the events ``at``, three
+    each: at every third event, or at the ends of the first two (no record follows the third)."""
+    return at[2::3] if emit == "every_event" else [start + MINUTE, start + 2 * MINUTE]
+
+
+@pytest.mark.parametrize("emit", EMITS)
 @pytest.mark.parametrize("case", CASES)
-def test_a_backlog_of_three_windows_without_open_state(case: str) -> None:
-    world = _late(case, _rule("r", _window("count", ">=", 3, "tumbling")))
+def test_a_backlog_of_three_windows_without_open_state(case: str, emit: str) -> None:
+    world = _late(case, _rule("r", _window("count", ">=", 3, "tumbling", emit)))
     start = -T0 % MINUTE
     at = [start + w * MINUTE + i * 1000 for w in range(3) for i in range(3)]
     for ms in at:
         world.append(ms, {"v": 1})
     _read_late(world, case)
-    assert world.alerts == at[2::3]
+    assert world.alerts == _window_alerts(emit, start, at)
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -451,12 +468,13 @@ def test_a_backlog_after_an_open_window_or_cooldown(
     assert len(world.sink.matches) - before == alerts
 
 
+@pytest.mark.parametrize("emit", EMITS)
 @pytest.mark.parametrize("how", ["stopped", "killed", "stalled"])
-def test_an_open_order_holds_back_only_its_own_key(how: str) -> None:
+def test_an_open_order_holds_back_only_its_own_key(how: str, emit: str) -> None:
     """It keeps its time, and its payment is not before it; all else is as if read at once."""
     world = _World(
         _rule("orders", ABSENCE, partition_by=["o"]),
-        _rule("window", _window("count", ">=", 3, "tumbling")),
+        _rule("window", _window("count", ">=", 3, "tumbling", emit)),
     )
     start = -T0 % MINUTE
     world.at(start)
@@ -476,18 +494,22 @@ def test_an_open_order_holds_back_only_its_own_key(how: str) -> None:
     _pause(world, how, start + 60 * MINUTE)
     world.run()
     world.live(70 * MINUTE)
-    assert [(m.rule_id, m.ts_ms - T0) for m in world.sink.matches] == [
+    expected = [
         ("window", at + 30_000),
         ("orders", at + 40_000),
         ("window", at + 50_000),
         ("window", at + 55_000),
     ]
+    if emit == "on_close":  # the minute from ``at`` closes when the record at 70 min is read
+        expected = [("orders", at + 40_000), ("window", at + MINUTE)]
+    assert [(m.rule_id, m.ts_ms - T0) for m in world.sink.matches] == expected
 
 
+@pytest.mark.parametrize("emit", EMITS)
 @pytest.mark.parametrize("change", ["removed", "replaced", "added"])
-def test_a_rule_that_changed_at_the_switch_holds_nothing_back(change: str) -> None:
+def test_a_rule_that_changed_at_the_switch_holds_nothing_back(change: str, emit: str) -> None:
     order = _rule("order", ABSENCE)
-    window = _rule("window", _window("count", ">=", 3, "tumbling"))
+    window = _rule("window", _window("count", ">=", 3, "tumbling", emit))
     world = _World(*([order] if change == "added" else [order, window]))
     start = -T0 % MINUTE
     world.at(start)
@@ -507,7 +529,8 @@ def test_a_rule_that_changed_at_the_switch_holds_nothing_back(change: str) -> No
     world.broker.publish_rule(update)
     world.start()
     world.run()
-    assert [m.ts_ms - T0 for m in world.sink.matches if m.rule_id == "window"] == at[2::3]
+    found = [m.ts_ms - T0 for m in world.sink.matches if m.rule_id == "window"]
+    assert found == _window_alerts(emit, start + MINUTE, at)
 
 
 def test_a_worker_that_waited_awake_reads_the_backlog_as_if_at_once() -> None:
@@ -795,8 +818,9 @@ def test_skew_of_create_time_records_is_measured_against_the_clock_of_the_worker
     assert [offset for offset, _ in world.dead_letters.records] == [1]
 
 
-def test_window_boundaries_by_append_time() -> None:
-    world = _World(_rule("r", _window("count", ">=", 3, "tumbling")))
+@pytest.mark.parametrize("emit", EMITS)
+def test_window_boundaries_by_append_time(emit: str) -> None:
+    world = _World(_rule("r", _window("count", ">=", 3, "tumbling", emit)))
     world.start()
     world.live(0, {"v": 1})
     start = -T0 % MINUTE
@@ -805,7 +829,7 @@ def test_window_boundaries_by_append_time() -> None:
         world.append(ms, {"v": 1})
     world.at(60 * MINUTE)
     world.worker.step()  # a backlog of three windows in one poll
-    assert world.alerts == at[2::3]
+    assert world.alerts == _window_alerts(emit, start, at)
 
 
 def test_without_watermarks_no_deadline_fires() -> None:
@@ -977,11 +1001,11 @@ def _poll_sizes() -> st.SearchStrategy[list[tuple[int, bool]]]:
     return st.lists(st.tuples(st.integers(1, 9), st.booleans()), max_size=20)
 
 
-def _event_time_rules() -> list[Rule]:
+def _event_time_rules(emit: str = "on_close") -> list[Rule]:
     late: dict[str, Any] = {"time_semantics": "event", "allowed_lateness_ms": 5000}
     return [
         _rule("late-absence", ABSENCE, partition_by=["o"], **late),
-        _rule("late-window", _window("count", ">=", 3, "tumbling"), **late),
+        _rule("late-window", _window("count", ">=", 3, "tumbling", emit), **late),
     ]
 
 
@@ -990,9 +1014,10 @@ def _replayed(
     pause: str,
     log: Sequence[Entry],
     polls: Sequence[tuple[int, bool]],
+    emit: str = "on_close",
 ) -> _World:
     """``before`` is read at once; then the worker is ``pause``, and reads ``log`` in ``polls``."""
-    world = _World(*_mixed(), *_event_time_rules())
+    world = _World(*_mixed(emit), *_event_time_rules(emit))
     config = {"snapshot_every_events": 4, "state_ttl_ms": 100_000}
     world.start(**config)
     for wait, event in before:
@@ -1031,6 +1056,7 @@ def _replayed(
     log=_logs(),
     a=_poll_sizes(),
     b=_poll_sizes(),
+    emit=st.sampled_from(EMITS),
 )
 def test_replay_does_not_depend_on_poll_sizes(
     before: list[tuple[int, dict[str, Any]]],
@@ -1038,8 +1064,9 @@ def test_replay_does_not_depend_on_poll_sizes(
     log: list[Entry],
     a: list[tuple[int, bool]],
     b: list[tuple[int, bool]],
+    emit: str,
 ) -> None:
-    one, other = (_replayed(before, pause, log, polls) for polls in (a, b))
+    one, other = (_replayed(before, pause, log, polls, emit) for polls in (a, b))
     assert _ids(one.sink.matches) == _ids(other.sink.matches)
     assert one.runtime.next_offset == other.runtime.next_offset == len(before) + len(log)
     assert one.runtime.watermark == other.runtime.watermark
@@ -1049,14 +1076,17 @@ SAME_KEYS = {"tumbling", "sliding", "session", "cooldown", "late-absence", "late
 
 
 def _read(
-    before: Sequence[tuple[int, dict[str, Any]]], pause: str, log: Sequence[Entry]
+    before: Sequence[tuple[int, dict[str, Any]]],
+    pause: str,
+    log: Sequence[Entry],
+    emit: str = "on_close",
 ) -> list[tuple[str, int]]:
     """The alerts of ``log`` after ``before``, read at once or after a ``pause``. Those of the
     sequences only for keys that had no open run at the switch."""
-    session = _window("count", ">=", 3, "session")
+    session = _window("count", ">=", 3, "session", emit)
     world = _World(
-        *_mixed(),
-        *_event_time_rules(),
+        *_mixed(emit),
+        *_event_time_rules(emit),
         _rule("sliding", _window("count", ">=", 3), partition_by=["o"]),
         _rule("session", session | {"window": {"type": "session", "gap_ms": 20_000}}),
         _rule("cooldown", {"kind": "event"}, partition_by=["t"], cooldown_ms=20_000),
@@ -1097,9 +1127,12 @@ def _read(
 
 @settings(max_examples=300, deadline=None)
 @given(
-    before=_before(), log=_logs(orders=3), pause=st.sampled_from(["stopped", "stalled", "awake"])
+    before=_before(),
+    log=_logs(orders=3),
+    pause=st.sampled_from(["stopped", "stalled", "awake"]),
+    emit=st.sampled_from(EMITS),
 )
 def test_a_backlog_at_the_switch_gives_the_alerts_of_a_live_read(
-    before: list[tuple[int, dict[str, Any]]], log: list[Entry], pause: str
+    before: list[tuple[int, dict[str, Any]]], log: list[Entry], pause: str, emit: str
 ) -> None:
-    assert _read(before, pause, log) == _read(before, "", log)
+    assert _read(before, pause, log, emit) == _read(before, "", log, emit)

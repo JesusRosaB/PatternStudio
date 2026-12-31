@@ -23,6 +23,11 @@ Time model (Task 8):
   ``allowed_lateness_ms`` so an accepted late event can still cancel an absence.
   **Known limitation:** there is no reorder buffer. Windows place a late event by its timestamp,
   but sequences match in arrival order (``B, A`` never completes ``A -> B``; see spec section 9).
+* **Window closes** (R8 of 3.0). A tumbling or session window with ``emit: on_close`` alerts once,
+  when it closes: its end is a deadline that can alert, like an absence, so
+  ``next_alert_deadline`` includes it and the time markers of a quiet partition ask for it. In
+  event time the close waits for ``allowed_lateness_ms`` after the end. See
+  :mod:`patternstudio.engine.window`.
 * **Deadlines.** Per rule, a min-heap of ``(deadline, tick, key)`` is kept in step with
   ``matcher.next_deadline`` after every matcher call (lazy invalidation: popped entries are
   re-checked against the slot's current deadline). Stale entries are compacted away when a
@@ -119,7 +124,8 @@ HeapEntry = tuple[int, int, PartitionKey]  # (deadline, unique tick, key): keys 
 SNAPSHOT_VERSION = 2
 """Version of :meth:`Engine.snapshot`. ``restore`` reads 1 (2.0 and 2.1, see :func:`convert_v1`)
 and 2. Version 2 has a numeric window history (R11 of 3.0), ``event_seen`` (event dedup state)
-and ``closes`` (pending window closes); both sections are optional on read."""
+and ``closes`` (windows still to close, ``[rule_id, key, end_ms]``, R8); both sections are
+optional on read."""
 
 READ_VERSIONS = (1, 2)
 
@@ -534,10 +540,10 @@ class Engine:
         )
 
     def next_deadline(self) -> int | None:
-        """Earliest time at which ``on_watermark`` changes a state (an absence fires, a run or
-        an ``all_of`` part expires), or None. Dropping a slot that matters no more (Release) and
-        the TTL eviction are not counted. It can be at or before the watermark (a state restored
-        or shifted into the past)."""
+        """Earliest time at which ``on_watermark`` changes a state (an absence fires, a window
+        closes, a run or an ``all_of`` part expires), or None. Dropping a slot that matters no
+        more (Release) and the TTL eviction are not counted. It can be at or before the
+        watermark (a state restored or shifted into the past)."""
         return self._earliest(self._deadlines, alerts=False)
 
     def next_alert_deadline(self) -> int | None:
@@ -1092,8 +1098,12 @@ class Engine:
         """JSON-serializable snapshot of rules, partition states, watermark and stats.
 
         Pending deadlines live in the matcher states; the heaps are rebuilt on ``restore``.
+        ``closes`` lists the windows that are still to close (``emit: on_close``) as ``[rule_id,
+        partition key, window end]``, in rule and partition order: for readers of the snapshot.
+        The states hold the same, and ``restore`` takes them from there.
         """
         partitions: dict[str, list[dict[str, Any]]] = {}
+        closes: list[list[Any]] = []
         for rule_id, parts in self._partitions.items():
             matcher = self._matchers[rule_id]
             partitions[rule_id] = [
@@ -1105,6 +1115,10 @@ class Engine:
                 }
                 for key, slot in parts.items()
             ]
+            ask = getattr(matcher, "closes", None)  # windows that alert at their close
+            if ask is not None:
+                for key, slot in parts.items():
+                    closes += ([rule_id, list(key), end] for end in ask(slot.state))
         return {
             "version": SNAPSHOT_VERSION,
             "watermark": self._watermark,
@@ -1112,7 +1126,7 @@ class Engine:
             "rules": [rule.model_dump(mode="json") for rule in self._rules.values()],
             "partitions": partitions,
             "event_seen": {},
-            "closes": [],
+            "closes": closes,
         }
 
     def restore(self, snap: dict[str, Any], *, now_ms: int | None = None) -> None:
@@ -1212,6 +1226,7 @@ def _build_restore(snap: dict[str, Any], ttl_ms: int | None, now_ms: int | None)
         raise ValueError(f"unsupported snapshot version: {version!r}")
     if version == 1:
         snap = convert_v1(snap)
+    _check_closes(snap.get("closes", []))
     watermark = snap["watermark"]
     _check_int(watermark, "watermark", optional=True)
     useless = None if now_ms is None or watermark is None else min(watermark, now_ms)
@@ -1289,6 +1304,22 @@ def _build_restore(snap: dict[str, Any], ttl_ms: int | None, now_ms: int | None)
             heapq.heapify(idle)
             idles[rule_id] = idle
     return rules, matchers, partitions, deadlines, alerts, idles, tick, watermark, stats
+
+
+def _check_closes(closes: Any) -> None:
+    """``closes`` of a version 2 snapshot is a list of ``[rule_id, key, end_ms]``. It says what the
+    partition states say, which decide."""
+    if not isinstance(closes, list):
+        raise ValueError(f"invalid snapshot: closes must be a list, got {closes!r}")  # noqa: TRY004
+    for close in closes:
+        if not (
+            isinstance(close, list)
+            and len(close) == 3
+            and isinstance(close[0], str)
+            and isinstance(close[1], list)
+            and _is_int(close[2])
+        ):
+            raise ValueError(f"invalid snapshot: a close must be [rule_id, key, end_ms]: {close!r}")
 
 
 def convert_v1(snap: dict[str, Any]) -> dict[str, Any]:

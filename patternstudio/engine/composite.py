@@ -217,6 +217,15 @@ class CompositeMatcher:
                 ds.append(d)
         return min(ds) if ds else None
 
+    def closes(self, state: dict[str, Any]) -> list[int]:
+        """The window closes of the children (snapshot ``closes``)."""
+        out: list[int] = []
+        for i, child in enumerate(self.children):
+            ask = getattr(child, "closes", None)
+            if ask is not None:
+                out += ask(state["children"][i])
+        return sorted(out)
+
     def is_empty(self, state: dict[str, Any]) -> bool:
         return all(r is None for r in state["last"]) and all(
             c.is_empty(state["children"][i]) for i, c in enumerate(self.children)

@@ -14,6 +14,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import ManualClock
+from tests.rules import window
 
 from ..timing import within
 from .live_rules import absence, cmp, rule, threshold
@@ -133,6 +134,26 @@ def test_absence_rule_fires_via_watermark_tick() -> None:
     b.tick()
     (only,) = b.alerts().query()
     assert only["partition_key"] == [1]
+
+
+@pytest.mark.parametrize("kind", ["tumbling", "session"])
+def test_a_window_closes_on_the_watermark_tick(kind: str) -> None:
+    """One server fires closes from its clock, on the path of absences (R8)."""
+    spec = {"size_ms": 10_000} if kind == "tumbling" else {"gap_ms": 10_000}
+    body = window(kind, "t", "count", ">=", 2, **spec, id="win")
+    b, clock = mk()  # the clock is at 1 s
+    b.apply_rule(Rule.model_validate(body))
+    b.ingest("default", [{"t": 1}, {"t": 2}, {"t": 3}])
+    end = 10_000 if kind == "tumbling" else 1_000 + 10_000
+    clock.set(end - 1)
+    b.tick()
+    assert b.alerts().query() == []
+    clock.set(end + 500)
+    b.tick()
+    b.tick()
+    (alert,) = b.alerts().query()
+    assert (alert["rule_id"], alert["ts_ms"], alert["emitted_at_ms"]) == ("win", end, end + 500)
+    assert alert["details"] == {"agg": "count", "value": 3.0, "count": 3}
 
 
 def test_watermark_thread_calls_tick_and_survives_errors() -> None:
@@ -370,6 +391,7 @@ def _rate_alerts(events: list[tuple[int, dict[str, Any]]], window: dict[str, Any
     """Alerts of ``rate > 50`` for ``(clock, event)`` pairs."""
     clock = ManualClock(events[0][0])
     pattern = {"kind": "window", "window": window, "field": "v", "agg": "rate"}
+    pattern["emit"] = "every_event"  # an alert at each reading of the burst
     b = EmbeddedBackend(clock=clock)
     b.apply_rule(
         Rule.model_validate({"id": "r", "name": "r", "pattern": pattern | {"op": ">", "value": 50}})

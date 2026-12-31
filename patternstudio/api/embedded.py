@@ -17,6 +17,9 @@ thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
   now count as happening now, and the events of one batch as a burst (which the ``rate`` aggregate
   shows). Their alerts carry that time. A single-event rule reports the event's ``timestamp``. A
   worker does the same with its own clock (``docs/runtime.md``).
+* *Window closes.* A tumbling or session window that alerts at its close (``emit: on_close``, the
+  default of new rules) closes on a tick: the tick at or after its end fires it, as it fires an
+  absence, and the alert has ``ts_ms`` = the end of the window and ``emitted_at_ms`` = the tick.
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole

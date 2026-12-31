@@ -12,7 +12,7 @@ from typing import Any
 from patternstudio.ir import IR_VERSION
 
 _WINDOW_SPEC = frozenset({"size_ms", "gap_ms"})
-_WINDOW_NODE = frozenset({"where", "stream"})
+_WINDOW_NODE = frozenset({"where", "stream", "emit"})
 
 
 def cmp(field: str, op: str, value: Any = None) -> dict[str, Any]:
@@ -38,7 +38,7 @@ def threshold(field: str, op: str, value: Any, **rule: Any) -> dict[str, Any]:
 
 def window(kind: str, field: str, agg: str, op: str, value: Any, **spec: Any) -> dict[str, Any]:
     """A window rule: ``kind`` is the window type; ``size_ms`` and ``gap_ms`` go to the window,
-    ``where`` and ``stream`` to the node, anything else to the rule."""
+    ``where``, ``stream`` and ``emit`` to the node, anything else to the rule."""
     win = {"type": kind, **{k: spec.pop(k) for k in _WINDOW_SPEC & spec.keys()}}
     node = {k: spec.pop(k) for k in _WINDOW_NODE & spec.keys()}
     pattern = {"kind": "window", **node, "window": win, "field": field, "agg": agg, "op": op}

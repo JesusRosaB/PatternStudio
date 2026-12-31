@@ -1,5 +1,8 @@
 """When to write a time marker, so that an absence alerts although nothing else arrives.
 
+The same holds for the close of a window that alerts at its close (``emit: on_close``, R8 of 3.0):
+its end is an alert deadline like that of an absence, and a marker after the end closes it.
+
 In broker time only the log says what time it is. If an alert is due in a partition and no record
 has passed that time, its worker writes a *marker* to the partition: a record without a value, with
 the header ``patternstudio-time``. Read back, its append time moves the partition like that of any

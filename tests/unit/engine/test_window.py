@@ -22,6 +22,7 @@ def _rule(
             "agg": agg,
             "op": op,
             "value": value,
+            "emit": "every_event",  # the 2.1 meaning; on_close: test_window_close.py
             **extra,
         },
         "partition_by": ["sensor_id"],
@@ -197,10 +198,19 @@ T0 = 1_700_000_000_000  # ms
 
 
 def _matches(body: dict[str, Any], events: list[tuple[int, Any]]) -> list[int]:
-    """The times of the matches of ``body`` on ``(ms after T0, value)`` events of one sensor."""
+    """The times of the matches of ``body`` on ``(ms after T0, value)`` events of one sensor, each
+    after the watermark of the moment before it, and after a last watermark far ahead (closes)."""
     e = Engine()
     e.add_rule(Rule.model_validate(body | {"partition_by": ["sensor_id"]}))
-    return [m.ts_ms for ts, v in events for m in e.on_event({"sensor_id": "s1", "value": v}, ts)]
+    found = []
+    for ts, v in events:
+        found += e.on_watermark(ts - 1)
+        found += e.on_event({"sensor_id": "s1", "value": v}, ts)
+    found += e.on_watermark(max(ts for ts, _ in events) + 3_600_000)
+    return [m.ts_ms for m in found]
+
+
+EMITS = pytest.mark.parametrize("emit", ["every_event", "on_close"])
 
 
 def test_non_finite_values_are_not_counted() -> None:
@@ -209,21 +219,26 @@ def test_non_finite_values_are_not_counted() -> None:
     assert _matches(body, [(T0, 10), (T0 + 1000, float("nan")), (T0 + 2000, 10**400)]) == []
 
 
-def test_a_tumbling_window_forgets_older_buckets() -> None:
+@EMITS
+def test_a_tumbling_window_forgets_older_buckets(emit: str) -> None:
     """An event late for a bucket that has closed starts nothing there."""
-    body = window_rule("tumbling", "value", "sum", ">=", 10, size_ms=10_000)
+    body = window_rule("tumbling", "value", "sum", ">=", 10, size_ms=10_000, emit=emit)
     events = [(T0, 5), (T0 + 25_000, 1), (T0 + 26_000, 1), (T0 + 3000, 5)]
     assert _matches(body, events) == []
 
 
-def test_a_session_from_time_zero_is_an_ordinary_session() -> None:
-    body = window_rule("session", "value", "count", ">=", 2, gap_ms=10_000)
+@EMITS
+def test_a_session_from_time_zero_is_an_ordinary_session(emit: str) -> None:
+    body = window_rule("session", "value", "count", ">=", 2, gap_ms=10_000, emit=emit)
     assert _matches(body, [(0, 1), (100_000, 1)]) == []  # the gap closed the first session
-    assert _matches(body, [(0, 1), (5000, 1)]) == [5000]
+    assert _matches(body, [(0, 1), (5000, 1)]) == [5000 if emit == "every_event" else 15_000]
 
 
-@pytest.mark.parametrize("kind", ["sliding", "session"])
-def test_an_event_older_than_the_window_is_left_out(kind: str) -> None:
+@pytest.mark.parametrize(
+    ("kind", "emit"),
+    [("sliding", "every_event"), ("session", "every_event"), ("session", "on_close")],
+)
+def test_an_event_older_than_the_window_is_left_out(kind: str, emit: str) -> None:
     size = {"size_ms": 10_000} if kind == "sliding" else {"gap_ms": 10_000}
-    body = window_rule(kind, "value", "count", ">=", 2, **size)
+    body = window_rule(kind, "value", "count", ">=", 2, **size, emit=emit)
     assert _matches(body, [(T0 + 100_000, 5), (T0, 5)]) == []

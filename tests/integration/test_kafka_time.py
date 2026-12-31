@@ -541,3 +541,43 @@ def test_a_worker_evicted_while_it_stood_still_does_not_alert(run: _Run) -> None
     finally:
         source.close()
     assert run.orders("absent") == [4]
+
+
+MARKER_INTERVAL_MS = 1000  # ``markers.MIN_INTERVAL_S``: at most one marker a second per partition
+
+
+def test_close_on_a_quiet_partition_fires_within_marker_latency(run: _Run) -> None:
+    """No record follows the events of a tumbling window that alerts at its close (R8): a time
+    marker of the worker closes it, about as soon as its end has passed."""
+    size = 5000
+    events = run.topic("events-close", **{"message.timestamp.type": "LogAppendTime"})
+    run.topics = run.deployment("close", events=events)
+    pattern = {
+        "kind": "window",
+        "window": {"type": "tumbling", "size_ms": size},
+        "field": "v",
+        "agg": "count",
+        "op": ">=",
+        "value": 2,
+    }
+    run.rule(_rule("closing", pattern))
+    worker = run.start()
+    run.wait_metric(worker, "partitions_owned", 1)
+    run.event("X", 0)  # the partition is in broker time before the window
+    run.flush()
+    run.wait_metric(worker, "records", 1)
+    _wait(lambda: 500 <= time.time() * 1000 % size <= 1500, "the start of a window")
+    for _ in range(3):
+        run.event("A", 1, v=1)
+    run.flush()
+    sent = int(time.time() * 1000)
+    _wait(lambda: run.orders("closing") == [1], "the close", timeout=30)
+    [alert] = run.alerts().values()
+    end_wall = alert["ts_ms"]  # the end of the window, by the clock of the broker
+    alert_at = alert["emitted_at_ms"]
+    assert end_wall % size == 0 and sent < end_wall <= sent + size, alert
+    assert alert["details"] == {"agg": "count", "value": 3.0, "count": 3}
+    assert alert_at - end_wall <= MARKER_INTERVAL_MS + 2000, alert
+    assert run.metrics(worker)["time_markers_written_total"] >= 1
+    time.sleep(2)  # the window alerts once
+    assert len(run.every_alert()) == 1

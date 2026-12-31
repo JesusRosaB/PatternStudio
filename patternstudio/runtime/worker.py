@@ -66,10 +66,12 @@ processed at that time. A time marker (``Record.is_time_marker``) does only the 
 the worker moves nothing any more: such a partition gets no watermark from the policy, never sleeps,
 and is not saved while it is quiet. The next section and Downtime are about the other partitions.
 
-So that an absence alerts although no record comes, the worker writes a time marker to the partition
-when an alert is due and nothing has passed that time, and reads it back
-(:mod:`patternstudio.runtime.markers`). It needs a ``marker_writer`` for that: **without one, the
-absences of a quiet partition in broker time wait for its next record**, which is logged once. A
+So that an absence, or the close of a window that alerts at its close (``emit: on_close``, R8 of
+3.0), alerts although no record comes, the worker writes a time marker to the partition when an
+alert is due and nothing has passed that time, and reads it back
+(:mod:`patternstudio.runtime.markers`); ``Engine.next_alert_deadline`` names both. It needs a
+``marker_writer`` for that: **without one, the absences and window closes of a quiet partition in
+broker time wait for its next record**, which is logged once. A
 partition whose markers cannot be written for a minute is a trouble (:meth:`Worker.troubles`): its
 absences come late, never wrong. ``metrics["time_markers_written"]`` and
 ``metrics["time_marker_errors"]`` count them.

@@ -32,7 +32,7 @@ CASES: dict[str, tuple[list[Ev], list[Ev], int | None]] = {
     "avg-temp": (
         [({"temperature": 80, "device_id": "d"}, 0)],
         [({"temperature": 70, "device_id": "d"}, 0)],
-        None,
+        60_000,  # the minute closes (emit on_close)
     ),
     "brute-force": (
         [
@@ -66,7 +66,7 @@ CASES: dict[str, tuple[list[Ev], list[Ev], int | None]] = {
     "session-burst": (
         _burst(101, reading=1),
         _burst(100, reading=1) + _burst(200, other=1),  # events without "reading" are not counted
-        None,
+        3_600_000,  # the session closes (emit on_close)
     ),
     "errors": (
         [({"status": "error", "host": "prod-1"}, 0)],
@@ -141,19 +141,42 @@ def _count(rule: dict[str, Any], types: str) -> int:
     return len(_run(rule, [({"type": t}, i * 1000) for i, t in enumerate(types)], None))
 
 
-def test_a_window_is_checked_on_every_event() -> None:
+def _count_window(emit: str | None = None, kind: str = "tumbling") -> dict[str, Any]:
+    spec = (
+        {"type": kind, "size_ms": 60_000} if kind != "session" else {"type": kind, "gap_ms": 5000}
+    )
     window = {
         "kind": "window",
-        "window": {"type": "tumbling", "size_ms": 60_000},
+        "window": spec,
         "field": "v",
         "agg": "count",
         "op": "<",
         "value": 5,
+        **({} if emit is None else {"emit": emit}),
     }
-    rule = {"id": "r", "name": "r", "pattern": window}
+    return {"id": "r", "name": "r", "pattern": window}
+
+
+def test_an_every_event_window_is_checked_on_every_event() -> None:
+    rule = _count_window("every_event")
     events: list[Ev] = [({"v": 1}, i * 1000) for i in range(10)]
     assert [m.ts_ms for m in _run(rule, events, None)] == [0, 1000, 2000, 3000]
     assert len(_run({**rule, "cooldown_ms": 60_000}, events, None)) == 1
+    assert Rule.model_validate(_count_window(kind="sliding")).pattern.emit == "every_event"  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("kind", ["tumbling", "session"])
+def test_a_window_alerts_once_when_it_closes(kind: str) -> None:
+    """The default: "fewer than N" is decided at the end, and a window without events never
+    alerts."""
+    rule = _count_window(kind=kind)
+    many: list[Ev] = [({"v": 1}, i * 1000) for i in range(10)]
+    few: list[Ev] = [({"v": 1}, i * 1000) for i in range(3)]
+    end = 60_000 if kind == "tumbling" else 2000 + 5000
+    assert _run(rule, many, 10 * 60_000) == []
+    assert [m.ts_ms for m in _run(rule, few, end - 1)] == []
+    assert [m.ts_ms for m in _run(rule, few, end)] == [end]
+    assert _run(rule, [], 10 * 60_000) == []
 
 
 def test_quantifier_bounds_default_to_one() -> None:

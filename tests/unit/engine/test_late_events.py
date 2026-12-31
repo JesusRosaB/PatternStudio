@@ -32,6 +32,7 @@ def _window(
                 "agg": agg,
                 "op": op,
                 "value": value,
+                "emit": "every_event",  # evaluated at each event (closes: test_window_close)
             },
             "time_semantics": "event",
             "allowed_lateness_ms": lateness,

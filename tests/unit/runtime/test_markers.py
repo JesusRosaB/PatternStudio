@@ -662,11 +662,36 @@ def test_several_partitions_each_get_their_own() -> None:
 
 
 def test_a_partition_without_alerts_to_come_gets_none() -> None:
-    world = _Quiet(_rule("w", _window("count", ">=", 3, "tumbling")))
+    world = _Quiet(_rule("w", _window("count", ">=", 3, "tumbling", "every_event")))
     world.start()
     world.live(0, {"v": 1})
     world.wait(200_000, every=1000)
     assert world.markers == []
+
+
+@pytest.mark.parametrize("kind", ["tumbling", "session"])
+def test_quiet_partition_requests_a_marker_for_the_close(kind: str) -> None:
+    """A window that alerts at its close needs the time of its end, like an absence (2.1 ruling
+    R8): an append time at the end is still too early, one after it closes the window."""
+    world = _Quiet(_rule("w", _window("count", ">=", 2, kind), partition_by=["o"]))
+    world.start()
+    world.live(0, {"v": 1, "o": 1})
+    world.live(1000, {"v": 1, "o": 1})
+    end = (-T0 % 60_000) if kind == "tumbling" else 1000 + 60_000
+    deadline = world.runtime.engine.next_alert_deadline()
+    marker_wanted_at = deadline + 1 - T0
+    assert marker_wanted_at == end + 1
+    world.wait(end + 200)
+    assert world.markers == [0]  # the first one asked for the time at once
+    assert world.alerts == []
+    world.at(end + 201)
+    world.worker.step()
+    assert world.markers == [0, end + 201]
+    world.worker.step()
+    assert world.alerts == [end]
+    world.wait(end + 60_000)
+    assert world.markers == [0, end + 201]
+    assert world.alerts == [end]
 
 
 def test_no_marker_before_the_switch() -> None:

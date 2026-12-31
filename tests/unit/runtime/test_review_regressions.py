@@ -178,10 +178,13 @@ def _rule(pattern: dict[str, Any], **extra: Any) -> Rule:
     return Rule.model_validate({"id": "r", "name": "r", "pattern": pattern, **extra})
 
 
-def _value_window(kind: str, agg: str, op: str, value: float) -> dict[str, Any]:
+def _value_window(
+    kind: str, agg: str, op: str, value: float, emit: str = "every_event"
+) -> dict[str, Any]:
+    """The 2.1 meaning by default: an alert at each event that meets the condition."""
     pattern = _window("default")
     pattern.update(window={"type": kind, "size_ms": 60_000}, agg=agg, op=op, value=value)
-    return pattern
+    return pattern | {"emit": emit}
 
 
 def _one_topic_worker(
@@ -296,15 +299,17 @@ def test_processing_time_sequence_follows_the_clock_not_the_device() -> None:
     assert [m.ts_ms for m in sink.matches] == [start + 5000]
 
 
-def test_under_an_event_time_watermark_every_rule_uses_event_timestamps() -> None:
+@pytest.mark.parametrize("emit", ["every_event", "on_close"])
+def test_under_an_event_time_watermark_every_rule_uses_event_timestamps(emit: str) -> None:
     clock = ManualClock(AHEAD)
-    rule = _rule(_value_window("tumbling", "count", ">=", 2))
+    rule = _rule(_value_window("tumbling", "count", ">=", 2, emit))
     policy = EventTimeWatermark()
     worker, broker, sink, _ = _one_topic_worker(rule, clock, watermark=policy)
     for ts in (0, 100, 60_000, 60_100):
         broker.produce("t", None, _val(v=1, timestamp=ts))
     worker.step()
-    assert [m.ts_ms for m in sink.matches] == [100, 60_100]
+    # on_close: the first minute closes once the watermark has passed it; the second is open
+    assert [m.ts_ms for m in sink.matches] == ([100, 60_100] if emit == "every_event" else [60_000])
 
 
 # ------------------------------------------------- event-time matches and poll batches

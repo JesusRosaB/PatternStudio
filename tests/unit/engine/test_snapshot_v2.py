@@ -215,6 +215,7 @@ def _rule(window: dict[str, Any], agg: str = "count", op: str = ">=", value: Any
                 "agg": agg,
                 "op": op,
                 "value": value,
+                "emit": "every_event",
             },
         }
     )
