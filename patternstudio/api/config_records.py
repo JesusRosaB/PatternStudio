@@ -188,6 +188,8 @@ def encode_value(value: object, box: SecretBox | None = None) -> bytes | None:
                 del data["importing"]
             if value.format < 2:
                 del data["secret_key_id"]
+            elif not value.secret_key_id:
+                raise ValueError("a meta record of format 2 names the id of its secret key")
         elif isinstance(value, RuleHead):
             del data["rule_id"]
         elif isinstance(value, VersionRecord):
@@ -303,7 +305,7 @@ def _decode_value(key: Key, value: bytes, box: SecretBox | None = None) -> Any:
             data.get("shared", bool),
             data.get("imported", str, none),
             data.get("importing", str, none) if "importing" in data else None,
-            data.get("secret_key_id", str) if found >= 2 else "",
+            _key_id(data) if found >= 2 else "",
         )
     if kind == "rule":
         if data.get("document", dict).get("id") != key[1]:
@@ -346,6 +348,19 @@ def _decode_value(key: Key, value: bytes, box: SecretBox | None = None) -> Any:
     if kind == "stream":
         return StreamSchema(data.mapping("fields"), data.get("description", str))
     return Barrier(data.get("operation", str))
+
+
+def _key_id(data: _Fields) -> str:
+    found: str = data.get("secret_key_id", str)
+    if not found:
+        raise ConfigRecordError("field 'secret_key_id' of a meta record is empty")
+    return found
+
+
+def _sealed(value: bytes) -> bool:
+    """Whether a webhook record that was read holds its secrets sealed (format 2)."""
+    found = json.loads(value.decode("utf-8"))
+    return isinstance(found, dict) and "sealed" in found
 
 
 def _unsealed(key: Key, data: _Fields, box: SecretBox | None) -> _Fields:
@@ -442,6 +457,7 @@ class ConfigState:
         self._rules: dict[str, RuleHead] = {}
         self._versions: dict[str, dict[int, int]] = {}
         self._webhooks: dict[str, WebhookDefinition] = {}
+        self._plain: set[str] = set()  # webhooks whose records hold their secrets in plain text
         self._streams: dict[str, StreamSchema] = {}
         self._broken: set[Key] = set()
         self._operations: dict[str, None] = {}  # an ordered set, oldest first
@@ -533,6 +549,9 @@ class ConfigState:
                 self._broken.add(found)
             else:
                 self._broken.discard(found)
+            if found[0] == "webhook":
+                plain = decoded is not None and value is not None and not _sealed(value)
+                (self._plain.add if plain else self._plain.discard)(str(found[1]))
             self._put(offset, found, decoded)
 
     def _put(self, offset: int, key: Key, value: Any) -> None:
@@ -595,6 +614,12 @@ class ConfigState:
         with self._lock:
             heads = [self._rules[rule_id] for rule_id in sorted(self._rules)]
         return [_copy_head(head) for head in heads]  # the state never changes a document
+
+    def plain_webhooks(self) -> frozenset[str]:
+        """Ids of readable webhooks whose records hold their secrets in plain text, as format 1
+        wrote them."""
+        with self._lock:
+            return frozenset(self._plain)
 
     def has_webhook(self, webhook_id: str) -> bool:
         """Also one whose record cannot be read."""

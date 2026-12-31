@@ -61,6 +61,7 @@ META = Meta(
     "default",
     True,
     None,
+    secret_key_id="0011223344556677",
 )
 
 
@@ -101,7 +102,7 @@ SCHEMA = StreamSchema({"temp": "number"}, "sensors")
 
 ROUND_TRIPS: list[tuple[tuple[str | int, ...], Any]] = [
     (("meta",), META),
-    (("meta",), Meta(FORMAT, ("k",), "t", "r", "s", False, "2026-12-28")),
+    (("meta",), Meta(FORMAT, ("k",), "t", "r", "s", False, "2026-12-28", None, "00aa00aa00aa00aa")),
     (("rule", "r1"), head()),
     (("rule", "r1"), head(rules_offset=None, enabled=False)),
     (("version", "r1", 7), version(number=7)),
@@ -511,7 +512,9 @@ def record(key: tuple[str | int, ...], n: int) -> tuple[bytes, bytes | None]:
         return encode_key(key), b"{}"
     value: Any
     if key[0] == "meta":
-        value = Meta(FORMAT, ("k",), f"t{n}", "r", "s", False, None)
+        value = Meta(
+            FORMAT, ("k",), f"t{n}", "r", "s", False, None, secret_key_id="00ff00ff00ff00ff"
+        )
     elif key[0] == "rule":
         value = head(str(key[1]), version=n)
     elif key[0] == "version":
@@ -650,3 +653,11 @@ def test_a_state_with_a_box_reads_both_formats_of_webhooks() -> None:
     blind = ConfigState()
     blind.apply(0, b'["webhook","wh_2"]', encode_value(dataclasses.replace(HOOK, id="wh_2"), BOX))
     assert blind.webhooks() == [] and blind.broken == {("webhook", "wh_2")}
+
+
+def test_a_meta_of_format_2_without_a_key_id_is_refused() -> None:
+    with pytest.raises(ValueError, match="secret key"):
+        encode_value(dataclasses.replace(META, secret_key_id=""))
+    data = json.loads(encode_value(META) or b"") | {"secret_key_id": ""}
+    with pytest.raises(ConfigRecordError, match="secret_key_id"):
+        decode(b'["meta"]', json.dumps(data).encode())

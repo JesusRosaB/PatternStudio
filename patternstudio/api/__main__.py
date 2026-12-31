@@ -778,6 +778,9 @@ def export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+ROTATE_TIMEOUT_S = 60.0
+
+
 def rotate(args: argparse.Namespace, settings: Settings) -> int:
     """``rotate-secret-key``; returns the exit code."""
     from patternstudio.api.config_reader import ConfigFollower
@@ -858,9 +861,6 @@ def rotate(args: argparse.Namespace, settings: Settings) -> int:
         *(args.config_topic, done.secret_key_id, done.webhooks, KEY_VARIABLE),
     )
     return EXIT_OK
-
-
-ROTATE_TIMEOUT_S = 60.0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

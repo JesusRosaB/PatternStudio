@@ -636,7 +636,7 @@ def test_a_topic_that_was_created_again_is_refused(s: _Setup) -> None:
 
 
 def test_a_newer_format_stops_the_changes(s: _Setup) -> None:
-    meta = Meta(FORMAT, ("user",), "events", "rules", "main", False, None)
+    meta = Meta(FORMAT, ("user",), "events", "rules", "main", False, None, None, "00ff00ff00ff00ff")
     s.writer.run(lambda _, op: (None, Draft([], lambda _: [(("meta",), meta)])), 5)
     s.log.transaction(T, (b'["meta"]', b'{"format":%d}' % (FORMAT + 1)))
     until(lambda: s.reader.problem() is not None)

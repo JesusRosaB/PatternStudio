@@ -131,6 +131,15 @@ class SecretBox:
         """The ids of the keys that open, the current one first."""
         return tuple(self._keys())
 
+    def sealing_with(self, kid: str) -> SecretBox:
+        """The same keys, sealing with the one whose id is ``kid``. Raises
+        :class:`SecretKeyMismatch` if this box does not hold it."""
+        keys = self._keys()
+        if kid not in keys:
+            raise SecretKeyMismatch(kid, tuple(keys))
+        others = [key for found, key in keys.items() if found != kid]
+        return SecretBox(keys[kid], others[0] if others else None)
+
     def _keys(self) -> dict[str, bytes]:
         keys = {key_id(self.current): self.current}
         if self.previous is not None:

@@ -33,6 +33,27 @@ STOP: int = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
 NEW_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
+PORT_FROM = int(os.environ.get("PATTERNSTUDIO_TEST_PORT_FROM", "0"))
+"""Ports of the instances: free ones from here on; 0, the default, lets the system choose."""
+_given: set[int] = set()
+
+
+def free_port() -> int:
+    """A port of 127.0.0.1 that is free now, never the same twice in one run."""
+    for port in range(PORT_FROM, PORT_FROM + 1000) if PORT_FROM else [0] * 100:
+        if port in _given:
+            continue
+        try:
+            with socket.create_server(("127.0.0.1", port)) as free:
+                found = int(free.getsockname()[1])
+        except OSError:
+            continue
+        if found not in _given:
+            _given.add(found)
+            return found
+    raise AssertionError(f"no free port from {PORT_FROM}")
+
+
 def wait(condition: Callable[[], Any], what: str, limit_s: float = DEADLINE_S) -> None:
     deadline = time.monotonic() + limit_s
     while not condition():
@@ -122,8 +143,7 @@ class Api:
         self.topics = topics
         self.env = env
         self.log = logs / f"{name}.log"
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            self.port = int(free.getsockname()[1])
+        self.port = free_port()
         self.http = httpx.Client(
             base_url=f"http://127.0.0.1:{self.port}",
             headers={"Authorization": f"Bearer {TOKEN}"},

@@ -11,6 +11,7 @@ import dataclasses
 import json
 import logging
 import sys
+import threading
 import types
 from collections.abc import Iterator
 from pathlib import Path
@@ -35,6 +36,7 @@ from patternstudio.api.config_repair import (
 )
 from patternstudio.api.config_writer import ConfigWriter, OutcomeUnknown, WriterUnavailable
 from patternstudio.api.embedded import EmbeddedBackend
+from patternstudio.api.errors import ApiError
 from patternstudio.api.secret_box import SecretBox, key_id
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.kafka import KAFKA_ERROR_CODES
@@ -255,7 +257,16 @@ def test_other_key_is_refused_by_the_check_of_the_settings(cluster: Cluster) -> 
         check_settings(CONFIG, blind.state, META)
 
 
+def kids(log: FakeLog) -> dict[bytes, str]:
+    """The key id of each sealed record, by record key."""
+    values = newest(log).items()
+    return {k: v["sealed"]["kid"] for k, v in values if v is not None and "sealed" in v}
+
+
 def test_previous_key_accepted_during_rotation(cluster: Cluster) -> None:
+    """Before ``rotate-secret-key`` an instance with the new key as its current one reads what the
+    old key sealed, and seals with the key that ``["meta"]`` names: the old one. So instances that
+    still hold only the old key read everything, during a rolling restart too."""
     one = cluster.instance()
     settle_meta(one.writer, META, {})
     add(one, hook())
@@ -264,13 +275,49 @@ def test_previous_key_accepted_during_rotation(cluster: Cluster) -> None:
     settle_meta(two.writer, dataclasses.replace(META, secret_key_id=NEW_KID), {})
     assert two.state.webhook("wh_1") == hook()
     add(two, hook("wh_2"))
-    kids = {
-        key: value["sealed"]["kid"]
-        for key, value in newest(cluster.log).items()
-        if value is not None and "sealed" in value
+    assert kids(cluster.log) == {
+        encode_key(("webhook", "wh_1")): KID,
+        encode_key(("webhook", "wh_2")): KID,
     }
-    assert kids == {encode_key(("webhook", "wh_1")): KID, encode_key(("webhook", "wh_2")): NEW_KID}
     assert newest(cluster.log)[b'["meta"]']["secret_key_id"] == KID  # until the rotation
+    assert one.reader.wait_for(cluster.log.end_of(CONFIG), 20)
+    assert one.state.webhook("wh_2") == hook("wh_2")  # the old key alone reads it
+
+
+@pytest.mark.parametrize("box", [SecretBox(OTHER_KEY), SecretBox(NEW_KEY, OTHER_KEY), None])
+def test_a_write_without_the_key_of_the_topic_is_refused(
+    cluster: Cluster, box: SecretBox | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    one = cluster.instance()
+    settle_meta(one.writer, META, {})
+    add(one, hook())
+    before = len(entries(cluster.log))
+    other = cluster.instance(box=box)
+    with pytest.raises(ApiError) as info:
+        add(other, hook("wh_2"))
+    assert info.value.status == 503
+    [line] = [m for m in caplog.messages if "could not be made" in m]
+    assert KID in line and "S3CRET" not in caplog.text
+    assert all(kid in line for kid in box.key_ids()) if box is not None else "key none" in line
+    assert all(
+        e.marker is not None or e.key == b'["barrier"]' for e in entries(cluster.log)[before:]
+    )
+    assert one.state.webhook("wh_2") is None
+
+
+def test_after_the_rotation_writes_are_sealed_with_the_new_key(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    one = cluster.instance()
+    settle_meta(one.writer, META, {})
+    add(one, hook())
+    rotating = cluster.instance(box=SecretBox(NEW_KEY, previous=KEY))
+    rotate_secret_key(rotating.writer, timeout_s=10)
+    add(rotating, hook("wh_2"))
+    assert set(kids(cluster.log).values()) == {NEW_KID}
+    with pytest.raises(ApiError):  # an instance that was forgotten
+        add(one, hook("wh_3"))
+    assert f"seals the secrets of webhooks with the key {NEW_KID}" in caplog.text
 
 
 def test_rotation_reseals_everything_in_one_transaction(cluster: Cluster) -> None:
@@ -307,6 +354,49 @@ def test_rotation_with_a_key_that_does_not_open_writes_nothing(cluster: Cluster)
         e.marker is not None or e.key == b'["barrier"]' for e in entries(cluster.log)[before:]
     )
     assert newest(cluster.log)[b'["meta"]']["secret_key_id"] == KID
+
+
+def test_plain_webhooks_of_a_format_2_topic_are_sealed_at_the_start(
+    cluster: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A webhook that an instance of 2.1 wrote after the move, before it saw the new format."""
+    one = cluster.instance()
+    settle_meta(one.writer, META, {})
+    add(one, hook())
+    cluster.log.transaction(CONFIG, (encode_key(("webhook", "wh_2")), encode_value(hook("wh_2"))))
+    two = cluster.instance()
+    assert two.state.plain_webhooks() == {"wh_2"}
+    before = len(entries(cluster.log))
+    settle_meta(two.writer, META, {})
+    written = [e for e in entries(cluster.log)[before:] if e.marker is None]
+    assert [e.key for e in written] == [b'["barrier"]', encode_key(("webhook", "wh_2"))]
+    assert set(kids(cluster.log).values()) == {KID} and len(kids(cluster.log)) == 2
+    assert "wh_2" in caplog.text and "S3CRET" not in caplog.text
+    assert two.state.plain_webhooks() == frozenset()
+    assert two.state.webhook("wh_2") == hook("wh_2")
+
+
+def test_two_instances_that_start_together_move_the_topic_once(cluster: Cluster) -> None:
+    format_1(cluster.log, hook(), hook("wh_2"))
+    two = [cluster.instance(), cluster.instance()]
+    failed: list[Exception] = []
+
+    def settle(instance: Instance) -> None:
+        try:
+            settle_meta(instance.writer, META, {})
+        except Exception as exc:  # noqa: BLE001 - looked at below
+            failed.append(exc)
+
+    threads = [threading.Thread(target=settle, args=(i,)) for i in two]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert not failed
+    metas = [json.loads(v or b"") for k, v in cluster.log.committed(CONFIG) if k == b'["meta"]']
+    assert [m["format"] for m in metas] == [1, FORMAT]
+    sealed = [k for k, v in cluster.log.committed(CONFIG) if v is not None and b'"sealed"' in v]
+    assert sorted(sealed) == [encode_key(("webhook", "wh_1")), encode_key(("webhook", "wh_2"))]
 
 
 # --------------------------------------------------------------------------- the command line

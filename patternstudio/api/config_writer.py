@@ -55,7 +55,15 @@ from functools import partial
 from typing import Any
 
 from patternstudio.api.config_reader import ConfigFollower
-from patternstudio.api.config_records import Barrier, ConfigState, Key, encode_key, encode_value
+from patternstudio.api.config_records import (
+    Barrier,
+    ConfigState,
+    Key,
+    Meta,
+    WebhookDefinition,
+    encode_key,
+    encode_value,
+)
 from patternstudio.api.fairlock import FairLock
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
@@ -385,9 +393,7 @@ class ConfigWriter:
         records = self._ask(
             change,
             barrier,
-            lambda: [
-                (encode_key(key), encode_value(v, state.box)) for key, v in draft.config(by_id)
-            ],
+            lambda: _encoded(draft.config(by_id), state),
         )
         last = self._store(change, self.config_topic, records)[-1] if records else barrier
         written = Written(value, last + 1, max(offsets) + 1 if offsets else None)
@@ -580,6 +586,28 @@ class ConfigWriter:
         more = self._logs.check(_code(err))
         if more is not None:
             logger.warning("config producer error: %s%s", _error_text(err), left_out(more))
+
+
+def _encoded(records: Sequence[tuple[Key, Any]], state: ConfigState) -> list[_Record]:
+    """The records as bytes. Webhooks are sealed with the key that ``["meta"]`` names: the one
+    that these records write, else the one of ``state``. So an instance that holds a new key as its
+    current one goes on sealing with the old one until the rotation names the new one in
+    ``["meta"]``. Raises :class:`WriterUnavailable` if this instance does not hold that key."""
+    box = state.box
+    if any(isinstance(value, WebhookDefinition) for _, value in records):
+        metas = [value for key, value in records if key == ("meta",) and isinstance(value, Meta)]
+        meta = metas[-1] if metas else state.meta
+        if meta is not None and meta.format >= 2:
+            held = () if box is None else box.key_ids()
+            if box is None or meta.secret_key_id not in held:
+                raise WriterUnavailable(
+                    f"the config topic seals the secrets of webhooks with the key "
+                    f"{meta.secret_key_id}, and this instance holds the key "
+                    f"{' and the key '.join(held) or 'none'}: restart it with that key file. "
+                    "Nothing was written"
+                )
+            box = box.sealing_with(meta.secret_key_id)
+    return [(encode_key(key), encode_value(value, box)) for key, value in records]
 
 
 def _kafka_error(exc: BaseException) -> Any | None:

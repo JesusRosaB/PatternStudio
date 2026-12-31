@@ -166,7 +166,8 @@ def settle_meta(
     One setting can change, once and in one direction: the events topic becomes a shared one
     (:func:`check_meta`). The rest of ``["meta"]`` stays as it is, but for the format: a topic of
     format 1 moves to format 2 in one transaction (:func:`moved`). Its secret key is the current
-    key of the writer's state, which must be the one that ``expected`` names.
+    key of the writer's state, which must be the one that ``expected`` names. Webhooks of a topic of
+    format 2 whose secrets are in plain text are encrypted, in the same transaction.
 
     If several instances start together, one writes it and the others compare. This is a transaction
     even if there is nothing to write, so it also shows whether this user may make changes. Raises
@@ -197,9 +198,21 @@ def settle_meta(
             meta, sharing = dataclasses.replace(meta, shared=True), True
         if found.format < FORMAT:
             return None, moved(state, meta, expected.secret_key_id)
-        return None, None if meta == found else Draft([], lambda _: [(("meta",), meta)])
+        records: list[tuple[Key, Any]] = [] if meta == found else [(("meta",), meta)]
+        # written in plain text after the move, by an instance of 2.1 that had not seen it
+        plain = sorted(state.plain_webhooks())
+        records += [(("webhook", w.id), w) for w in state.webhooks() if w.id in plain]
+        resealed[:] = plain
+        return None, Draft([], lambda _: records) if records else None
 
+    resealed: list[str] = []
     _persist(writer, work, time.monotonic() + timeout_s)
+    if resealed:
+        log.warning(
+            "config topic %r held webhooks with their secrets in plain text, written after it "
+            "moved to format 2; they are encrypted now (%d): %s",
+            *(writer.config_topic, len(resealed), _some(resealed)),
+        )
     if sharing:
         log.warning(
             "events topic %r is now a shared one, and config topic %r says so. This cannot be "

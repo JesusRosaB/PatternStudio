@@ -142,7 +142,7 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   `--config-topic` needs `--bootstrap`, and excludes `--db` and `PATTERNSTUDIO_API_DB` (exit code 2).
 - **Secrets at rest.** `--config-topic` needs `PATTERNSTUDIO_API_SECRET_KEY_FILE` (exit code 2 without it): a file
   with 32 random bytes, or one line of their base64, the same file on every instance, mode 600
-  (`head -c 32 /dev/urandom > secret.key`). The URL, headers and signing secrets of each webhook are stored
+  (`(umask 077; head -c 32 /dev/urandom > secret.key)`). The URL, headers and signing secrets of each webhook are stored
   encrypted with it (AES-256-GCM). The config topic names the id of its key (the first 8 bytes of its SHA-256, in
   hex): an instance with another key ends with code 1, its log names both ids, and it writes nothing. The first
   instance of 3.0 moves a topic of 2.1 to the new format in one transaction; instances of 2.1 do not read the topic

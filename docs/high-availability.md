@@ -758,14 +758,19 @@ copies of the brokers' disks: if those may have been seen, rotate the signing se
 
 1. Make a new key, `openssl rand 32 > api-secret.key.new`, and install it on the three machines next to the old one.
 2. On each machine, one after the other, start the API with the new key as `PATTERNSTUDIO_API_SECRET_KEY_FILE` and the old one as
-   `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`. It reads what either key encrypted, and encrypts with the new one. With
+   `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`. It reads what either key encrypted, and goes on encrypting with the key that
+   the config topic names, the old one, so the APIs that still run with the old key alone read everything. With
    `docker-compose.ha.yml` that means a bind mount of the old key, for instance at `/certs/api-secret.key.old`, and the variable,
    in a Compose file of your own that extends the service `api`.
-3. Once all three run so, encrypt everything again with the new key, in one transaction:
+3. Once all three run so, encrypt everything again with the new key, in one transaction. From then on the config topic names
+   the new key, and every API encrypts with it:
    `python -m patternstudio.api rotate-secret-key --bootstrap ... --config-topic patternstudio.config --new api-secret.key.new`,
    with the old key in `PATTERNSTUDIO_API_SECRET_KEY_FILE` or `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE` and the options of the
    connection as for `export-db`. It logs the new key id and the number of webhooks.
 4. Replace `api-secret.key` with the new key on the three machines, and start each API without the previous key.
+
+An API that was left out and still holds only the old key cannot read the webhooks any more, and refuses every change of a
+webhook with 503 `backend_unavailable`; its log names both key ids. Restart it with the new key.
 
 **Losing the key.** Without the key nothing can decrypt the secrets of the webhooks, and the APIs do not start with the config topic.
 Keep a copy of `env/api-secret.key` with the other secrets. If it is lost all the same, the webhooks must be entered again:
