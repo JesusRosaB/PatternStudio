@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
+import socket
 import subprocess
 import uuid
 from pathlib import Path
@@ -19,6 +21,21 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[2]
 COMPOSE = "docker-compose.runtime.yml"
 PREFIX = os.environ.get("PATTERNSTUDIO_STACK_PREFIX", "ps-stack")
+
+
+def free_ports(count: int) -> list[int]:
+    """Ports below 32768: above it, Linux and Docker Desktop take ports for outgoing connections."""
+    found: list[int] = []
+    while len(found) < count:
+        port = random.randint(20000, 32000)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        if port not in found:
+            found.append(port)
+    return found
 
 
 def new_name() -> str:

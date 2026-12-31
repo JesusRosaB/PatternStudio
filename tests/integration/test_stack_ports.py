@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import json
 import os
-import random
-import socket
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -32,7 +30,7 @@ if os.environ.get("PATTERNSTUDIO_STACK") != "1":
 pytest.importorskip("httpx")
 
 import probes
-from runtime_stack import RuntimeStack, fresh_clone, new_name
+from runtime_stack import RuntimeStack, free_ports, fresh_clone, new_name
 
 REFUSED = {"closed", "tls_required", "sasl_failed", 401}
 OVERRIDE = """\
@@ -46,28 +44,13 @@ services:
 """
 
 
-def _free_ports(count: int) -> list[int]:
-    """Ports below 32768: above it, Linux and Docker Desktop take ports for outgoing connections."""
-    found: list[int] = []
-    while len(found) < count:
-        port = random.randint(20000, 32000)
-        with socket.socket() as sock:
-            try:
-                sock.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-        if port not in found:
-            found.append(port)
-    return found
-
-
 def _probe_kafka(host: str, port: int) -> list[Any]:
     return [probes.kafka_without_tls(host, port), probes.kafka_without_password(host, port)]
 
 
 @pytest.fixture(scope="module")
 def runtime(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RuntimeStack]:
-    kafka, api, metrics1, metrics2 = _free_ports(4)
+    kafka, api, metrics1, metrics2 = free_ports(4)
     clone = fresh_clone(tmp_path_factory.mktemp("runtime"))
     override = "ports.override.yml"
     (clone / override).write_text(

@@ -27,7 +27,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import socket
 import sys
 import time
 import uuid
@@ -47,7 +46,7 @@ pytest.importorskip("confluent_kafka")
 httpx = pytest.importorskip("httpx")
 
 from ha import BOOTSTRAP, REPO, HaStack, docker
-from runtime_stack import RuntimeStack, fresh_clone
+from runtime_stack import RuntimeStack, free_ports, fresh_clone
 
 sys.path.insert(0, str(REPO))
 from scripts import compare_alerts as cmp
@@ -117,11 +116,6 @@ STREAM = {
 
 
 # ------------------------------------------------------------------------------------------- helpers
-def _free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        return int(free.getsockname()[1])
-
-
 def _wait(condition: Callable[[], Any], what: str, limit_s: float = 180) -> Any:
     deadline = time.monotonic() + limit_s
     while True:
@@ -208,27 +202,27 @@ services:
     image: {images}-runtime
   worker-1:
     image: {images}-runtime
-    ports: !override ["127.0.0.1::9100"]
+    ports: !override ["127.0.0.1:{metrics1}:9100"]
   worker-2:
     image: {images}-runtime
-    ports: !override ["127.0.0.1::9100"]
+    ports: !override ["127.0.0.1:{metrics2}:9100"]
   api:
     image: {images}-api
-    ports: !override ["127.0.0.1::8000"]
+    ports: !override ["127.0.0.1:{api}:8000"]
     environment:
       PATTERNSTUDIO_API_TOKENS: {token}
 """
 
 
 class OneBroker:
-    """``docker-compose.runtime.yml`` of this tree, the commands of the guide as ``old``. Its Kafka on a free port of
-    127.0.0.1, which the judge reads as the user broker."""
+    """``docker-compose.runtime.yml`` of this tree, the commands of the guide as ``old``. Its ports are free ports of
+    127.0.0.1 below 32768; the judge reads its Kafka as the user broker."""
 
     def __init__(self, directory: Path, name: str, images: str) -> None:
         self.directory = directory
         self.name = name
         self.images = images
-        self.port = _free_port()
+        self.port, self.api_port, self.metrics1, self.metrics2 = free_ports(4)
         self.stack: RuntimeStack | None = None
         self.http: Any = None
         self.broker_password = ""
@@ -236,16 +230,21 @@ class OneBroker:
     def start(self) -> None:
         clone = fresh_clone(self.directory / "one-broker")
         override = "old-override.yml"
-        text = OLD_OVERRIDE.format(images=self.images, token=TOKEN)
+        text = OLD_OVERRIDE.format(
+            images=self.images,
+            token=TOKEN,
+            api=self.api_port,
+            metrics1=self.metrics1,
+            metrics2=self.metrics2,
+        )
         (clone / override).write_text(text, encoding="utf-8")
         self.stack = RuntimeStack(
             clone, self.name, {"PATTERNSTUDIO_KAFKA_PORT": str(self.port)},
             files=("docker-compose.runtime.yml", override), runtime_image=f"{self.images}-runtime",
         )  # fmt: skip
         self.compose("up", "-d", "--no-build")
-        out = self.compose("port", "api", "8000").stdout.strip().splitlines()[-1]
         self.http = httpx.Client(
-            base_url=f"https://127.0.0.1:{out.rpartition(':')[2]}",
+            base_url=f"https://127.0.0.1:{self.api_port}",
             verify=str(clone / "secrets" / "ca" / "api-ca.pem"),
             headers={"Authorization": f"Bearer {TOKEN}"},
             timeout=60,

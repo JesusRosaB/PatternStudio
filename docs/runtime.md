@@ -81,21 +81,21 @@ where a later change touched it; the whole integration suite has not run in one 
     worker ended. This test also passed with Python 3.13 and 3.14, and with `confluent-kafka` 2.4.0 and 2.16.2;
   - state and rules topics that would forget their content are refused; partitions added to them later lose no state and mix up no rules;
   - a rules topic that is deleted and created again stops the worker, while it runs and at its next start.
-- **The compose stack with the workers of a second one**, as in [Workers on several machines](#workers-on-several-machines): separate
-  containers on one computer, each stack with its own network and no shared volume, connected over TLS and a password. Sequences,
+- **The compose stack of 2.0 with the workers of a second one** (the two Compose files of 2.x for several machines, which 3.0 removed;
+  this run has not been repeated with the profile `worker` of `docker-compose.ha.yml`): separate containers on one computer, each stack with its own network and no shared volume, connected over TLS and a password. Sequences,
   absences and counting windows were open all the time, and every alert was compared with the expected ones:
   - the broker killed for about 33 s, twice: no alert missing or false among 32 091, and 3 percent of them came twice. No container had to
     be restarted, by hand or by Docker;
   - four minutes in which workers were killed, frozen for 30 s, cut from the network for 35 s, added and stopped, while a
     rule changed every 3 s: no alert missing or false among 33 795, and 2 percent came twice;
   - workers with a wrong password or with the certificate of another stack were refused.
-- **The steps for several machines**, in Git Bash and in Windows PowerShell 5.1, with the two stacks on one computer. The rule for
+- **The steps for several machines of 2.0** (removed in 3.0), in Git Bash and in Windows PowerShell 5.1, with the two stacks on one computer. The rule for
   `DOCKER-USER` was tried in a container that runs Docker. The rule for the Windows firewall was not created.
 - A worker whose broker is down for 153 s goes on afterwards, and so does one that starts 40 s before its broker, with a state topic and with a state directory.
 - **With an earlier build and `confluent-kafka` 2.16.2, not repeated since:**
   - the compose stack: a stopped worker or API (SIGTERM) exits with code 0, both containers run without root, on a read-only file
     system and with memory limits, and a record that is not JSON reached the dead-letter topic with its reason;
-  - clients without TLS or without a login are refused by the stack for several machines;
+  - clients without TLS or without a login are refused by the stack for several machines of 2.0;
   - a listener with SASL (`SASL_PLAINTEXT`, mechanism `PLAIN`): the API and a worker connected with the
     `PATTERNSTUDIO_KAFKA_*` variables and an alert came through. With a wrong password the worker logged the
     refusal without the password;
@@ -1424,8 +1424,10 @@ keeps it; to start with new passwords and certificates, delete it after `down -v
 
 Your programs on the same machine reach Kafka at `127.0.0.1:29092` (`PATTERNSTUDIO_KAFKA_PORT` changes the port) with
 `secrets/producer.properties`, a file for `PATTERNSTUDIO_KAFKA_CONFIG_FILE` ([Connecting with TLS and SASL](#connecting-with-tls-and-sasl)),
-whose CA path holds from the directory of the compose file. Other Kafka clients take the same four lines. A tool of Kafka runs as
-the user `broker` through the service `kafka-init`:
+whose CA path holds from the directory of the compose file. Other clients based on librdkafka take the same five lines. A Java client
+takes `security.protocol=SASL_SSL`, `sasl.mechanism=PLAIN`, `ssl.truststore.type=PEM`, `ssl.truststore.location=secrets/ca/ca.pem` and
+`sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="producer" password="...";`. A tool of
+Kafka runs as the user `broker` through the service `kafka-init`:
 
 ```
 docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-topics.sh --describe

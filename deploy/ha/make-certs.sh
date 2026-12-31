@@ -36,9 +36,9 @@ clean() {
 }
 trap clean EXIT
 
-# make_ca DIR FILE WHAT TITLE: DIR/FILE.key and DIR/FILE.pem, named "PatternStudio TITLE DATE"
+# make_ca DIR FILE WHAT TITLE [NOTE]: DIR/FILE.key and DIR/FILE.pem, named "PatternStudio TITLE DATE"; NOTE is said of the key
 make_ca() {
-  local dir=$1 ca=$1/$2 what=$3 title=$4
+  local dir=$1 ca=$1/$2 what=$3 title=$4 note=${5:-"secret: keep it off the three machines"}
   mkdir -p "$dir"
   [ ! -e "$ca.key" ] && [ ! -e "$ca.pem" ] || fail "$dir has $what already"
   unfinished=("$ca.key" "$ca.pem" "$ca.cnf")
@@ -58,7 +58,7 @@ CONFIG
   quietly openssl req -x509 -new -sha256 -config "$ca.cnf" -key "$ca.key" -days "$CA_DAYS" -out "$ca.pem"
   rm "$ca.cnf"
   chmod 644 "$ca.pem"  # no secret
-  echo "made $ca.key (secret: keep it off the three machines) and $ca.pem"
+  echo "made $ca.key ($note) and $ca.pem"
 }
 
 # make_leaf DIR CA KIND NAME USAGES ADDRESS...: DIR/NAME/{KIND.key,KIND.crt,CA.pem}, signed by DIR/CA.key
@@ -126,8 +126,8 @@ case ${1:-} in
     new=$dir/.certs-new
     rm -rf -- "$new"
     mkdir -p "$new" "$dir/kafka" "$dir/api" "$dir/worker"
-    make_ca "$new" ca "a CA" CA
-    make_ca "$new" api-ca "an API CA" "API CA"
+    make_ca "$new" ca "a CA" CA secret
+    make_ca "$new" api-ca "an API CA" "API CA" secret
     make_leaf "$new" ca node kafka "serverAuth, clientAuth" kafka localhost 127.0.0.1
     make_leaf "$new" api-ca api api serverAuth localhost 127.0.0.1
     unfinished=("$new")

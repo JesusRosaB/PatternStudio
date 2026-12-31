@@ -187,6 +187,7 @@ def secrets(tmp_path_factory: pytest.TempPathFactory) -> Path:
     for script in ("make-certs.sh", "new-cluster.sh"):
         done = run_script(script, "one-node", out.as_posix())
         assert done.returncode == 0, done.stderr
+        assert "three machines" not in done.stdout  # one machine: no advice for the cluster
     return out
 
 

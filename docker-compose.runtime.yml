@@ -215,6 +215,8 @@ services:
       - init.sh
     volumes:
       - ./deploy/ha/init.sh:/ha/init.sh:ro
+      # it needs users.env and ca.pem only, but mounts their directory: at the first start Compose creates this
+      # container before init has written them, and Docker makes an empty directory in place of a missing file
       - ./secrets/kafka:/certs:ro
 
   worker-1:

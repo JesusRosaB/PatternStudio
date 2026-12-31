@@ -353,7 +353,8 @@ down count when they were stored, not when they are read.
 **Everything with Docker:** one broker, two workers and the API, reachable from your computer only. Every connection to
 Kafka has TLS and a password, and the workers, the API and your producers each log in as a user that may do only its
 own part. The first start builds the images and writes the certificates and passwords into the directory `secrets`,
-which git ignores. Stop the server of the quick start first, because both use port 8000.
+which git ignores. Stop the server of the quick start first, because both use port 8000. In Git Bash on Windows, add
+`--ssl-no-revoke` to the curl commands below, because this CA publishes no revocation list.
 
 <!-- quick-start kafka -->
 ```bash
@@ -387,8 +388,7 @@ $env:PATTERNSTUDIO_API_TOKENS = "dev-token"
 docker compose -f docker-compose.runtime.yml up -d --build --wait
 ```
 
-In Git Bash on Windows, curl also needs `--ssl-no-revoke`, because this CA publishes no revocation list. The console is
-at <https://localhost:8000/ui/>; your browser trusts it once you import `secrets/ca/api-ca.pem`. The other commands of
+The console is at <https://localhost:8000/ui/>; your browser trusts it once you import `secrets/ca/api-ca.pem`. The other commands of
 the [previous section](#2-one-server) work here too, with `https://localhost:8000` and that CA: the Python client takes
 `Client("https://localhost:8000", "dev-token", verify="secrets/ca/api-ca.pem")`. Keep the pauses: the workers get a new
 rule a moment after the API has answered, and an event that comes before it raises no alert, not even later. The alerts
@@ -402,7 +402,8 @@ docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-c
 ```
 
 Your programs on this computer reach Kafka at `127.0.0.1:29092` as the user `producer`, which may only write events:
-`secrets/producer.properties` holds its login, for `PATTERNSTUDIO_KAFKA_CONFIG_FILE` or any Kafka client.
+`secrets/producer.properties` holds its login, for `PATTERNSTUDIO_KAFKA_CONFIG_FILE` or any client based on librdkafka.
+[Docker compose](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#docker-compose) gives the settings of a Java client.
 
 Stop it with the first command, or with the second one to delete its data as well. Both keep `secrets`:
 

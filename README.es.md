@@ -356,7 +356,8 @@ mientras un worker está parado cuentan cuando se guardaron, no cuando se leen.
 **Todo con Docker:** un broker, dos workers y la API, accesibles solo desde tu ordenador. Cada conexión con Kafka
 lleva TLS y contraseña, y los workers, la API y tus productores entran cada uno con un usuario que solo puede hacer su
 parte. El primer arranque construye las imágenes y escribe los certificados y las contraseñas en el directorio
-`secrets`, que git ignora. Detén antes el servidor de los primeros pasos, porque los dos usan el puerto 8000.
+`secrets`, que git ignora. Detén antes el servidor de los primeros pasos, porque los dos usan el puerto 8000. En Git Bash
+para Windows, añade `--ssl-no-revoke` a las órdenes curl de abajo, porque esta CA no publica lista de revocación.
 
 <!-- quick-start kafka -->
 ```bash
@@ -390,8 +391,7 @@ $env:PATTERNSTUDIO_API_TOKENS = "dev-token"
 docker compose -f docker-compose.runtime.yml up -d --build --wait
 ```
 
-En Git Bash para Windows, curl necesita además `--ssl-no-revoke`, porque esta CA no publica lista de revocación. La
-consola está en <https://localhost:8000/ui/>; tu navegador confía en ella cuando importas `secrets/ca/api-ca.pem`. Las
+La consola está en <https://localhost:8000/ui/>; tu navegador confía en ella cuando importas `secrets/ca/api-ca.pem`. Las
 demás órdenes de la [sección anterior](#2-un-servidor) también funcionan aquí, con `https://localhost:8000` y esa CA: el
 cliente de Python usa `Client("https://localhost:8000", "dev-token", verify="secrets/ca/api-ca.pem")`. Conserva las
 pausas: los workers reciben una regla nueva un momento después de que la API responda, y un evento que llega antes que
@@ -406,7 +406,7 @@ docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-c
 
 Tus programas en este ordenador llegan a Kafka en `127.0.0.1:29092` con el usuario `producer`, que solo puede escribir
 eventos: `secrets/producer.properties` tiene sus credenciales, para `PATTERNSTUDIO_KAFKA_CONFIG_FILE` o para cualquier
-cliente de Kafka.
+cliente basado en librdkafka. [Docker compose](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#docker-compose) da los ajustes de un cliente Java.
 
 Para detenerlo, usa la primera orden; la segunda borra además sus datos. Las dos conservan `secrets`:
 
