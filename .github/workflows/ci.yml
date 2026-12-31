@@ -29,8 +29,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
-      - run: ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py
-      - run: ruff format --check patternstudio scripts examples tests/unit
+      - run: ruff check .
+      - run: ruff format --check .
       - run: mypy patternstudio
       - run: pytest tests/unit
 

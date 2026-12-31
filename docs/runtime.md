@@ -499,6 +499,66 @@ partitions together with another worker for a while. A save carries the member a
 refuse it once the group has moved on ([The state topic](#the-state-topic)), so the state should not be mixed up, but alerts can
 be written twice (with the same `match_id`).
 
+## Semantics
+
+These rules hold for every rule, in the engine as a library, in the embedded API and in the workers. The tests named
+below pin them.
+
+### Each start of a sequence has its own `within`
+
+Every event that matches the first step starts a run of its own, and `within` counts from that event. So a later start
+can still complete when an earlier run has expired. Steps `action == A`, `action == B`, `within` 10 s, events
+`A@0 s, A@8 s, B@11 s`: one match at 11 s (`A@8 s -> B@11 s`). `within` applies to every run, also one that starts at
+timestamp 0. Tests: `test_start_ts_per_run`, `test_a_run_from_time_zero_expires_like_any_other` and
+`test_sequence_equals_the_model` in `tests/unit/engine/test_sequence.py`.
+
+### Windows count finite numbers only
+
+A value counts as a number for an aggregate only if `float(str(value))` is finite. `"nan"`, `"inf"` and `"-inf"` are
+recorded for `rate` like other values that are not numbers, but they do not feed `count`, `avg`, `max` and the other
+aggregates. This keeps the state of a window safe to write as JSON, and an aggregate cannot become `nan`. Sliding
+`count >= 2` over 60 s, events `10@0 s, "nan"@1 s, "inf"@2 s`: no match (the count is 1). Test:
+`test_non_finite_values_are_not_counted` in `tests/unit/engine/test_window.py`.
+
+### A tumbling window keeps the recent buckets
+
+A tumbling window of a rule in processing time keeps the buckets from the older to the newer of the last two events.
+An event of any other bucket opens a fresh one, so the state of a key does not grow without bound; only events out of
+order are affected. A rule in event time keeps every bucket that an event accepted by its `allowed_lateness_ms` can still
+fall in. Tumbling 10 s, `sum >= 10`, events `5@0 s, 1@25 s, 1@26 s, 5@3 s`: no match (bucket 0 does not hold 5 + 5).
+Test: `test_a_tumbling_window_forgets_older_buckets` in `tests/unit/engine/test_window.py`.
+
+### Sliding and session windows place an event by its timestamp
+
+An event is evaluated against its own window: the entries of the last `size_ms` before its timestamp, or the session
+that its timestamp belongs to. An event far older than the others is not evaluated together with them. Sliding 10 s,
+`count >= 2`, events `5@100 s, 5@0 s`: no match. Events in order are not affected. Test:
+`test_an_event_older_than_the_window_is_left_out` in `tests/unit/engine/test_window.py`.
+
+### `between` needs two ordered numbers
+
+The value of `between` must be a list of two numbers, the low bound first, or a `ref` to a field of an earlier event;
+any other value refuses the rule (`'between' in ... needs a list of two numbers`, `... needs the low bound first`).
+Text that is a number counts as one, so `["1", "5"]` matches 3. A condition that can never hold, and that always holds
+under `not`, is a mistake that the author should hear about. Tests: `test_unusable_comparison_values_are_refused` and
+`test_usable_comparison_values_are_accepted` in `tests/unit/ir/test_validate_conditions.py`.
+
+### An invalid regular expression is refused
+
+The engine raises `RuleValidationError` when a rule with an invalid regular expression is added: the API answers 422,
+and a worker rejects the rule. As a condition that is always false, it would also match every event under `not`. Test:
+`test_the_engine_refuses_a_rule_with_an_invalid_regex` in `tests/unit/engine/test_predicates_compiled.py`.
+
+### `==` and `!=` compare two texts, or two integers, exactly
+
+Two texts are equal if they are the same text, and two integers if they are the same number. This also holds for a
+comparison with an earlier event (`ref`). Values of different types are compared as numbers when both can be read as
+one, so the number 100 equals the text `"100.0"`. A floating-point number holds about 16 digits, so a comparison as
+numbers would make the ids `1234567890123456789` and `1234567890123456790` equal, and a sequence could join the events
+of two customers. A rule that compares a text field with a number written as text (`"value": "100"`) does not match the
+text `"100.0"`: write the number as a number. An id that is a text on one side and an integer on the other is still
+compared as a number. `in` compares the text of both sides. Tests: `tests/unit/engine/test_predicates.py`.
+
 ## Watermarks and timers
 
 `WorkerConfig.watermark` is a policy prototype (a private deep copy per owned partition); after each
@@ -560,7 +620,6 @@ deadlines (absence, `within`) fire and state TTL eviction runs. It never moves b
   - *Snapshots of older releases* do not hold their time. The downtime then counts against `within_ms`
     once, and the worker logs it. An older release refuses a snapshot with the new field as corrupt.
 
-  v1 used the event's `timestamp` everywhere ([v1-compat-notes.md](v1-compat-notes.md), D8).
   **This policy is unsafe for event-time rules**
   (`time_semantics="event"`): such rules drop as late every event older than the clock minus
   `allowed_lateness_ms`, and their deadlines fire by wall clock; the worker warns and counts
@@ -1272,8 +1331,7 @@ fail, see [Three machines](high-availability.md).
 
 The first machine runs the whole stack; each further machine runs only workers. They connect to Kafka on
 the first machine, join the same group and get part of the partitions. Kafka brings them the rules, the events and
-the state, so nothing else has to be shared. This replaces `docker-compose-master.yml` and
-`docker-compose-slave.yml` of version 1.
+the state, so nothing else has to be shared.
 
 Without these steps no port is open to other machines. With them, one is: 9094, with TLS and a password. The ports
 without authentication (29092, the API, the metrics) stay on `127.0.0.1`.

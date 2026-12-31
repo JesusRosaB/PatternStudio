@@ -13,7 +13,7 @@ Date: 2026-12-14. Code under test: `3f40fc9` (branch `v2`) plus `tests/benchmark
   in-memory adapters, not a deployed pipeline.
 - Workloads (rule generators imported from `engine_bench.py`): `a2` = 250 calibrated simple rules
   (about 2% alerts per rule evaluation, 5 matches per event); `a` = the 250 paper rules of
-  `static_rules_250.json` (56.4% alerts, 141 matches per event, 1 410 000 matches for 10 000 events).
+  `static_rules_250.json` (removed in 3.0, now built by `tests.rules.paper_rules`; 56.4% alerts, 141 matches per event, 1 410 000 matches for 10 000 events).
   Events are the paper events (value = 10 + i % 50, 20 sensors, seed 42), **10 000 pre-produced
   JSON-encoded records**, keyed by `sensor_id` over the 4 partitions before the clock starts.
 - Timed region: rule catch-up, every `step` until all 10 000 records are consumed, and `Worker.stop()`
@@ -151,4 +151,4 @@ In-memory broker and sink: no Kafka client, serialisation of alerts (`match_to_j
 or disk latency of a real deployment is included except the local file snapshot writes. Python 3.14.6
 on one laptop, no CPU pinning; absolute values will differ elsewhere. The stateful path (sliding
 windows, sequences, absence; scenario b of the engine benchmark, 555 ev/s at 250 mixed rules) was not
-run through the worker. No comparison with Flink or any other system is made or implied.
+run through the worker. No comparison with version 1 or any other system is made or implied.

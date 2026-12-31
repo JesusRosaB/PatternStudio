@@ -897,7 +897,8 @@ brokers, is in [runtime.md](runtime.md#what-is-not-verified). The suite includes
 both scripts of `examples/`, the API one against a real embedded server process. The quick start of the README ran in a
 new clone on 2026-12-30 (of the local repository: the tag is not published yet), with Python 3.14.6: the install,
 the four steps in the console, curl, PowerShell 5.1, the Python client, both examples, both demos, and the Compose
-stack with the alerts topic. The ruff commands leave out other directories: v1 code and some tests have older errors.
+stack with the alerts topic. In 2.1 the ruff commands left out other directories, which held the code of version 1;
+from 3.0 they run on the whole repository (`ruff check .`, `ruff format --check .`).
 
 **Not verified:**
 

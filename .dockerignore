@@ -17,9 +17,7 @@ node_modules
 **/node_modules
 # the source of the web console: the image uses the built files in patternstudio/api/ui
 ui
-frontend
 tests/benchmarks/results
-tests/benchmarks/env.*
 .env
 .env.*
 *.log

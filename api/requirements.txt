@@ -1,7 +1,0 @@
-fastapi
-uvicorn[standard]
-kafka-python
-google-generativeai
-python-dotenv
-aiokafka
-requests

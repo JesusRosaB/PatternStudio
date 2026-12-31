@@ -23,8 +23,8 @@ Python 3.13 or later there, or another folder.
 These are the checks that CI runs. They must pass:
 
 ```bash
-ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py
-ruff format --check patternstudio scripts examples tests/unit
+ruff check .
+ruff format --check .
 mypy patternstudio
 pytest tests/unit
 ```
@@ -102,8 +102,6 @@ script by hand to look at the console without Kafka, a key or a database.
 ## Changes
 
 - A fix comes with a test that fails without it.
-- Do not run the formatter on the whole repository: the code of v1 (`api/`, `flink_job/`, `frontend/`) keeps
-  its own style and gets no new features.
 - Update the documents that describe what you change. State only what you have checked.
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`,
   `docs:`, ...) in plain English. Do not add attribution trailers such as `Co-Authored-By`.

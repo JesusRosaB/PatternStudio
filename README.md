@@ -5,7 +5,7 @@
 PatternStudio watches streams of events and raises an alert when a pattern appears: a value that is too
 high, an average over five minutes, "three failed logins and then a successful one", "an order that
 nobody paid". You write the pattern as a rule, in a web console or as JSON, and change it while events
-flow. It is written in Python and needs no Java, Flink or Spark: one process on your computer, or workers
+flow. It is written in Python and needs no Java or Spark: one process on your computer, or workers
 over Kafka on three machines, of which any one can fail.
 
 ![From a sentence to a rule, its diagram and a test with example events, in the web console](docs/images/first-rule.gif)
@@ -559,12 +559,10 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 - [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CONTRIBUTING.md): setup, tests and the console's source
 - [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/SECURITY.md): how to report a problem, and what is not protected
 
-## Legacy v1 (Flink)
+## Version 1
 
-Version 1 ran on Apache Flink and is no longer developed. Use the tag
-[`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0). Its code is still here (`api/`, `flink_job/`, `frontend/`
-and the other compose files) and does not work with the v2 server. The v2 API accepts most v1 rules and converts
-them: [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/v1-compat-notes.md).
+Version 1 ran on Apache Flink and is no longer developed: its code is at the tag [`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0).
+Since 3.0 this repository holds no code of version 1, and the server does not read rules in its format.
 
 ## Contact
 

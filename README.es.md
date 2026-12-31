@@ -5,7 +5,7 @@ Español | [English](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/REA
 PatternStudio vigila flujos de eventos y avisa cuando aparece un patrón: un valor demasiado alto, una media
 de cinco minutos, «tres inicios de sesión fallidos y después uno correcto», «un pedido que nadie ha pagado».
 El patrón se escribe como una regla, en una consola web o en JSON, y se puede cambiar mientras llegan los
-eventos. Está escrito en Python y no necesita Java, Flink ni Spark: un proceso en tu ordenador, o workers sobre
+eventos. Está escrito en Python y no necesita Java ni Spark: un proceso en tu ordenador, o workers sobre
 Kafka en tres máquinas, de las que puede fallar cualquiera.
 
 ![De una frase a una regla, su diagrama y una prueba con eventos de ejemplo, en la consola web](docs/images/first-rule.gif)
@@ -679,12 +679,10 @@ En inglés:
 - [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CONTRIBUTING.md): instalación para desarrollar, pruebas y el código de la consola
 - [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/SECURITY.md): cómo avisar de un problema y qué no está protegido
 
-## Versión 1 (Flink)
+## Versión 1
 
-La versión 1 funcionaba sobre Apache Flink y ya no se desarrolla. Usa la etiqueta
-[`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0). Su código sigue aquí (`api/`, `flink_job/`, `frontend/` y los
-demás ficheros de compose) y no funciona con el servidor v2. La API v2 acepta la mayoría de las reglas de la v1 y las
-convierte: [docs/v1-compat-notes.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/v1-compat-notes.md).
+La versión 1 funcionaba sobre Apache Flink y ya no se desarrolla: su código está en la etiqueta [`v1.0.0`](https://github.com/JesusRosaB/PatternStudio/tree/v1.0.0).
+Desde la 3.0 este repositorio no tiene código de la versión 1, y el servidor no lee reglas en su formato.
 
 ## Contacto
 

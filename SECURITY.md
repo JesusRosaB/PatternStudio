@@ -17,7 +17,7 @@ that show the problem. There is no guaranteed response time.
 |---|---|
 | 2.1.x | yes |
 | 2.0.x | no: update to 2.1 ([Upgrade from 2.0](docs/high-availability.md#upgrade-from-20)) |
-| 1.x (Flink) | no |
+| 1.x | no |
 
 ## Before you expose a server
 

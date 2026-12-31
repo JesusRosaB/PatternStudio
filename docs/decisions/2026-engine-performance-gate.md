@@ -178,5 +178,5 @@ mixed rules); if the target deployment is dominated by windows and sequences, a 
 optimisation task (or a native core for only that part) should be scheduled inside Plan 3 rather
 than deferring all performance work; the same applies to the high-alert emission path (scenario a
 with ids read), which must be addressed in Plan 3 before the a gate can be claimed for a runtime
-that reads ids. No comparison against Flink or any other system is claimed:
+that reads ids. No comparison against version 1 or any other system is claimed:
 these are single-core, in-process Python numbers on one laptop.

@@ -1,6 +1,6 @@
 # PatternStudio v2 on several machines, EVERY OTHER machine: workers that join the stack of the first one.
 # The first machine runs docker-compose.runtime.yml with docker-compose.cluster.yml. The steps are in
-# docs/runtime.md, "Workers on several machines". This is what docker-compose-slave.yml was in version 1.
+# docs/runtime.md, "Workers on several machines".
 #
 #   # ca.pem, copied from the first machine, is next to this file
 #   export PATTERNSTUDIO_BOOTSTRAP=192.168.1.10:9094
