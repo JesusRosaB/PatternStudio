@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from patternstudio.api.safety import MAX_REGEX_PER_RULE, check_regex_safety
 from patternstudio.ir.models import Rule
@@ -66,8 +67,9 @@ def test_escapes_and_classes_do_not_confuse_the_scan() -> None:
 def test_non_regex_ops_ignored_but_regex_needs_literal_string() -> None:
     pred = {"kind": "cmp", "field": "f", "op": "contains", "value": "(a+)+"}
     assert check_regex_safety(_event(pred)) == []
-    for value in (5, None, ["x](a+)+$["], {"x": 1}):
-        assert check_regex_safety(_event(_cmp(value))), value
+    for value in (5, None, ["x](a+)+$["], {"x": 1}):  # refused before: R10 (invalid_literal)
+        with pytest.raises(ValidationError, match="needs a text"):
+            _event(_cmp(value))
 
 
 def test_regex_ref_value_rejected_in_sequence_and_window() -> None:
@@ -87,7 +89,8 @@ def test_regex_ref_value_rejected_in_sequence_and_window() -> None:
         "op": "regex",
         "value": 5,
     }
-    assert check_regex_safety(_rule(win))
+    with pytest.raises(ValidationError, match="a window compares a number"):
+        _rule(win)  # R10: refused before any regex check
 
 
 BYPASSES = [
@@ -195,7 +198,7 @@ def test_regex_conditions_per_rule_are_capped() -> None:
 
 
 def test_regex_cap_counts_every_place_of_the_rule() -> None:
-    nested = {"kind": "not", "item": {"kind": "and", "items": [_cmp("a")] * 17}}
+    nested = {"kind": "not", "item": {"kind": "and", "items": [_cmp("a")] * 18}}
     until = {
         "kind": "sequence",
         "within_ms": 1000,
@@ -207,7 +210,7 @@ def test_regex_cap_counts_every_place_of_the_rule() -> None:
             {"event": {"kind": "event"}},
         ],
     }
-    window = _window("regex", "a")  # two: ``where`` and the comparison of the aggregate
+    window = _window(">", 1)  # one, its ``where``: the aggregate is a number (R10)
     assert check_regex_safety(_rule({"kind": "any_of", "items": [until, window]})) == []
     one_more = {"kind": "event", "where": _cmp("a")}
     items = [until, window, one_more]

@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from patternstudio.ir import models
 from patternstudio.ir.models import AGGREGATORS, Not, Quantifier, Ref, Rule, WindowNode
+from patternstudio.ir.validate import WINDOW_OPS
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "ui" / "src" / "rule" / "fixtures"
@@ -93,6 +94,8 @@ def test_fixtures_set_every_field_and_choice(seen: list[BaseModel], name: str) -
     for field, info in MODELS[name].model_fields.items():
         values = [getattr(m, field) for m in seen if type(m) is MODELS[name]]
         choices = _choices(info.annotation)
+        if (name, field) == ("WindowNode", "op"):
+            choices &= WINDOW_OPS  # validation refuses the others: an aggregate is a number
         missing = choices - {v for v in values if isinstance(v, (str, int))}
         assert not missing, f"{name}.{field} never has {missing}"
         if len(choices) != 1 and not info.is_required():

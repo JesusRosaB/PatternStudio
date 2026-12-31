@@ -75,10 +75,10 @@ def test_predicate_key_is_canonical() -> None:
     assert predicate_key(_where(P1)) == predicate_key(_where(dict(reversed(P1.items()))))
     assert predicate_key(None) == predicate_key(None)
     assert predicate_key(None) != predicate_key(_where(P1))
-    # values that behave differently never share a key (dict order changes ``str(target)``)
+    # values of another type never share a key; objects keep their order (a second compile)
     values = (1, 1.0, True, "1", [1], (1,), None, float("nan"), {"a": 1, "b": 2}, {"b": 2, "a": 1})
     keys = {
-        predicate_key(_where({"kind": "cmp", "field": "f", "op": "in", "value": v})) for v in values
+        predicate_key(_where({"kind": "cmp", "field": "f", "op": "==", "value": v})) for v in values
     }
     assert len(keys) == len(values)
 

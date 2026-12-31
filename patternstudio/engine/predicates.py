@@ -207,10 +207,12 @@ def predicate_key(pred: Predicate | None) -> str:
     """Canonical text of ``pred``: equal keys guarantee identical compiled behaviour.
 
     Model fields are taken in sorted name order; every value is tagged with its exact type
-    (``1``, ``1.0``, ``True`` and ``"1"`` differ, as do a list and a tuple). Dict values keep
-    their insertion order, because ``str(target)`` (used by ``in``/``contains``/...) depends on
-    it. Anything else (an arbitrary object, a self-referencing container) gets a key of its own,
-    so it is never merged with another predicate.
+    (``1``, ``1.0``, ``True`` and ``"1"`` differ, as do a list and a tuple). Dict items keep
+    their insertion order, so two objects with the same items in another order get two keys:
+    they behave the same (no comparison reads the order of an object since 3.0), and the only
+    cost is that their predicates are compiled twice. Anything else (an arbitrary object, a
+    self-referencing container) gets a key of its own, so it is never merged with another
+    predicate.
     """
     try:
         return repr(_canon(pred))

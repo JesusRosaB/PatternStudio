@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from patternstudio.api.templates import build_templates
 from patternstudio.ir import models
 from patternstudio.ir.models import AGGREGATORS, Op, Rule
+from patternstudio.ir.validate import WINDOW_OPS
 from patternstudio.nl.prompt import EXAMPLES
 
 Json = dict[str, Any]
@@ -168,6 +169,7 @@ WINDOWS: Json = {
         + [
             _window("avg", {"type": "sliding", "size_ms": 1000}, op=op, value=VALUES.get(op, 30.0))
             for op in get_args(Op)
+            if op in WINDOW_OPS  # a window compares a number (R10)
         ],
     },
 }

@@ -211,3 +211,19 @@ def test_events_for_follow_the_rule(case: tuple[dict[str, Any], list[dict[str, A
     times = [e["ts_ms"] for e in events]
     assert times == sorted(times)
     assert all(isinstance(e["event"], dict) and isinstance(e["stream"], str) for e in events)
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        threshold("v", "contains", 7),
+        threshold("v", "regex", 5.0),
+        threshold("v", "in", 3),
+        window("tumbling", "v", "avg", "contains", "a", size_ms=1000),
+        window("tumbling", "v", "avg", "==", "3", size_ms=1000),
+    ],
+    ids=["contains", "regex", "in", "window-op", "window-eq"],
+)
+def test_upgrade_refuses_a_2_rule_that_could_never_match(doc: dict[str, Any]) -> None:
+    """2.1 accepted these; they never matched (R9), so under a ``not`` they held for everything."""
+    assert reason(two(doc)) == "invalid_literal"

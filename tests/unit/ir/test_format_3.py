@@ -170,3 +170,63 @@ def test_a_valid_rule_dumps_and_reads_the_same() -> None:
     rule = Rule.model_validate(doc)
     assert Rule.model_validate(rule.model_dump()) == rule
     assert rule.model_dump()["pattern"]["emit"] == "on_close"
+
+
+# ----------------------------------------- literals that can never match (R10, after Task 10)
+
+
+@pytest.mark.parametrize("op", ["contains", "starts_with", "ends_with", "regex"])
+@pytest.mark.parametrize("value", [5, 5.0, True, None, ["a"], {"a": 1}], ids=repr)
+def test_text_ops_need_a_text(op: str, value: Any) -> None:
+    error = refusal(threshold("v", op, value))
+    assert error.code == "invalid_literal" and error.path == "pattern.where.value"
+
+
+@pytest.mark.parametrize("op", ["contains", "starts_with", "ends_with", "regex"])
+def test_text_ops_take_a_text(op: str) -> None:
+    Rule.model_validate(threshold("v", op, "a"))
+    Rule.model_validate(threshold("v", op, ""))
+
+
+def test_a_regex_text_still_goes_through_the_regex_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(pattern: str) -> None:
+        raise ValueError("no")
+
+    monkeypatch.setattr("patternstudio.ir.validate.REGEX_CHECK", refuse)
+    assert code(threshold("v", "regex", "a")) == "regex_unsupported"
+
+
+@pytest.mark.parametrize("value", [1, True, None, {"a": 1}], ids=repr)
+def test_in_needs_a_list_or_a_text(value: Any) -> None:
+    error = refusal(threshold("v", "in", value))
+    assert error.code == "invalid_literal" and error.path == "pattern.where.value"
+
+
+@pytest.mark.parametrize("value", [[1, "a"], [], "abc"], ids=repr)
+def test_in_takes_a_list_or_a_text(value: Any) -> None:
+    Rule.model_validate(threshold("v", "in", value))
+
+
+def test_a_never_matching_literal_under_not_names_its_path() -> None:
+    doc = threshold("v", ">", 1)
+    doc["pattern"]["where"] = {"kind": "not", "item": cmp("v", "contains", 7)}
+    assert refusal(doc).path == "pattern.where.item.value"
+
+
+@pytest.mark.parametrize("op", ["contains", "starts_with", "ends_with", "regex", "in", "exists"])
+def test_a_window_op_compares_numbers(op: str) -> None:
+    error = refusal(window("tumbling", "v", "avg", op, "a", size_ms=1000))
+    assert error.code == "invalid_literal" and error.path == "pattern.op"
+
+
+@pytest.mark.parametrize("op", [">", ">=", "<", "<=", "==", "!="])
+def test_a_window_takes_ordered_and_equality_ops(op: str) -> None:
+    Rule.model_validate(window("tumbling", "v", "avg", op, 3, size_ms=1000))
+    Rule.model_validate(window("tumbling", "v", "avg", "between", [1, 3], size_ms=1000))
+
+
+@pytest.mark.parametrize("op", ["==", "!="])
+@pytest.mark.parametrize("value", ["3", True, None, [3]], ids=repr)
+def test_a_window_equality_needs_a_number(op: str, value: Any) -> None:
+    error = refusal(window("tumbling", "v", "avg", op, value, size_ms=1000))
+    assert error.code == "invalid_literal" and error.path == "pattern.value"

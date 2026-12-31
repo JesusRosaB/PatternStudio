@@ -570,14 +570,22 @@ event (`ref`).
 
 - `>`, `>=`, `<`, `<=` and `between` match numbers only. The text `"75"` is not a number, and neither is `true`: the
   event `{"temp": "75"}` does not match `temp > 50`. In 2.1 it did.
-- `==` and `!=` never cross types: `true` is not `1`, `"75"` is not `75`, `null` equals `null`. `!=` holds whenever
-  `==` does not, so `"75" != 75` holds. Two texts are equal if they are the same text, two integers if they are the
-  same number, and other numbers if they differ by less than 1e-9 (`1 == 1.0`). A floating-point number holds about
-  16 digits, so a comparison as floats would make the ids `1234567890123456789` and `1234567890123456790` equal, and
-  a sequence could join the events of two customers. Lists and objects are equal when their items are, under the same
-  rule.
+- `==` and `!=` never cross types: `true` is not `1`, `"75"` is not `75`. `!=` holds whenever `==` does not, so
+  `"75" != 75` holds. A field that is `null` counts as missing, and a condition on a missing field never holds:
+  `x == null` matches no event, and `x != null` matches the events where `x` is there and not `null` (use `exists`
+  for that). Inside a list or an object `null` equals `null`: `[null] == [null]`. Two texts are equal if they are
+  the same text, two integers if they are the same number, and other numbers if they differ by less than 1e-9
+  (`1 == 1.0`). A floating-point number holds about 16 digits, so a comparison as floats would make the ids
+  `1234567890123456789` and `1234567890123456790` equal, and a sequence could join the events of two customers.
+  Lists and objects are equal when their items are, under the same rule.
 - `contains`, `starts_with`, `ends_with`, `regex` and `in` with a text read texts only: the number 175 does not
   contain `"7"`. `in` with a list holds when the value equals one of its items: `1` is not in `["1", "2"]`.
+- A literal that can never match is refused with 422 `invalid_literal`, because under a `not` the condition would
+  hold for every event: `contains`, `starts_with`, `ends_with` and `regex` need a text, `in` a list or a text. A
+  window compares a number, so its `op` is one of `>`, `>=`, `<`, `<=`, `==`, `!=` and `between`, and its `value`
+  a number. A stored 2.x rule with such a literal is a broken version after the upgrade (kept, listed, not
+  deployed). Tests: the "literals that can never match" section of `tests/unit/ir/test_format_3.py`,
+  `test_upgrade_refuses_a_2_rule_that_could_never_match` in `tests/unit/ir/test_upgrade.py`.
 
 There is no setting that converts fields, not even for a stream whose producer sends numbers as text: that producer
 must send numbers. A dry-run lists in `type_mismatches` the fields of the events whose type differs from what a

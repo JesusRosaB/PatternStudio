@@ -133,7 +133,7 @@ def test_an_invalid_regex_does_not_compile(pattern: Any) -> None:
             compile_predicate(p)
 
 
-@pytest.mark.parametrize("where", ["event", "step", "until", "window", "result", "nested"])
+@pytest.mark.parametrize("where", ["event", "step", "until", "window", "nested"])
 def test_the_engine_refuses_a_rule_with_an_invalid_regex(where: str) -> None:
     bad = {"kind": "not", "item": {"kind": "cmp", "field": "t", "op": "regex", "value": "("}}
     event: dict[str, Any] = {"kind": "event"}
@@ -153,7 +153,6 @@ def test_the_engine_refuses_a_rule_with_an_invalid_regex(where: str) -> None:
             "steps": [{"event": event, "quantifier": {"min": 1, "max": None, "until": bad}}],
         },
         "window": window | {"where": bad},
-        "result": window | {"op": "regex", "value": "("},
         "nested": {"kind": "any_of", "items": [event, event | {"where": bad}]},
     }[where]
     engine = Engine()

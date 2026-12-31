@@ -62,6 +62,12 @@ REGEX_CHECK: Callable[[str], None] = _no_regex_check
 NUMERIC_OPS = frozenset({">", ">=", "<", "<="})
 """Operators that compare numbers: their literal must be a number (``bool`` is not one)."""
 
+TEXT_OPS = frozenset({"contains", "starts_with", "ends_with", "regex"})
+"""Operators that read texts: their literal must be a text."""
+
+WINDOW_OPS = NUMERIC_OPS | {"==", "!=", "between"}
+"""Operators that can compare the aggregate of a window, a number."""
+
 
 def _refs(pred: Predicate | None) -> list[str]:
     if pred is None:
@@ -84,7 +90,17 @@ def is_number(x: Any) -> bool:
 
 def _check_value(op: str, value: Any, where: str, path: str) -> None:
     """Refuse literals that their operator cannot compare (R10): numeric operators take a number,
-    ``between`` a list of two numbers, low bound first. ``regex`` goes to :data:`REGEX_CHECK`."""
+    ``between`` a list of two numbers, low bound first, text operators a text, ``in`` a list or a
+    text. Such a condition could never hold, so under a ``not`` it would hold for every event.
+    ``regex`` goes to :data:`REGEX_CHECK`."""
+    if op in TEXT_OPS and not isinstance(value, str):
+        raise RuleValidationError(
+            f"{op!r} in {where} needs a text, not {_kind(value)}", "invalid_literal", path
+        )
+    if op == "in" and not isinstance(value, (list, str)):
+        raise RuleValidationError(
+            f"'in' in {where} needs a list or a text, not {_kind(value)}", "invalid_literal", path
+        )
     if op in NUMERIC_OPS and not is_number(value):
         raise RuleValidationError(
             f"{op!r} in {where} needs a number, not {_kind(value)}", "invalid_literal", path
@@ -115,7 +131,7 @@ def _kind(value: Any) -> str:
     if isinstance(value, str):
         return "text"
     if isinstance(value, (int, float)):
-        return "a number that is not finite"
+        return "a number" if is_number(value) else "a number that is not finite"
     return "a list" if isinstance(value, list) else "an object"
 
 
@@ -285,6 +301,19 @@ def _check_window(node: WindowNode, path: str) -> None:
     if isinstance(node.value, Ref) or (isinstance(node.value, dict) and "ref" in node.value):
         raise RuleValidationError(
             "a window 'value' must be a literal, not a reference", path=f"{path}.value"
+        )
+    if node.op not in WINDOW_OPS:
+        raise RuleValidationError(
+            f"a window compares a number: {node.op!r} cannot compare it",
+            "invalid_literal",
+            f"{path}.op",
+        )
+    if node.op in ("==", "!=") and not is_number(node.value):
+        where = "a window"
+        raise RuleValidationError(
+            f"{node.op!r} in {where} needs a number, not {_kind(node.value)}",
+            "invalid_literal",
+            f"{path}.value",
         )
     _check_value(node.op, node.value, "a window", f"{path}.value")
     w = node.window
