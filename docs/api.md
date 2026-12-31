@@ -38,7 +38,8 @@ TOPIC[=STREAM]` (`patternstudio.events=default`) or, in its place, `--shared-eve
 least: the certificate in PEM form followed by its chain, and its key without a password. A file that cannot be read,
 or a key that does not match the certificate, ends the start with code 1 and names the file; for a file that the
 user may not read, also the user, the owner of the file and its mode. The files are read at
-the start: restart after a renewal. Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
+the start: restart after a renewal. On an address that is not loopback the API serves HTTPS only, see
+[HTTPS](#https). Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
 memory and lost on exit. `--config-topic` takes the place of the database: see
 [Several instances](#several-instances).
 
@@ -46,7 +47,56 @@ Exit codes: 0 clean stop, 1 failure, 2 invalid arguments or environment, 3 missi
 
 The compose file `docker-compose.runtime.yml` has an `api` service in Kafka mode. Set
 `PATTERNSTUDIO_API_TOKENS` before starting it: there is no default token. The image contains the `ai`
-extra, and the service passes on the variables of [AI generation](#ai-generation).
+extra, and the service passes on the variables of [AI generation](#ai-generation). The service serves plain
+HTTP with `--insecure-http`, because its port is published on `127.0.0.1` only.
+
+### HTTPS
+
+`serve` speaks plain HTTP only on a loopback address: `127.0.0.1` (the default), `::1`, or a name such as
+`localhost` whose addresses are all loopback. Any other `--host`, `0.0.0.0` and `::` included, needs one of:
+
+| Option | Serves |
+|---|---|
+| `--tls-cert FILE --tls-key FILE` | HTTPS with your certificate (a private CA, a public CA, ACME) |
+| `--tls-self-signed` | HTTPS with a certificate that the API makes itself |
+| `--insecure-http` | plain HTTP all the same, for a reverse proxy in front that ends TLS. Anyone on the way can read the tokens |
+
+Without one, the start ends with code 2 and a message that names the three. Only one of them may be given.
+With `--insecure-http` the start log warns.
+
+`--tls-self-signed` keeps an ECDSA P-256 key and a self-signed certificate in `--tls-dir DIR`, or without it in the
+directory of `--db`: `api-selfsigned.key` (mode 600 on Linux and macOS) and `api-selfsigned.crt`. They are made at the
+first start, and kept at the next ones. They are made again at a start when 30 days or fewer are left of the 365 that a
+certificate is valid, when `--tls-name` names other names than the certificate has, or when the files do not hold a
+certificate and its key. Without `--tls-name` a certificate with other names is kept: a container made anew has
+another host name, and its clients would have to trust a new certificate.
+`--tls-name NAME`, repeatable, gives the names and addresses of the certificate. Without it they are the name of the
+machine and `localhost`. A name with letters beyond ASCII is written in its `xn--` form. A running server renews
+nothing: renewal happens at a start, and meanwhile the metric `certificate_days_left` and the log tell when fewer than
+30 days are left.
+
+Every start prints the file and the SHA-256 fingerprint of the certificate:
+
+```
+TLS: self-signed certificate /data/api-selfsigned.crt (made now) for api.example, localhost; SHA-256 fingerprint 35:E6:...:C6
+```
+
+A client trusts that certificate itself: copy the `.crt` file to it, compare its fingerprint with the one in the log
+(`openssl x509 -in api-selfsigned.crt -noout -fingerprint -sha256`), and give it as the CA:
+
+```python
+from patternstudio.sdk import Client
+
+with Client("https://api.example:8000", token, verify="api-selfsigned.crt") as client:
+    client.whoami()
+```
+
+The address must be one of the names of the certificate. A browser shows a warning for it the first time.
+
+The API image starts `serve --host=0.0.0.0 --tls-self-signed --tls-dir=/data --embedded --db=/data/rules.db` when it
+is given no command: one server with its rules and its certificate in the volume `/data`. Give `--tls-name` with the
+names that the clients use, because the name of a container is its id. Its health check tries HTTPS first, then plain
+HTTP.
 
 ### Serving it yourself
 
@@ -201,8 +251,8 @@ curl -H "Authorization: Bearer <the secret of feed>" ...
 - Use long random tokens. The SDK replaces the token by `***` in errors, so a short one that is part of
   an error code would alter `code`.
 - To change tokens, change the variable or the file and restart.
-- Without `--tls-cert` the API speaks plain HTTP: put a reverse proxy with TLS in front of it, or keep it on a
-  private network.
+- On a loopback address the API speaks plain HTTP. On any other one it serves HTTPS, unless
+  `--insecure-http` says that a reverse proxy in front of it ends TLS ([HTTPS](#https)).
 - **Do not expose the server directly to the internet**, also because of connections: they count
   towards `MAX_CONNECTIONS` before any token is checked. Those that are silent, slow to send or do not
   read the answers are closed after the times under [Limits](#limits). But a client that keeps opening
@@ -970,6 +1020,8 @@ from 3.0 they run on the whole repository (`ruff check .`, `ruff format --check 
 - `ai-generate` beyond a handful of sentences: the service was tried by hand with seven, and how often the
   generated rule is the intended one has not been measured.
 - Webhooks over TLS with a real certificate, or to a public host.
+- The web console in a browser with the self-signed certificate of `--tls-self-signed`: the tests connect the SDK
+  with it.
 - The import of a real rule database of 2.0 that was in use: the tests import databases that the API of 2.0.0 made.
 
 ## What is not done

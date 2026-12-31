@@ -625,8 +625,10 @@ El servidor se configura con variables de entorno. Las más usadas:
 | `PATTERNSTUDIO_API_CORS` | ninguno | orígenes web que pueden llamar a la API |
 | `PATTERNSTUDIO_KAFKA_*` | ninguno | cómo conectar con Kafka: TLS, usuario, contraseña |
 
-`serve` admite además `--host` (`127.0.0.1`), `--port` (`8000`), `--tls-cert FICHERO --tls-key FICHERO` para servir
-HTTPS, y `--config-topic` para [varias instancias](#4-tres-máquinas). Todas las opciones están en `--help`:
+`serve` admite además `--host` (`127.0.0.1`), `--port` (`8000`), `--tls-cert FICHERO --tls-key FICHERO` o
+`--tls-self-signed` para servir HTTPS, y `--config-topic` para [varias instancias](#4-tres-máquinas). En una dirección
+que no es de loopback, `0.0.0.0` incluida, solo sirve HTTPS, salvo que `--insecure-http` indique que un proxy delante
+termina TLS. Todas las opciones están en `--help`:
 
 ```
 python -m patternstudio.api serve --help
@@ -643,9 +645,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 ## Límites y seguridad
 
 - **Acceso.** Un token tiene permisos por ruta (`read`, `ingest`, `write`, `metrics`, `admin`); no hay usuarios ni
-  permisos por regla. El servidor escucha en `127.0.0.1`, y sin
-  `--tls-cert` no usa TLS: dale un certificado, o pon un proxy inverso con TLS por delante, antes de que otros puedan
-  llegar a él. El broker de Kafka de `docker-compose.runtime.yml` no tiene contraseña; el de las tres máquinas tiene TLS,
+  permisos por regla. El servidor escucha en `127.0.0.1` con HTTP sin cifrar. En otra dirección necesita un
+  certificado (`--tls-cert` o `--tls-self-signed`), o `--insecure-http` detrás de un proxy inverso con TLS. El broker de Kafka de `docker-compose.runtime.yml` no tiene contraseña; el de las tres máquinas tiene TLS,
   contraseñas y permisos.
 - **Memoria.** Con un solo servidor, las alertas recientes, los webhooks y las ventanas y secuencias abiertas se pierden
   cuando se detiene. Con Kafka, las alertas quedan en su topic y los workers guardan su estado; con `--config-topic`,

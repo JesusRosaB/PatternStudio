@@ -510,8 +510,9 @@ The server is configured with environment variables. The most used ones:
 | `PATTERNSTUDIO_API_CORS` | none | web origins that may call the API |
 | `PATTERNSTUDIO_KAFKA_*` | none | how to connect to Kafka: TLS, user, password |
 
-`serve` also takes `--host` (`127.0.0.1`), `--port` (`8000`), `--tls-cert FILE --tls-key FILE` to serve HTTPS, and
-`--config-topic` for [several instances](#4-three-machines). Every option is in `--help`:
+`serve` also takes `--host` (`127.0.0.1`), `--port` (`8000`), `--tls-cert FILE --tls-key FILE` or `--tls-self-signed`
+to serve HTTPS, and `--config-topic` for [several instances](#4-three-machines). On an address that is not loopback,
+`0.0.0.0` included, it serves HTTPS only, unless `--insecure-http` says that a proxy in front ends TLS. Every option is in `--help`:
 
 ```
 python -m patternstudio.api serve --help
@@ -527,9 +528,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 ## Limits and safety
 
 - **Access.** A token has scopes, per route (`read`, `ingest`, `write`, `metrics`, `admin`); there are no users or
-  per-rule rights. The server listens on `127.0.0.1`, and
-  without `--tls-cert` it has no TLS: give it a certificate, or put a reverse proxy with TLS in front of it, before
-  others can reach it. The Kafka broker of `docker-compose.runtime.yml` has no password; that of the three machines
+  per-rule rights. The server listens on `127.0.0.1` with plain HTTP. On another address it needs a certificate
+  (`--tls-cert` or `--tls-self-signed`), or `--insecure-http` behind a reverse proxy with TLS. The Kafka broker of `docker-compose.runtime.yml` has no password; that of the three machines
   has TLS, passwords and permissions.
 - **Memory.** With one server, recent alerts, webhooks and open windows and sequences are lost when it stops. With
   Kafka, alerts stay in their topic and workers save their state; with `--config-topic` webhooks survive a restart too.

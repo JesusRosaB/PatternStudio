@@ -24,8 +24,9 @@ that show the problem. There is no guaranteed response time.
 [docs/api.md](docs/api.md) describes what is protected and what is not. In short:
 
 - A token has scopes (`read`, `ingest`, `write`, `metrics`, `admin`); one written as in 2.1, without a
-  name and scopes, can do everything. Without `--tls-cert` and `--tls-key` the API speaks plain HTTP: give it a
-  certificate, or put a reverse proxy with TLS in front of it.
+  name and scopes, can do everything. The API speaks plain HTTP only on a loopback address. On any other one it
+  needs `--tls-cert` and `--tls-key`, or `--tls-self-signed`, or `--insecure-http` behind a reverse proxy that ends
+  TLS ([docs/api.md](docs/api.md#https)).
 - The files of the web console under `/ui/` are public and hold no data; its calls to the API need a token
   as any other. The token stays in the `sessionStorage` of the browser tab until the tab is closed, never in
   an address. The console loads nothing from other hosts, and its content security policy blocks them.

@@ -18,9 +18,12 @@ USER patternstudio
 VOLUME ["/data"]
 EXPOSE 8000
 
-# set HEALTHCHECK_PORT too if you change --port
+# set HEALTHCHECK_PORT too if you change --port. HTTPS first, without checking the certificate (the
+# check stays on this machine), then plain HTTP for a server with --insecure-http
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s CMD \
-    ["python", "-c", "import os, urllib.request as u; u.urlopen('http://127.0.0.1:' + os.environ['HEALTHCHECK_PORT'] + '/v2/health', timeout=4)"]
+    ["python", "-c", "import os, ssl, urllib.request as u\nurl = '://127.0.0.1:' + os.environ['HEALTHCHECK_PORT'] + '/v2/health'\ntry: u.urlopen('https' + url, timeout=2, context=ssl._create_unverified_context())\nexcept OSError: u.urlopen('http' + url, timeout=2)"]
 
 ENTRYPOINT ["python", "-m", "patternstudio.api"]
-CMD ["serve", "--help"]
+# One server with its rules in the volume, on every address of the container, with HTTPS: a
+# self-signed certificate in the volume, made at the first start; its fingerprint is in the log
+CMD ["serve", "--host=0.0.0.0", "--tls-self-signed", "--tls-dir=/data", "--embedded", "--db=/data/rules.db"]

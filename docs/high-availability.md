@@ -64,7 +64,9 @@ These ports must be open between the machines, and only for them and for your cl
 
 **The API serves HTTPS** with the certificate and key of its machine (`node.crt`, `node.key`), TLS 1.2 at least, on
 `PATTERNSTUDIO_BIND_ADDRESS`, or on `PATTERNSTUDIO_API_BIND_ADDRESS` if you set that (`127.0.0.1` keeps it to this machine). Clients
-trust `ca.pem` and use an address that the certificate names.
+trust `ca.pem` and use an address that the certificate names. Inside its container the API listens on `0.0.0.0`, where `serve`
+refuses plain HTTP: every command that starts it, such as the import below, gives `--tls-cert` and `--tls-key`
+([HTTPS](api.md#https)).
 
 **A limit: the API holds the key of the broker.** `node.key` serves both Kafka and the API of a machine, with one name and one CA.
 Whoever gets code to run in the API, the part that faces your clients, can therefore pretend to be the broker of that machine
@@ -310,6 +312,7 @@ stopped (`ha stop api` on the three machines):
 
    ```bash
    ha run --rm --no-deps -v /srv/patternstudio/import:/import:ro api serve --host=0.0.0.0 --port=8000 \
+     --tls-cert=/certs/node.crt --tls-key=/certs/node.key \
      --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
      --config-topic=patternstudio.config --shared-events-topic=patternstudio.events=default \
      --rules-topic=patternstudio.rules --alerts-topic=patternstudio.alerts --import-db=/import/rules.db

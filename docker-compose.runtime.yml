@@ -199,6 +199,9 @@ services:
     command:
       - serve
       - --host=0.0.0.0
+      # plain HTTP: the port is published on 127.0.0.1 only (below). To open it to other machines, take
+      # --tls-self-signed or --tls-cert/--tls-key instead (docs/api.md, "HTTPS")
+      - --insecure-http
       - --port=8000
       - --db=/data/rules.db
       - --bootstrap=kafka:9092

@@ -29,6 +29,15 @@ backend and the webhooks: give a container a longer grace period (45 s). At most
 ``PATTERNSTUDIO_API_MAX_CONNECTIONS`` (256) connections are served at once, alert streams included;
 others get 503. A connection that is silent or sends its request too slowly is closed.
 
+**No plain HTTP beyond loopback.** ``--host`` (127.0.0.1) other than a loopback address, ``0.0.0.0``
+and ``::`` included, needs ``--tls-cert FILE --tls-key FILE`` or ``--tls-self-signed``; else the
+start ends with code 2. ``--insecure-http`` serves plain HTTP there all the same, for a proxy in
+front that ends TLS. ``--tls-self-signed`` keeps an ECDSA P-256 key and a certificate for 365 days
+in ``--tls-dir DIR`` (default: the directory of ``--db``): made at the first start, reused, made
+again at a start when 30 days or fewer are left; ``--tls-name NAME`` (repeatable; default: the host
+name and ``localhost``) names it. Each start prints the file and its SHA-256 fingerprint
+(:mod:`patternstudio.api.tls`).
+
 **TLS.** ``--tls-cert FILE --tls-key FILE`` serve HTTPS only, TLS 1.2 at least: the certificate,
 with the chain up to the CA after it, and its key, in PEM form, the key without a password. A file
 that cannot be read, or a key that does not match, ends the start with code 1 and a message that
@@ -245,6 +254,32 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="the private key of --tls-cert, in PEM form and without a password; mode 600",
     )
+    s.add_argument(
+        "--tls-self-signed",
+        action="store_true",
+        help="serve HTTPS with a self-signed certificate, made at the first start and renewed 30 "
+        "days before it ends; each start prints its SHA-256 fingerprint",
+    )
+    s.add_argument(
+        "--tls-dir",
+        type=Path,
+        metavar="DIR",
+        help="with --tls-self-signed: where its certificate and key are kept (default: the "
+        "directory of --db)",
+    )
+    s.add_argument(
+        "--tls-name",
+        action="append",
+        metavar="NAME",
+        help="with --tls-self-signed: a host name or address of the certificate; repeatable "
+        "(default: the name of this machine and localhost)",
+    )
+    s.add_argument(
+        "--insecure-http",
+        action="store_true",
+        help="serve plain HTTP on an address that is not loopback, such as 0.0.0.0: only behind a "
+        "proxy that ends TLS. Anyone on the way can read the tokens",
+    )
     e = sub.add_parser("export-db", help="write the config topic into a new SQLite database")
     e.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
     e.add_argument("--config-topic", type=_topic, required=True, metavar="TOPIC")
@@ -255,6 +290,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     e.add_argument("file", type=Path, metavar="FILE", help="a file that does not exist yet")
     return parser
+
+
+def tls_problem(args: argparse.Namespace, settings: Settings) -> str | None:
+    """Why the TLS options do not fit together or with ``--host``; fills in ``args.tls_dir``."""
+    from patternstudio.api.tls import certificate_name, is_loopback
+
+    if (args.tls_cert is None) != (args.tls_key is None):
+        return "--tls-cert and --tls-key go together"
+    given = args.tls_cert is not None
+    if [args.tls_self_signed, given, args.insecure_http].count(True) > 1:
+        return (
+            "give one of --tls-cert FILE --tls-key FILE, --tls-self-signed and --insecure-http: "
+            "they exclude each other"
+        )
+    for option, value in (("--tls-dir", args.tls_dir), ("--tls-name", args.tls_name)):
+        if value is not None and not args.tls_self_signed:
+            return f"{option} needs --tls-self-signed"
+    for name in args.tls_name or ():
+        try:
+            certificate_name(name)
+        except ValueError as exc:
+            return f"--tls-name: {exc}"
+    if args.tls_self_signed and args.tls_dir is None:
+        if settings.db_path in ("", ":memory:"):
+            return (
+                "--tls-self-signed needs --tls-dir DIR, or --db: the certificate is kept next "
+                "to the database"
+            )
+        args.tls_dir = Path(settings.db_path).parent
+    if given or args.tls_self_signed or args.insecure_http or is_loopback(args.host):
+        return None
+    return (
+        f"--host {args.host} is not a loopback address, and plain HTTP would carry the tokens "
+        "unencrypted: serve HTTPS with --tls-cert FILE --tls-key FILE or --tls-self-signed, or "
+        "give --insecure-http if a proxy in front of the API ends TLS"
+    )
 
 
 def graceful_timeout_s(settings: Settings) -> int:
@@ -406,10 +477,14 @@ def start_durability_check(
     threading.Thread(target=check, name="durability", daemon=True).start()
 
 
-def start_certificate_watch(args: argparse.Namespace, metrics: Metrics) -> CertificateWatch | None:
-    """The certificate files of the connection to Kafka and of ``--tls-cert`` in the metrics, and a
-    warning now and once a day for one that ends within 30 days. ``None`` if there are none."""
-    tls = [] if args.tls_cert is None else [args.tls_cert]
+def start_certificate_watch(
+    args: argparse.Namespace, metrics: Metrics, served: Path | None = None
+) -> CertificateWatch | None:
+    """The certificate files of the connection to Kafka and of ``--tls-cert`` (or ``served``, the
+    self-signed one) in the metrics, and a warning now and once a day for one that ends within 30
+    days. ``None`` if there are none."""
+    served = args.tls_cert if served is None else served
+    tls = [] if served is None else [served]
     if args.embedded and not tls:
         return None
     from patternstudio.runtime.certificates import CertificateWatch, certificate_files
@@ -462,6 +537,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     try:
         from patternstudio.api.app import create_app
         from patternstudio.api.server import TlsFileError, tls_context
+        from patternstudio.api.tls import is_loopback
     except ImportError:
         print("error: the API needs pip install patternstudio[api]", file=sys.stderr)
         return EXIT_NO_EXTRA
@@ -472,12 +548,35 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
 
     _configure_logging()
     tls = None
-    if args.tls_cert is not None:
+    files: tuple[Path, Path] | None = None
+    if args.tls_self_signed:
         try:
-            tls = tls_context(args.tls_cert, args.tls_key)
+            files = self_signed(args)
+        except ImportError:
+            print("error: --tls-self-signed needs pip install patternstudio[api]", file=sys.stderr)
+            return EXIT_NO_EXTRA
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            place = exc.filename or args.tls_dir
+            print(
+                f"error: the self-signed certificate cannot be kept in {place}: {reason}",
+                file=sys.stderr,
+            )
+            return EXIT_FAILURE
+    elif args.tls_cert is not None:
+        files = args.tls_cert, args.tls_key
+    if files is not None:
+        try:
+            tls = tls_context(*files)
         except TlsFileError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return EXIT_FAILURE
+    elif not is_loopback(args.host):  # --insecure-http, or main would have refused it
+        log.warning(
+            "--insecure-http: plain HTTP on %s, which is not a loopback address. Only a proxy in "
+            "front that ends TLS keeps the tokens from being read on the way",
+            args.host,
+        )
     if not settings.tokens and not settings.auth_disabled:
         log.warning(
             "no tokens (PATTERNSTUDIO_API_TOKENS and PATTERNSTUDIO_API_TOKENS_FILE give none): "
@@ -532,7 +631,9 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
     stopped = threading.Event()
     if not args.embedded:
         start_durability_check(args, app.state.metrics, stopped)
-    certificates = start_certificate_watch(args, app.state.metrics)
+    certificates = start_certificate_watch(
+        args, app.state.metrics, None if files is None else files[0]
+    )
     # A start that a signal ended is a clean stop. When a start fails, newer versions of uvicorn
     # raise SystemExit with codes of their own (its 3 is not ours); older ones, like 0.30, return
     ended = False
@@ -546,6 +647,26 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
             certificates.stop()
     cancelled = replica is not None and replica.cancelled  # by a signal, during the start
     return EXIT_OK if cancelled or (server.started and not ended) else EXIT_FAILURE
+
+
+def self_signed(args: argparse.Namespace) -> tuple[Path, Path]:
+    """The self-signed certificate and key of ``--tls-self-signed``, made if needed; prints the
+    certificate's file and fingerprint, at every start."""
+    from datetime import UTC, datetime
+
+    from patternstudio.api.tls import default_names, ensure_self_signed
+
+    names = args.tls_name or default_names()
+    made = ensure_self_signed(
+        args.tls_dir, names, datetime.now(UTC), keep_other_names=args.tls_name is None
+    )
+    what = "made now" if made.renewed else "kept from an earlier start"
+    print(
+        f"TLS: self-signed certificate {made.cert} ({what}) for {', '.join(made.names)}; "
+        f"SHA-256 fingerprint {made.fingerprint_sha256}",
+        flush=True,
+    )
+    return made.cert, made.key
 
 
 def export(args: argparse.Namespace) -> int:
@@ -591,8 +712,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     problem = topic_problem(args, settings)
     if problem is not None:
         parser.error(problem)
-    if (args.tls_cert is None) != (args.tls_key is None):
-        parser.error("--tls-cert and --tls-key go together")
+    problem = tls_problem(args, settings)
+    if problem is not None:
+        parser.error(problem)
     return serve(args, settings)
 
 

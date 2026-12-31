@@ -29,7 +29,15 @@ def test_every_dependency_has_a_lower_bound_that_ci_installs() -> None:
     ).stdout.split()
     names = [line.partition("==")[0] for line in out]
     assert names == sorted(
-        ["confluent-kafka", "fastapi", "google-genai", "httpx", "pydantic", "uvicorn"]
+        [
+            "confluent-kafka",
+            "cryptography",
+            "fastapi",
+            "google-genai",
+            "httpx",
+            "pydantic",
+            "uvicorn",
+        ]
     )
 
 

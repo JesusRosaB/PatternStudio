@@ -336,6 +336,8 @@ IMPORT_ARGS = (
     "serve",
     "--host=0.0.0.0",
     "--port=8000",
+    "--tls-cert=/certs/node.crt",  # beyond loopback the API serves HTTPS only
+    "--tls-key=/certs/node.key",
     f"--bootstrap={BOOTSTRAP}",
     "--config-topic=patternstudio.config",
     f"--shared-events-topic={EVENTS}=default",
