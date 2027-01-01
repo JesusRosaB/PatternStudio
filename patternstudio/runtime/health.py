@@ -337,3 +337,12 @@ def _nearly_full(memory: MemoryUse | None) -> str | None:
         return None
     used, limit = memory.used >> 20, memory.limit >> 20
     return f"memory: {used} of {limit} MiB used: more state than this worker has room for"
+
+
+def stalled(what: str, waiting: int, idle_s: float, done: str = "no progress") -> str | None:
+    """The reason of ``/healthz`` of a process that has had ``waiting`` records to handle and has
+    done nothing for ``idle_s`` (the router: no transaction committed); ``None`` before
+    ``UNHEALTHY_S`` or with nothing to do."""
+    if waiting <= 0 or idle_s < UNHEALTHY_S:
+        return None
+    return f"{what}: {done} for {idle_s:.0f} s, {waiting} records waiting"

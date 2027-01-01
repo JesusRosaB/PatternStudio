@@ -56,6 +56,14 @@ job of the deployment layer (Plan 3 Task 7).
   partition without runtime: failed assignment or backoff); omitted otherwise, and for a
   partition whose ``end_offset`` fails or is negative (unknown).
 
+:meth:`Metrics.from_router` builds the registry of a :class:`~patternstudio.runtime.router.Router`
+(R28): the counters ``router_copied``, ``router_transactions``, ``router_aborts``,
+``router_producers_replaced``, ``router_dead_lettered``, ``router_dead_letter_failures``,
+``router_time_markers_skipped``, ``router_consumer_errors`` and ``router_route_records_invalid``
+(label ``reason``), the gauges ``router_routes`` and ``router_lag`` (labels ``topic``,
+``partition``: the end of a source partition minus the position of the router), and the memory of
+the process.
+
 :func:`certificate_text` renders, apart from the worker and at each scrape,
 ``certificate_days_left{file=...}`` for every certificate file of the connections and of
 ``--certificate``, and ``certificate_unreadable{file=...} 1`` for one that cannot be read
@@ -85,6 +93,7 @@ from patternstudio.runtime.process_memory import read_memory
 
 if TYPE_CHECKING:
     from patternstudio.runtime.certificates import CertificateWatch
+    from patternstudio.runtime.router import Router
     from patternstudio.runtime.worker import Worker
 
 Number = int | float
@@ -145,6 +154,17 @@ _HELP: dict[str, str] = {
     "run_overflow": "Sequences of a rule dropped because a step went over its max_run_events.",
     "certificate_days_left": "Days until the first certificate in the file ends (<0: expired).",
     "certificate_unreadable": "1: the certificate file cannot be read; the log says why.",
+    "router_copied": "Copies of events written into routed topics (committed transactions).",
+    "router_transactions": "Transactions of copies committed.",
+    "router_aborts": "Transactions of copies aborted; their records are read again.",
+    "router_producers_replaced": "Producers replaced after an error; the records are read again.",
+    "router_dead_lettered": "Source records refused: no key field, not JSON, too large.",
+    "router_dead_letter_failures": "Refused records that could not be dead-lettered.",
+    "router_time_markers_skipped": "Time markers of the route sources, not copied.",
+    "router_consumer_errors": "Errors that the consumer of the route sources reported.",
+    "router_route_records_invalid": "Route records skipped: no valid signature.",
+    "router_routes": "Routes that the router copies for.",
+    "router_lag": "Log end offset of a route source partition minus the position of the router.",
 }
 
 
@@ -320,6 +340,27 @@ class Metrics:
             m.set_gauge("partition_next_offset", runtimes[tp].next_offset, labels)
         for tp in sorted(lag):
             m.set_gauge("partition_lag", lag[tp], {"topic": tp[0], "partition": tp[1]})
+        return m
+
+    @classmethod
+    def from_router(cls, router: Router, prefix: str = PREFIX) -> Metrics:
+        """Registry of a :class:`~patternstudio.runtime.router.Router`: its counters
+        (``router_copied``, ...), ``router_route_records_invalid`` with the label ``reason``, and
+        the gauges ``router_routes`` and ``router_lag`` (labels ``topic``, ``partition``)."""
+        m = cls(prefix)
+        for name, value in dict(router.metrics).items():
+            m.set_counter(name, value)
+        for reason, n in dict(router.table.invalid_reasons).items():
+            m.set_counter("router_route_records_invalid", n, {"reason": reason})
+        m.set_gauge("router_routes", len(router.table.routes()) if router.table.meta() else 0)
+        lag = router.lag
+        for tp in sorted(lag):
+            m.set_gauge("router_lag", lag[tp], {"topic": tp[0], "partition": tp[1]})
+        memory = read_memory()
+        if memory is not None:
+            m.set_gauge("process_memory_bytes", memory.used)
+            if memory.limit is not None:
+                m.set_gauge("process_memory_limit_bytes", memory.limit)
         return m
 
     def add_certificates(self, watch: CertificateWatch) -> None:

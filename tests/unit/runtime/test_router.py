@@ -1,0 +1,996 @@
+"""The router (R28): transactional copies of the events of the route sources into routed topics.
+
+The clients are fakes shaped like those of confluent-kafka: a producer whose copies and offsets reach
+the "cluster" only when its transaction commits, and a consumer whose positions go back to the
+committed offsets of the group when it seeks there. No broker is needed; the real copy is tested in
+``tests/integration/test_router_transactions.py`` (V4) and in Task 31.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from patternstudio.api.config_records import Meta, Route, encode_key, encode_value, routed_topic
+from patternstudio.runtime.__main__ import EXIT_USAGE, build_parser, run_router
+from patternstudio.runtime.deadletter import MemoryDeadLetter
+from patternstudio.runtime.kafka import OFFSET_BEGINNING, _TopicPartition
+from patternstudio.runtime.metrics import Metrics
+from patternstudio.runtime.router import (
+    ROUTE_COPY_FAILED,
+    ROUTE_KEY_MISSING,
+    Router,
+)
+from patternstudio.runtime.rule_signing import RuleSigner
+
+CONFIG = "patternstudio.config"
+EVENTS = "patternstudio.events"
+NO_OFFSET = -1001
+
+
+# -- fakes ------------------------------------------------------------------------------------
+
+
+class Err:
+    def __init__(
+        self,
+        name: str,
+        *,
+        code: int = -1,
+        abort: bool = False,
+        fatal: bool = False,
+        retriable: bool = False,
+    ) -> None:
+        self._name, self._code = name, code
+        self._abort, self._fatal, self._retriable = abort, fatal, retriable
+
+    def name(self) -> str:
+        return self._name
+
+    def code(self) -> int:
+        return self._code
+
+    def str(self) -> str:
+        return self._name
+
+    def txn_requires_abort(self) -> bool:
+        return self._abort
+
+    def fatal(self) -> bool:
+        return self._fatal
+
+    def retriable(self) -> bool:
+        return self._retriable
+
+
+class KafkaExc(Exception):
+    pass
+
+
+@dataclass
+class Msg:
+    _topic: str
+    _partition: int
+    _offset: int
+    _value: bytes | None
+    _headers: list[tuple[str, bytes | None]] | None = None
+    _key: bytes | None = None
+
+    def topic(self) -> str:
+        return self._topic
+
+    def partition(self) -> int:
+        return self._partition
+
+    def offset(self) -> int:
+        return self._offset
+
+    def value(self) -> bytes | None:
+        return self._value
+
+    def key(self) -> bytes | None:
+        return self._key
+
+    def headers(self) -> list[tuple[str, bytes | None]] | None:
+        return self._headers
+
+    def timestamp(self) -> tuple[int, int]:
+        return (2, 1000 + self._offset)
+
+    def error(self) -> None:
+        return None
+
+
+@dataclass
+class Out:
+    topic: str
+    key: bytes
+    value: bytes
+    headers: dict[str, bytes | None]
+
+
+@dataclass
+class Cluster:
+    logs: dict[tuple[str, int], list[Msg]] = field(default_factory=dict)
+    committed: dict[tuple[str, int], int] = field(default_factory=dict)
+    out: list[Out] = field(default_factory=list)
+    calls: list[str] = field(default_factory=list)
+    fail: dict[str, list[Err]] = field(default_factory=dict)
+    on_fail: dict[str, Callable[[], None]] = field(default_factory=dict)
+    on_consume: Callable[[], None] | None = None
+    """Called once at the end of the next poll: a rebalance in it."""
+    refused_values: set[bytes] = field(default_factory=set)
+    """Values that the broker refuses at delivery (MSG_SIZE_TOO_LARGE)."""
+    producers: list[FakeProducer] = field(default_factory=list)
+    consumers: list[FakeConsumer] = field(default_factory=list)
+
+    def topic(self, name: str, partitions: int = 1) -> None:
+        for p in range(partitions):
+            self.logs.setdefault((name, p), [])
+
+    def write(
+        self,
+        topic: str,
+        value: dict[str, Any] | bytes | None,
+        *,
+        partition: int = 0,
+        headers: list[tuple[str, bytes | None]] | None = None,
+    ) -> int:
+        log = self.logs.setdefault((topic, partition), [])
+        raw = json.dumps(value).encode() if isinstance(value, dict) else value
+        log.append(Msg(topic, partition, len(log), raw, headers))
+        return len(log) - 1
+
+    def raise_if(self, step: str) -> None:
+        errors = self.fail.get(step)
+        if errors:
+            error = errors.pop(0)
+            hook = self.on_fail.pop(step, None)
+            if hook is not None:
+                hook()
+            raise KafkaExc(error)
+
+    def copies(self, topic: str | None = None) -> list[Out]:
+        return [o for o in self.out if topic is None or o.topic == topic]
+
+
+class FakeProducer:
+    def __init__(self, conf: dict[str, Any], cluster: Cluster) -> None:
+        self.conf = conf
+        self.cluster = cluster
+        self.pending: list[tuple[Out, Any]] = []
+        self.offsets: list[Any] = []
+        cluster.producers.append(self)
+
+    def init_transactions(self, timeout: float) -> None:
+        self.cluster.calls.append("init")
+        self.cluster.raise_if("init")
+
+    def begin_transaction(self) -> None:
+        self.cluster.calls.append("begin")
+        self.cluster.raise_if("begin")
+        self.pending, self.offsets = [], []
+
+    def produce(
+        self,
+        topic: str,
+        value: bytes | None = None,
+        key: bytes | None = None,
+        headers: list[tuple[str, bytes | None]] | None = None,
+        on_delivery: Any = None,
+    ) -> None:
+        self.cluster.calls.append("produce")
+        self.cluster.raise_if("produce")
+        out = Out(topic, key or b"", value or b"", dict(headers or []))
+        assert len(out.headers) == len(headers or []), "a header is repeated"
+        self.pending.append((out, on_delivery))
+
+    def poll(self, timeout: float = 0) -> int:
+        return 0
+
+    def flush(self, timeout: float = -1) -> int:
+        return 0
+
+    def send_offsets_to_transaction(self, offsets: list[Any], meta: Any, timeout: float) -> None:
+        self.cluster.calls.append("send_offsets")
+        assert meta == "group-meta"
+        self.cluster.raise_if("send_offsets")
+        self.offsets = [(p.topic, p.partition, p.offset) for p in offsets]
+
+    def commit_transaction(self, timeout: float) -> None:
+        self.cluster.calls.append("commit")
+        refused = False
+        for out, on_delivery in self.pending:
+            err = (
+                Err("MSG_SIZE_TOO_LARGE", code=10)
+                if out.value in self.cluster.refused_values
+                else None
+            )
+            refused = refused or err is not None
+            if on_delivery is not None:
+                on_delivery(err, None)
+        if refused:
+            raise KafkaExc(Err("_INCONSISTENT", abort=True))
+        self.cluster.raise_if("commit")
+        self.cluster.out.extend(out for out, _ in self.pending)
+        for topic, partition, offset in self.offsets:
+            self.cluster.committed[(topic, partition)] = offset
+        self.pending, self.offsets = [], []
+
+    def abort_transaction(self, timeout: float) -> None:
+        self.cluster.calls.append("abort")
+        self.cluster.raise_if("abort")
+        self.pending, self.offsets = [], []
+
+
+class FakeConsumer:
+    def __init__(self, conf: dict[str, Any], cluster: Cluster) -> None:
+        self.conf = conf
+        self.cluster = cluster
+        self.topics: list[str] = []
+        self.positions: dict[tuple[str, int], int] = {}
+        self.closed = False
+        self.subscriptions: list[list[str]] = []
+        cluster.consumers.append(self)
+
+    def subscribe(self, topics: list[str], **callbacks: Any) -> None:
+        self.topics = list(topics)
+        self.subscriptions.append(list(topics))
+        self.assign_all()
+
+    def unsubscribe(self) -> None:
+        self.topics = []
+        self.subscriptions.append([])
+        self.positions = {}
+
+    def assign_all(self) -> None:
+        """A rebalance: every partition of the topics, from the committed offsets."""
+        self.positions = {
+            tp: self.cluster.committed.get(tp, 0)
+            for tp in sorted(self.cluster.logs)
+            if tp[0] in self.topics
+        }
+
+    def revoke(self, tp: tuple[str, int]) -> None:
+        self.positions.pop(tp, None)
+
+    def consume(self, num_messages: int = 1, timeout: float = -1) -> list[Msg]:
+        out: list[Msg] = []
+        for tp, position in self.positions.items():
+            log = self.cluster.logs.get(tp, [])
+            taken = log[position : position + num_messages - len(out)]
+            out += taken
+            self.positions[tp] = position + len(taken)
+        hook, self.cluster.on_consume = self.cluster.on_consume, None
+        if hook is not None:
+            hook()
+        return out
+
+    def assignment(self) -> list[Any]:
+        return [_TopicPartition(t, p) for t, p in self.positions]
+
+    def position(self, partitions: list[Any]) -> list[Any]:
+        return [
+            _TopicPartition(p.topic, p.partition, self.positions[(p.topic, p.partition)])
+            for p in partitions
+        ]
+
+    def committed(self, partitions: list[Any], timeout: float = -1) -> list[Any]:
+        self.cluster.raise_if("committed")
+        return [
+            _TopicPartition(
+                p.topic, p.partition, self.cluster.committed.get((p.topic, p.partition), NO_OFFSET)
+            )
+            for p in partitions
+        ]
+
+    def seek(self, part: Any) -> None:
+        self.cluster.calls.append("seek")
+        self.positions[(part.topic, part.partition)] = (
+            0 if part.offset == OFFSET_BEGINNING else part.offset
+        )
+
+    def commit(self, offsets: Any = None, asynchronous: bool = True, **kw: Any) -> None:
+        self.cluster.calls.append("consumer_commit")
+        for p in offsets or self.position(self.assignment()):
+            self.cluster.committed[(p.topic, p.partition)] = p.offset
+
+    def consumer_group_metadata(self) -> str:
+        return "group-meta"
+
+    def get_watermark_offsets(
+        self, partition: Any, timeout: float | None = None, cached: bool = False
+    ) -> tuple[int, int]:
+        return 0, len(self.cluster.logs.get((partition.topic, partition.partition), []))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class StubFollower:
+    """The config topic is fed by the test through ``router.table``."""
+
+    def __init__(self) -> None:
+        self.started = self.stopped = False
+        self.why: str | None = None
+
+    def start(self) -> None:
+        self.started = True
+
+    def wait_loaded(self, timeout_s: float) -> bool:
+        return True
+
+    def problem(self) -> str | None:
+        return self.why
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+# -- helpers ----------------------------------------------------------------------------------
+
+KEY = Ed25519PrivateKey.generate()
+SIGNER = RuleSigner(KEY)
+OTHER = RuleSigner(Ed25519PrivateKey.generate())
+
+
+class Config:
+    """Writes records of the config topic into a router's table, signed by ``signer``."""
+
+    def __init__(self, router: Router, signer: RuleSigner | None = SIGNER) -> None:
+        self.router, self.signer, self.offset = router, signer, 0
+
+    def put(
+        self, key: tuple[Any, ...], value: Any, signer: RuleSigner | None | str = "own"
+    ) -> None:
+        key_bytes, value_bytes = encode_key(key), encode_value(value)
+        sign = self.signer if signer == "own" else signer
+        headers = () if sign is None else tuple(sign.headers(CONFIG, key_bytes, value_bytes))  # type: ignore[union-attr]
+        self.router.table.apply(self.offset, key_bytes, value_bytes, headers)
+        self.offset += 1
+
+    def meta(self, *, shared: bool = False, default: str = "default") -> None:
+        meta = Meta(2, ("user",), EVENTS, "patternstudio.rules", default, shared, None, None, "k1")
+        self.put(("meta",), meta, signer=None)  # never signed
+
+    def route(
+        self,
+        sources: tuple[str, ...],
+        key_fields: tuple[str, ...],
+        rules: tuple[str, ...] = ("r1",),
+        signer: RuleSigner | None | str = "own",
+    ) -> str:
+        topic = routed_topic(key_fields)
+        self.put(("route", topic), Route(sources, key_fields, topic, rules), signer)
+        return topic
+
+    def remove(self, topic: str, signer: RuleSigner | None | str = "own") -> None:
+        self.put(("route", topic), None, signer)
+
+
+def _router(
+    cluster: Cluster,
+    *,
+    keys: tuple[Any, ...] = (KEY.public_key(),),
+    dead: Any = None,
+    **kw: Any,
+) -> Router:
+    return Router(
+        {"bootstrap.servers": "fake:9092"},
+        CONFIG,
+        "patternstudio-router",
+        instance="i1",
+        public_keys=keys,
+        dead_letter=dead,
+        consumer_factory=lambda conf: FakeConsumer(conf, cluster),
+        producer_factory=lambda conf: FakeProducer(conf, cluster),
+        follower=StubFollower(),
+        **kw,
+    )
+
+
+def _opened(cluster: Cluster, **kw: Any) -> tuple[Router, Config]:
+    router = _router(cluster, **kw)
+    config = Config(router)
+    config.meta()
+    router.open()
+    return router, config
+
+
+def _steps(router: Router, n: int = 3) -> None:
+    for _ in range(n):
+        router.step()
+
+
+def _txn_calls(cluster: Cluster) -> list[str]:
+    return [c for c in cluster.calls if c != "init"]
+
+
+# -- the tests of the brief -------------------------------------------------------------------
+
+
+def test_copy_is_keyed_and_carries_the_stream() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    topic = config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1", "amount": 5})
+    _steps(router)
+    [out] = cluster.copies()
+    assert out.topic == topic == "patternstudio.routed.user"
+    assert (out.key, out.headers["patternstudio-stream"]) == (b'["u1"]', b"payments")
+    assert json.loads(out.value) == {"user": "u1", "amount": 5}
+
+
+def test_offsets_are_sent_inside_the_transaction() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    router.step()
+    calls = _txn_calls(cluster)
+    assert calls == ["begin", "produce", "send_offsets", "commit"]
+    assert cluster.committed == {("payments", 0): 1}
+    _steps(router)
+    assert _txn_calls(cluster) == calls  # nothing new: no transaction, no commit
+
+
+def test_abort_reads_again_from_the_committed_offsets() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    router.step()
+    cluster.write("payments", {"user": "u2"})
+    cluster.write("payments", {"user": "u3"})
+    cluster.fail["commit"] = [Err("INVALID_TXN_STATE", abort=True)]
+    router.step()
+    assert _txn_calls(cluster)[-2:] == ["abort", "seek"]
+    assert cluster.consumers[0].positions == {("payments", 0): 1}
+    _steps(router)
+    assert [json.loads(o.value)["user"] for o in cluster.copies()] == ["u1", "u2", "u3"]
+    assert cluster.committed == {("payments", 0): 3}
+    assert router.metrics["router_aborts"] == 1
+
+
+def test_event_without_key_goes_to_the_dead_letter() -> None:
+    cluster = Cluster()
+    dead = MemoryDeadLetter()
+    router, config = _opened(cluster, dead=dead)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"amount": 5})
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    [(record, reason)] = dead.records
+    assert (record.topic, record.offset, reason) == ("payments", 0, ROUTE_KEY_MISSING)
+    assert [o.key for o in cluster.copies()] == [b'["u1"]']
+    assert cluster.committed == {("payments", 0): 2}  # consumed all the same
+    assert router.metrics["router_dead_lettered"] == 1
+
+
+def test_route_added_while_running_is_followed() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    assert cluster.copies() == [] and cluster.consumers[0].topics == []
+    config.route(("payments",), ("user",))
+    _steps(router)
+    assert cluster.consumers[0].topics == ["payments"]
+    assert [o.key for o in cluster.copies()] == [b'["u1"]']
+
+
+def test_existing_event_id_is_kept() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"}, headers=[("patternstudio-event-id", b"k/0")])
+    cluster.write("payments", {"user": "u2"}, partition=0)
+    _steps(router)
+    first, second = cluster.copies()
+    assert first.headers["patternstudio-event-id"] == b"k/0"
+    assert second.headers["patternstudio-event-id"] == b"route:payments:0:1"
+
+
+# -- more edges -------------------------------------------------------------------------------
+
+
+def test_route_removed_while_running_stops_copying() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    topic = config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    config.remove(topic)
+    cluster.write("payments", {"user": "u2"})
+    _steps(router)
+    assert [o.key for o in cluster.copies()] == [b'["u1"]']
+    assert cluster.consumers[0].subscriptions[-1] == []
+    assert router.table.routes() == {}
+
+
+def test_two_routes_from_the_same_source_each_get_a_copy() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    by_user = config.route(("payments",), ("user",))
+    by_card = config.route(("payments", "orders"), ("card",), rules=("r2",))
+    cluster.write("payments", {"user": "u1", "card": 7})
+    cluster.write("orders", {"card": 7})
+    _steps(router)
+    assert [(o.topic, o.key) for o in cluster.copies(by_user)] == [(by_user, b'["u1"]')]
+    assert sorted((o.key, o.headers["patternstudio-stream"]) for o in cluster.copies(by_card)) == [
+        (b"[7]", b"orders"),
+        (b"[7]", b"payments"),
+    ]
+    assert cluster.consumers[0].topics == ["orders", "payments"]
+
+
+@pytest.mark.parametrize(
+    "event, key",
+    [
+        ({"user": "u1"}, b'["u1"]'),
+        ({"user": None}, b"[null]"),
+        ({"user": 1}, b"[1]"),
+        ({"user": 1.0}, b"[1]"),  # the engine puts 1 and 1.0 in one partition
+        ({"user": True}, b"[1]"),
+        ({"user": {"b": 1, "a": 2}}, b'["{\\"a\\":2,\\"b\\":1}"]'),
+        ({"user": "ñ"}, '["ñ"]'.encode()),
+    ],
+)
+def test_key_is_the_json_of_the_key_values(event: dict[str, Any], key: bytes) -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", event)
+    _steps(router)
+    assert [o.key for o in cluster.copies()] == [key]
+
+
+def test_key_of_two_fields_keeps_their_order() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user", "card"))
+    cluster.write("payments", {"card": 7, "user": "u1"})
+    _steps(router)
+    assert [o.key for o in cluster.copies()] == [b'["u1",7]']
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"a": {"user": "u1"}},  # a key field is a top-level field, as the engine reads it
+        {"User": "u1"},
+        b"not json",
+        b"[1, 2]",
+        b"",
+        None,
+    ],
+)
+def test_record_without_the_key_fields_goes_to_the_dead_letter(value: Any) -> None:
+    cluster = Cluster()
+    dead = MemoryDeadLetter()
+    router, config = _opened(cluster, dead=dead)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", value)
+    _steps(router)
+    assert cluster.copies() == []
+    [(_, reason)] = dead.records
+    assert reason.startswith(ROUTE_KEY_MISSING)
+    assert cluster.committed == {("payments", 0): 1}
+
+
+def test_a_nested_key_field_name_is_read_as_one_top_level_name() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("a.b",))
+    cluster.write("payments", {"a.b": "x", "a": {"b": "y"}})
+    _steps(router)
+    assert [o.key for o in cluster.copies()] == [b'["x"]']
+
+
+def test_time_markers_of_a_source_are_not_copied_nor_dead_lettered() -> None:
+    cluster = Cluster()
+    dead = MemoryDeadLetter()
+    router, config = _opened(cluster, dead=dead)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", b"", headers=[("patternstudio-time", b"1")])
+    _steps(router)
+    assert cluster.copies() == [] and dead.records == []
+    assert cluster.committed == {("payments", 0): 1}
+
+
+def test_stream_of_the_events_topic_is_the_default_stream() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.meta(default="clicks")  # not shared: the events topic holds the default stream
+    config.route((EVENTS,), ("user",))
+    cluster.write(EVENTS, {"user": "u1"}, headers=[("patternstudio-stream", b"other")])
+    _steps(router)
+    [out] = cluster.copies()
+    assert out.headers["patternstudio-stream"] == b"clicks"
+
+
+def test_stream_of_a_shared_events_topic_is_kept_or_the_default() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.meta(shared=True)
+    config.route((EVENTS,), ("user",))
+    cluster.write(EVENTS, {"user": "u1"}, headers=[("patternstudio-stream", b"orders")])
+    cluster.write(EVENTS, {"user": "u2"})
+    _steps(router)
+    assert [o.headers["patternstudio-stream"] for o in cluster.copies()] == [b"orders", b"default"]
+
+
+def test_no_copy_before_the_meta_record() -> None:
+    cluster = Cluster()
+    router = _router(cluster)
+    config = Config(router)
+    router.open()
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    assert cluster.copies() == [] and cluster.consumers[0].topics == []
+    config.meta()
+    _steps(router)
+    assert len(cluster.copies()) == 1
+
+
+# -- signed routes ----------------------------------------------------------------------------
+
+
+def test_unsigned_route_is_refused_when_a_key_is_given() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",), signer=None)
+    config.route(("orders",), ("card",), signer=OTHER)
+    assert router.table.routes() == {}
+    assert router.table.invalid_reasons == {"signature": 2}
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    assert cluster.copies() == []
+    text = Metrics.from_router(router).render_prometheus()
+    assert 'patternstudio_router_route_records_invalid_total{reason="signature"} 2' in text
+    assert router.warnings() == ["route_records_invalid"]
+
+
+def test_an_unsigned_change_keeps_the_previous_route() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    topic = config.route(("payments",), ("user",))
+    config.route(("payments", "orders"), ("user",), signer=None)
+    config.remove(topic, signer=None)
+    assert router.table.routes()[topic].sources == ("payments",)
+    assert router.table.invalid_reasons == {"signature": 2}
+    config.remove(topic)
+    assert router.table.routes() == {}
+
+
+def test_without_a_key_every_route_is_taken() -> None:
+    cluster = Cluster()
+    router = _router(cluster, keys=())
+    config = Config(router, signer=None)
+    config.meta()
+    topic = config.route(("payments",), ("user",))
+    assert list(router.table.routes()) == [topic]
+    assert router.warnings() == []
+
+
+def test_a_signature_of_another_record_is_refused() -> None:
+    cluster = Cluster()
+    router, _ = _opened(cluster)
+    topic = routed_topic(("user",))
+    value = encode_value(Route(("payments",), ("user",), topic, ("r1",)))
+    signed_elsewhere = SIGNER.headers("other.config", encode_key(("route", topic)), value)
+    router.table.apply(5, encode_key(("route", topic)), value, tuple(signed_elsewhere))
+    assert router.table.routes() == {}
+    assert router.table.position == 6
+
+
+def test_more_than_two_public_keys_are_refused() -> None:
+    keys = tuple(Ed25519PrivateKey.generate().public_key() for _ in range(3))
+    with pytest.raises(ValueError, match="at most 2"):
+        _router(Cluster(), keys=keys)
+
+
+# -- failures ---------------------------------------------------------------------------------
+
+
+def test_rebalance_in_a_transaction_aborts_and_reads_the_new_assignment_again() -> None:
+    cluster = Cluster()
+    cluster.topic("payments", 2)
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    router.step()
+    consumer = cluster.consumers[0]
+    cluster.write("payments", {"user": "a"}, partition=0)
+    cluster.write("payments", {"user": "b"}, partition=1)
+    cluster.fail["send_offsets"] = [Err("UNKNOWN_MEMBER_ID", abort=True)]
+    cluster.on_fail["send_offsets"] = lambda: consumer.revoke(("payments", 1))
+    router.step()
+    assert "abort" in cluster.calls and cluster.copies() == []
+    assert consumer.positions == {("payments", 0): 0}
+    _steps(router)
+    consumer.assign_all()  # partition 1 comes back, from its committed offset
+    _steps(router)
+    assert sorted(json.loads(o.value)["user"] for o in cluster.copies()) == ["a", "b"]
+    assert cluster.committed == {("payments", 0): 1, ("payments", 1): 1}
+
+
+def test_records_of_a_partition_revoked_in_the_poll_are_left_to_its_next_owner() -> None:
+    cluster = Cluster()
+    cluster.topic("payments", 2)
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    router.step()
+    consumer = cluster.consumers[0]
+    cluster.write("payments", {"user": "a"}, partition=0)
+    cluster.write("payments", {"user": "b"}, partition=1)
+    cluster.on_consume = lambda: consumer.revoke(("payments", 1))
+    router.step()
+    assert [json.loads(o.value)["user"] for o in cluster.copies()] == ["a"]
+    assert cluster.committed == {("payments", 0): 1}  # partition 1 is read again by its owner
+    consumer.assign_all()
+    _steps(router)
+    assert sorted(json.loads(o.value)["user"] for o in cluster.copies()) == ["a", "b"]
+
+
+def test_a_fenced_producer_is_replaced_and_nothing_is_doubled() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["commit"] = [Err("PRODUCER_FENCED", fatal=True)]
+    router.step()
+    assert len(cluster.producers) == 2
+    assert (
+        cluster.producers[1].conf["transactional.id"]
+        == cluster.producers[0].conf["transactional.id"]
+        == "patternstudio-router.i1"
+    )
+    _steps(router)
+    assert [o.key for o in cluster.copies()] == [b'["u1"]']
+    assert router.metrics["router_producers_replaced"] == 1
+
+
+def test_a_failed_abort_replaces_the_producer() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["send_offsets"] = [Err("COORDINATOR_LOAD", abort=True)]
+    cluster.fail["abort"] = [Err("_TIMED_OUT", retriable=True)]
+    _steps(router)
+    assert len(cluster.producers) == 2
+    assert [o.key for o in cluster.copies()] == [b'["u1"]']
+
+
+def test_a_retriable_commit_is_tried_again() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["commit"] = [Err("_TIMED_OUT", retriable=True)]
+    router.step()
+    assert _txn_calls(cluster) == ["begin", "produce", "send_offsets", "commit", "commit"]
+    assert len(cluster.copies()) == 1
+
+
+def test_a_failed_rewind_is_tried_again_before_reading_on() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["commit"] = [Err("INVALID_TXN_STATE", abort=True)]
+    cluster.fail["committed"] = [Err("_TRANSPORT"), Err("_TRANSPORT")]
+    router.step()  # aborted, the rewind failed
+    router.step()  # the rewind failed again: nothing read
+    assert cluster.copies() == []
+    _steps(router)
+    assert [o.key for o in cluster.copies()] == [b'["u1"]']
+
+
+def test_a_record_that_the_broker_refuses_goes_to_the_dead_letter_once_aborted() -> None:
+    cluster = Cluster()
+    dead = MemoryDeadLetter()
+    router, config = _opened(cluster, dead=dead)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    big = cluster.write("payments", {"user": "u2", "big": "x"})
+    cluster.write("payments", {"user": "u3"})
+    cluster.refused_values.add(json.dumps({"user": "u2", "big": "x"}).encode())
+    _steps(router, 5)
+    assert [json.loads(o.value)["user"] for o in cluster.copies()] == ["u1", "u3"]
+    [(record, reason)] = dead.records
+    assert (record.offset, reason) == (big, f"{ROUTE_COPY_FAILED}: MSG_SIZE_TOO_LARGE")
+    assert cluster.calls.count("abort") == 1  # no loop on the poison record
+
+
+def test_a_failed_dead_letter_is_counted_and_the_record_consumed() -> None:
+    class Broken:
+        def put(self, record: Any, reason: str) -> None:
+            raise RuntimeError("down")
+
+    cluster = Cluster()
+    router, config = _opened(cluster, dead=Broken())
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"amount": 1})
+    _steps(router)
+    assert router.metrics["router_dead_letter_failures"] == 1
+    assert cluster.committed == {("payments", 0): 1}
+
+
+def test_without_a_dead_letter_topic_a_refused_record_is_only_counted() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"amount": 1})
+    _steps(router)
+    assert router.metrics["router_dead_lettered"] == 1
+    assert cluster.committed == {("payments", 0): 1}
+
+
+def test_graceful_stop_finishes_the_transaction_and_leaves_the_group() -> None:
+    cluster = Cluster()
+    router = _router(cluster)
+    config = Config(router)
+    config.meta()
+    config.route(("payments",), ("user",))
+    for n in range(20):
+        cluster.write("payments", {"user": f"u{n}"})
+    thread = threading.Thread(target=router.run)
+    thread.start()
+    try:
+        assert router.stop(5.0)
+    finally:
+        thread.join(5)
+    assert not thread.is_alive()
+    assert cluster.consumers[0].closed
+    assert "abort" not in cluster.calls
+    assert cluster.calls[-1] in ("init", "commit")
+    assert len(cluster.copies()) == cluster.committed.get(("payments", 0), 0)
+
+
+def test_consumer_settings_and_transactional_id() -> None:
+    cluster = Cluster()
+    router, _ = _opened(cluster)
+    conf = cluster.consumers[0].conf
+    assert conf["group.id"] == "patternstudio-router"
+    assert conf["isolation.level"] == "read_committed"
+    assert conf["enable.auto.commit"] is False
+    assert cluster.producers[0].conf["transactional.id"] == "patternstudio-router.i1"
+    assert router.follower.started  # type: ignore[attr-defined]
+
+
+# -- metrics and health -----------------------------------------------------------------------
+
+
+def test_metrics_of_the_router() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    cluster.write("payments", {"user": "u2"})
+    router.update_lag(force=True)
+    text = Metrics.from_router(router).render_prometheus()
+    assert "patternstudio_router_copied_total 1" in text
+    assert 'patternstudio_router_lag{topic="payments",partition="0"} 1' in text
+    assert "patternstudio_router_routes 1" in text
+    assert "# HELP patternstudio_router_copied_total Copies" in text
+
+
+def test_health_says_when_no_copy_is_committed_for_a_minute() -> None:
+    now = [0.0]
+    cluster = Cluster()
+    router, config = _opened(cluster, monotonic=lambda: now[0])
+    assert router.health() == "ok"
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["begin"] = [Err("_FENCED", fatal=True)] * 50
+    router.step()
+    router.update_lag(force=True)
+    now[0] = 59.0
+    assert router.health() == "ok"
+    now[0] = 61.0
+    assert router.health() == (
+        "routes: no transaction committed for 61 s; last error: begin_transaction: _FENCED"
+    )
+    router.follower.why = "config topic: gone"  # type: ignore[attr-defined]
+    assert router.health() == "config topic: gone"
+
+
+def test_health_says_when_records_wait_and_nothing_is_read_for_a_minute() -> None:
+    now = [0.0]
+    cluster = Cluster()
+    cluster.topic("payments")
+    router, config = _opened(cluster, monotonic=lambda: now[0])
+    config.route(("payments",), ("user",))
+    router.step()
+    cluster.write("payments", {"user": "u1"})
+    cluster.consumers[0].consume = lambda *a, **kw: []  # type: ignore[method-assign]
+    now[0] = 30.0
+    router.step()
+    assert router.lag == {("payments", 0): 1}
+    now[0] = 90.0
+    assert router.health() == "routes: no transaction committed for 90 s, 1 records waiting"
+
+
+def test_health_before_open_is_starting() -> None:
+    assert _router(Cluster()).health() == "starting"
+
+
+# -- command line -----------------------------------------------------------------------------
+
+
+def test_route_command_defaults() -> None:
+    args = build_parser().parse_args(
+        ["route", "--bootstrap", "b:9092", "--config-topic", "patternstudio.config"]
+    )
+    assert (args.command, args.group, args.rules_public_key) == (
+        "route",
+        "patternstudio-router",
+        [],
+    )
+
+
+def _public_key(tmp_path: Path, n: int) -> Path:
+    path = tmp_path / f"k{n}.pub"
+    key = Ed25519PrivateKey.generate().public_key()
+    path.write_bytes(
+        key.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    return path
+
+
+def test_route_command_refuses_three_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c"]
+    for n in range(3):
+        argv += ["--rules-public-key", str(_public_key(tmp_path, n))]
+    assert run_router(build_parser().parse_args(argv), router_factory=_no_router) == EXIT_USAGE
+    assert "at most 2" in capsys.readouterr().err
+
+
+def test_route_command_refuses_open_metrics_without_token(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c"]
+    argv += ["--metrics-port", "0", "--metrics-host", "0.0.0.0"]
+    assert run_router(build_parser().parse_args(argv), router_factory=_no_router) == EXIT_USAGE
+    assert "--metrics-token-file" in capsys.readouterr().err
+
+
+def test_route_command_builds_the_router(tmp_path: Path) -> None:
+    made: dict[str, Any] = {}
+
+    class Made:
+        def run(self) -> None:
+            made["ran"] = True
+
+        def stop(self, timeout_s: float = 0) -> bool:
+            return True
+
+    def factory(client_config: dict[str, Any], config_topic: str, group: str, **kw: Any) -> Made:
+        made.update(client_config=client_config, topic=config_topic, group=group, **kw)
+        return Made()
+
+    argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c", "--group", "g"]
+    argv += ["--rules-public-key", str(_public_key(tmp_path, 0)), "--watchdog-s", "0"]
+    assert run_router(build_parser().parse_args(argv), router_factory=factory) == 0
+    assert made["ran"] and (made["topic"], made["group"]) == ("c", "g")
+    assert made["client_config"]["bootstrap.servers"] == "b:9092"
+    assert len(made["public_keys"]) == 1
+
+
+def _no_router(*args: Any, **kw: Any) -> Any:
+    raise AssertionError("no router is made")

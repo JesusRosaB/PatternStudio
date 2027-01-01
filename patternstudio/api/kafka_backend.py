@@ -391,6 +391,15 @@ def event_key(event: dict[str, Any], fields: Sequence[str]) -> bytes:
     return text.encode("utf-8", "surrogatepass")
 
 
+def routed_key(event: Mapping[str, Any], fields: Sequence[str]) -> bytes:
+    """The Kafka message key of the copy of ``event`` in a routed topic (R28): the compact JSON
+    list of the values of ``fields``, normalised as in :func:`event_key` (``["u1"]``, ``[1,"x"]``).
+    Only the routers write these topics, so the key is always a list, one field or many."""
+    parts = [_key_part(event.get(name)) for name in fields]
+    text = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return text.encode("utf-8", "surrogatepass")
+
+
 def _key_part(value: Any) -> Any:
     value = normalize_key_part(value)
     if isinstance(value, bool) or (isinstance(value, float) and value.is_integer()):

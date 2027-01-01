@@ -121,6 +121,12 @@ log has a warning at the start and once a day, an error once one has expired.
 
 ``python -m patternstudio.runtime delete-state`` removes the snapshot of one partition from a state
 topic.
+
+``python -m patternstudio.runtime route --bootstrap ... --config-topic ...`` runs a router
+(:mod:`patternstudio.runtime.router`, R28): it copies the events of the routes of the config topic
+into the routed topics, in Kafka transactions, until SIGINT or SIGTERM (exit codes 0, 1, 2, 3 and 6
+as above). It takes ``--rules-public-key``, ``--kafka-config-file``, ``--dead-letter-topic``, the
+metrics options and ``--watchdog-s`` as a worker does.
 """
 
 from __future__ import annotations
@@ -460,7 +466,68 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--partition", required=True, type=_non_negative)
     d.add_argument("--kafka-config-file", default=None, metavar="FILE")
     d.add_argument("--log-level", default="INFO")
+    _route_parser(sub)
     return parser
+
+
+def _route_parser(sub: Any) -> None:
+    r = sub.add_parser(
+        "route",
+        help="copy the events of the routes of the config topic into the routed topics, keyed by "
+        "the key fields of each route, in Kafka transactions (R28)",
+    )
+    r.add_argument("--bootstrap", required=True, help="Kafka bootstrap servers HOST:PORT[,...]")
+    r.add_argument(
+        "--config-topic",
+        required=True,
+        help="the config topic of the API (--config-topic of the API), which holds the routes",
+    )
+    r.add_argument(
+        "--group",
+        default="patternstudio-router",
+        help="consumer group of the routers; its offsets move with the copies",
+    )
+    r.add_argument(
+        "--instance-id",
+        default=None,
+        help="this router in its group, for its transactional id <group>.<id> (default: host "
+        "name and process id); two routers must not share one",
+    )
+    r.add_argument(
+        "--rules-public-key",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="copy only for route records that the API signed with the private key of this public "
+        "key (PEM); give it twice during a rotation. Without it every route record is taken",
+    )
+    r.add_argument(
+        "--dead-letter-topic",
+        default=None,
+        help="topic that gets the events that cannot be copied (default: they are only counted)",
+    )
+    r.add_argument(
+        "--kafka-config-file",
+        default=None,
+        metavar="FILE",
+        help="key=value lines with connection options (TLS, SASL); also from PATTERNSTUDIO_KAFKA_* "
+        "variables",
+    )
+    r.add_argument("--metrics-port", type=_non_negative, default=None)
+    r.add_argument("--metrics-host", default=DEFAULT_METRICS_HOST)
+    r.add_argument("--metrics-token-file", type=Path, default=None, metavar="FILE")
+    r.add_argument("--metrics-tls-cert", type=Path, default=None, metavar="FILE")
+    r.add_argument("--metrics-tls-key", type=Path, default=None, metavar="FILE")
+    r.add_argument("--metrics-insecure", action="store_true")
+    r.add_argument(
+        "--watchdog-s",
+        type=_non_negative_float,
+        default=DEFAULT_LIMIT_S,
+        help="end the process (exit 6) if one call hangs for this long; 0 = never (default "
+        "%(default)s)",
+    )
+    r.add_argument("--log-level", default="INFO")
 
 
 def _watchdog_limit(args: argparse.Namespace, consumer_config: dict[str, str]) -> float | None:
@@ -959,6 +1026,110 @@ def run(
     return code
 
 
+def run_router(
+    args: argparse.Namespace,
+    *,
+    router_factory: Callable[..., Any] | None = None,
+    end_process: Callable[[int], object] = os._exit,
+) -> int:
+    """Run the ``route`` command until SIGINT or SIGTERM; returns the exit code (module doc).
+    ``router_factory`` replaces :class:`~patternstudio.runtime.router.Router` in tests."""
+    try:
+        client_config = {
+            **connection_config(args.kafka_config_file),
+            "bootstrap.servers": args.bootstrap,
+        }
+        metrics_token, metrics_tls = metrics_access(args)
+        public_keys = rules_public_keys(args.rules_public_key)
+    except ImportError:
+        print("error: --rules-public-key needs pip install patternstudio[kafka]", file=sys.stderr)
+        return EXIT_NO_KAFKA
+    except (ValueError, TypeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    from patternstudio.runtime.kafka import KafkaDeadLetter, KafkaUnavailableError
+    from patternstudio.runtime.metrics import Metrics
+    from patternstudio.runtime.router import Router, RouterError
+
+    limit_s = args.watchdog_s or None
+    watchdog = Watchdog(limit_s, end=end_process, tick_s=min(1.0, (limit_s or 1.0) / 10))
+    make = Router if router_factory is None else router_factory
+    logger.info("connecting to Kafka at %s as %s", args.bootstrap, principal(client_config))
+    try:
+        dead_letter = (
+            None
+            if args.dead_letter_topic is None
+            else KafkaDeadLetter(args.bootstrap, args.dead_letter_topic, config=client_config)
+        )
+        router = make(
+            client_config,
+            args.config_topic,
+            args.group,
+            instance=args.instance_id,
+            public_keys=public_keys,
+            dead_letter=dead_letter,
+            beat=watchdog.beat,
+        )
+    except KafkaUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_KAFKA
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # the client library refused an option
+        why = refused_config(exc, client_config)
+        if why is None:
+            raise
+        print(f"error: {why}", file=sys.stderr)
+        return EXIT_USAGE
+
+    def _on_signal(signum: int, frame: object) -> None:
+        logger.info("signal %d: stopping after the current transaction", signum)
+        router.stop(0)
+
+    handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # SIGBREAK: Ctrl+Break on Windows
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                handlers[sig] = signal.signal(sig, _on_signal)
+    server: MetricsServer | None = None
+    code = EXIT_OK
+    watchdog.start()
+    try:
+        if args.metrics_port is not None:
+            server = MetricsServer(
+                lambda: Metrics.from_router(router).render_prometheus(),
+                args.metrics_host,
+                args.metrics_port,
+                health=router.health,
+                warnings=router.warnings,
+                token=metrics_token,
+                tls=metrics_tls,
+            )
+            server.start()
+            logger.info("metrics on port %d", server.port)
+        router.run()
+    except RouterError as exc:
+        logger.error("router failed: %s", exc)
+        code = EXIT_FAILURE
+    except Exception:
+        logger.exception("router failed")
+        code = EXIT_FAILURE
+    finally:
+        if server is not None:
+            server.stop()
+        if dead_letter is not None:
+            try:
+                dead_letter.close()
+            except Exception:
+                logger.warning("close failed", exc_info=True)
+        watchdog.stop()
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)  # exits with 2 on invalid arguments
@@ -968,6 +1139,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if args.command == "delete-state":
         return delete_state(args)
+    if args.command == "route":
+        return run_router(args)
     stopping = threading.Event()
 
     def _on_signal(signum: int, frame: object) -> None:

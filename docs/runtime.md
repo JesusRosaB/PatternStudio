@@ -1151,6 +1151,92 @@ loses joins ([What to know](#what-to-know)).
 - **A worker with two shared topics** rejects a rule that keeps state, a cooldown included, unless all streams of the rule have a topic
   of their own in `--events`: any other stream may be in both shared topics. Use one shared topic, or one group of workers for each.
 
+## The router
+
+An API with `--config-topic` takes the rules above too: it records a **route** for each in the config topic
+([Routes](api.md#routes-rules-over-several-topics-and-any-key)), and routers copy the events of the route's source topics
+into its internal topic `patternstudio.routed.<fields>`, keyed by the rule's `partition_by`. There every event of one key is
+in one partition, whatever topic it came from.
+
+```
+python -m patternstudio.runtime route --bootstrap kafka:9092 --config-topic patternstudio.config \
+    --rules-public-key /certs/rules-signing.pub --dead-letter-topic patternstudio.deadletter --metrics-port 9103
+```
+
+Required: `--bootstrap` and `--config-topic` (that of the API). Options: `--group` (default `patternstudio-router`),
+`--instance-id` (see below), `--rules-public-key FILE` (at most twice), `--dead-letter-topic`, `--kafka-config-file` and the
+`PATTERNSTUDIO_KAFKA_*` variables ([Connecting with TLS and SASL](#connecting-with-tls-and-sasl)), `--metrics-port`,
+`--metrics-host`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`, `--metrics-insecure` (as for a worker,
+[Metrics](#metrics)), `--watchdog-s` (120; exit code 6, [The watchdog](#the-watchdog)) and `--log-level`. Exit codes: 0 after
+SIGINT or SIGTERM, 1 when it cannot go on (see the log), 2 for invalid options, 3 without the `kafka` extra.
+
+**Exactly once.** The routers of one group share the partitions of the source topics; run any number, for example one per
+machine. A router reads `read_committed` and copies each batch in one Kafka transaction, together with the offsets of its
+group: `begin_transaction`, the copies, `send_offsets_to_transaction`, `commit_transaction`. It never commits offsets
+otherwise. If a transaction fails it is aborted, or, if the producer cannot go on (fenced, for instance), a new producer
+with the same transactional id `<group>.<instance id>` settles it; then the router reads again from the committed offsets of
+the group. So a reader `read_committed` of a routed topic, as the workers are, sees each event once. The instance id is by
+default the host name and the process id; give each router of a group its own `--instance-id` if they share a host name. A
+router that stops after SIGINT or SIGTERM finishes the transaction under way and leaves its group. While the coordinator of
+the group or of the transactions is away (a broker restarts), the copies stop for up to a minute: that shows as
+`router_lag`. A new group, and a source topic that its group has not read yet, are read from their start, as a worker does
+([Delivery guarantees](#delivery-guarantees)): the events still in such a topic are copied.
+
+**Each copy** holds the value of the event as it is and its headers, with:
+
+- the key: the compact JSON list of the values of the key fields, normalised as the API normalises event keys, so that
+  `1`, `1.0` and `true` give `[1]`, and `"u1"` gives `["u1"]`; an object or a list is one text (its JSON with sorted keys);
+- `patternstudio-event-id`: that of the event if it has one (the API gives it with an `Idempotency-Key`), otherwise
+  `route:<source topic>:<partition>:<offset>`. A worker drops a second copy with the same id ([Resent events](#resent-events));
+- `patternstudio-stream`: the stream of the event, by the rule the API uses to name the source topics. A topic other than the
+  events topic of the API holds the stream of its name: the copies of topic `payments` are of stream `payments`. The events
+  topic holds the default stream of the API; if it is shared (`--shared-events-topic`), each record keeps the stream that
+  its header names, and one without that header is of the default stream. A router does not read `--stream-field`. In any
+  other topic a header that the record had is replaced.
+
+The default stream, the events topic and whether it is shared come from the `["meta"]` record of the config topic: nothing is
+copied before the router has read it, and a change of it is followed at once.
+
+**Refused records.** A time marker in a source topic is skipped. A record whose value is not a JSON object, or that lacks a key
+field of one of its routes, goes to `--dead-letter-topic` with the reason `route_key_missing` (followed by the cause when the
+value cannot be read). A key field is a top-level field, as `partition_by` reads it: `a.b` is the field named `a.b`, not `b`
+inside `a`; a field whose value is `null` is there. A copy that the broker refuses for itself (too large for the routed topic,
+for instance) aborts its transaction; when the record comes again it goes to the dead letter with the reason
+`route_copy_failed: <error>`, and the other records are copied, so one record never stops the router. Without
+`--dead-letter-topic` such records are only counted. The dead letters are not in the transaction: after an abort a record can be
+there twice. A routed topic that is missing, or that the router may not write, makes every transaction fail: the router stays
+unhealthy and tries again.
+
+**Routes change while it runs.** Before each batch the router looks at the routes that it has read, and subscribes to the
+sources of all of them. A route added or removed is followed without a restart; records of a source that no route needs any
+more are consumed without a copy.
+
+**Signed routes.** The API signs the route records, their removal too, with the key that signs the rules
+([Signed rules](high-availability.md#signed-rules)). With `--rules-public-key` a router takes only route records with a valid
+signature of one of the keys over the name of the config topic, the key and the value; it skips any other, keeps the route as it
+was, and counts it in `patternstudio_router_route_records_invalid_total{reason="signature"}` and the warning `route_records_invalid`
+of `/healthz`. The log says `route record invalid: offset=N reason=signature` and why. A route written before the API had a signing
+key is refused in the same way, and nothing is copied for it until the API writes it again. The API writes a route only when
+it changes: disable one of its rules and enable it again (each change writes the route, signed). Without
+`--rules-public-key` every route record is taken, and the log says so at the start. Known limits:
+
+- **`["meta"]` is not signed** in 3.0. Whoever may write the config topic can change the default stream, the events topic or
+  whether it is shared, and so the stream header of the copies; a `["meta"]` of a newer format, or one that cannot be read, stops
+  the reading of the config topic until a restart (the router is then unhealthy and copies for the routes that it has). No
+  route can be added or changed that way.
+- **A signed route record written again** later, an older one for instance, is valid again, as for the rules: each record
+  carries its own signature, and nothing says which one is the newest. Keep the permission to write the config topic to the APIs.
+
+**Metrics** (same endpoint, token and TLS options as a worker): counters `router_copied` (copies in committed transactions),
+`router_transactions`, `router_aborts`, `router_producers_replaced`, `router_dead_lettered`, `router_dead_letter_failures`,
+`router_time_markers_skipped`, `router_consumer_errors`, `router_route_records_invalid` (label `reason`); gauges `router_routes`,
+`router_lag` (labels `topic`, `partition`: the end of a source partition minus the position of the router) and
+`process_memory_bytes`. `/healthz` is `starting` until the config topic is read, and `unhealthy` when the config topic cannot be
+followed, when its transactions have failed for a minute without one committed (the reason names the last error), or when there
+are records to copy and no transaction was committed for a minute. **Alert on** a growing `router_lag`,
+`router_aborts` or `router_producers_replaced` that keeps growing, `router_dead_letter_failures`, and
+`router_route_records_invalid_total` that grows.
+
 ## CLI
 
 ```
@@ -1183,7 +1269,8 @@ same options. Common options:
 librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of
 `--max-out-of-orderness-ms`.
 
-A second command, `delete-state`, removes one snapshot from a state topic ("Failure handling" above).
+A second command, `delete-state`, removes one snapshot from a state topic ("Failure handling" above). A third, `route`, runs
+a router ([The router](#the-router)).
 
 **Version of the Kafka client.** The `kafka` extra installs `confluent-kafka` from 2.4 to before 2.16, and the images use
 2.15.1. With 2.16.0 and 2.16.2, the first save after a restart of the broker never returns, whatever its timeout says. The
