@@ -165,6 +165,15 @@ class Metrics:
         )
         capped = _number((backend.get("engine") or {}).get("runs_capped"))
         out.append(f"patternstudio_sequence_runs_capped_total {capped}")
+        overflows = backend.get("run_overflow_by_rule")
+        if isinstance(overflows, dict):
+            family(
+                "patternstudio_run_overflow_total",
+                "counter",
+                "Sequences of a rule dropped because a step went over its max_run_events.",
+            )
+            for rule_id, n in sorted(overflows.items()):
+                out.append(f"patternstudio_run_overflow_total{_labels(rule=rule_id)} {_number(n)}")
         family("patternstudio_ai_generate_attempts_total", "counter", "Model attempts.")
         out.append(f"patternstudio_ai_generate_attempts_total {ai_attempts}")
         family("patternstudio_ai_generate_failures_total", "counter", "Failed generations.")

@@ -34,6 +34,7 @@ from patternstudio.ir.models import (
     Step,
     WindowNode,
 )
+from patternstudio.ir.validate import run_bounds
 
 Lang = Literal["en", "es"]
 LANGS: tuple[Lang, ...] = ("en", "es")
@@ -91,6 +92,11 @@ PHRASES: dict[str, dict[str, str]] = {
         "count_min": "{n} or more events",
         "count_range": "between {lo} and {hi} events",
         "q_reluctant": "as few as possible",
+        "q_bound": "at most {n} kept (max_run_events)",
+        "note_run_memory": (
+            "An open sequence at its bounds keeps up to {n} events: about {size} per key, with "
+            "events of 1 KB. One more event in a repeating step drops the sequence: an overflow."
+        ),
         "q_until": (
             "repeating until an event arrives satisfying: {pred} (that event is not counted in "
             "the repetitions)"
@@ -233,6 +239,12 @@ PHRASES: dict[str, dict[str, str]] = {
         "count_min": "{n} o más eventos",
         "count_range": "entre {lo} y {hi} eventos",
         "q_reluctant": "el menor número posible",
+        "q_bound": "como mucho {n} (max_run_events)",
+        "note_run_memory": (
+            "Una secuencia abierta en sus límites guarda hasta {n} eventos: unos {size} por "
+            "clave, con eventos de 1 KB. Un evento más en un paso que se repite descarta la "
+            "secuencia: un desbordamiento."
+        ),
         "q_until": (
             "repitiéndose hasta que llegue un evento que cumpla: {pred} (ese evento no se "
             "cuenta entre las repeticiones)"
@@ -544,6 +556,9 @@ def _step_line(ctx: _Ctx, i: int, step: Step, bounds: _Bounds, within: int | Non
     q = step.quantifier
     items: list[str] = []
     if q is not None and q.max != 1:
+        # the bound first: a long ``until`` may be clipped, the bound never (R26)
+        if q.max is None and q.max_run_events is not None:
+            items.append(ctx.p("q_bound", n=q.max_run_events))
         items.append(ctx.p("loop_" + step.contiguity))
         if not q.greedy:
             items.append(ctx.p("q_reluctant"))
@@ -692,7 +707,53 @@ def _notes(ctx: _Ctx, rule: Rule) -> list[str]:
     if rule.cooldown_ms > 0:
         part = ctx.p("note_cooldown_part") if rule.partition_by else ""
         notes.append(ctx.p("note_cooldown", t=_duration(ctx, rule.cooldown_ms), part=part))
+    held = bounded_run_events(rule)
+    if held is not None:
+        size = _bytes(ctx, held * EVENT_BYTES_ESTIMATE)
+        notes.append(ctx.p("note_run_memory", n=held, size=size))
     return notes
+
+
+EVENT_BYTES_ESTIMATE = 1024
+"""Memory of one event that a sequence keeps, for :func:`memory_estimate_bytes`."""
+
+
+def bounded_run_events(rule: Rule) -> int | None:
+    """The most events that the open sequences of ``rule`` keep for one key at their bounds (one
+    run each: the ``max`` of each step, or its ``max_run_events``); ``None`` when no step of it
+    repeats without ``max`` (R26)."""
+    if not run_bounds(rule):
+        return None
+    total = 0
+    nodes: list[Any] = [rule.pattern]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, SequenceNode):
+            for step in node.steps:
+                q = step.quantifier
+                if step.mode != "match":
+                    continue
+                if q is None:
+                    total += 1
+                elif q.max is not None:
+                    total += q.max
+                else:
+                    total += q.max_run_events or q.min
+        elif isinstance(node, (AllOf, AnyOf)):
+            nodes.extend(node.items)
+    return total
+
+
+def memory_estimate_bytes(rule: Rule) -> int | None:
+    """An estimate of the memory of one open sequence per key of ``rule`` at its bounds, with
+    events of :data:`EVENT_BYTES_ESTIMATE` bytes; ``None`` when it has no run bound (R26)."""
+    held = bounded_run_events(rule)
+    return None if held is None else held * EVENT_BYTES_ESTIMATE
+
+
+def _bytes(ctx: _Ctx, n: int) -> str:
+    text = f"{n / 1_000_000:.1f} MB" if n >= 1_000_000 else f"{-(-n // 1000)} KB"
+    return text.replace(".", ",") if ctx.lang == "es" else text
 
 
 def explain(rule: Rule, lang: Lang = "en") -> Explanation:

@@ -478,6 +478,16 @@ ALERT_LOG_TABLES = (
         match_id TEXT UNIQUE,
         alert_json TEXT NOT NULL
     )""",
+    # the incidents of the rules (an 'overflow', R26): apart, so that they take no ``seq``
+    """CREATE TABLE IF NOT EXISTS incident_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        ts_ms INTEGER NOT NULL,
+        record_json TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS incident_log_rule ON incident_log (kind, rule_id)",
+    "CREATE INDEX IF NOT EXISTS incident_log_kind ON incident_log (kind, id)",
 )
 SNAPSHOT_TABLES = (
     # one row: the newest snapshot of the embedded engine (:class:`SqliteEngineSnapshot`)

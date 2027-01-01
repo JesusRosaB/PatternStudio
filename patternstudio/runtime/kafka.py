@@ -195,7 +195,9 @@ it a constructor raises :class:`KafkaUnavailableError` (an ``ImportError``) poin
 
 :class:`KafkaDeadLetter` (``DeadLetterSink``), optional topic of refused events
     One message per refused record: the original key and value, and the headers ``reason``,
-    ``topic``, ``partition``, ``offset`` and ``timestamp`` (all UTF-8 text). It never blocks the
+    ``topic``, ``partition``, ``offset`` and ``timestamp`` (all UTF-8 text). An incident (such as
+    an overflow, :mod:`patternstudio.runtime.deadletter`) is a JSON message keyed by its rule id,
+    with the headers ``patternstudio-incident`` and ``reason``, both its kind. It never blocks the
     worker for long: a message that cannot be delivered within ``message.timeout.ms`` (10 s) is
     dropped and counted (``dead_letter_undelivered``); one that does not fit in the queue makes
     ``put`` raise, which the worker counts (``dead_letter_failures``). The
@@ -237,6 +239,7 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
     TransientSinkError,
 )
+from patternstudio.runtime.deadletter import encode_incident
 from patternstudio.runtime.kafka_config import connection_options, refused_config
 from patternstudio.runtime.kafka_logs import LogLimit, client_logger, left_out
 from patternstudio.runtime.kafka_probe import View
@@ -1830,6 +1833,18 @@ class KafkaDeadLetter:
             if not exc.args or _code(exc.args[0]) != _MSG_SIZE_TOO_LARGE:
                 raise
             self._produce(record, headers, whole=False)
+        self._producer.poll(0)
+
+    def incident(self, record: Mapping[str, Any]) -> None:
+        """Queue an incident. Raises if it cannot be queued (the worker counts it)."""
+        value, headers = encode_incident(record)
+        self._producer.produce(
+            self.topic,
+            key=str(record["rule_id"]).encode(),
+            value=value,
+            headers=headers,
+            on_delivery=self._on_delivery,
+        )
         self._producer.poll(0)
 
     def _produce(self, record: Record, headers: dict[str, str], *, whole: bool) -> None:

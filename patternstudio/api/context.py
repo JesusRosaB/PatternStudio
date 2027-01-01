@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
@@ -67,6 +67,8 @@ class ApiContext:
     alert_streams: AlertStreams
     nl: NLProvider | None = None
     replica: Replica | None = None  # with the state in the config topic
+    # (rule id, kind) -> count and last time of the incidents of a rule (P13); None: not known
+    incident_counts: Callable[[str, str], tuple[int, int | None]] | None = None
     metrics: Metrics = field(default_factory=Metrics)
 
 

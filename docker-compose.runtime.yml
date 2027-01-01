@@ -294,6 +294,7 @@ services:
       - --shared-events-topic=patternstudio.events=default
       - --rules-topic=patternstudio.rules
       - --alerts-topic=patternstudio.alerts
+      - --dead-letter-topic=patternstudio.dead-letter  # the overflows of the rules (R26)
     volumes:
       - api-data:/data  # one API process per database file: do not scale this service
       - ./secrets/api:/secrets:ro

@@ -9,6 +9,13 @@ default); a write deletes the older ones.
 already is not written again, and :meth:`SqliteAlertLog.append_many` gives it the ``seq`` of the
 first one. A caller that sees a ``seq`` it has seen before knows that the alert is a repeat.
 
+**Incidents** (P13) are kept in the same file, in a table of their own (``incident_log``): an
+``overflow`` records a run of a rule dropped at its bound (R26), ``{"kind", "rule_id", "key",
+"ts_ms"}``. They never take a ``seq``, so the ``seq`` of the alerts has no holes, which the stream
+and the webhooks read as lost alerts. The newest ``max_rows`` of each kind are kept, apart from the
+alerts, so a flood of them does not push alerts out. :meth:`SqliteAlertLog.incident_counts` counts
+them by rule.
+
 The embedded backend writes the alerts in batches, and only then hands them to the stream and the
 webhooks (:mod:`patternstudio.api.embedded`), so whoever got an alert finds it in the log after a
 crash.
@@ -27,6 +34,10 @@ from patternstudio.api.store import ALERT_LOG_TABLES
 __all__ = ["DEFAULT_MAX_ROWS", "SqliteAlertLog", "connect"]
 
 DEFAULT_MAX_ROWS = 10_000
+_TRIM_INCIDENTS = (
+    "DELETE FROM incident_log WHERE kind = :kind AND id < (SELECT MIN(id) FROM "
+    "(SELECT id FROM incident_log WHERE kind = :kind ORDER BY id DESC LIMIT :rows))"
+)
 _NOT_STORED = ("seq", "cursor")  # what the buffer and the API add to an alert
 
 
@@ -59,11 +70,32 @@ class SqliteAlertLog:
         with self._lock:
             self._conn.close()
 
-    def append_many(self, alerts: Sequence[Mapping[str, Any]]) -> list[int]:
-        """Write ``alerts`` in one transaction; their ``seq``, in order. An alert whose
-        ``match_id`` is in the log already keeps the ``seq`` it has there and is not written."""
+    def append_many(
+        self,
+        alerts: Sequence[Mapping[str, Any]],
+        incidents: Sequence[Mapping[str, Any]] = (),
+    ) -> list[int]:
+        """Write ``alerts`` and ``incidents`` (each with its ``kind``) in one transaction; the
+        ``seq`` of the alerts, in order. An alert whose ``match_id`` is in the log already keeps
+        the ``seq`` it has there and is not written."""
         seqs: list[int] = []
         with self._lock, self._conn:
+            kinds = set()
+            for incident in incidents:
+                kind = str(incident["kind"])
+                kinds.add(kind)
+                self._conn.execute(
+                    "INSERT INTO incident_log (kind, rule_id, ts_ms, record_json) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        kind,
+                        str(incident["rule_id"]),
+                        int(incident["ts_ms"]),
+                        json.dumps(dict(incident), separators=(",", ":")),
+                    ),
+                )
+            for kind in kinds:
+                self._conn.execute(_TRIM_INCIDENTS, {"kind": kind, "rows": self.max_rows})
             for alert in alerts:
                 match_id = alert.get("match_id")
                 if isinstance(match_id, str):
@@ -87,6 +119,16 @@ class SqliteAlertLog:
                     (self.max_rows,),
                 )
         return seqs
+
+    def incident_counts(self, kind: str, rule_id: str) -> tuple[int, int | None]:
+        """How many incidents of ``kind`` of the rule the log keeps, and the newest ``ts_ms``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), MAX(ts_ms) FROM incident_log WHERE kind = ? AND rule_id = ?",
+                (kind, rule_id),
+            ).fetchone()
+        count, last = row if row is not None else (0, None)
+        return int(count), None if last is None else int(last)
 
     def read(self, after: int, limit: int) -> list[dict[str, Any]]:
         """At most ``limit`` alerts with a greater ``seq`` than ``after``, ascending, each with

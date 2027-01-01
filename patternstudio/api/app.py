@@ -38,6 +38,7 @@ from patternstudio.api.context import (
 from patternstudio.api.deploy import Deployer
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.errors import ApiError, error_body, error_response
+from patternstudio.api.incidents import IncidentReader
 from patternstudio.api.messages import lang_of, request_lang, translate, translate_details
 from patternstudio.api.metrics import ObservabilityMiddleware, RouteTemplates
 from patternstudio.api.openapi import build_openapi
@@ -380,6 +381,7 @@ def create_app(
     webhooks: WebhookRegistry | None = None,
     replica: Replica | None = None,
     delivery: WebhookDelivery | None = None,
+    incidents: IncidentReader | None = None,
 ) -> FastAPI:
     """Build the app.
 
@@ -404,6 +406,10 @@ def create_app(
     embedded backend that this makes also the alert log and how far each webhook was delivered
     (R23). Raises ``ValueError`` for a secret key that cannot be read or is not the one of the
     database.
+
+    ``incidents`` reads the dead-letter topic of the workers (Kafka) for the overflows that
+    ``GET /v2/rules/{id}`` shows; the app starts and stops it. Without it they come from the
+    backend, if it counts them (the embedded one does), else they are 0.
     """
     in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
     if replica is not None:
@@ -442,7 +448,7 @@ def create_app(
             ingest_budget_s=settings.ingest_batch_budget_s,
             state_ttl_ms=settings.state_ttl_ms,
             max_future_skew_ms=settings.max_future_skew_ms,
-            max_run_events=settings.max_run_events,
+            max_run_events_cap=settings.max_run_events_cap,
             alert_log=alert_log,
             snapshots=snapshots,
             snapshot_interval_s=settings.snapshot_interval_s,
@@ -479,6 +485,9 @@ def create_app(
         replica=replica,
         alert_streams=AlertStreams(settings.sse_heartbeat_s, settings.sse_send_timeout_s),
         nl=nl,
+        incident_counts=incidents.counts
+        if incidents is not None
+        else getattr(backend, "incident_counts", None),
     )
     readiness = Readiness(replica)
 
@@ -495,10 +504,14 @@ def create_app(
             try:
                 await _lifespan_step("backend start", ctx.backend.start)
                 await _lifespan_step("webhooks start", ctx.webhooks.start, ctx.backend.alerts())
+                if incidents is not None:
+                    incidents.start()
                 readiness.started = True
                 yield
             finally:
                 readiness.stopping = True
+                if incidents is not None:
+                    await run_in_threadpool(incidents.stop)
                 ctx.alert_streams.close_all()
                 try:
                     await _lifespan_step("backend stop", ctx.backend.stop)

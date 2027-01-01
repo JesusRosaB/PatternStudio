@@ -48,7 +48,7 @@ from patternstudio.api.limits import (
     regex_fields_of,
 )
 from patternstudio.engine.engine import Engine
-from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP
 from patternstudio.engine.predicates import json_type
 from patternstudio.ir.models import (
     AllOf,
@@ -219,11 +219,11 @@ def run_dry(
     streams: Sequence[str] | None = None,
     max_event_bytes: int = MAX_EVENT_BYTES,
     max_string_len: int = MAX_STRING_LEN,
-    max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
+    max_run_events_cap: int = DEFAULT_MAX_RUN_EVENTS_CAP,
     rejected_by_index: Mapping[int, str] | None = None,
 ) -> DryResult:
     started = perf_counter()
-    engine = Engine(max_run_events=max_run_events)
+    engine = Engine(max_run_events_cap=max_run_events_cap)
     engine.add_rule(rule.model_copy(update={"enabled": True}))  # a disabled rule is dry-runnable
     regex_fields = regex_fields_of(rule)
     mismatches = _Mismatches(rule)

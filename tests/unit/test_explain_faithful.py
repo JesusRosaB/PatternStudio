@@ -258,13 +258,13 @@ def test_strict_loop() -> None:
     )
     assert explain(r, "en").steps[1] == (
         "Step 2: 2 or more events from stream `b`, immediately after the last matched step "
-        "with no other events in between; each repetition must immediately follow the "
-        "previous one."
+        "with no other events in between; at most 1000 kept (max_run_events); each repetition "
+        "must immediately follow the previous one."
     )
     assert explain(r, "es").steps[1] == (
         "Paso 2: 2 o más eventos del stream `b`, inmediatamente tras el último paso emparejado "
-        "y sin otros eventos entre medias; cada repetición debe seguir inmediatamente a la "
-        "anterior."
+        "y sin otros eventos entre medias; como mucho 1000 (max_run_events); cada repetición "
+        "debe seguir inmediatamente a la anterior."
     )
 
 
@@ -301,13 +301,13 @@ def test_any_loop_and_until_and_reluctant() -> None:
         ]
     )
     assert explain(r, "en").steps[0] == (
-        "Step 1: 1 or more events from stream `a`; each repetition may be separated from the "
-        "previous one by other events; as few as possible; repeating until an event arrives "
+        "Step 1: 1 or more events from stream `a`; at most 1000 kept (max_run_events); each "
+        "repetition may be separated from the previous one by other events; as few as possible; repeating until an event arrives "
         "satisfying: `x` exists (that event is not counted in the repetitions)."
     )
     assert explain(r, "es").steps[0] == (
-        "Paso 1: 1 o más eventos del stream `a`; cada repetición puede estar separada de la "
-        "anterior por otros eventos; el menor número posible; repitiéndose hasta que llegue "
+        "Paso 1: 1 o más eventos del stream `a`; como mucho 1000 (max_run_events); cada "
+        "repetición puede estar separada de la anterior por otros eventos; el menor número posible; repitiéndose hasta que llegue "
         "un evento que cumpla: `x` existe (ese evento no se cuenta entre las repeticiones)."
     )
     r2 = _seq(

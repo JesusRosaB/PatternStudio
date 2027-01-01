@@ -48,7 +48,7 @@ def test_create_v2_rule_201_and_get_equal(c: TestClient) -> None:
     assert body["deploy_error"] is None and body.pop("rules_position") is None
     assert body["rule"] == Rule.model_validate(v2("r1", tags=["a"])).model_dump(mode="json")
     g = c.get("/v2/rules/r1")
-    assert g.status_code == 200 and g.json() == body
+    assert g.status_code == 200 and g.json() == {**body, "overflow": {"count": 0, "last_ms": None}}
 
 
 def test_create_window_payload_is_stored_as_given(c: TestClient) -> None:
@@ -730,3 +730,85 @@ def test_expected_version_of_a_refused_rule() -> None:
     rule = v2(now["rule"]["id"], now["rule"]["name"])
     assert _code(_put(c, rule, expected_version=now["version"] + 1)) == "version_conflict"
     assert _put(c, rule, expected_version=now["version"]).status_code == 200
+
+
+# ------------------------------------------------------------------------ run bounds (R26)
+def _bounded(rid: str = "s1", bound: int | None = None) -> dict[str, Any]:
+    loop: dict[str, Any] = {"min": 1, "max": None}
+    if bound is not None:
+        loop["max_run_events"] = bound
+    steps = [
+        {"event": {"kind": "event", "where": {"kind": "cmp", "field": "t", "op": "==", "value": t}}}
+        for t in "ABC"
+    ]
+    steps[1]["quantifier"] = loop
+    return v2(rid, pattern={"kind": "sequence", "steps": steps}, partition_by=["k"])
+
+
+def test_bound_above_the_cap(c: TestClient) -> None:
+    r = c.post("/v2/rules", json=_bounded(bound=10_001))
+    status, code, message = r.status_code, _code(r), r.json()["error"]["message"]
+    assert (status, code) == (422, "max_run_events_above_cap") and "10000" in message
+    assert r.json()["error"]["details"][0]["path"] == "pattern.steps.1.quantifier.max_run_events"
+    es = c.post("/v2/rules", json=_bounded(bound=10_001), headers={"Accept-Language": "es"})
+    assert "límite de este servidor: 10000" in es.json()["error"]["message"]
+    valid = c.post("/v2/rules/validate", json=_bounded(bound=10_001)).json()
+    assert valid["valid"] is False and "10000" in valid["errors"][0]["message"]
+    assert c.post("/v2/rules", json=_bounded(bound=10_000)).status_code == 201
+    put = c.put("/v2/rules/s1", json=_bounded(bound=20_000))
+    assert (put.status_code, _code(put)) == (422, "max_run_events_above_cap")
+
+
+def test_the_cap_is_a_setting() -> None:
+    low, _ = mk(Settings(tokens=(TOKEN,), max_run_events_cap=50))
+    r = low.post("/v2/rules", json=_bounded())  # the default 1000 is above it
+    assert _code(r) == "max_run_events_above_cap" and "50" in r.json()["error"]["message"]
+    assert low.post("/v2/rules", json=_bounded(bound=50)).status_code == 201
+
+
+def test_validate_and_explain_state_the_bound(c: TestClient) -> None:
+    explained = c.post("/v2/explain", json={"rule": _bounded()}).json()
+    explain_text = " ".join([*explained["steps"], *explained["notes"]])
+    body = c.post("/v2/rules/validate", json=_bounded()).json()
+    assert "1000" in explain_text and body["memory_estimate_bytes"] > 0
+    assert body["memory_estimate_bytes"] == (1 + 1000 + 1) * 1024
+    assert c.post("/v2/rules/validate", json=v2("plain")).json()["memory_estimate_bytes"] is None
+
+
+def test_a_rule_without_overflows_shows_none(c: TestClient) -> None:
+    c.post("/v2/rules", json=_bounded())
+    assert c.get("/v2/rules/s1").json()["overflow"] == {"count": 0, "last_ms": None}
+
+
+def test_rule_shows_the_count_on_one_server(tmp_path: Any) -> None:
+    settings = Settings(tokens=(TOKEN,), db_path=str(tmp_path / "one.db"))
+    t = 1_700_000_000_004
+    with TestClient(create_app(settings), headers=H) as c:
+        assert c.post("/v2/rules", json=_bounded(bound=3)).status_code == 201
+        events = [{"t": t_, "k": "k", "timestamp": t - 4 + i} for i, t_ in enumerate("ABBBB")]
+        assert c.post("/v2/events", json={"events": events}).status_code == 202
+        c.app.state.backend.flush()  # type: ignore[attr-defined]
+        body = c.get("/v2/rules/s1").json()
+        assert body["overflow"] == {"count": 1, "last_ms": t}
+        assert c.get("/v2/alerts").json()["alerts"] == []  # an incident is no alert
+        metrics = c.get("/v2/metrics").text
+        assert 'patternstudio_run_overflow_total{rule="s1"} 1' in metrics
+    c.app.state.close_database()  # type: ignore[attr-defined]
+    with TestClient(create_app(settings), headers=H) as again:  # kept in the alert log
+        assert again.get("/v2/rules/s1").json()["overflow"] == {"count": 1, "last_ms": t}
+    again.app.state.close_database()  # type: ignore[attr-defined]
+
+
+def test_rule_shows_the_count_from_the_dead_letter_topic() -> None:
+    from patternstudio.api.incidents import IncidentReader
+    from patternstudio.runtime.deadletter import encode_incident, incident_record
+
+    reader = IncidentReader("b:9092", "dl", consumer_factory=lambda conf: None)
+    reader.start = lambda: None  # type: ignore[method-assign]  # fed by hand below
+    t = 1_700_000_000_004
+    reader.take(*encode_incident(incident_record("overflow", "s1", "k", t)))
+    app = create_app(Settings(tokens=(TOKEN,)), deployer=FakeDeployer(), incidents=reader)
+    with TestClient(app, headers=H) as c:
+        c.post("/v2/rules", json=_bounded())
+        body = c.get("/v2/rules/s1").json()
+    assert body["overflow"] == {"count": 1, "last_ms": t}

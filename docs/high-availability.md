@@ -948,6 +948,7 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `api` | topics `patternstudio.rules`, `patternstudio.config`, `patternstudio.webhooks` | Read, Write, DescribeConfigs |
 | `api` | topic `patternstudio.events` | Write, DescribeConfigs |
 | `api` | topic `patternstudio.alerts` | Read, DescribeConfigs |
+| `api` | topic `patternstudio.dead-letter` (the overflows of the rules) | Read |
 | `api` | groups with the prefix `patternstudio-api-` | Read |
 | `api` | groups with the prefix `patternstudio-config-` | Describe |
 | `api` | groups with the prefix `patternstudio-rules-` | Describe |

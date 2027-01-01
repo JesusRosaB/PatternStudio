@@ -747,6 +747,32 @@
         "title": "Or",
         "type": "object"
       },
+      "OverflowOut": {
+        "description": "Runs of the rule dropped because a step went over its ``max_run_events`` (R26): how many,\nand the time of the last one (``None`` before the first).",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "last_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Ms"
+          }
+        },
+        "required": [
+          "count",
+          "last_ms"
+        ],
+        "title": "OverflowOut",
+        "type": "object"
+      },
       "Quantifier": {
         "additionalProperties": false,
         "properties": {
@@ -1091,6 +1117,69 @@
         "title": "RuleListOut",
         "type": "object"
       },
+      "RuleOut": {
+        "description": "``GET /v2/rules/{id}``: the stored rule and its overflows (one server: those of its alert\nlog; with Kafka: those in the dead-letter topic of the workers, when the API reads it).",
+        "properties": {
+          "created_at_ms": {
+            "title": "Created At Ms",
+            "type": "integer"
+          },
+          "deploy_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deploy Error"
+          },
+          "deploy_status": {
+            "title": "Deploy Status",
+            "type": "string"
+          },
+          "invalid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalid"
+          },
+          "overflow": {
+            "$ref": "#/components/schemas/OverflowOut"
+          },
+          "rule": {
+            "additionalProperties": true,
+            "title": "Rule",
+            "type": "object"
+          },
+          "updated_at_ms": {
+            "title": "Updated At Ms",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rule",
+          "version",
+          "deploy_status",
+          "deploy_error",
+          "created_at_ms",
+          "updated_at_ms",
+          "invalid",
+          "overflow"
+        ],
+        "title": "RuleOut",
+        "type": "object"
+      },
       "SecretOut": {
         "properties": {
           "previous_valid_until_ms": {
@@ -1330,6 +1419,17 @@
             "title": "Errors",
             "type": "array"
           },
+          "memory_estimate_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Estimate Bytes"
+          },
           "rule": {
             "anyOf": [
               {
@@ -1362,7 +1462,8 @@
           "valid",
           "rule",
           "errors",
-          "warnings"
+          "warnings",
+          "memory_estimate_bytes"
         ],
         "title": "ValidateOut",
         "type": "object"
@@ -3382,6 +3483,7 @@
         "x-patternstudio-scope": "write"
       },
       "get": {
+        "description": "The stored rule. ``overflow``: how often a step of it went over its\n``max_run_events``, which dropped the open sequence, and when last (R26).",
         "operationId": "get_rule_v2_rules__rule_id__get",
         "parameters": [
           {
@@ -3420,7 +3522,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StoredRuleOut"
+                  "$ref": "#/components/schemas/RuleOut"
                 }
               }
             },

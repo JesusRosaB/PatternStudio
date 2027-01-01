@@ -412,7 +412,7 @@ def test_the_rows_of_the_guide_are_what_init_allows() -> None:
         kind = re.sub(r"^(topic|group|transactional id)s", r"\1", resource.partition(" `")[0])
         for user in re.findall(r"`(.+?)`", users):
             said |= {(user, kind, name, operations) for name in re.findall(r"`(.+?)`", resource)}
-    assert said == allowed and len(allowed) == 28
+    assert said == allowed and len(allowed) == 29
     # the workers of the machines without a broker may do what those of the three machines may do
     worker = {rest for user, *rest in allowed if user == "worker" for rest in [tuple(rest)]}
     assert worker == {tuple(rest) for user, *rest in allowed if user == "worker-extra"}

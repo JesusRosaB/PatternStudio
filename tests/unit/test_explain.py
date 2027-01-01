@@ -64,7 +64,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
     ("login_then_success", "en"): (
         'Raises a critical alert when this sequence occurs: 3 or more events from stream `auth` where `status` is equal to "failure", followed by an event from stream `auth` where `status` is equal to "success", with no event from stream `auth` where `status` is equal to "mfa" in between, within 5 minutes, separately for each `user`.',
         (
-            'Step 1: 3 or more events from stream `auth` where `status` is equal to "failure"; each repetition may be separated from the previous one by other events.',
+            'Step 1: 3 or more events from stream `auth` where `status` is equal to "failure"; at most 1000 kept (max_run_events); each repetition may be separated from the previous one by other events.',
             'Step 2: absence of an event from stream `auth` where `status` is equal to "mfa", between the last matched step and the next one.',
             'Step 3: an event from stream `auth` where `status` is equal to "success", after the last matched step (other events may occur in between).',
             "The whole sequence must complete within 5 minutes.",
@@ -75,12 +75,13 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "Events up to 5 seconds late are still accepted.",
             "After a match, overlapping matches are skipped.",
             "After raising an alert, the rule stays silent for 1 minute for the same partition.",
+            "An open sequence at its bounds keeps up to 1001 events: about 1.0 MB per key, with events of 1 KB. One more event in a repeating step drops the sequence: an overflow.",
         ),
     ),
     ("login_then_success", "es"): (
         'Genera una alerta crítica cuando ocurre esta secuencia: 3 o más eventos del stream `auth` donde `status` es igual a "failure", y a continuación un evento del stream `auth` donde `status` es igual a "success", sin ningún evento del stream `auth` donde `status` es igual a "mfa" entre medias, en un plazo de 5 minutos, por separado para cada `user`.',
         (
-            'Paso 1: 3 o más eventos del stream `auth` donde `status` es igual a "failure"; cada repetición puede estar separada de la anterior por otros eventos.',
+            'Paso 1: 3 o más eventos del stream `auth` donde `status` es igual a "failure"; como mucho 1000 (max_run_events); cada repetición puede estar separada de la anterior por otros eventos.',
             'Paso 2: ausencia de un evento del stream `auth` donde `status` es igual a "mfa", entre el último paso emparejado y el siguiente.',
             'Paso 3: un evento del stream `auth` donde `status` es igual a "success", tras el último paso emparejado (pueden ocurrir otros eventos entre medias).',
             "Toda la secuencia debe completarse en un plazo de 5 minutos.",
@@ -91,6 +92,7 @@ GOLDENS: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "Se aceptan eventos con hasta 5 segundos de retraso.",
             "Tras una coincidencia, se omiten las coincidencias solapadas.",
             "Tras generar una alerta, la regla permanece en silencio durante 1 minuto para la misma partición.",
+            "Una secuencia abierta en sus límites guarda hasta 1001 eventos: unos 1,0 MB por clave, con eventos de 1 KB. Un evento más en un paso que se repite descarta la secuencia: un desbordamiento.",
         ),
     ),
     ("rising_temperature", "en"): (
@@ -338,6 +340,9 @@ def test_quantifier_counts(quant: dict[str, Any] | None, en: str, es: str) -> No
     es_loop = (
         "; cada repetición puede estar separada de la anterior por otros eventos" if loop else ""
     )
+    if quant is not None and quant["max"] is None:  # the bound of the run first (R26)
+        en_loop = "; at most 1000 kept (max_run_events)" + en_loop
+        es_loop = "; como mucho 1000 (max_run_events)" + es_loop
     assert explain(_seq([step, _st()]), "en").steps[0] == f"Step 1: {en} from stream `s`{en_loop}."
     assert explain(_seq([step, _st()]), "es").steps[0] == f"Paso 1: {es} del stream `s`{es_loop}."
 

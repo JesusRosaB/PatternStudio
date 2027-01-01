@@ -19,7 +19,7 @@ from patternstudio.api.streams import MAX_FIELDS, FieldType
 from patternstudio.explain import Lang
 from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
 from patternstudio.ir.upgrade import UpgradeError, upgrade
-from patternstudio.ir.validate import RuleValidationError
+from patternstudio.ir.validate import RuleValidationError, run_bounds
 
 RULE_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
 _RULE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -36,6 +36,21 @@ class StoredRuleOut(TypedDict):
     created_at_ms: int
     updated_at_ms: int
     invalid: str | None
+
+
+class OverflowOut(TypedDict):
+    """Runs of the rule dropped because a step went over its ``max_run_events`` (R26): how many,
+    and the time of the last one (``None`` before the first)."""
+
+    count: int
+    last_ms: int | None
+
+
+class RuleOut(StoredRuleOut):
+    """``GET /v2/rules/{id}``: the stored rule and its overflows (one server: those of its alert
+    log; with Kafka: those in the dead-letter topic of the workers, when the API reads it)."""
+
+    overflow: OverflowOut
 
 
 class RuleChangeOut(StoredRuleOut):
@@ -144,7 +159,24 @@ def parse_rule_body(payload: object, settings: Settings) -> tuple[Rule, int | No
         raise _invalid([{"path": "id", "message": "id must match [A-Za-z0-9_.:-]{1,128}"}])
     if rule.id in (".", ".."):  # a browser resolves them in a URL: /v2/rules/.. is /v2
         raise _invalid([{"path": "id", "message": "id must not be '.' or '..'"}])
+    ensure_within_cap(rule, settings)
     return rule, upgraded_from(payload)
+
+
+def ensure_within_cap(rule: Rule, settings: Settings) -> None:
+    """422 ``max_run_events_above_cap`` when a step of ``rule`` states a ``max_run_events`` above
+    the cap of this server (R26)."""
+    cap = settings.max_run_events_cap
+    above = [(path, n) for path, n in run_bounds(rule) if n > cap]
+    if not above:
+        return
+    path, n = above[0]
+    message = f"max_run_events of {path} is {n}, above the cap of this server: {cap}"
+    details = [
+        {"path": p, "message": f"max_run_events of {p} is {m}, above the cap of this server: {cap}"}
+        for p, m in above
+    ]
+    raise ApiError(422, "max_run_events_above_cap", message, cap_details(details))
 
 
 def upgraded_from(payload: Mapping[str, Any]) -> int | None:

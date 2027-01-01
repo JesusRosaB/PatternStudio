@@ -69,7 +69,7 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
             stream=body.stream,
             max_event_bytes=ctx.settings.max_event_bytes,
             max_string_len=ctx.settings.max_event_string_len,
-            max_run_events=ctx.settings.max_run_events,
+            max_run_events_cap=ctx.settings.max_run_events_cap,
             streams=body.streams,
         )
         lang = lang_of(request)

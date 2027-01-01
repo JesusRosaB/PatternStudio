@@ -338,6 +338,7 @@ services:
       - --shared-events-topic=patternstudio.events=default
       - --rules-topic=patternstudio.rules
       - --alerts-topic=patternstudio.alerts
+      - --dead-letter-topic=patternstudio.dead-letter  # the overflows of the rules (R26)
     volumes:
       - *ca
       # one by one, as the worker does: "cp" of a new certificate onto the old file shows in the metric at once.

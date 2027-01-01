@@ -28,7 +28,8 @@ from patternstudio.ir.models import EventNode, PatternNode, Rule
 
 S = TypeVar("S")
 
-DEFAULT_MAX_RUN_EVENTS = 200
+DEFAULT_MAX_RUN_EVENTS_CAP = 10_000
+"""Most events one run of a repeating step may hold, whatever its rule says (R26)."""
 
 logger = logging.getLogger(__name__)
 
@@ -50,20 +51,23 @@ class MatchContext:
     events in its state must keep their ids too (and snapshot/restore them).
 
     ``watermark`` is the engine's current watermark (``None`` before the first one).
-    ``max_run_events`` is the engine option of that name (cap on the events of a sequence run);
-    ``capped`` counts the runs it dropped, by rule id.
+    ``max_run_events_cap`` is the engine option of that name: the ``max_run_events`` of a step
+    is clamped to it. ``capped`` counts the runs dropped at their bound, by rule id, and
+    ``overflowed`` the runs dropped since the engine last set it to 0 (to report overflows).
     """
 
     stats: dict[str, int]
     event_id: EventId = None
     watermark: int | None = None
-    max_run_events: int = DEFAULT_MAX_RUN_EVENTS
+    max_run_events_cap: int = DEFAULT_MAX_RUN_EVENTS_CAP
     capped: dict[str, int] = field(default_factory=dict)
+    overflowed: int = 0
 
     def run_capped(self, rule_id: str, cap: int) -> None:
-        """Count a sequence run dropped at ``cap`` events; log it at most once per rule every ten
-        minutes (in the whole process: a worker has one engine per partition)."""
+        """Count a sequence run dropped at ``cap`` events of one step; log it at most once per rule
+        every ten minutes (in the whole process: a worker has one engine per partition)."""
         self.incr("runs_capped")
+        self.overflowed += 1
         self.capped[rule_id] = self.capped.get(rule_id, 0) + 1
         now = time.monotonic()
         last = _cap_logged.get(rule_id)
@@ -74,8 +78,9 @@ class MatchContext:
         if len(_cap_logged) > _MAX_CAP_LOGGED:
             _cap_logged.pop(next(iter(_cap_logged)), None)
         logger.warning(
-            "rule %r: a sequence reached %d events and was dropped without a match (option "
-            "max_run_events); further drops are only counted (runs_capped)",
+            "rule %r: a step of a sequence reached %d events and the sequence was dropped without "
+            "a match (max_run_events); it is reported as an overflow, and further drops are only "
+            "counted (runs_capped)",
             rule_id,
             cap,
         )

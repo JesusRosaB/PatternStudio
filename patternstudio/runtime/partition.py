@@ -72,7 +72,7 @@ from pydantic import ValidationError
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
 from patternstudio.engine.matcher import build_matcher
-from patternstudio.engine.sequence import MAX_RUN_EVENTS
+from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
 from patternstudio.ir.models import Rule
 from patternstudio.ir.upgrade import UpgradeError, upgrade
 from patternstudio.ir.validate import RuleValidationError, refusal
@@ -165,7 +165,7 @@ class PartitionRuntime:
     a tombstone: it is remembered (not applied to the engine) so a stale older upsert cannot
     create the rule later. ``next_offset`` is the next log offset to read (the caller advances
     it after each processed record). ``strict`` (rule errors raise instead of being isolated)
-    and ``max_run_events`` (cap on the events bound to one sequence run) are passed to the
+    and ``max_run_events_cap`` (the ``max_run_events`` of a rule is clamped to it) are passed to the
     :class:`Engine`; they are construction parameters, never snapshotted, so :meth:`restore`
     takes them again, as ``event_dedup_window_ms`` and ``event_dedup_max_keys`` of
     :attr:`event_dedup`.
@@ -181,7 +181,7 @@ class PartitionRuntime:
         versions: Mapping[str, int] | None = None,
         next_offset: int = 0,
         strict: bool = False,
-        max_run_events: int = MAX_RUN_EVENTS,
+        max_run_events_cap: int = MAX_RUN_EVENTS_CAP,
         event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
         event_dedup_max_keys: int = MAX_KEYS,
     ) -> None:
@@ -201,7 +201,7 @@ class PartitionRuntime:
         self.clock: BrokerClock | None = None  # ``None``: not in broker time
         self._first_advance = False  # something may be due although time stands still
         self.engine = Engine(
-            state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
+            state_ttl_ms=state_ttl_ms, strict=strict, max_run_events_cap=max_run_events_cap
         )
         self.event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)
         self.event_seen_error: str | None = None  # why ``restore`` could not read ``event_seen``
@@ -417,7 +417,7 @@ class PartitionRuntime:
         *,
         versions: Mapping[str, int] | None = None,
         strict: bool = False,
-        max_run_events: int = MAX_RUN_EVENTS,
+        max_run_events_cap: int = MAX_RUN_EVENTS_CAP,
         event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
         event_dedup_max_keys: int = MAX_KEYS,
     ) -> PartitionRuntime:
@@ -445,7 +445,7 @@ class PartitionRuntime:
         The runtime comes back in broker time if the snapshot was taken in it; else asleep if the
         snapshot holds its wall time (module doc, Timers).
 
-        ``strict`` and ``max_run_events`` are engine options, ``event_dedup_window_ms`` and
+        ``strict`` and ``max_run_events_cap`` are engine options, ``event_dedup_window_ms`` and
         ``event_dedup_max_keys`` those of :attr:`event_dedup` (see the constructor; not part of
         ``data``). The seen ids come from ``event_seen`` of the engine snapshot (module doc): when
         they are more than ``event_dedup_max_keys``, the newest are kept and the others count in
@@ -510,7 +510,7 @@ class PartitionRuntime:
             state_ttl_ms,
             next_offset=next_offset,
             strict=strict,
-            max_run_events=max_run_events,
+            max_run_events_cap=max_run_events_cap,
             event_dedup_window_ms=event_dedup_window_ms,
             event_dedup_max_keys=event_dedup_max_keys,
         )

@@ -29,6 +29,7 @@ from patternstudio.api.__main__ import (
     SafeFormatter,
     build_backend,
     build_delivery,
+    build_incidents,
     build_parser,
     build_replica,
     graceful_timeout_s,
@@ -878,3 +879,14 @@ def test_cli_serves_https_with_tls(certs: TestCerts, tmp_path: Path) -> None:
     text = log.read_text(errors="replace")
     assert f"https://127.0.0.1:{port}" in text
     assert not any(line in text for line in _key_lines(certs.key))
+
+
+def test_the_dead_letter_topic_gives_a_reader_of_the_overflows() -> None:
+    parser = build_parser()
+    assert build_incidents(parser.parse_args(["serve", "--bootstrap", "k:9092"])) is None
+    reader = build_incidents(
+        parser.parse_args(["serve", "--bootstrap", "k:9092", "--dead-letter-topic", "dl"])
+    )
+    assert reader is not None and reader.topic == "dl"
+    with pytest.raises(ValueError, match="needs --bootstrap"):
+        build_incidents(parser.parse_args(["serve", "--embedded", "--dead-letter-topic", "dl"]))

@@ -49,6 +49,13 @@ the log already is not published again. At the start the buffer is filled with t
 of the log, and ``seq`` goes on from the log. :meth:`EmbeddedBackend.stop` writes what is left;
 :meth:`EmbeddedBackend.flush` does it at once.
 
+**Run bounds** (R26, P13). A run of a rule that goes over the ``max_run_events`` of a step
+(clamped to ``max_run_events_cap``) is dropped and reported: it counts in
+``info()["run_overflow_by_rule"]`` and, with the alert log, is written there as an incident of
+kind ``overflow`` (``{"kind", "rule_id", "key", "ts_ms"}``, in a table of its own, through the
+writer, after the alerts before it). :meth:`EmbeddedBackend.incident_counts` gives the count and
+the last time of a rule: from the log, which keeps them across a restart, or else since the start.
+
 **Engine snapshot** (``snapshots``, one server with ``--db``, R23). Every ``snapshot_interval_s``
 (5 s) the watermark thread writes the engine state (open windows, sequences, cooldowns, the
 watermark) to the ``engine_snapshot`` row, compressed, in one transaction; only when the state
@@ -106,11 +113,12 @@ from patternstudio.api.backend import BackendError, IngestResult, Rejection
 from patternstudio.api.fairlock import FairLock
 from patternstudio.api.limits import MAX_STRING_LEN, regex_field_too_long, regex_fields_of
 from patternstudio.api.store import EngineSnapshot
-from patternstudio.engine.engine import Engine
+from patternstudio.engine.engine import Engine, Overflow
 from patternstudio.engine.match import Match
-from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import Clock, SystemClock
+from patternstudio.runtime.deadletter import incident_record
 from patternstudio.runtime.decode import (
     DEFAULT_MAX_FUTURE_SKEW_MS,
     DecodeError,
@@ -143,6 +151,8 @@ RETRY_S = 1.0
 WRITER_THREAD = "patternstudio-alert-log"
 SNAPSHOT_COMPRESSION = 1
 """zlib level of the snapshot: fast, and most of the bytes of a JSON state go."""
+MAX_OVERFLOW_RULES = 1024
+"""Rules whose overflows are counted in memory; the one that overflowed longest ago goes first."""
 EVENT_DEDUP_FIELD = "event_dedup"
 """The field of the snapshot that holds the seen state of resent events, next to the engine's."""
 
@@ -161,7 +171,8 @@ class AlertWriter:
         self._log = alert_log
         self._buffer = buffer
         self._cond = threading.Condition()
-        self._pending: deque[dict[str, Any]] = deque()  # by ``_cond``
+        # alerts, and incidents as ``(record,)``; by ``_cond``
+        self._pending: deque[dict[str, Any] | tuple[dict[str, Any]]] = deque()
         self._arrived: deque[float] = deque()  # when each pending alert came, by ``_cond``
         self._due = False  # the producer is done for now: write without waiting
         self._stopping = False
@@ -182,9 +193,16 @@ class AlertWriter:
             buffer.publish(alert, seq=seq)
 
     def add(self, alert: dict[str, Any]) -> None:
+        self._add(alert)
+
+    def add_incident(self, record: dict[str, Any]) -> None:
+        """An incident for the log (module doc, Run bounds); never published."""
+        self._add((record,))
+
+    def _add(self, item: dict[str, Any] | tuple[dict[str, Any]]) -> None:
         with self._cond:
             self._arrived.append(time.monotonic())
-            self._pending.append(alert)
+            self._pending.append(item)
             self.added += 1
             if len(self._pending) in (1, BATCH_MAX):  # a batch begins, or is full
                 self._cond.notify_all()
@@ -195,6 +213,10 @@ class AlertWriter:
             if self._pending:
                 self._due = True
                 self._cond.notify_all()
+
+    def incident_counts(self, kind: str, rule_id: str) -> tuple[int, int | None]:
+        """Those of the log (:meth:`SqliteAlertLog.incident_counts`)."""
+        return self._log.incident_counts(kind, rule_id)
 
     @property
     def pending(self) -> int:
@@ -280,8 +302,13 @@ class AlertWriter:
                 self._due = bool(self._pending) and self._due
             if not batch:
                 return True
+            alerts = [item for item in batch if isinstance(item, dict)]
+            incidents = [item[0] for item in batch if isinstance(item, tuple)]
             try:
-                seqs = self._log.append_many(batch)
+                if incidents:
+                    seqs = self._log.append_many(alerts, incidents)
+                else:
+                    seqs = self._log.append_many(alerts)
             except Exception as exc:  # noqa: BLE001 - kept and tried again
                 with self._cond:
                     self._pending.extendleft(reversed(batch))
@@ -292,7 +319,7 @@ class AlertWriter:
             with self._cond:
                 if not self.lost:  # after a loss, the alerts before are not all written
                     self._settled += count
-            for alert, seq in zip(batch, seqs, strict=True):
+            for alert, seq in zip(alerts, seqs, strict=True):
                 if seq > self._buffer.latest_seq:
                     self._buffer.publish(alert, seq=seq)
                 else:  # its ``match_id`` is in the log already
@@ -319,7 +346,7 @@ class EmbeddedBackend:
         ingest_budget_s: float = 5.0,
         state_ttl_ms: int | None = None,
         max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
-        max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
+        max_run_events_cap: int = DEFAULT_MAX_RUN_EVENTS_CAP,
         boot: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         alert_log: SqliteAlertLog | None = None,
@@ -353,7 +380,7 @@ class EmbeddedBackend:
         # order. The two locks below are only ever held for a few operations, and may be taken
         # while holding this one, never the reverse.
         self._lock = FairLock()
-        self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events=max_run_events)
+        self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events_cap=max_run_events_cap)
         self._event_seq = 0
         self._event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)  # by ``_lock``
         self._applied: dict[str, str] = {}  # the rules the engine runs, as JSON; by ``_lock``
@@ -377,6 +404,7 @@ class EmbeddedBackend:
         )
         self._engine_stats = dict(self._engine.stats)  # copy taken after each engine step
         self._runs_capped: dict[str, int] = {}  # likewise, by rule id
+        self._overflows: dict[str, tuple[int, int]] = {}  # rule id -> count, last; by counters
         self._snapshots = snapshots
         self._snapshot_interval_s = snapshot_interval_s
         self._changed = False  # the engine state changed since the last snapshot; by ``_lock``
@@ -766,6 +794,8 @@ class EmbeddedBackend:
             return "event could not be processed"  # not seen: a resend runs it again
         if seen_id is not None:
             self._event_dedup.seen(seen_id, now_ms)
+        for overflow in self._engine.take_overflows():
+            self._overflowed(overflow)
         try:
             self._publish(matches)
         except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
@@ -773,6 +803,28 @@ class EmbeddedBackend:
             log.error("event processing failed: %s", type(exc).__name__)
             return "event could not be processed"
         return None
+
+    def _overflowed(self, overflow: Overflow) -> None:
+        """Report a run dropped at its bound (module doc, Run bounds)."""
+        with self._counters_lock:
+            count, _ = self._overflows.pop(overflow.rule_id, (0, 0))
+            self._overflows[overflow.rule_id] = (count + 1, overflow.ts_ms)  # newest last
+            if len(self._overflows) > MAX_OVERFLOW_RULES:
+                del self._overflows[next(iter(self._overflows))]
+        if self._writer is not None:
+            self._writer.add_incident(incident_record("overflow", *overflow))
+
+    def incident_counts(self, rule_id: str, kind: str = "overflow") -> tuple[int, int | None]:
+        """How many incidents of ``kind`` the rule had, and the time of the last one (module doc,
+        Run bounds). With the alert log those that it keeps, else those since the start."""
+        writer = self._writer
+        if writer is not None:
+            return writer.incident_counts(kind, rule_id)
+        if kind != "overflow":
+            return 0, None
+        with self._counters_lock:
+            found = self._overflows.get(rule_id)
+        return (0, None) if found is None else found
 
     def note_rejected(self, count: int) -> None:
         """Count events the API rejected before calling :meth:`ingest`."""
@@ -792,6 +844,7 @@ class EmbeddedBackend:
                 for name in ("engine_snapshots_written", "engine_snapshot_failures")
             }
             runs_capped = dict(self._runs_capped)
+            overflows = {rule_id: count for rule_id, (count, _) in self._overflows.items()}
         writer = {}
         if self._writer is not None:
             writer = {
@@ -806,6 +859,7 @@ class EmbeddedBackend:
             **counters,
             "late_dropped": engine_stats["late_dropped"],
             "runs_capped_by_rule": runs_capped,
+            "run_overflow_by_rule": overflows,
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
             "engine": engine_stats,

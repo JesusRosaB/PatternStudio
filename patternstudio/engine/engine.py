@@ -97,9 +97,10 @@ import copy
 import heapq
 import itertools
 import json
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from patternstudio.engine import composite, sequence, window  # noqa: F401  (register matchers)
 from patternstudio.engine import threshold_index as _threshold_index
@@ -113,7 +114,7 @@ from patternstudio.engine.matcher import (
     expiry_margin,
 )
 from patternstudio.engine.predicates import Compiled
-from patternstudio.engine.sequence import MAX_RUN_EVENTS
+from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
 from patternstudio.engine.threshold_index import ThresholdIndex, event_number
 from patternstudio.ir.models import Rule
 from patternstudio.ir.upgrade import upgrade
@@ -135,6 +136,35 @@ _SCALARS = (str, int, float, bool)
 
 AddResult = Literal["added", "replaced", "kept"]
 """What :meth:`Engine.add_rule` did."""
+
+MAX_PENDING_OVERFLOWS = 1024
+"""Overflows kept until :meth:`Engine.take_overflows`; older ones are forgotten (still counted)."""
+
+MAX_KEY_TEXT = 1000
+"""Longest :func:`key_text`."""
+
+
+class Overflow(NamedTuple):
+    """A run of ``rule_id`` in the partition ``key`` (:func:`key_text`) was dropped at its bound by
+    the event of time ``ts_ms`` (R26). Runs that one event drops in one partition are one
+    overflow."""
+
+    rule_id: str
+    key: str
+    ts_ms: int
+
+
+def key_text(key: tuple[Any, ...]) -> str:
+    """A partition key as text: ``""`` without ``partition_by``, the value itself for one text
+    value, else the JSON list of the values; at most :data:`MAX_KEY_TEXT` characters."""
+    if not key:
+        return ""
+    if len(key) == 1 and isinstance(key[0], str):
+        text = key[0]
+    else:
+        text = json.dumps(list(key), separators=(",", ":"), default=str)
+    return text[:MAX_KEY_TEXT]
+
 
 STAT_NAMES = ("events", "matches", "late_dropped", "evicted_partitions", "rule_errors")
 """Counters every engine's ``stats`` holds (starting at 0); ``restore`` adds any missing one."""
@@ -428,12 +458,14 @@ class Engine:
         *,
         strict: bool = False,
         quarantine_after: int = 3,
-        max_run_events: int = MAX_RUN_EVENTS,
+        max_run_events_cap: int = MAX_RUN_EVENTS_CAP,
     ) -> None:
         if type(quarantine_after) is not int or quarantine_after <= 0:
             raise ValueError(f"quarantine_after must be a positive int, got {quarantine_after!r}")
-        if type(max_run_events) is not int or max_run_events <= 0:
-            raise ValueError(f"max_run_events must be a positive int, got {max_run_events!r}")
+        if type(max_run_events_cap) is not int or max_run_events_cap <= 0:
+            msg = f"max_run_events_cap must be a positive int, got {max_run_events_cap!r}"
+            raise ValueError(msg)
+        self.max_run_events_cap = max_run_events_cap
         self.state_ttl_ms = state_ttl_ms
         self.strict = bool(strict)
         self.quarantine_after = quarantine_after
@@ -457,7 +489,8 @@ class Engine:
         self.steady_clock = False
         self.stats: dict[str, int] = dict.fromkeys(STAT_NAMES, 0)
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
-        self._ctx = MatchContext(self.stats, max_run_events=max_run_events)
+        self._ctx = MatchContext(self.stats, max_run_events_cap=max_run_events_cap)
+        self._overflows: deque[Overflow] = deque(maxlen=MAX_PENDING_OVERFLOWS)
 
     # ------------------------------------------------------------------ rules
     def add_rule(self, rule: Rule) -> AddResult:
@@ -531,6 +564,15 @@ class Engine:
     def runs_capped_by_rule(self) -> dict[str, int]:
         """``stats["runs_capped"]`` by rule id, since this engine was built (not in snapshots)."""
         return dict(self._ctx.capped)
+
+    def take_overflows(self) -> list[Overflow]:
+        """The overflows since the last call (at most :data:`MAX_PENDING_OVERFLOWS`, the newest),
+        oldest first; whoever reports them calls this after each event."""
+        if not self._overflows:
+            return []
+        taken = list(self._overflows)
+        self._overflows.clear()
+        return taken
 
     def has_pending_deadlines(self) -> bool:
         """True when some partition slot has a live scheduled deadline (``slot.armed``).
@@ -660,6 +702,7 @@ class Engine:
                 last = slot.last_match_ts
                 if last is not None and last > ts_ms and entry.time_semantics != "event":
                     slot.last_match_ts = ts_ms  # time stepped back: do not wait for it to return
+            self._ctx.overflowed = 0
             try:
                 raw = matcher.on_event(slot.state, event, ts_ms, stream, self._ctx)
             except Exception:  # isolate: a faulty rule must not break the others
@@ -667,6 +710,8 @@ class Engine:
                     raise
                 self._ctx.incr("rule_errors")
                 raw = []
+            if self._ctx.overflowed:
+                self._overflows.append(Overflow(rule_id, key_text(key), event_ts))
             emitted = self._emit(rule, key, slot, raw)
             if emitted:
                 hits.append((pos, emitted))

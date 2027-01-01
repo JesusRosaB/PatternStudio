@@ -109,11 +109,16 @@ def test_cli_event_time_and_cadence_options() -> None:
     with pytest.raises(SystemExit):
         _args("--events", "t=s", "--strict")
     assert config.state_ttl_ms == 60000
-    assert config.max_run_events == 200
+    assert config.max_run_events_cap == 10_000
     assert config.max_future_skew_ms == 3_600_000
     skewed = build_config(_args("--events", "t=s", "--max-future-skew-ms", "0"))
     assert skewed.max_future_skew_ms == 0
-    assert build_config(_args("--events", "t=s", "--max-run-events", "50")).max_run_events == 50
+    capped = build_config(_args("--events", "t=s", "--max-run-events-cap", "50"))
+    assert capped.max_run_events_cap == 50
+    # the spelling of 2.1 is a prefix of the new option, so it sets the cap: rules are clamped to
+    # it (and that is logged), which keeps what a 2.1 command line asked for
+    old = build_config(_args("--events", "t=s", "--max-run-events", "50"))
+    assert old.max_run_events_cap == 50
     assert args.metrics_port == 9100
     same = _args("--events", "t=s", "--event-time", "--max-out-of-orderness-ms", "250")
     assert build_config(same).watermark == EventTimeWatermark(max_out_of_orderness_ms=250)

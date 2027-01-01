@@ -18,6 +18,7 @@ import { useCan } from "../state/session";
 import { trial } from "../state/trial";
 import { href, navigate, type Route, useLeaveGuard } from "../state/route";
 import { Badge, Button, ButtonLink, Card, Dialog, EmptyState, Loading, Notice, PageHeader, Segmented } from "../ui";
+import { RuleBounds } from "./RuleBounds";
 
 const pathOf = (id: string) => `/v2/rules/${encodeURIComponent(id)}`;
 
@@ -457,6 +458,7 @@ function Workspace({ doc, newer }: { doc: Draft; newer: StoredRule | null }) {
       </div>
       <div className="stack">
         {!write && <Notice icon="key">{t("editor.readOnly")}</Notice>}
+        {base && <RuleBounds id={base.id} rule={rule} />}
         {theirs && base && (
           <Notice
             tone={conflict ? "danger" : "warning"}

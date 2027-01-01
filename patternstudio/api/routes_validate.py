@@ -13,6 +13,7 @@ from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.schemas import parse_rule_body, with_upgrade
 from patternstudio.api.templates import build_templates
+from patternstudio.explain import memory_estimate_bytes
 
 
 class ValidateOut(TypedDict):
@@ -20,6 +21,9 @@ class ValidateOut(TypedDict):
     rule: dict[str, Any] | None
     errors: list[dict[str, str]]
     warnings: list[str]
+    # R26: one open sequence per key at the bounds of its steps, with events of 1 KB; None for a
+    # rule without a repeating step without max, or an invalid one
+    memory_estimate_bytes: int | None
     upgraded_from: NotRequired[int]
 
 
@@ -40,7 +44,13 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
 
         def refused(errors: list[dict[str, str]]) -> ValidateOut:
             errors = translate_details(errors, lang)
-            return {"valid": False, "rule": None, "errors": errors, "warnings": []}
+            return {
+                "valid": False,
+                "rule": None,
+                "errors": errors,
+                "warnings": [],
+                "memory_estimate_bytes": None,
+            }
 
         try:
             rule, upgraded = parse_rule_body(payload, ctx.settings)
@@ -54,6 +64,7 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
             "rule": rule.model_dump(mode="json"),
             "errors": [],
             "warnings": [translate(w, lang) for w in rule_warnings(rule, ctx.streams, ctx.backend)],
+            "memory_estimate_bytes": memory_estimate_bytes(rule),
         }
         return with_upgrade(out, upgraded)
 

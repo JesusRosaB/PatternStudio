@@ -621,3 +621,18 @@ def test_the_alert_writer_has_metrics(tmp_path: Path) -> None:
     assert "patternstudio_alert_log_pending 0" in text
     assert "patternstudio_alert_log_write_failures_total 0" in text
     assert "patternstudio_alert_repeats_dropped_total 0" in text
+
+
+def test_an_incident_takes_no_seq_of_the_alerts(tmp_path: Path) -> None:
+    """R26: the overflows are kept in the alert log, apart: a hole in ``seq`` would read as a lost
+    alert to the stream and the webhooks."""
+    log = SqliteAlertLog(connect(str(tmp_path / "log.db")), max_rows=2)
+    overflow = {"kind": "overflow", "rule_id": "r", "key": "k", "ts_ms": 5}
+    assert log.append_many([{"match_id": "m1", "rule_id": "r"}]) == [1]
+    assert log.append_many([], [overflow, {**overflow, "ts_ms": 7}, {**overflow, "ts_ms": 6}]) == []
+    assert log.append_many([{"match_id": "m2", "rule_id": "r"}], [overflow]) == [2]
+    assert [a["seq"] for a in log.read(0, 10)] == [1, 2] and log.newest() == 2
+    assert log.incident_counts("overflow", "r") == (2, 6)  # the newest 2 are kept
+    assert log.incident_counts("overflow", "other") == (0, None)
+    assert log.incident_counts("state_shed", "r") == (0, None)
+    log.close()

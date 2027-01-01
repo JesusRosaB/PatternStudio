@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -249,3 +251,138 @@ def test_two_workers_one_killed_alerts_union_is_exact(tmp_path: Path) -> None:
         _delete_topics([topics["events"], topics["rules"], topics["alerts"]])
     if sys.platform != "win32":
         assert procs[1].returncode == 0, (tmp_path / "w2.log").read_text(errors="replace")
+
+
+def _metrics_text(port: int) -> str:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as r:
+            return str(r.read().decode())
+    except OSError:
+        return ""
+
+
+def _step(t: str, **quantifier: Any) -> dict[str, Any]:
+    where = {"kind": "cmp", "field": "t", "op": "==", "value": t}
+    step: dict[str, Any] = {"event": {"kind": "event", "alias": t.lower(), "where": where}}
+    if quantifier:
+        step["quantifier"] = {"min": 1, "max": None, **quantifier}
+    return step
+
+
+def test_a_run_over_its_bound_is_an_overflow_in_the_dead_letter_topic(tmp_path: Path) -> None:
+    """R26: a run of 1 001 events overflows a bound of 1 000; the dead-letter topic, the metric of
+    the worker and ``GET /v2/rules/{id}`` of an API with ``--dead-letter-topic`` all show it."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from patternstudio.api.app import create_app
+    from patternstudio.api.incidents import IncidentReader
+    from patternstudio.api.kafka_backend import KafkaBackend
+    from patternstudio.api.settings import Settings
+    from patternstudio.runtime.deadletter import INCIDENT_HEADER
+
+    run = uuid.uuid4().hex[:8]
+    topics = {
+        "events": f"ps-it-events-{run}",
+        "rules": f"ps-it-rules-{run}",
+        "alerts": f"ps-it-alerts-{run}",
+        "dead": f"ps-it-dead-{run}",
+        "group": f"ps-it-group-{run}",
+    }
+    _create_topics(
+        {
+            topics["events"]: (1, {}),
+            topics["rules"]: (1, {"cleanup.policy": "compact"}),
+            topics["alerts"]: (1, {}),
+            topics["dead"]: (1, {}),
+        }
+    )
+    rule = {
+        "ir_version": 3,
+        "id": "ov",
+        "name": "ov",
+        "partition_by": ["k"],
+        "pattern": {
+            "kind": "sequence",
+            "steps": [_step("S"), _step("R", max_run_events=1000), _step("E")],
+        },
+    }
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    backend = KafkaBackend(
+        BOOTSTRAP,
+        events_topic=topics["events"],
+        rules_topic=topics["rules"],
+        alerts_topic=topics["alerts"],
+        event_key_fields=("k",),
+    )
+    reader = IncidentReader(BOOTSTRAP, topics["dead"], poll_s=0.2, retry_s=1.0, refresh_s=2.0)
+    token = "integration-token"
+    app = create_app(
+        Settings(tokens=(token,), db_path=str(tmp_path / "api.db")),
+        backend=backend,
+        incidents=reader,
+    )
+    procs: list[subprocess.Popen[bytes]] = []
+    producer = _Producer()
+    try:
+        with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as api:
+            assert api.post("/v2/rules", json=rule).status_code == 201
+            procs.append(
+                _worker(
+                    "w1", topics, tmp_path / "state", tmp_path,
+                    "--dead-letter-topic", topics["dead"],
+                    "--metrics-host", "127.0.0.1", "--metrics-port", str(port),
+                    "--metrics-interval-ms", "200",
+                )
+            )  # fmt: skip
+            events = [("S", 0), *(("R", i) for i in range(1, 1002))]
+            for t, n in events:
+                producer.send(topics["events"], b"k1", json.dumps({"t": t, "k": "k1", "n": n}).encode())  # fmt: skip
+            producer.flush()
+            line = 'patternstudio_run_overflow_total{rule="ov"} 1'
+            end = time.monotonic() + DEADLINE_S
+            while time.monotonic() < end and line not in _metrics_text(port):
+                assert procs[0].poll() is None, "the worker died"
+                time.sleep(0.5)
+            assert line in _metrics_text(port)
+            # the record in the dead-letter topic
+            c = ck.Consumer({"bootstrap.servers": BOOTSTRAP, "group.id": f"it-dead-{run}",
+                             "auto.offset.reset": "earliest", "enable.auto.commit": False})  # fmt: skip
+            c.subscribe([topics["dead"]])
+            found: list[dict[str, Any]] = []
+            end = time.monotonic() + DEADLINE_S
+            try:
+                while time.monotonic() < end and not found:
+                    msg = c.poll(0.5)
+                    if msg is None or msg.error():
+                        continue
+                    headers = dict(msg.headers() or [])
+                    assert headers.get(INCIDENT_HEADER) == b"overflow"
+                    assert msg.key() == b"ov"
+                    found.append(json.loads(msg.value()))
+            finally:
+                c.close()
+            assert [(r["kind"], r["rule_id"], r["key"]) for r in found] == [
+                ("overflow", "ov", "k1")
+            ]
+            # the field of the rule
+            end = time.monotonic() + DEADLINE_S
+            body: dict[str, Any] = {}
+            while time.monotonic() < end:
+                body = api.get("/v2/rules/ov").json()
+                if body["overflow"]["count"]:
+                    break
+                time.sleep(0.5)
+            assert body["overflow"] == {"count": 1, "last_ms": found[0]["ts_ms"]}
+            assert reader.unreadable == 0
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        _delete_topics([topics["events"], topics["rules"], topics["alerts"], topics["dead"]])

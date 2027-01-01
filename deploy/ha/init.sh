@@ -156,6 +156,7 @@ allow worker,worker-extra Write --transactional-id patternstudio-worker-state- -
 allow api Read,Write,DescribeConfigs --topic $topic.rules --topic $topic.config --topic $topic.webhooks
 allow api Write,DescribeConfigs --topic $topic.events
 allow api Read,DescribeConfigs --topic $topic.alerts
+allow api Read --topic $topic.dead-letter  # the overflows of the rules (R26)
 allow api Read --group patternstudio-api- --resource-pattern-type prefixed  # the one of the webhooks too
 allow api Describe --group patternstudio-config- --resource-pattern-type prefixed
 allow api Describe --group patternstudio-rules- --resource-pattern-type prefixed

@@ -239,6 +239,26 @@ def named_events(steps: Iterable[Step]) -> int:
     return total
 
 
+def run_bounds(rule: Rule) -> list[tuple[str, int]]:
+    """The ``max_run_events`` of every repeating step without ``max`` in ``rule`` (R26), with its
+    path in the document, in document order."""
+    found: list[tuple[str, int]] = []
+    nodes: list[tuple[PatternNode, str]] = [(rule.pattern, "pattern")]
+    while nodes:
+        node, path = nodes.pop()
+        if isinstance(node, SequenceNode):
+            for i, step in enumerate(node.steps):
+                q = step.quantifier
+                if step.mode == "match" and q is not None and q.max_run_events is not None:
+                    at = f"{path}.steps.{i}.quantifier.max_run_events"
+                    found.append((at, q.max_run_events))
+        elif isinstance(node, (AllOf, AnyOf)):
+            nodes.extend((item, f"{path}.items.{i}") for i, item in enumerate(node.items))
+    return sorted(
+        found, key=lambda item: [int(p) if p.isdigit() else p for p in item[0].split(".")]
+    )
+
+
 def _check_quantifier(q: Quantifier, scope: set[str], path: str) -> None:
     if q.min < 0:
         raise RuleValidationError("quantifier min must be >= 0", path=f"{path}.min")
@@ -255,6 +275,10 @@ def _check_quantifier(q: Quantifier, scope: set[str], path: str) -> None:
         if q.max_run_events < 1:
             raise RuleValidationError(
                 "quantifier max_run_events must be >= 1", path=f"{path}.max_run_events"
+            )
+        if q.max_run_events < q.min:
+            raise RuleValidationError(
+                "quantifier max_run_events must be at least min", path=f"{path}.max_run_events"
             )
     _check_pred(q.until, scope, "a quantifier 'until'", f"{path}.until")
 

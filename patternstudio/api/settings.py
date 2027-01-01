@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from patternstudio.api.scopes import parse_tokens, read_token_file, token_items, tokens_of
-from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP
 from patternstudio.nl.gemini import DEFAULT_MODEL as DEFAULT_AI_MODEL
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
 
@@ -31,7 +31,7 @@ _AT_LEAST_1 = (
     "alert_log_max",
     "max_connections",
     "keep_alive_s",
-    "max_run_events",
+    "max_run_events_cap",
 )
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -93,8 +93,9 @@ class Settings:
     state_ttl_ms: int | None = None  # embedded engine: drop partitions idle for this long
     # embedded engine: reject events whose time is further ahead of the clock than this
     max_future_skew_ms: int = DEFAULT_MAX_FUTURE_SKEW_MS
-    # embedded engine and dry-run: most events one open sequence of a rule without a ``max`` holds
-    max_run_events: int = DEFAULT_MAX_RUN_EVENTS
+    # R26: a rule may state a max_run_events up to this (else 422 max_run_events_above_cap); the
+    # embedded engine and dry-run clamp a larger one (a rule stored under a higher cap) to it
+    max_run_events_cap: int = DEFAULT_MAX_RUN_EVENTS_CAP
     # Kafka backend: the event fields that make the message key. A rule runs only if its
     # partition_by contains all of them; () gives every event one constant key (one partition,
     # so one worker does all the matching) and then only rules without partition_by run.
@@ -233,6 +234,11 @@ class Settings:
                 raise ValueError(f"{p + name} must be a finite number > 0")
             return value
 
+        if env.get(p + "MAX_RUN_EVENTS", "").strip():
+            raise ValueError(
+                f"{p}MAX_RUN_EVENTS is gone: each rule states its max_run_events now, and "
+                f"{p}MAX_RUN_EVENTS_CAP is the most that a rule may state"
+            )
         max_conc = num("DRYRUN_MAX_CONCURRENT", d.dryrun_max_concurrent)
         if max_conc < 1:
             raise ValueError(f"{p}DRYRUN_MAX_CONCURRENT must be >= 1")
@@ -268,7 +274,7 @@ class Settings:
             ingest_timeout_s=seconds("INGEST_TIMEOUT_S", d.ingest_timeout_s),
             state_ttl_ms=ttl,
             max_future_skew_ms=skew,
-            max_run_events=num("MAX_RUN_EVENTS", d.max_run_events),
+            max_run_events_cap=num("MAX_RUN_EVENTS_CAP", d.max_run_events_cap),
             event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),
             secret_key_file=env.get(p + "SECRET_KEY_FILE", "").strip(),

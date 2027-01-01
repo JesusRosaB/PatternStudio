@@ -978,16 +978,24 @@ with longer limits, had none. This was one fast computer. The run of 24 h on thr
   are not tied to a record, so they are never poisonable: the partition is reset and blocked with
   backoff until the rule is fixed or removed.
 - **Sequence bounds.** One partition key of a rule holds at most 1000 open runs (the oldest are dropped,
-  `engine_runs_evicted`), and one run of a sequence with an **unbounded** step (`"max": null`)
-  binds at most `--max-run-events` events (default 200, or as many as its quantifiers name if that is
-  more). A run that would bind one more is **dropped without a match**, counted in `engine_runs_capped`
-  and `engine_rule_runs_capped{rule="..."}`, and logged with the rule's name (at most every ten minutes
-  per rule). With `A, one or more B, C`, a C that comes after 250 B's is missed at the default. If that
-  many events are normal, raise the option, or give the step a `max` that covers them: a sequence in
-  which every step has a `max` is never cut (its maxima may add up to 1000; a rule with more is
-  refused). A `within_ms` or an `until` helps only if it ends the sequence before it has that many events.
+  `engine_runs_evicted`), and a repeating step without a maximum (`"max": null`) holds at most the
+  `max_run_events` that its rule states (default 1000; 2.1 had 200 for every rule), clamped to
+  `--max-run-events-cap` (10 000, logged once per rule when it clamps). A run that would bind one more
+  to that step is **dropped without a match**: an **overflow**. It is counted in `engine_runs_capped`,
+  `engine_rule_runs_capped{rule="..."}` and `run_overflow{rule="..."}` (Prometheus
+  `patternstudio_run_overflow_total`), logged with the rule's name (at most every ten minutes per
+  rule), and written to the `--dead-letter-topic` as a JSON record
+  `{"kind": "overflow", "rule_id": "...", "key": "...", "ts_ms": ...}` with the header
+  `patternstudio-incident: overflow` (`key` is the value of `partition_by`: the text itself for one
+  text value, else a JSON list, `""` without it; `ts_ms` the time of the event). An API started with
+  the same `--dead-letter-topic` shows the count and the last time on the rule. An event read again
+  after a takeover overflows again and is written again; the API counts it once. With `A, one or more
+  B, C`, a C that comes after 1 001 B's is missed at the default. If that many events are normal,
+  raise the rule's `max_run_events`, or give the step a `max` that covers them: a sequence in which
+  every step has a `max` is never cut (its maxima may add up to 1000; a rule with more is refused). A
+  `within_ms` or an `until` helps only if it ends the sequence before it has that many events.
   The cost of long runs: with
-  `skip: "no_skip"` a rule such as "one or more B" emits up to `max-run-events` alerts per event, each
+  `skip: "no_skip"` a rule such as "one or more B" emits up to `max_run_events` alerts per event, each
   with up to that many events. In one measurement that took 5.5 ms per event and 0.65 MB of snapshot per
   partition key at 200, and 108 ms and 16 MB at 1000.
 - **Memory bounds.** `MemoryDeadLetter` keeps at most 10 000 records by default (oldest dropped);
@@ -1165,7 +1173,7 @@ a stream whose name no record can carry (letters, digits, `_`, `.` and `-`, at m
 same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
-`--state-ttl-ms`, `--max-run-events` (200), `--event-dedup-window-ms` (600000) and `--event-dedup-max-keys` (200000)
+`--state-ttl-ms`, `--max-run-events-cap` (10000), `--event-dedup-window-ms` (600000) and `--event-dedup-max-keys` (200000)
 ([Resent events](#resent-events)), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
 `--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
@@ -1313,6 +1321,7 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | Worker and API, better with, on three or more brokers | every topic they use | DescribeConfigs: without it nobody checks that the topics [survive a lost broker](#topics-and-a-lost-broker), and the log warns |
 | API | rules topic, events topics | Write |
 | API | alerts topic | Read |
+| API with `--dead-letter-topic` | dead-letter topic (the overflows of the rules) | Read |
 | API | groups with the prefix `patternstudio-api-` | Read |
 | API with `--config-topic` | config topic, rules topic | Read, Write |
 | API with `--config-topic` | webhooks topic | Read, Write |
@@ -1407,7 +1416,7 @@ start.
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
   `process_memory_limit_bytes` (see [Capacity](#capacity)), `topics_not_durable` ([Topics and a lost broker](#topics-and-a-lost-broker)), `rules`,
   `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
-  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `engine_state_size`, per
+  `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `run_overflow` (label `rule`, a counter), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,
   `state_save_failures`, `state_saved_bytes`, `state_loads`, `state_hung_calls`.
 - Of the certificates: `certificate_days_left` (label `file`: each file of `ssl.ca.location`, `ssl.certificate.location` and

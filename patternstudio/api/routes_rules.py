@@ -24,8 +24,10 @@ from patternstudio.api.messages import lang_of, translate
 from patternstudio.api.schemas import (
     RuleChangeOut,
     RuleId,
+    RuleOut,
     StoredRuleOut,
     VersionOut,
+    ensure_within_cap,
     parse_rule_body,
     stored_out,
     with_upgrade,
@@ -156,10 +158,20 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             stored = ctx.store.get(rule_id)
         return _explain_out(explain(stored.rule, lang))
 
-    @router.get("/rules/{rule_id}", response_model=StoredRuleOut, dependencies=reads)
-    def get_rule(rule_id: RuleId) -> StoredRuleOut:
+    @router.get("/rules/{rule_id}", response_model=RuleOut, dependencies=reads)
+    def get_rule(rule_id: RuleId) -> RuleOut:
+        """The stored rule. ``overflow``: how often a step of it went over its
+        ``max_run_events``, which dropped the open sequence, and when last (R26)."""
         with store_errors():
-            return stored_out(ctx.store.get(rule_id))
+            stored = stored_out(ctx.store.get(rule_id))
+        count, last_ms = 0, None
+        counts = ctx.incident_counts
+        if counts is not None:
+            try:
+                count, last_ms = counts(rule_id, "overflow")
+            except Exception as exc:  # noqa: BLE001 - the rule is still shown
+                log.error("overflow count of rule unavailable: %s", type(exc).__name__)
+        return {**stored, "overflow": {"count": count, "last_ms": last_ms}}
 
     def _ensure_unchanged(
         rules: RuleStore, rule: Rule, version: int | None, updated_at_ms: int | None
@@ -294,6 +306,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             # restore the rule body only: the current enabled flag is kept
             rule = old.rule.model_copy(update={"enabled": enabled}, deep=True)
             ensure_safe_regex(rule, ctx.settings)
+            ensure_within_cap(rule, ctx.settings)
             if rule.enabled:
                 ensure_runnable(ctx, rule)
             with store_errors():

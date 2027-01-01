@@ -91,11 +91,12 @@ Semantics (Task 7; ``mode="not"`` steps, deadlines and expiry are Task 8):
   ``skip_to_next`` emits the first completion per first event and drops all runs
   sharing an emitted match's first event.
 * **Cap.** At most ``MAX_RUNS`` runs per partition; the oldest are evicted and counted in
-  ``stats["runs_evicted"]``. At most ``MAX_RUN_EVENTS`` events per run (the engine option
-  ``max_run_events``; never less than what the rule itself names: the ``max`` of each step, or its
-  ``min`` where there is no ``max``, at most 1000 in total): a run that would bind one more is
-  dropped, logged and counted in ``stats["runs_capped"]``. So only rules with an unbounded
-  quantifier lose runs. Without it an unbounded
+  ``stats["runs_evicted"]``. A repeating step without ``max`` holds at most its
+  ``max_run_events`` events in one run (R26; the rule states it, 1 000 by default), clamped to the
+  engine option ``max_run_events_cap`` (``MAX_RUN_EVENTS_CAP``) but never below the step's
+  ``min``: a run that would bind one more to that step is dropped, logged and counted in
+  ``stats["runs_capped"]``, and the engine reports it as an overflow. Steps with a ``max`` are
+  bounded by it and never overflow. Without the bound an unbounded
   quantifier without ``within_ms`` grows for ever, and under ``no_skip`` each event costs
   (and emits) the product of runs and events per run.
 
@@ -118,19 +119,28 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.engine.match import EventId, RawMatch
-from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS, MatchContext, register_matcher
+from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP, MatchContext, register_matcher
 from patternstudio.engine.predicates import Compiled, compile_predicate
-from patternstudio.ir.models import Rule, SequenceNode, Step
-from patternstudio.ir.validate import named_events
+from patternstudio.ir.models import DEFAULT_MAX_RUN_EVENTS, Rule, SequenceNode, Step
 
 MAX_RUNS = 1000
 
-MAX_RUN_EVENTS = DEFAULT_MAX_RUN_EVENTS
-"""Default cap on the events bound to one run (engine option ``max_run_events``)."""
+MAX_RUN_EVENTS_CAP = DEFAULT_MAX_RUN_EVENTS_CAP
+"""Default of the engine option ``max_run_events_cap``: the ``max_run_events`` of a step is
+clamped to it."""
 
 Run = dict[str, Any]
 Option = tuple[int, int, str]  # (step bound, its new count, contiguity of that step)
 Guard = tuple[str, Compiled]  # (stream, compiled where) of a ``not`` step
+
+
+def _run_bound(step: Step) -> tuple[int, int] | None:
+    """``(max_run_events, min)`` of a repeating step without ``max``; ``None`` for the others."""
+    q = step.quantifier
+    if q is None or q.max is not None:
+        return None
+    stated = DEFAULT_MAX_RUN_EVENTS if q.max_run_events is None else q.max_run_events
+    return stated, q.min
 
 
 def _bounds(step: Step) -> tuple[int, int | None]:
@@ -169,7 +179,8 @@ class SequenceMatcher:
     guards: list[list[Guard]] = field(init=False, repr=False, compare=False)
     wheres: list[Compiled] = field(init=False, repr=False, compare=False)
     untils: list[Compiled | None] = field(init=False, repr=False, compare=False)
-    named_events: int = field(init=False, repr=False, compare=False)  # floor of the cap
+    # per match step: the ``max_run_events`` of a step without ``max`` (else None), and its min
+    bounds: list[tuple[int, int] | None] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         steps: list[Step] = []
@@ -193,7 +204,7 @@ class SequenceMatcher:
         object.__setattr__(self, "guards", guards)
         object.__setattr__(self, "wheres", wheres)
         object.__setattr__(self, "untils", untils)
-        object.__setattr__(self, "named_events", named_events(steps))
+        object.__setattr__(self, "bounds", [_run_bound(s) for s in steps])
 
     @property
     def streams(self) -> frozenset[str]:
@@ -344,7 +355,7 @@ class SequenceMatcher:
             # the until event is offered to the next step(s) as a fresh move
             nxt = self._option(new["step"], 0, event, stream, new["events"], True)
             if nxt is not None:
-                if self._full(run, ctx):
+                if self._full(nxt, ctx):
                     return []
                 return [(self._bind(new, nxt, event, ts_ms, event_id), True)]
             # nothing was bound: a run that was already accepting emitted this very match when
@@ -356,7 +367,7 @@ class SequenceMatcher:
                 return []
             run["fresh"] = False
             return [(run, False)]
-        if self._full(run, ctx):
+        if self._full(opt, ctx):
             return []
         out = [(self._bind(run, opt, event, ts_ms, event_id), True)]
         if opt[2] == "any" and not self._blocked(run, event, stream):
@@ -364,12 +375,18 @@ class SequenceMatcher:
             out.append((run, False))
         return out
 
-    def _full(self, run: Run, ctx: MatchContext) -> bool:
-        """True (and counted) if ``run`` cannot bind one more event: it must be dropped."""
-        cap = max(ctx.max_run_events, self.named_events)
-        if sum(map(len, run["ts"].values())) < cap:
+    def _full(self, opt: Option, ctx: MatchContext) -> bool:
+        """True (and counted) if the move ``opt`` would bind more events to its step than the step
+        may hold (module doc, Cap): the run must be dropped."""
+        step, count, _ = opt
+        bound = self.bounds[step]
+        if bound is None:
             return False
-        ctx.run_capped(self.rule_id, cap)
+        stated, floor = bound
+        limit = max(min(stated, ctx.max_run_events_cap), floor)
+        if count <= limit:
+            return False
+        ctx.run_capped(self.rule_id, limit)
         return True
 
     def _start(

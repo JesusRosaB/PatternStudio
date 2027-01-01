@@ -26,7 +26,7 @@ def child_main(conn: Any, data: bytes) -> None:
             streams=payload["streams"],
             max_event_bytes=payload["max_event_bytes"],
             max_string_len=payload["max_string_len"],
-            max_run_events=payload["max_run_events"],
+            max_run_events_cap=payload["max_run_events_cap"],
             rejected_by_index={int(k): v for k, v in payload["rejected"].items()},
         )
         out: dict[str, Any] = {

@@ -17,7 +17,8 @@ TOPIC[=DEFAULT_STREAM]`` takes its place if the topic holds many streams, for wo
 tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. The options
 to connect to Kafka (TLS, SASL) come from ``PATTERNSTUDIO_KAFKA_*`` variables or
 ``--kafka-config-file`` (:mod:`patternstudio.runtime.kafka_config`). ``--db``
-wins over ``PATTERNSTUDIO_API_DB``; without either, nothing persists.
+wins over ``PATTERNSTUDIO_API_DB``; without either, nothing persists. With ``--dead-letter-topic``
+(that of the workers) ``GET /v2/rules/{id}`` shows the overflows of each rule (R26).
 
 Run one process per database file. With ``--config-topic`` instead of a database, rules, streams and
 webhooks are in that Kafka topic, and any number of processes with the same topics and
@@ -125,6 +126,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from patternstudio.api.backend import Backend
+    from patternstudio.api.incidents import IncidentReader
     from patternstudio.api.metrics import Metrics
     from patternstudio.api.replica import Replica
     from patternstudio.api.secret_box import SecretBox
@@ -237,6 +239,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--rules-topic", type=_topic, default="patternstudio.rules")
     s.add_argument("--alerts-topic", type=_topic, default="patternstudio.alerts")
+    s.add_argument(
+        "--dead-letter-topic",
+        type=_topic,
+        metavar="TOPIC",
+        help="the --dead-letter-topic of the workers: the overflows of each rule in it are shown "
+        "by GET /v2/rules/{id} (needs --bootstrap and Read on the topic)",
+    )
     s.add_argument(
         "--config-topic",
         type=_topic,
@@ -580,6 +589,22 @@ def build_backend(
     )
 
 
+def build_incidents(args: argparse.Namespace) -> IncidentReader | None:
+    """The reader of the incidents in ``--dead-letter-topic`` (P13), if one is named."""
+    if args.dead_letter_topic is None:
+        return None
+    if args.embedded:
+        raise ValueError("--dead-letter-topic needs --bootstrap: one server keeps its overflows")
+    from patternstudio.api.incidents import IncidentReader
+    from patternstudio.runtime.kafka_config import connection_config
+
+    return IncidentReader(
+        args.bootstrap,
+        args.dead_letter_topic,
+        client_config=connection_config(args.kafka_config_file),
+    )
+
+
 def build_delivery(
     args: argparse.Namespace, settings: Settings, replica: Replica | None, backend: Backend | None
 ) -> WebhookDelivery | None:
@@ -760,6 +785,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         replica = build_replica(args, settings, signer)
         backend = build_backend(args, settings, replica, signer)
         delivery = build_delivery(args, settings, replica, backend)
+        incidents = build_incidents(args)
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_EXTRA
@@ -773,7 +799,9 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE
     try:
-        app = create_app(settings, backend=backend, replica=replica, delivery=delivery)
+        app = create_app(
+            settings, backend=backend, replica=replica, delivery=delivery, incidents=incidents
+        )
     except (sqlite3.Error, StoreError) as exc:
         log.error("the rule database could not be opened: %s", type(exc).__name__)
         return EXIT_FAILURE

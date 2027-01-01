@@ -380,13 +380,25 @@ reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price descri
 [Regex safety](#regex-safety).
 
 Two more limits are in the engine. The quantifiers of a sequence may add up to at most 1000 events
-(`max`, or `min` for a step without `max`); a rule that asks for more is refused. And a sequence with an
-**unbounded** step (`"max": null`) keeps at most `MAX_RUN_EVENTS` (200) events while it is open. If it
-needs one more it is dropped and its match is lost; the log names the rule and
-`patternstudio_sequence_runs_capped_total` counts it. The setting applies to the embedded mode and to
-dry-runs; a worker has `--max-run-events`. Raising it is expensive for rules with `skip: "no_skip"`: see
-"Sequence bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max`
-never lose a match this way.
+(`max`, or `min` for a step without `max`); a rule that asks for more is refused. And each rule states
+its **run bound**: a repeating step without a maximum (`"max": null`) has `max_run_events` in its
+quantifier, 1000 when the rule leaves it out (2.1: 200 for every rule), at least its `min`. An open
+sequence keeps at most that many events of the step. If it needs one more it is dropped and its match
+is lost, but not in silence: that is an **overflow**. The rule's `GET /v2/rules/{id}` shows
+`"overflow": {"count": 3, "last_ms": 1767225600000}` (`{"count": 0, "last_ms": null}` before the first),
+the console shows it on the rule's page, `patternstudio_run_overflow_total{rule="..."}` counts it, and
+the log names the rule. One server writes each overflow to its alert log, in a table apart from the
+alerts (never shown as an alert, and no alert `seq` is taken), so the count survives a restart (with `--db`); with Kafka the workers write
+it to their dead-letter topic, and the API counts the overflows there when it is started with the same
+`--dead-letter-topic`. An event that makes several open sequences of one key overflow is one overflow.
+
+A rule may state at most `MAX_RUN_EVENTS_CAP` (10 000) events; above it the rule is refused with 422
+`max_run_events_above_cap`, whose message names the cap. `POST /v2/rules/validate` answers
+`memory_estimate_bytes`, an estimate of one open sequence per key at its bounds (events of 1 KB), and
+the explanation states the bound. A worker clamps a larger bound to its `--max-run-events-cap` (10 000)
+and logs it once per rule. Large bounds are expensive for rules with `skip: "no_skip"`: see "Sequence
+bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max` never
+overflow. `PATTERNSTUDIO_API_MAX_RUN_EVENTS` of 2.1 is gone: a server that finds it refuses to start.
 
 Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,

@@ -137,7 +137,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from patternstudio.engine.sequence import MAX_RUN_EVENTS
+from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
 from patternstudio.runtime.assignment import IdleMember, ask_group
 from patternstudio.runtime.certificates import CertificateWatch, certificate_files
 from patternstudio.runtime.clock import Clock, SystemClock
@@ -354,12 +354,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     w.add_argument("--state-ttl-ms", type=_positive, default=None)
     w.add_argument(
-        "--max-run-events",
+        "--max-run-events-cap",
         type=_positive,
-        default=MAX_RUN_EVENTS,
-        help="most events held by one open sequence that has a step without a max; if it "
-        "needs more it is dropped "
-        "(metric engine_runs_capped; default %(default)s)",
+        default=MAX_RUN_EVENTS_CAP,
+        help="most events that a repeating step without a max may hold in one open sequence, "
+        "whatever max_run_events its rule states: a larger bound is clamped to this, and logged "
+        "once per rule (an overflow is counted in run_overflow; default %(default)s)",
     )
     w.add_argument(
         "--event-dedup-window-ms",
@@ -534,7 +534,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         topics=topics,
         shared_topics=shared_topics,
         state_ttl_ms=args.state_ttl_ms,
-        max_run_events=args.max_run_events,
+        max_run_events_cap=args.max_run_events_cap,
         max_future_skew_ms=args.max_future_skew_ms,
         event_dedup_window_ms=args.event_dedup_window_ms,
         event_dedup_max_keys=args.event_dedup_max_keys,

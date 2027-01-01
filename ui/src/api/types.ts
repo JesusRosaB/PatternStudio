@@ -276,7 +276,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Rule */
+        /**
+         * Get Rule
+         * @description The stored rule. ``overflow``: how often a step of it went over its
+         *     ``max_run_events``, which dropped the open sequence, and when last (R26).
+         */
         get: operations["get_rule_v2_rules__rule_id__get"];
         /**
          * Replace Rule
@@ -807,6 +811,17 @@ export interface components {
              */
             kind: "or";
         };
+        /**
+         * OverflowOut
+         * @description Runs of the rule dropped because a step went over its ``max_run_events`` (R26): how many,
+         *     and the time of the last one (``None`` before the first).
+         */
+        OverflowOut: {
+            /** Count */
+            count: number;
+            /** Last Ms */
+            last_ms: number | null;
+        };
         /** Quantifier */
         Quantifier: {
             /**
@@ -951,6 +966,30 @@ export interface components {
             /** Rules */
             rules: components["schemas"]["StoredRuleOut"][];
         };
+        /**
+         * RuleOut
+         * @description ``GET /v2/rules/{id}``: the stored rule and its overflows (one server: those of its alert
+         *     log; with Kafka: those in the dead-letter topic of the workers, when the API reads it).
+         */
+        RuleOut: {
+            /** Created At Ms */
+            created_at_ms: number;
+            /** Deploy Error */
+            deploy_error: string | null;
+            /** Deploy Status */
+            deploy_status: string;
+            /** Invalid */
+            invalid: string | null;
+            overflow: components["schemas"]["OverflowOut"];
+            /** Rule */
+            rule: {
+                [key: string]: unknown;
+            };
+            /** Updated At Ms */
+            updated_at_ms: number;
+            /** Version */
+            version: number;
+        };
         /** SecretOut */
         SecretOut: {
             /** Previous Valid Until Ms */
@@ -1047,6 +1086,8 @@ export interface components {
             errors: {
                 [key: string]: string;
             }[];
+            /** Memory Estimate Bytes */
+            memory_estimate_bytes: number | null;
             /** Rule */
             rule: {
                 [key: string]: unknown;
@@ -2252,7 +2293,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StoredRuleOut"];
+                    "application/json": components["schemas"]["RuleOut"];
                 };
             };
             /** @description Missing or invalid bearer token. */

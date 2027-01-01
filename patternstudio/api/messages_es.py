@@ -19,6 +19,8 @@ ES = {
     "regex in {where} is not supported: {reason}": "Esta expresión regular no se admite, en {where}: {reason}.",
     "a sliding window alerts at every event: 'on_close' is for tumbling and session windows": "Una ventana deslizante avisa en cada evento: «on_close» es para ventanas fijas y de sesión.",
     "max_run_events bounds a step without max: leave it out when max is set": "max_run_events limita un paso sin máximo: quítalo si el paso tiene max.",
+    "quantifier max_run_events must be at least min": "max_run_events no puede ser menor que min.",
+    "max_run_events of {path} is {n}, above the cap of this server: {cap}": "max_run_events de {path} es {n}, más que el límite de este servidor: {cap}.",
     "quantifier max_run_events must be >= 1": "max_run_events debe ser 1 o más.",
     "{kind} in {where} needs at least one condition": "Hay un grupo de condiciones vacío, en {where}.",
     "an event pattern outside a sequence": "un evento fuera de una secuencia",

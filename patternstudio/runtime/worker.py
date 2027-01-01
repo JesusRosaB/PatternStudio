@@ -301,6 +301,17 @@ long as the error repeats.
 save its snapshot over the new owner's; its commit is fenced. The stale snapshot is
 self-consistent (state and ``next_offset`` saved together), so it only causes replay.
 
+**Run bounds** (R26, P13, P14). A repeating step without ``max`` holds at most the
+``max_run_events`` that its rule states (1 000 by default); ``WorkerConfig.max_run_events_cap``
+(``--max-run-events-cap``, 10 000) clamps a larger one, which is logged once per rule and bound. A
+run that would hold more is dropped, as in 2.1, but reported: each overflow (a rule, a key and the
+event that overflowed it) counts in :attr:`Worker.run_overflows` (the metric
+``run_overflow{rule}``) and goes to the optional ``incident()`` of the dead-letter sink as
+``{"kind": "overflow", "rule_id", "key", "ts_ms"}`` (:mod:`patternstudio.runtime.deadletter`; a
+failing one is counted in ``dead_letter_failures``). An event read again after a takeover or a
+reset overflows again and is written again; the readers of the topic count it once
+(:class:`~patternstudio.api.incidents.IncidentReader`).
+
 **Dead letter.** ``dead_letter.put`` failures are counted (``metrics["dead_letter_failures"]``,
 logged once per worker) and the record is still consumed: dead-letter loss is accepted rather
 than blocking the partition. Without a dead-letter sink bad records are only counted. Its optional
@@ -365,8 +376,9 @@ from types import MappingProxyType
 from typing import Any
 
 from patternstudio.engine.engine import Engine
-from patternstudio.engine.sequence import MAX_RUN_EVENTS
+from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
 from patternstudio.ir.models import Rule
+from patternstudio.ir.validate import run_bounds
 from patternstudio.runtime.broker_time import STEP_BACK_LASTS_S, STEP_BACK_MS
 from patternstudio.runtime.clock import Clock
 from patternstudio.runtime.contracts import (
@@ -380,7 +392,7 @@ from patternstudio.runtime.contracts import (
     TopicPartition,
     TransientSinkError,
 )
-from patternstudio.runtime.deadletter import DeadLetterSink
+from patternstudio.runtime.deadletter import DeadLetterSink, incident_record
 from patternstudio.runtime.decode import (
     DEFAULT_MAX_FUTURE_SKEW_MS,
     DecodeError,
@@ -475,6 +487,12 @@ _MAX_REASON = 500
 """Longest dead-letter reason / rejection reason kept."""
 
 _MAX_MISMATCH_WARNED = 10_000
+
+_MAX_OVERFLOW_SERIES = 1024
+"""Rules whose overflows :attr:`Worker.run_overflows` counts by id (the oldest is forgotten)."""
+
+_MAX_CLAMPS_LOGGED = 1024
+"""Rule bounds remembered as logged because the cap clamps them."""
 """Rule ids remembered as already warned about a semantics mismatch."""
 
 
@@ -550,10 +568,10 @@ class WorkerConfig:
     several topics are rejected, those over several streams of one shared topic are not.
     ``metrics_interval_ms`` (positive int or ``None``, the default: never) makes
     :meth:`Worker.step` publish the metrics text at most that often (see the module doc).
-    ``state_ttl_ms`` and ``max_run_events`` (positive int: the most events one sequence run may
-    bind; a run that needs more is dropped and counted in the engine's ``runs_capped``) are
-    passed to every partition engine. ``max_future_skew_ms`` (int ``>= 0`` or ``None``) is how far
-    ahead an event may be before it is dead-lettered (see the module doc).
+    ``state_ttl_ms`` and ``max_run_events_cap`` (positive int: the ``max_run_events`` of a rule
+    is clamped to it, see the module doc, Run bounds) are passed to every partition engine.
+    ``max_future_skew_ms`` (int ``>= 0`` or ``None``) is how far ahead an event may be before it
+    is dead-lettered (see the module doc).
     ``event_dedup_window_ms`` and ``event_dedup_max_keys`` (positive ints) are the window of
     resent events and the most keys of them that the worker keeps over all its partitions (module
     doc, Resent events).
@@ -586,7 +604,7 @@ class WorkerConfig:
     metrics_interval_ms: int | None = None
     metrics_lag_budget_ms: int = 2000
     max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS
-    max_run_events: int = MAX_RUN_EVENTS
+    max_run_events_cap: int = MAX_RUN_EVENTS_CAP
     shared_topics: Mapping[str, SharedTopic] = field(default_factory=dict)
     event_dedup_window_ms: int = DEFAULT_WINDOW_MS
     event_dedup_max_keys: int = MAX_KEYS
@@ -626,7 +644,7 @@ class WorkerConfig:
         _positive_int("snapshot_every_events", self.snapshot_every_events)
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
-        _positive_int("max_run_events", self.max_run_events)
+        _positive_int("max_run_events_cap", self.max_run_events_cap)
         _positive_int("event_dedup_window_ms", self.event_dedup_window_ms)
         _positive_int("event_dedup_max_keys", self.event_dedup_max_keys)
         skew = self.max_future_skew_ms
@@ -705,6 +723,8 @@ class Worker:
         self._events_topics = frozenset(config.events_topics)
         self._topic_of = {stream: topic for topic, stream in config.topics.items()}
         self._stream_events: dict[str, int] = {}  # at most MAX_STREAM_SERIES names
+        self._run_overflows: dict[str, int] = {}  # by rule id, at most _MAX_OVERFLOW_SERIES
+        self._clamps_logged: dict[tuple[str, int], None] = {}  # (rule id, bound), ordered set
         self._other_stream_events = 0
         self._foreign_logged: set[str] = set()  # topics
         self._rules: dict[str, Rule] = {}
@@ -809,6 +829,11 @@ class Worker:
     def pending_partitions(self) -> set[TopicPartition]:
         """Owned partitions without runtime (failed assignment, or backing off)."""
         return set(self._pending)
+
+    @property
+    def run_overflows(self) -> dict[str, int]:
+        """``rule id -> overflows`` since the start of the worker (module doc, Run bounds)."""
+        return dict(self._run_overflows)
 
     @property
     def stream_events(self) -> dict[str, int]:
@@ -1003,7 +1028,7 @@ class Worker:
                 self.config.state_ttl_ms,
                 versions=self._versions,
                 strict=self.config.strict,
-                max_run_events=self.config.max_run_events,
+                max_run_events_cap=self.config.max_run_events_cap,
                 event_dedup_window_ms=self.config.event_dedup_window_ms,
                 event_dedup_max_keys=self.config.event_dedup_max_keys,
             )
@@ -1086,7 +1111,7 @@ class Worker:
             versions=self._versions,
             next_offset=0 if committed is None else committed,
             strict=self.config.strict,
-            max_run_events=self.config.max_run_events,
+            max_run_events_cap=self.config.max_run_events_cap,
             event_dedup_window_ms=self.config.event_dedup_window_ms,
             event_dedup_max_keys=self.config.event_dedup_max_keys,
         )
@@ -1579,6 +1604,7 @@ class Worker:
                 return
             self._rules[rule_id] = rule
             self._check_semantics(rule)
+            self._check_bound(rule)
         else:
             self._rules.pop(rule_id, None)
         self._versions[rule_id] = version
@@ -1586,6 +1612,45 @@ class Worker:
         for rt in self._runtimes.values():
             rt.apply_rule(update)
         self.metrics["rule_updates"] += 1
+
+    def _check_bound(self, rule: Rule) -> None:
+        """Log, once per rule and bound, that the cap of this worker clamps the bound of a rule."""
+        cap = self.config.max_run_events_cap
+        bound = max((n for _, n in run_bounds(rule)), default=0)
+        if bound <= cap or (rule.id, bound) in self._clamps_logged:
+            return
+        self._clamps_logged[(rule.id, bound)] = None
+        if len(self._clamps_logged) > _MAX_CLAMPS_LOGGED:
+            del self._clamps_logged[next(iter(self._clamps_logged))]
+        logger.warning(
+            "rule %r states max_run_events %d, above --max-run-events-cap %d of this worker: its "
+            "runs are clamped to %d events per step",
+            rule.id,
+            bound,
+            cap,
+            cap,
+        )
+
+    def _overflow(self, rule_id: str, key: str, ts_ms: int) -> None:
+        """Report a run dropped at its bound (module doc, Run bounds)."""
+        counts = self._run_overflows
+        if rule_id not in counts and len(counts) >= _MAX_OVERFLOW_SERIES:
+            del counts[next(iter(counts))]
+        counts[rule_id] = counts.get(rule_id, 0) + 1
+        incident = getattr(self.dead_letter, "incident", None)
+        if incident is None:
+            return
+        try:
+            incident(incident_record("overflow", rule_id, key, ts_ms))
+        except Exception:
+            self.metrics["dead_letter_failures"] += 1
+            if not self._dl_failure_logged:
+                self._dl_failure_logged = True
+                logger.exception(
+                    "an overflow of rule %r could not be handed to the dead letter; it is counted "
+                    "anyway (logged once, counted in metrics['dead_letter_failures'])",
+                    rule_id,
+                )
 
     def _reject(self, rule_id: str, reason: str) -> None:
         reason = reason[:_MAX_REASON]
@@ -2125,6 +2190,8 @@ class Worker:
                                 )
                                 self._failed(tp, rec, exc, poisonable=True)
                                 continue
+                            for overflow in rt.engine.take_overflows():
+                                self._overflow(*overflow)
                             if seen_id is not None:
                                 rt.event_dedup.seen(seen_id, rec.ts_ms)
                                 self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
