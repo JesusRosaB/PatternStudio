@@ -108,9 +108,13 @@ def test_a_node_fits_in_its_memory() -> None:
 def test_the_image_is_pinned() -> None:
     assert f"x-kafka-image: &kafka-image {IMAGE}\n" in COMPOSE
     assert re.findall(r"^    image: (.*)$", COMPOSE, re.MULTILINE) == [
-        "*kafka-image", "*kafka-image", "patternstudio-runtime:dev", "patternstudio-runtime:dev",
-        "patternstudio-runtime:dev", "patternstudio-api:dev",
-    ]  # fmt: skip
+        "*kafka-image",
+        "*kafka-image",
+        "patternstudio-runtime:dev",
+        "patternstudio-runtime:dev",
+        "patternstudio-runtime:dev",
+        "patternstudio-api:dev",
+    ]
 
 
 def test_only_kafka_and_the_api_with_tls_are_published_on_the_network() -> None:
@@ -177,7 +181,11 @@ def test_the_mounts_are_read() -> None:
 
 def test_no_broker_key_outside_brokers() -> None:
     """Whoever has the key of a broker, or of the CA of the brokers, can pretend to be a broker."""
-    assert [(f, s) for f, s, m in mounts(ALL_COMPOSE) if s != "kafka" and m.name in {"node.key", "ca.key"}] == []  # fmt: skip
+    assert [
+        (f, s)
+        for f, s, m in mounts(ALL_COMPOSE)
+        if s != "kafka" and m.name in {"node.key", "ca.key"}
+    ] == []
 
 
 BROKER_FILES = {"node.key", "node.crt", "ca.pem"}
@@ -285,12 +293,17 @@ def test_workers_and_apis_share_one_events_topic() -> None:
     events = "patternstudio.events=default"
     routed = "--routed-events=patternstudio.config"
     assert options == [
-        f"--shared-events={events}", routed, f"--shared-events={events}", routed,
+        f"--shared-events={events}",
+        routed,
+        f"--shared-events={events}",
+        routed,
         f"--shared-events-topic={events}",
-    ]  # fmt: skip
+    ]
     for service, option in (
-        ("worker", "--shared-events"), ("worker-extra", "--shared-events"), ("api", "--shared-events-topic"),
-    ):  # fmt: skip
+        ("worker", "--shared-events"),
+        ("worker-extra", "--shared-events"),
+        ("api", "--shared-events-topic"),
+    ):
         line = rf"^      - {option}={re.escape(events)}(?:  #.*)?$"
         assert re.search(line, _service(service), re.MULTILINE), service
     assert '  echo "patternstudio.events $EVENT_PARTITIONS ' in INIT
@@ -388,12 +401,16 @@ def test_init_makes_the_topics() -> None:
     topics = {name: (partitions, settings.split()) for name, partitions, settings in lines}
     compacted = {t: p for t, (p, s) in topics.items() if "cleanup.policy=compact" in s}
     assert compacted == {
-        "patternstudio.rules": "1", "patternstudio.state": "6",
-        "patternstudio.config": "1", "patternstudio.webhooks": "12",
-    }  # fmt: skip
+        "patternstudio.rules": "1",
+        "patternstudio.state": "6",
+        "patternstudio.config": "1",
+        "patternstudio.webhooks": "12",
+    }
     assert set(topics) - set(compacted) == {
-        "patternstudio.events", "patternstudio.alerts", "patternstudio.dead-letter",
-    }  # fmt: skip
+        "patternstudio.events",
+        "patternstudio.alerts",
+        "patternstudio.dead-letter",
+    }
     assert "message.timestamp.type=LogAppendTime" in topics["patternstudio.events"][1]
     # three replicas, two of them confirmed; with REPLICAS=1, for docker-compose.runtime.yml, one
     assert "REPLICAS=${REPLICAS:-3}\n" in INIT and "isr=min.insync.replicas=2\n" in INIT
@@ -429,6 +446,51 @@ def test_the_rows_of_the_guide_are_what_init_allows() -> None:
     # the workers of the machines without a broker may do what those of the three machines may do
     worker = {rest for user, *rest in allowed if user == "worker" for rest in [tuple(rest)]}
     assert worker == {tuple(rest) for user, *rest in allowed if user == "worker-extra"}
+
+
+def test_the_sections_that_messages_name_are_in_the_guide() -> None:
+    """A log line or an error that points to ``docs/high-availability.md, "SECTION"`` names a heading of it."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    headings = set(re.findall(r"^#+ (.+?)\s*$", guide, re.MULTILINE))
+    named = set()
+    for path in (ROOT / "patternstudio").rglob("*.py"):
+        # adjacent literals as one string, and \" as "
+        text = re.sub(r"""["']\s*\n\s*["']""", "", path.read_text(encoding="utf-8")).replace(
+            '\\"', '"'
+        )
+        named |= {
+            (path.name, section)
+            for section in re.findall(r'docs/high-availability\.md, "([^"]+)"', text)
+        }
+    assert {section for _, section in named} >= {"Upgrade from 2.1", "Renewing the certificates"}, (
+        named
+    )
+    assert {(name, section) for name, section in named if section not in headings} == set()
+
+
+def test_the_permissions_of_step_1_of_the_upgrade_are_those_of_init() -> None:
+    """docs/high-availability.md, "Upgrade from 2.1", step 1: the new permissions of the API, by hand, before init."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    block = guide.partition("<!-- upgrade: permissions of step 1 -->\n```bash\n")[2].partition(
+        "```"
+    )[0]
+    given = set()
+    for line in block.strip().splitlines():
+        assert line.startswith(
+            "ha --profile init run --rm init kafka-acls.sh --add --force --allow-principal User:api "
+        )
+        prefix = " prefix" if line.endswith("--resource-pattern-type prefixed") else ""
+        [(kind, name)] = re.findall(r"--(topic|group|transactional-id) (\S+)", line)
+        given |= {
+            (operation, kind + prefix, name) for operation in re.findall(r"--operation (\w+)", line)
+        }
+    with_2_1 = {
+        ("Describe", "group", "patternstudio-worker"),
+        ("Read", "topic", "patternstudio.dead-letter"),
+        ("Create", "topic prefix", "patternstudio.routed."),
+        ("Describe", "topic prefix", "patternstudio.routed."),
+    }
+    assert given == with_2_1 and given <= _allowed("api")
 
 
 def _allowed(user: str) -> set[tuple[str, str, str]]:
@@ -472,11 +534,13 @@ def test_one_router_on_each_machine() -> None:
     allowed = _allowed("router")
     topics = {(op, kind, name) for op, kind, name in allowed if kind.startswith("topic")}
     assert {name for op, _, name in topics if op == "Read"} == {
-        "patternstudio.events", "patternstudio.config",
-    }  # fmt: skip
+        "patternstudio.events",
+        "patternstudio.config",
+    }
     assert {(kind, name) for op, kind, name in topics if op == "Write"} == {
-        ("topic prefix", "patternstudio.routed."), ("topic", "patternstudio.dead-letter"),
-    }  # fmt: skip
+        ("topic prefix", "patternstudio.routed."),
+        ("topic", "patternstudio.dead-letter"),
+    }
     assert ("Write", "transactional-id prefix", "patternstudio-router.") in allowed
     assert ("Read", "group", "patternstudio-router") in allowed
     assert not {op for op, _, _ in allowed} & {"Create", "Delete", "Alter", "All"}
@@ -487,8 +551,10 @@ def test_the_workers_read_the_routed_topics() -> None:
     workers take their time from the progress records of the routers). Only the API makes them."""
     for user in ("worker", "worker-extra"):
         allowed = _allowed(user)
-        assert {("Read", "topic prefix", "patternstudio.routed."),
-                ("Read", "topic", "patternstudio.config")} <= allowed  # fmt: skip
+        assert {
+            ("Read", "topic prefix", "patternstudio.routed."),
+            ("Read", "topic", "patternstudio.config"),
+        } <= allowed
         assert ("Write", "topic prefix", "patternstudio.routed.") not in allowed
         assert ("Write", "topic", "patternstudio.config") not in allowed
     creators = [
@@ -530,8 +596,12 @@ def _openssl(*args: str) -> str:
     assert BASH
     done = subprocess.run(
         [BASH, "-c", 'openssl "$@"', "openssl", *args],
-        capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
-    )  # fmt: skip
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
     return done.stdout + done.stderr
 
 
@@ -573,8 +643,12 @@ def test_no_certificate_outlives_its_ca(tmp_path: Path) -> None:
     done = subprocess.run(
         [BASH, "-c", script, "sh", tmp_path.as_posix()],
         env=os.environ | {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"},
-        capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
-    )  # fmt: skip
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
     assert done.returncode == 0, done.stdout
     made = _run("make-certs.sh", "node", tmp_path.as_posix(), "node1", "10.0.0.1")
     assert made.returncode == 1 and not (tmp_path / "node1").exists()
@@ -630,8 +704,10 @@ def test_the_env_files_of_a_new_cluster(tmp_path: Path) -> None:
     nodes = [_env((out / f"node{n}.env").read_text(encoding="utf-8")) for n in (1, 2, 3)]
     own = ("PATTERNSTUDIO_NODE", "PATTERNSTUDIO_HOST", "PATTERNSTUDIO_BIND_ADDRESS")
     assert [[node.pop(name) for name in own] for node in nodes] == [
-        ["1", "10.0.0.1", "10.0.0.1"], ["2", "10.0.0.2", "10.0.0.2"], ["3", "node3.lan", ""],
-    ]  # fmt: skip
+        ["1", "10.0.0.1", "10.0.0.1"],
+        ["2", "10.0.0.2", "10.0.0.2"],
+        ["3", "node3.lan", ""],
+    ]
     assert nodes[0] == nodes[1] == nodes[2]
     # a machine with workers only: the three addresses, its own password, and every other variable that Compose
     # asks for, with a value that is none of the secrets of the cluster and that Kafka and the API refuse

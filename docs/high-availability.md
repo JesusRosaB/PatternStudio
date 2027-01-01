@@ -15,6 +15,7 @@ one of three: [From one broker to three](#from-one-broker-to-three) moves to a n
 - [First start](#first-start)
 - [Rules from a database of 2.0](#rules-from-a-database-of-20)
 - [Upgrade from 2.0](#upgrade-from-20)
+- [Upgrade from 2.1](#upgrade-from-21)
 - [From one broker to three](#from-one-broker-to-three)
 - [Everyday commands](#everyday-commands)
 - [Secret key](#secret-key)
@@ -275,7 +276,7 @@ key pair of the rules in `/etc/patternstudio/certs` before its Compose file star
    `ca.pem` refuses an API of 3.0: `certificate verify failed`.
 3. Install the files on each machine as above (`api.crt` and `rules-signing.pub` with mode 644, `api.key`, `metrics.token`,
    `api-secret.key` and `rules-signing.key` of user 10001 with mode 600). 2.1 does not read them.
-4. Upgrade the workers, then the APIs, in the order of [Signed rules](#signed-rules), "From 2.1". Once all APIs serve
+4. Upgrade the workers, then the APIs, as [Upgrade from 2.1](#upgrade-from-21) says. Once all APIs serve
    `api.crt`, remove `pki/ca.pem` from the trust files of the clients of the API; Kafka clients keep it.
 
 Prometheus then sends the token to the workers ([Metrics](runtime.md#metrics)).
@@ -424,8 +425,8 @@ rules and snapshots of 2.0 stay valid. There are six steps, in this order, and e
 the one broker of `docker-compose.runtime.yml` to the three machines of this guide is something else: a move to a new cluster, below.
 
 **What was tested.** `tests/integration/test_upgrade_from_2_0.py` (nightly in CI, job `upgrade`) starts the stack of 2.0.0, its own
-`docker-compose.runtime.yml` with images built from the tag `v2.0.0` by `scripts/upgrade_images.sh` (2.0.0 was not published to a
-registry), makes 20 rules through the API of 2.0, some with several versions, three switched off and one more deleted, two streams
+`docker-compose.runtime.yml` with images built from the tags `v2.0.0` and `v2.1.0` by `scripts/upgrade_images.sh` (neither was
+published to a registry), makes 20 rules through the API of 2.0, some with several versions, three switched off and one more deleted, two streams
 and a webhook, and lets 20 events a second flow into Kafka the whole time. After each step it compares the alerts with a replay of the
 events topic: none missing, none false. Sequences, windows and absences that were open before a step end after it with their alert. In
 step 2, workers of 2.0 and 2.1 give partitions to each other in both directions for 5 minutes (an hour in the lab, not run yet),
@@ -440,7 +441,7 @@ old() { docker compose -f docker-compose.runtime.yml "$@"; }
 net=$(old ps -q kafka | xargs docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}')
 data=${net%_default}_api-data                 # the volume with the SQLite file of the API
 kt() { tool=$1; shift; old exec -T kafka /opt/kafka/bin/$tool --bootstrap-server localhost:9092 "$@"; }
-(cd ../patternstudio-2.1 && docker build -t patternstudio-runtime:2.1 -f Dockerfile.runtime . \
+(cd ../patternstudio-2.1 && git checkout v2.1.0 && docker build -t patternstudio-runtime:2.1 -f Dockerfile.runtime . \
   && docker build -t patternstudio-api:2.1 -f Dockerfile.api .)
 ```
 
@@ -470,7 +471,7 @@ docker run -d --name worker21-1 --network $net --restart unless-stopped --read-o
   --cap-drop ALL --security-opt no-new-privileges:true --memory 512m --log-opt max-size=10m --log-opt max-file=3 \
   patternstudio-runtime:2.1 worker --bootstrap=kafka:9092 --events=patternstudio.events=default \
   --state-topic=patternstudio.state --group=patternstudio-worker --dead-letter-topic=patternstudio.dead-letter \
-  --state-ttl-ms=86400000 --metrics-port=9100 --metrics-host=0.0.0.0 --metrics-insecure --consumer-config=session.timeout.ms=10000
+  --state-ttl-ms=86400000 --metrics-port=9100 --metrics-host=0.0.0.0 --consumer-config=session.timeout.ms=10000
 kt kafka-consumer-groups.sh --describe --group patternstudio-worker --members    # it has partitions
 ```
 
@@ -585,6 +586,232 @@ have no header, and the field would decide their stream. The same holds for the 
 of 2.1).
 
 **From one broker to three** is a move to a new cluster: [From one broker to three](#from-one-broker-to-three).
+
+## Upgrade from 2.1
+
+Three machines of 2.1 change to 3.0 on the Kafka cluster that they use, with events arriving the whole time. Topics, rules and
+their versions, snapshots and webhooks of 2.1 stay; a sequence or window that is open at a step goes on after it. There are seven
+steps, 0 to 6, in this order, and each one can wait for days before the next. Unlike the upgrade from 2.0, **no tier runs two
+versions at once**: every worker of 2.1 stops before the first worker of 3.0 starts, and every API of 2.1 stops before the first
+API of 3.0 starts. A worker of 3.0 refuses a group that still has a member of 2.1, and an API of 3.0 does not move the config
+topic while an API or a worker of 2.1 is in its group; both end with code 1 and name the members (2.1 shows the client id
+`rdkafka`). For one machine, see [One server](api.md#one-server) and the stack of one broker ([From 2.1](runtime.md#docker-compose)).
+
+**What was tested.** `tests/integration/test_upgrade_from_2_1.py` (in CI, job `upgrade`) starts three nodes of the
+`docker-compose.ha.yml` of 2.1.0 on one computer (amd64), with its scripts, TLS, passwords and permissions and images built from
+the tag `v2.1.0` by `scripts/upgrade_images.sh` (2.1.0 was not published to a registry), two workers on node 1 and one on each other
+node. Through the API of 2.1 it makes rules of every kind (filters, sequences, a join of two streams of the shared events topic, an
+absence, sliding, tumbling and session windows, `any_of` and `all_of`), one with three versions, two switched off, one deleted, two
+streams and two webhooks with a secret header, and a producer writes 10 events a second into Kafka from then to the end. After each
+step it compares the alerts topic with a replay of the events topic: none missing, none false, none different. Copies of an alert can be
+in the topic; `GET /v2/alerts` of the APIs and the receiver of the webhooks get each alert once. Windows of 2.1 give the alerts of 2.1,
+before and after the upgrade. Sequences and windows that are open across each step end after it with their alert; after step 3 it
+goes back to 2.1 once, where they are lost, as said below, and forward again. The commands below are those of the test. What differs:
+one computer and one network of Docker, so the firewall, published ports and clocks are not under test; no machine without a broker
+runs 2.1 (the test starts one of 3.0 in step 6); and the steps follow each other within minutes. arm64 is still to be run.
+
+Keep the directory of 2.1 and put the one of 3.0 beside it, with the same env files and certificates. Both Compose files have the project
+name `patternstudio-ha`, so each command below acts on the same containers:
+
+```bash
+alias ha21='docker compose --env-file /etc/patternstudio/node.env -f ~/patternstudio-2.1/docker-compose.ha.yml'
+alias ha='docker compose --env-file /etc/patternstudio/node.env -f ~/patternstudio-3.0/docker-compose.ha.yml'
+```
+
+**0. Check; nothing changes.** First, two new passwords for the new users `worker-extra` and `router`, the same on the three machines:
+the Compose file of 3.0 refuses an env file without them (`required variable PATTERNSTUDIO_WORKER_EXTRA_PASSWORD is missing`). 2.1
+does not read them. Then a copy of the rules and of the config topic, where the webhooks are, and `upgrade-check` of 3.0 on both:
+
+```bash
+echo PATTERNSTUDIO_WORKER_EXTRA_PASSWORD=<openssl rand -hex 24> | sudo tee -a /etc/patternstudio/node.env    # both: the same on the three machines
+echo PATTERNSTUDIO_ROUTER_PASSWORD=<openssl rand -hex 24> | sudo tee -a /etc/patternstudio/node.env
+sudo install -d -m 750 -o 10001 /srv/patternstudio/backup
+ha21 run --rm --no-deps -v /srv/patternstudio/backup:/backup api export-db \
+  --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
+  --config-topic=patternstudio.config /backup/rules-2.1.db
+ha --profile init run --rm -T init kafka-console-consumer.sh --topic patternstudio.config --from-beginning \
+  --isolation-level read_committed --property print.key=true --property key.separator=$'\t' --timeout-ms 20000 \
+  | sudo tee /srv/patternstudio/backup/config-2.1.tsv > /dev/null
+docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOKENS patternstudio-api:dev \
+  upgrade-check /backup/rules-2.1.db
+docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOKENS patternstudio-api:dev \
+  upgrade-check /backup/config-2.1.tsv
+```
+
+`--isolation-level read_committed` matters: without it the console shows the records of transactions that the APIs aborted too,
+as if they were valid. `patternstudio-api:dev` is the image of 3.0 (`ha build api`), and `PATTERNSTUDIO_API_TOKENS` is that of your
+env file (`set -a; . /etc/patternstudio/node.env; set +a`). Only the records of the config topic hold the webhooks; `rules-2.1.db` is
+also what you go back with (below). `upgrade-check` lists what 3.0 does otherwise, with the fix of each
+([Rules](api.md#rules), "Before the upgrade"); the test finds what a cluster of 2.1 usually has:
+
+- `windows_every_event`: tumbling and session windows of 2.1 keep alerting at every event, as in 2.1 (they get
+  `emit: "every_event"`); a window made in 3.0 alerts once, at its close.
+- `bare_tokens`: the token of `new-cluster.sh` of 2.1 has no name and no scopes, so it gets `admin`. Replace it after the upgrade.
+- `http_webhooks`: webhooks with `http://` to another machine. 3.0 delivers them only with `PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true`
+  in the environment of the APIs (a Compose file of your own that extends the service `api`); better, move them to `https://`.
+
+Fix or delete the rules that it lists as `broken` now: 3.0 keeps them, but no worker runs them.
+
+**1. Prepare, while 2.1 runs.** The files of the APIs and of the workers of 3.0, as in [From 2.1: the certificates of the
+APIs](#from-21-the-certificates-of-the-apis): `api.crt` and `api.key` of a new CA, `metrics.token`, `api-secret.key` and the key
+pair of the rules. Then each broker with the Compose file of 3.0, **one machine after the other**, each only when the one before has
+all its replicas back, so that Kafka knows the two new users:
+
+```bash
+ha up -d --no-deps --wait kafka
+ha --profile init run --rm init kafka-topics.sh --describe --under-replicated-partitions    # prints nothing: next machine
+```
+
+And the new permissions of the API, by hand, on one machine. Do **not** run `init` of 3.0 yet: it also gives the routers and the
+workers `Read` on the config topic, which still holds the secrets of the webhooks in plain text (step 6).
+
+<!-- upgrade: permissions of step 1 -->
+```bash
+ha --profile init run --rm init kafka-acls.sh --add --force --allow-principal User:api --operation Describe --group patternstudio-worker
+ha --profile init run --rm init kafka-acls.sh --add --force --allow-principal User:api --operation Read --topic patternstudio.dead-letter
+ha --profile init run --rm init kafka-acls.sh --add --force --allow-principal User:api --operation Create --operation Describe --topic patternstudio.routed. --resource-pattern-type prefixed
+```
+
+**2. Every worker of 2.1 stops; the workers of 3.0 start without the public key.** On the three machines, and on every machine
+without a broker (`docker-compose.worker.yml` of 2.1, `docker compose ... down`):
+
+```bash
+ha21 stop worker
+```
+
+Then, when none of them runs any more, the workers of 3.0, on each machine with as many workers as before (`--scale worker=N`).
+The rules of 2.1 are not signed, and their workers do not read the config topic yet, so they start with
+`/etc/patternstudio/upgrade.yml`, which gives the service `worker` the `command` of `docker-compose.ha.yml` without
+`--rules-public-key` and `--routed-events` (Compose replaces the whole list):
+
+<!-- upgrade: upgrade.yml -->
+```yaml
+services:
+  worker:
+    command:
+      - worker
+      - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
+      - --shared-events=patternstudio.events=default
+      - --state-topic=patternstudio.state
+      - --group=patternstudio-worker
+      - --dead-letter-topic=patternstudio.dead-letter
+      - --state-ttl-ms=86400000
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0
+      - --metrics-token-file=/certs/metrics.token
+      - --consumer-config=session.timeout.ms=10000
+      - --certificate=/certs/node.crt
+```
+
+```bash
+ha -f /etc/patternstudio/upgrade.yml up -d --build --no-deps --scale worker=2 worker    # N = 2 on this machine
+ha logs worker | grep 'rules are not verified'                                          # once for each worker
+```
+
+They read the snapshots of 2.1 and keep the open sequences and windows. The events that arrive while no worker runs wait in
+Kafka; their alerts come late, not never. The workers of machines without a broker come back in step 6: their user `worker-extra`
+gets its permissions there. Until then the three machines take their partitions; count the memory ([Adding workers](#adding-workers)).
+
+**Going back from here costs the open state once.** 2.1 does not read the snapshots of 3.0: a worker of 2.1 that takes a partition
+logs `... for partition ...: restarting from the committed offset, open runs are lost`, and the sequences and windows that were open
+there are gone, once. To go back before step 3: `ha stop worker` on every machine, then `ha21 up -d --no-deps --scale worker=N worker`.
+
+**3. Every API of 2.1 stops; the APIs of 3.0 start.** `ha21 stop api` on the three machines. Ingestion through the API stops until
+the first API of 3.0 is ready; producers that write to Kafka do not notice. Then, on one machine:
+
+```bash
+ha up -d --build --no-deps api
+ha logs api | grep -E 'they are written again, signed|config topic'
+```
+
+The first API of 3.0 moves the config topic to format 2 in one transaction ([Secret key](#secret-key), From 2.1), and writes every
+rule again, signed and as `ir_version` 3: `rules topic 'patternstudio.rules' holds records that are not signed with the key ...; they
+are written again, signed`. The workers find each rule equal to the one that they run, and keep its state. Then `ha up -d --build
+--no-deps api` on the other two machines. From now on an API of 2.1 does not start: `the config topic has format 2, this release
+knows up to 1`. The windows of 2.1 are listed with `"emit": "every_event"`, and the webhooks with `"signed": false`.
+
+**Going back after step 3, once, with the open state lost.** Only with the export of step 0: changes of rules and webhooks made since
+are not in it. On every machine stop the workers of 3.0 first, `ha stop worker`; wait until `patternstudio_webhook_queue_depth` of the
+APIs is 0, so that the webhooks have what the workers wrote; then `ha stop api`. Then a new, empty config topic, on one machine (wait
+between the two lines until `kafka-topics.sh --list` no longer shows `patternstudio.config`):
+
+<!-- upgrade: a new config topic -->
+```bash
+ha --profile init run --rm init kafka-topics.sh --delete --topic patternstudio.config
+ha21 --profile init run --rm init
+```
+
+then one API of 2.1 imports the export, as in [Rules from a database of 2.0](#rules-from-a-database-of-20) with the TLS files of
+2.1, and the others start:
+
+```bash
+ha21 run --rm --no-deps -v /srv/patternstudio/backup:/import:ro api serve --host=0.0.0.0 --port=8000 \
+  --tls-cert=/certs/node.crt --tls-key=/certs/node.key \
+  --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
+  --config-topic=patternstudio.config --shared-events-topic=patternstudio.events=default \
+  --rules-topic=patternstudio.rules --alerts-topic=patternstudio.alerts --import-db=/import/rules-2.1.db
+ha21 up -d --no-deps api                                   # on the three machines, after "was imported into"
+ha21 up -d --no-deps --scale worker=N worker               # on the three machines
+```
+
+Register the webhooks again (the export has none); they get new ids and secrets. The open sequences and windows are lost once, as at
+step 2 (tested: none of those open across the way back alerts). Forward again is steps 2 and 3 once more.
+
+**4. A signing secret for each webhook.** The webhooks of 2.1 are delivered without a signature. For each one:
+
+```bash
+curl -X POST "$api/webhooks/$id/secret" -H "Authorization: Bearer $token"    # {"secret": "...", ...}: give it to the receiver
+```
+
+From then on every delivery carries `PatternStudio-Signature` ([Alerts](api.md#alerts)). The metric
+`patternstudio_webhooks_unsigned` of the APIs counts those that are left; it must be 0.
+
+**5. The workers with the public key**, on each machine after the other: add the line
+
+<!-- upgrade: the line of step 5 -->
+```yaml
+      - --rules-public-key=/certs/rules-signing.pub
+```
+
+at the end of the `command` of `upgrade.yml`, then `ha -f /etc/patternstudio/upgrade.yml up -d --no-deps --scale worker=N worker`.
+`ha logs worker` says `rules are verified with the public key ...`. Each worker counts the unsigned records of 2.1 still in the rules
+topic once, at its start ([Signed rules](#signed-rules)); `patternstudio_rule_records_invalid_total{reason="signature"}` must not rise
+after that.
+
+**6. The secrets of 2.1 leave the config topic; then routers and routed rules.** In this order ([Routers](#routers), "A cluster made
+before routers"). The records that 2.1 wrote, with the URLs and headers of the webhooks in plain text, are still in the segments of
+the config topic. Force its compaction:
+
+<!-- upgrade: compaction -->
+```bash
+ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.config --add-config segment.ms=60000,min.cleanable.dirty.ratio=0.01,min.compaction.lag.ms=0
+```
+
+A new segment begins after a minute and the next record (any change through the API, or the next start of an API). Then wait until
+nothing in the topic holds a URL any more, also in aborted transactions, which is why this one reads `read_uncommitted`; it prints `0`:
+
+```bash
+ha --profile init run --rm -T init kafka-console-consumer.sh --topic patternstudio.config --from-beginning \
+  --isolation-level read_uncommitted --timeout-ms 20000 | grep -c '"url"'
+ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.config \
+  --delete-config segment.ms,min.cleanable.dirty.ratio,min.compaction.lag.ms
+```
+
+In the test that took a few minutes. Only then `init` of 3.0, on one machine: it gives `router`, `worker` and `worker-extra` their
+permissions (`permissions: added`). Then remove `upgrade.yml`, and on each machine start everything of the Compose file of 3.0: the
+routers and the workers with `--routed-events` and the public key.
+
+```bash
+ha --profile init run --rm init
+sudo rm /etc/patternstudio/upgrade.yml
+ha up -d --build --scale worker=N
+```
+
+A machine without a broker gets the `worker.env` of [Adding workers](#adding-workers), with the password of `worker-extra` of step
+0 and the line `PATTERNSTUDIO_ROUTER_PASSWORD=none` (Compose asks for it; that machine runs no router), then
+`docker compose --env-file /etc/patternstudio/worker.env -f docker-compose.ha.yml --profile worker up -d --build worker-extra`.
+A rule whose `partition_by` is not the key of the events now answers `"routed": true` and alerts. Prometheus needs the token of
+`metrics.token` for the workers and routers ([Metrics](runtime.md#metrics)), and the clients of the APIs the new CA (step 1).
 
 ## From one broker to three
 
@@ -755,7 +982,7 @@ nothing: `config topic 'patternstudio.config' holds secrets sealed with the key 
 then each webhook encrypted. APIs of 2.1 stop reading the topic then (they answer reads and refuse changes), so upgrade all of them.
 The records that 2.1 wrote, with the secrets in plain text, stay in the segments of the topic until compaction removes them. Force
 that once the APIs of 3.0 run, and before `init` gives the routers and the workers `Read` on the config topic and before they
-start (the order is in [Routers](#routers), "A cluster made before routers"):
+start (step 6 of [Upgrade from 2.1](#upgrade-from-21), which also shows how to see that it is done):
 
 ```bash
 ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.config \
@@ -787,13 +1014,18 @@ An API that was left out and still holds only the old key cannot read the webhoo
 webhook with 503 `backend_unavailable`; its log names both key ids. Restart it with the new key.
 
 **Losing the key.** Without the key nothing can decrypt the secrets of the webhooks, and the APIs do not start with the config topic.
-Keep a copy of `env/api-secret.key` with the other secrets. If it is lost all the same, the webhooks must be entered again:
+The rules, the events, the alerts and the workers are not touched: the workers go
+on, and only the APIs are down. Keep a copy of `env/api-secret.key` with the other secrets. If it is lost all the same, the webhooks
+must be entered again:
 
 1. Note the webhooks (`GET /v2/webhooks` of an API that still runs, or your own records) and stop the APIs.
 2. `export-db` writes the rules, versions and streams of the config topic into a new database; it needs no key and leaves the
    webhooks out.
 3. Make a new key, and start the APIs with it on a new, empty config topic, one of them with `--import-db` of that file.
 4. Register the webhooks again. They get new ids and signing secrets: give these to the receivers.
+
+In the middle of [Upgrade from 2.1](#upgrade-from-21), after step 3, the same holds; before step 3 nothing has used the key yet:
+make another one.
 
 ## Signed rules
 
@@ -836,22 +1068,20 @@ A worker started without `--rules-public-key` runs every record, and says once a
 whose record is not signed with its key. Its log counts them: `rules topic 'patternstudio.rules' holds records that are not signed
 with the key ...; they are written again, signed`. An API without the key file signs nothing, and warns at its start.
 
-**From 2.1.** The rules that 2.1 wrote are not signed, and a worker with the public key would skip all of them. So, as in the
-upgrade order of the design:
+**From 2.1.** The rules that 2.1 wrote are not signed, and a worker with the public key would skip all of them. So the workers of
+3.0 start without `--rules-public-key` (step 2 of [Upgrade from 2.1](#upgrade-from-21), with `upgrade.yml`), the first API of 3.0
+writes every rule again, signed (step 3), and the workers find each one equal to the one that they run and keep its state; only
+then do they get the public key, one machine after the other (step 5). Each one counts the unsigned records of 2.1 that are still
+in the topic once, at its start (above); check that `reason="signature"` does not rise after that. A rule whose record in the
+config topic is broken is not written again in step 3. It stays unsigned, and the workers stop running it in step 5: fix or
+delete it before (`upgrade-check`, step 0).
 
-1. Install the key pair on the three machines (above). 2.1 does not read it.
-2. Start the workers of 3.0 **without** `--rules-public-key`: in a file of your own, for instance `/etc/patternstudio/upgrade.yml`,
-   give the service `worker` the `command` of `docker-compose.ha.yml` without that line. Compose replaces the whole list, so
-   repeat every other line of it. Run `ha -f /etc/patternstudio/upgrade.yml up -d --build --no-deps worker` on each machine,
-   with `--scale worker=N` if it runs N workers. They read the rules of 2.1 and keep their open windows and sequences.
-3. Start the APIs of 3.0. The first one writes every rule again, signed; the workers find each one equal to the one that they run,
-   and keep its state.
-4. On each machine, one after the other, start the workers with the public key: `ha up -d --no-deps worker` (with
-   `--scale worker=N` again). Each one counts the unsigned records of 2.1 that are still in the topic once, at its start (above);
-   check that `reason="signature"` does not rise after that.
-
-A rule whose record in the config topic is broken is not written again in step 3. It stays unsigned, and the workers stop
-running it in step 4: fix or delete it before.
+**Losing the private key.** The workers go on with the rules that they have, and keep checking them with the public key; an API
+without the key file signs nothing and warns at its start, so a rule changed through it runs on no worker. Nothing can sign with
+the lost key again. Make a new pair, install the private key on the three machines and the public one on every machine with
+workers, and restart the APIs, then the workers, one machine after the other: each API writes every rule again, signed with the new
+key, at its start (above), and a worker that has only the new public key skips the records of the old one, which compaction removes.
+If the private key may have been seen by others rather than lost, follow "A new key pair" below at once.
 
 **A new key pair**, without stopping:
 
@@ -932,16 +1162,13 @@ and the workers run it there (`--routed-events=patternstudio.config`). The answe
   margin of a second when all is well). A source topic other than `patternstudio.events` (with `--events-topic`, a stream of
   its own topic) needs `Read` for `router` by hand.
 - **A cluster made before routers** (from 2.1) has no user `router`, and the routers and the workers with `--routed-events`
-  read the config topic, where 2.1 wrote the secrets of the webhooks in plain text. So, in this order:
-  1. Add a line `PATTERNSTUDIO_ROUTER_PASSWORD=` with a new password (`openssl rand -hex 24`) to the env file of each of the
-     three machines, and the line `PATTERNSTUDIO_ROUTER_PASSWORD=none` to the `worker.env` of each machine without a broker
-     (Compose asks for it; that machine runs no router).
-  2. Run `ha up -d kafka` on the three machines, one after the other.
-  3. Start only the APIs of 3.0 (`ha up -d api` on each machine): the first one writes every webhook again, sealed. Then force
-     the compaction of the config topic and wait until it is done ([Secret key](#secret-key), From 2.1).
-  4. Only then run `ha --profile init run --rm init`, which gives `router` and the workers `Read` on the config topic, and
-     `ha up -d` on each machine, which starts the routers and the workers with `--routed-events`
-     ([SECURITY.md](../SECURITY.md)).
+  read the config topic, where 2.1 wrote the secrets of the webhooks in plain text. So, in the order of
+  [Upgrade from 2.1](#upgrade-from-21): the password of `router` in every env file (step 0), and
+  `PATTERNSTUDIO_ROUTER_PASSWORD=none` in the `worker.env` of each machine without a broker (Compose asks for it; that machine
+  runs no router); the brokers one after the other (step 1); the APIs of 3.0, the first of which writes every webhook again,
+  sealed (step 3); then the compaction of the config topic, until it is done, and only then `ha --profile init run --rm init`,
+  which gives `router` and the workers `Read` on the config topic, and `ha up -d` on each machine, which starts the routers and
+  the workers with `--routed-events` (step 6, [SECURITY.md](../SECURITY.md)).
 
 ## Clients of the API
 

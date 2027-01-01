@@ -161,7 +161,7 @@ def test_the_parity_tests_run_in_their_own_job_against_2_1_0() -> None:
 # ------------------------------------------------------------ R22 and R33 of 3.0
 WORKFLOWS = ROOT / ".github" / "workflows"
 # the jobs that never ran on GitHub in 2.1: they run at each push of the branch of 3.0, and at night
-ON_PUSH_OF_3_0 = ("move", "renewal")
+ON_PUSH_OF_3_0 = ("move", "renewal", "upgrade")
 # the flags with which test_certificate_files.py runs its container: a bind mount inside it (renewal job)
 MOUNT_FLAGS = '"--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined"'
 
@@ -303,6 +303,43 @@ def test_move_runs_where_it_ran_before_and_on_3_0() -> None:
             "refs/heads/v3.0",
         )
         assert runs_on(_jobs()["move"], event, ref) == wanted, (event, ref)
+
+
+def test_upgrade_runs_where_it_ran_before_and_on_3_0() -> None:
+    """In 2.1 the job upgrade ran at night and by hand only (R38 of 3.0: on each push of 3.0 too)."""
+    for event, ref in EVENTS:
+        wanted = event in ("schedule", "workflow_dispatch") or (event, ref) == (
+            "push",
+            "refs/heads/v3.0",
+        )
+        assert runs_on(_jobs()["upgrade"], event, ref) == wanted, (event, ref)
+
+
+def test_the_upgrade_job_runs_every_upgrade_from_the_tags() -> None:
+    """From 2.0.0, from 2.1.0 (three machines and one server), and the files of both, with the images and wheels
+    of the tags built once (scripts/upgrade_images.sh) and named to the tests, which then leave them."""
+    job = _jobs()["upgrade"]
+    assert _integration_files(job) == {
+        "test_upgrade_from_2_0.py",
+        "test_upgrade_from_2_1.py",
+        "test_open_2_x_files.py",
+    }
+    checkout = next(
+        s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
+    )
+    assert checkout["with"]["fetch-depth"] == 0 and checkout["with"]["fetch-tags"] is True
+    env = job["env"]
+    assert env["PATTERNSTUDIO_UPGRADE"] == "1" and env["PATTERNSTUDIO_NO_SKIPS"] == "1"
+    runs = _runs(job)
+    build = runs.index(
+        f"bash scripts/upgrade_images.sh {env['PATTERNSTUDIO_UPGRADE_IMAGES']} 2.0.0 2.1.0 tree"
+    )
+    assert any("pytest" in run for run in runs[build + 1 :])
+    assert env["PATTERNSTUDIO_UPGRADE_WHEELS"] and env["PATTERNSTUDIO_UPGRADE_IMAGES"].startswith(
+        env["PATTERNSTUDIO_UPGRADE_PREFIX"] + "-"
+    )
+    # the logs of what a time limit left behind: the names of the tests' containers
+    assert f"--filter name={env['PATTERNSTUDIO_UPGRADE_PREFIX']}-" in "\n".join(runs)
 
 
 def test_a_push_of_3_0_does_not_cancel_the_long_jobs_of_the_one_before() -> None:

@@ -167,7 +167,17 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
 - **Files of 2.x.** At the first start of 3.0 a file of schema 2 (written by 2.0.0 and by 2.1) is copied byte for
   byte to `FILE.2.1-backup`, and one of schema 1 to `FILE.2.0-backup`; then the file moves to schema 3 in place. A backup
   that exists is never written over. 2.x cannot open the moved file: to go back, start 2.1 with the backup.
-- **What is not kept yet.** The open windows and sequences of the engine are lost at a restart.
+- **Upgrade from 2.1.** Run `upgrade-check` of 3.0 on a copy of the file first ([Rules](#rules), "Before the upgrade").
+  Then stop the server of 2.1 (a clean stop) and start the one of 3.0 with the same `--db` and the same options:
+  it writes `FILE.2.1-backup`, moves the file, makes `FILE.key` (unless `PATTERNSTUDIO_API_SECRET_KEY_FILE` names a
+  key) and lists the rules and every version upgraded to `ir_version` 3. The tumbling and session windows of 2.1 get
+  `"emit": "every_event"` and alert at every event as before; a window made in 3.0 alerts once, at its close. The
+  server of 2.1 kept open windows and sequences in memory only: they end at its stop, this one too. To go
+  back, stop 3.0 and start 2.1 with a copy of `FILE.2.1-backup` as `--db`: changes made with 3.0 are not in it. Tested
+  by `tests/integration/test_upgrade_from_2_1.py` (`test_one_server_from_2_1_0`): the wheel of 2.1.0 makes rules, a
+  session window and versions, 3.0 then serves the same file (the backup is the file of 2.1 byte for byte, the rules
+  and versions are those of 2.1 upgraded, the window gives the alerts of 2.1, a session open at the stop of 2.1 is
+  gone), 2.1 refuses the moved file and serves the backup as it was.
 
 ### Several instances
 

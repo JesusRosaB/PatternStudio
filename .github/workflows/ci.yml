@@ -258,7 +258,7 @@ jobs:
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
           --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_certificate_files.py
           --ignore=tests/integration/test_ha_faults.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_upgrade_from_2_1.py --ignore=tests/integration/test_open_2_x_files.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
           --ignore=tests/integration/test_stack_ports.py --ignore=tests/integration/test_quick_start.py
           --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
@@ -431,7 +431,7 @@ jobs:
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
           --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_certificate_files.py
           --ignore=tests/integration/test_ha_faults.py
-          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
+          --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_upgrade_from_2_1.py --ignore=tests/integration/test_open_2_x_files.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
           --ignore=tests/integration/test_stack_ports.py --ignore=tests/integration/test_quick_start.py
           --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
@@ -444,30 +444,41 @@ jobs:
           name: kafka4-log
           path: kafka.log
 
-  # The upgrade from 2.0.0 on the same Kafka cluster, step by step, as docs/high-availability.md describes it: the
-  # Compose file of the tag v2.0.0 with images built from the tag (scripts/upgrade_images.sh), 2.0 and 2.1 mixed
-  # for 5 minutes (60 in the lab)
+  # The upgrades, step by step, as docs/high-availability.md describes them, with images and wheels built from the
+  # tags by scripts/upgrade_images.sh (neither release was published to a registry): from 2.0.0 on its one broker,
+  # 2.0 and 2.1 mixed for 5 minutes (60 in the lab); from 2.1.0 on three nodes of its docker-compose.ha.yml, with the
+  # way back once; the one server of 2.1.0 on the same --db; the SQLite files of 2.0.0 and 2.1.0 opened and imported
   upgrade:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/v3.0')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       PATTERNSTUDIO_UPGRADE: "1"
+      PATTERNSTUDIO_UPGRADE_PREFIX: t38
+      PATTERNSTUDIO_UPGRADE_IMAGES: t38-img
+      PATTERNSTUDIO_UPGRADE_WHEELS: upgrade-wheels
       PATTERNSTUDIO_UPGRADE_MIXED_S: "300"
       PATTERNSTUDIO_UPGRADE_LOGS: upgrade-logs
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0  # the tag v2.0.0: its Compose file and the source of its images
+          fetch-depth: 0  # the tags v2.0.0 and v2.1.0: their Compose files and the source of their images
+          fetch-tags: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
-      - run: python -m pytest -m integration tests/integration/test_upgrade_from_2_0.py -s --durations=5
-        timeout-minutes: 50  # less than the job, so that the logs are still collected
-      # The test writes the logs when it ends and its report after each step; if the time limit kills
-      # it, its containers are left behind (prefix t38-), and their logs are taken here
+      - run: bash scripts/upgrade_images.sh t38-img 2.0.0 2.1.0 tree
+        timeout-minutes: 30
+      - run: >-
+          python -m pytest -m integration tests/integration/test_open_2_x_files.py
+          tests/integration/test_upgrade_from_2_1.py tests/integration/test_upgrade_from_2_0.py -s --durations=10
+        timeout-minutes: 110  # less than the job, so that the logs are still collected
+      # The tests write the logs when they end and their reports after each step; if the time limit kills
+      # them, their containers are left behind (prefix t38-), and their logs are taken here
       - if: failure() || cancelled()
         run: |
           mkdir -p upgrade-logs

@@ -1,11 +1,12 @@
 """The upgrade from 2.0.0 on the same Kafka cluster, step by step (design 7, docs/high-availability.md).
 
-Skipped unless ``PATTERNSTUDIO_UPGRADE=1``. It needs Docker and git with the tag ``v2.0.0``, and no broker::
+Skipped unless ``PATTERNSTUDIO_UPGRADE=1``. It needs Docker and git with the tags ``v2.0.0`` and ``v2.1.0``, and no broker::
 
     PATTERNSTUDIO_UPGRADE=1 python -m pytest -m integration tests/integration/test_upgrade_from_2_0.py -s
 
 The stack of 2.0.0 is its own ``docker-compose.runtime.yml``, taken from the tag, with the images that
-``scripts/upgrade_images.sh`` builds from the tag (2.0.0 was never published to a registry) and from this tree.
+``scripts/upgrade_images.sh`` builds from the tags ``v2.0.0`` and ``v2.1.0`` (neither was published to a registry). 2.1.0
+is the release that a fleet of 2.0 upgrades to: 3.0 comes after it (``test_upgrade_from_2_1.py``).
 Only the ports differ: each one is a free one on 127.0.0.1. Names begin with ``PATTERNSTUDIO_UPGRADE_PREFIX``
 (``t38``). The test builds the images and removes them at the end, unless ``PATTERNSTUDIO_UPGRADE_IMAGES=PREFIX``
 names images that ``scripts/upgrade_images.sh PREFIX`` built before; those stay.
@@ -486,13 +487,20 @@ class Stack:
         self.http: dict[str, Any] = {}
 
     def image(self, kind: str, version: str) -> str:
-        return f"{self.images}-{kind}:{version}"
+        """``version``: ``2.0.0``, or ``2.1`` for the images of the tag v2.1.0."""
+        return f"{self.images}-{kind}:{'2.1.0' if version == '2.1' else version}"
 
     # ------------------------------------------------------------ life
     def start(self) -> None:
         if self.built:
             done = subprocess.run(
-                [shutil.which("bash") or "bash", "scripts/upgrade_images.sh", self.images],
+                [
+                    shutil.which("bash") or "bash",
+                    "scripts/upgrade_images.sh",
+                    self.images,
+                    "2.0.0",
+                    "2.1.0",
+                ],
                 cwd=REPO,
                 capture_output=True,
                 text=True,
@@ -527,7 +535,7 @@ class Stack:
             client.close()
         if self.built:
             for kind in ("runtime", "api"):
-                for version in ("2.0.0", "2.1"):
+                for version in ("2.0.0", "2.1.0"):
                     docker("image", "rm", self.image(kind, version), check=False)
 
     def keep_logs(self) -> None:
@@ -674,8 +682,6 @@ class Stack:
             "--state-ttl-ms=86400000",
             "--metrics-port=9100",
             "--metrics-host=0.0.0.0",
-            # this tree refuses that address without a token; the port is not published
-            *(["--metrics-insecure"] if version != "2.0.0" else []),
             "--consumer-config=session.timeout.ms=10000",
             *more,
             port=9100,
