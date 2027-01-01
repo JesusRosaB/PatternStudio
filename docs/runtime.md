@@ -626,7 +626,7 @@ is a mistake that the author should hear about. Tests: `test_unusable_comparison
 ### An invalid regular expression is refused
 
 Regular expressions run on RE2 (design R29). A rule with a pattern that RE2 refuses (invalid, a backreference, a
-lookaround, a possessive repeat, an atomic group, or more than 8 MiB in RE2) is refused as `regex_unsupported`: the API
+lookaround, a possessive repeat, an atomic group, or more than 1 MiB in RE2) is refused as `regex_unsupported`: the API
 answers 422, a worker rejects the rule, and the engine raises `RuleValidationError` if such a condition reaches it
 anyway. As a condition that is always false, it would also match every event under `not`. Tests:
 `tests/unit/engine/test_re2.py` and `test_the_engine_refuses_a_rule_with_an_invalid_regex` in

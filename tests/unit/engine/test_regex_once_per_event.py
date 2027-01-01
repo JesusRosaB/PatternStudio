@@ -28,7 +28,8 @@ def searched(monkeypatch: pytest.MonkeyPatch) -> dict[str, _Counting]:
     real = predicates._searcher.__wrapped__
 
     def searcher(pattern: str) -> Any:
-        return made.setdefault(pattern, _Counting(real(pattern)))
+        found, refused = real(pattern)
+        return made.setdefault(pattern, _Counting(found)), refused
 
     monkeypatch.setattr(predicates, "_searcher", searcher)
     return made

@@ -173,7 +173,7 @@ function Result({ result }: { result: DryRun }) {
 }
 
 /** The codes of a refused rule whose details name the places of its problems */
-const RULE_PROBLEMS = ["invalid_rule", "invalid_literal"];
+const RULE_PROBLEMS = ["invalid_rule", "invalid_literal", "regex_unsupported"];
 
 function Failure({ outcome, rule }: { outcome: Exclude<Outcome, { kind: "result" }>; rule: Rule }) {
   const t = useT();

@@ -107,6 +107,20 @@ def test_every_message_of_the_api_has_a_translation() -> None:
         ("Input should be greater than 0", "Debe ser mayor que 0."),
         ("Input should be less than 5", "Debe ser menor que 5."),
         (
+            "a rule may have at most 64 regex conditions, this one has 65",
+            "Una regla puede tener como mucho 64 expresiones regulares, y esta tiene 65.",
+        ),
+        (
+            (
+                "regex in a window is not supported: pattern too large: RE2 needs more than "
+                "1024 KiB for it"
+            ),
+            (
+                "Esta expresión regular no se admite, en una ventana: la expresión es demasiado "
+                "grande: RE2 necesita más de 1024 KiB para ella."
+            ),
+        ),
+        (
             "regex in a sequence step is not supported: a lookahead at position 1",
             (
                 "Esta expresión regular no se admite, en un paso de la secuencia: una comprobación "

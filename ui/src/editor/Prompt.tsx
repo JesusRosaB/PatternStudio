@@ -46,7 +46,7 @@ function Failure({ outcome, changing }: { outcome: Exclude<Outcome, { kind: "don
   const key = {
     invalid_rule: "prompt.fixFirst",
     invalid_literal: "prompt.fixFirst",
-    unsafe_regex: "prompt.fixFirst",
+    regex_unsupported: "prompt.fixFirst",
     rule_too_large: "prompt.tooLarge",
     ai_provider_error: "prompt.providerFailed",
   }[error.code] as MessageKey | undefined;

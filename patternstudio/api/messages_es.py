@@ -100,7 +100,9 @@ ES = {
     "a lookbehind": "una comprobación hacia atrás",
     "a possessive repeat": "una repetición posesiva",
     "an atomic group": "un grupo atómico",
-    "pattern too large: RE2 needs more than {n} MiB for it": "la expresión es demasiado grande: RE2 necesita más de {n} MiB para ella",
+    "pattern too large: RE2 needs more than {n} KiB for it": "la expresión es demasiado grande: RE2 necesita más de {n} KiB para ella",
+    "a rule may have at most {max} regex conditions, this one has {n}": "Una regla puede tener como mucho {max} expresiones regulares, y esta tiene {n}.",
+    "the regexes of a rule may have at most {max} characters together, these have {n}": "Las expresiones regulares de una regla pueden sumar como mucho {max} caracteres, y estas suman {n}.",
     "invalid regex: {reason}": "la expresión no es válida: {reason}",
     # --- warnings
     "event-time rule: this server runs in processing time and drops late events; dry-run does not show this. Start it, or the workers, with --event-time": "La regla usa la hora escrita en el evento, pero este servidor sigue la hora de llegada y descarta los eventos con retraso. La prueba no lo muestra. Inícialo, o inicia los workers, con --event-time.",

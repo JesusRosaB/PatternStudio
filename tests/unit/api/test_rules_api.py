@@ -615,6 +615,31 @@ def test_requests_for_one_refused_rule_say_why_and_change_nothing() -> None:
     assert [r["rule"]["id"] for r in c.get("/v2/rules").json()["rules"]] == ["a", "c"]
 
 
+def test_a_stored_rule_with_a_regex_re2_refuses_is_not_enabled_restored_or_run() -> None:
+    """2.1 stored it (Python ``re`` read it); RE2 refuses it, so it is a broken version (R29)."""
+    store = SqliteRuleStore(":memory:")
+    c, d = mk(store=store)
+    assert c.post("/v2/rules", json=v2("b")).status_code == 201
+    document = c.get("/v2/rules/b").json()["rule"]
+    document["enabled"] = False
+    document["pattern"]["where"] = {"kind": "cmp", "field": "m", "op": "regex", "value": "a(?=b)"}
+    for table, key in (("rules", "id"), ("rule_versions", "rule_id")):
+        store._conn.execute(
+            f"UPDATE {table} SET rule_json = ? WHERE {key} = 'b'", (json.dumps(document),)
+        )
+    applied = list(d.applied)
+    for method, url in (
+        ("POST", "/v2/rules/b/enable"),
+        ("POST", "/v2/rules/b/versions/1/restore"),
+    ):
+        r = c.request(method, url)
+        assert (r.status_code, _code(r)) == (409, "stored_rule_invalid"), url
+        assert "a lookahead at position 1" in r.json()["error"]["details"]["reason"]
+    r = c.post("/v2/dry-run", json={"rule_id": "b", "events": []})
+    assert _code(r) == "stored_rule_invalid"
+    assert d.applied == applied
+
+
 def test_a_refused_rule_is_reported_at_startup(caplog: pytest.LogCaptureFixture) -> None:
     _, _, store = _with_refused_rule()
     c, _ = mk(store=store)

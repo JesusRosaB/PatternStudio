@@ -1,5 +1,5 @@
 {
- "about": "Regex corpus of PatternStudio. 'bench': patterns of the kind that rules use, with short texts and one log line of the longest allowed length; it decides the per-call cost of RE2 against re. 'worst_case': the known slow shapes of scripts/regex_worst_case.py (KNOWN) with the texts that script makes for them; RE2 refuses some of them. Texts are referenced by id from 'texts'.",
+ "about": "Regex corpus of PatternStudio. 'bench': patterns of the kind that rules use, with short texts and one log line of the longest allowed length; it decides the per-call cost of RE2 against re. 'worst_case': the slow shapes for Python re that the guard of 2.1 knew (its scripts/regex_worst_case.py, deleted in 3.0 when regexes moved to RE2), with the texts that script made for them; RE2 refuses some of them. tests/unit/engine/test_re2.py times every search of both sets. Texts are referenced by id from 'texts'.",
  "max_text_len": 256,
  "sets": {
   "bench": [

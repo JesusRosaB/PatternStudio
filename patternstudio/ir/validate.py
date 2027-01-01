@@ -55,8 +55,9 @@ class RuleValidationError(ValueError):
 REGEX_CHECK: Callable[[str], None] = check_pattern
 """Called with each ``regex`` literal of a rule; a ``ValueError`` it raises refuses the rule as
 ``regex_unsupported`` with its message. It compiles the pattern with RE2
-(:func:`patternstudio.ir.regex.check_pattern`, design R29), so a rule holds only patterns that the
-engine runs in linear time. Tests may assign ``patternstudio.ir.validate.REGEX_CHECK``; a name
+(:func:`patternstudio.ir.regex.check_pattern`, design R29), so a rule holds only patterns that RE2
+runs: without backtracking, in a time at most proportional to the length of the text times the size
+of the pattern. Tests may assign ``patternstudio.ir.validate.REGEX_CHECK``; a name
 imported from here would not see the change."""
 
 NUMERIC_OPS = frozenset({">", ">=", "<", "<="})
@@ -369,4 +370,68 @@ def validate_rule(rule: Rule) -> None:
         raise RuleValidationError(
             f"duplicate partition_by field in {rule.partition_by!r}", path="partition_by"
         )
+    _check_regex_budget(rule.pattern)
     _check_node(rule.pattern, set(), "pattern")
+
+
+MAX_REGEX_PER_RULE = 64
+"""Most ``regex`` conditions with a literal pattern that one rule may hold."""
+MAX_REGEX_CHARS_PER_RULE = 16_000
+"""Most characters that the literal patterns of one rule may have together. With
+:data:`patternstudio.ir.regex.MAX_MEMORY` per pattern, these bound the memory and the compile time
+that the regexes of one rule can take (design R29)."""
+
+
+def _pred_patterns(pred: Predicate | None, out: list[str]) -> None:
+    stack: list[Predicate | None] = [pred]
+    while stack:
+        p = stack.pop()
+        if isinstance(p, Cmp):
+            if p.op == "regex" and isinstance(p.value, str):
+                out.append(p.value)
+        elif isinstance(p, (And, Or)):
+            stack.extend(p.items)
+        elif isinstance(p, Not):
+            stack.append(p.item)
+
+
+def regex_patterns(node: PatternNode) -> list[str]:
+    """The literal patterns of every ``regex`` condition under ``node``."""
+    out: list[str] = []
+    nodes: list[PatternNode] = [node]
+    while nodes:
+        current = nodes.pop()
+        if isinstance(current, EventNode):
+            _pred_patterns(current.where, out)
+        elif isinstance(current, SequenceNode):
+            for step in current.steps:
+                _pred_patterns(step.event.where, out)
+                if step.quantifier is not None:
+                    _pred_patterns(step.quantifier.until, out)
+        elif isinstance(current, WindowNode):
+            _pred_patterns(current.where, out)
+            if current.op == "regex" and isinstance(current.value, str):
+                out.append(current.value)
+        elif isinstance(current, (AllOf, AnyOf)):
+            nodes.extend(current.items)
+    return out
+
+
+def _check_regex_budget(node: PatternNode) -> None:
+    """Refuse a rule whose regexes together exceed the budget, before any is compiled."""
+    patterns = regex_patterns(node)
+    if len(patterns) > MAX_REGEX_PER_RULE:
+        raise RuleValidationError(
+            f"a rule may have at most {MAX_REGEX_PER_RULE} regex conditions, "
+            f"this one has {len(patterns)}",
+            "regex_unsupported",
+            "pattern",
+        )
+    chars = sum(map(len, patterns))
+    if chars > MAX_REGEX_CHARS_PER_RULE:
+        raise RuleValidationError(
+            f"the regexes of a rule may have at most {MAX_REGEX_CHARS_PER_RULE} characters "
+            f"together, these have {chars}",
+            "regex_unsupported",
+            "pattern",
+        )

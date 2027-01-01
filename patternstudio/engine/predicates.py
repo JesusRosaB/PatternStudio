@@ -12,9 +12,9 @@ No operator converts a type (R9 of 3.0):
   texts: a number is not searched as its digits.
 - ``in`` with a list holds when the value ``==`` a member.
 
-``regex`` searches with RE2 (:mod:`patternstudio.ir.regex`, design R29): linear time, ASCII ``\\d``,
-``\\w``, ``\\s`` and ``\\b``; backreferences, lookarounds, possessive repeats and atomic groups are
-refused with :class:`RegexUnsupported`. Nothing falls back to ``re``.
+``regex`` searches with RE2 (:mod:`patternstudio.ir.regex`, design R29): no backtracking, ASCII
+``\\d``, ``\\w``, ``\\s`` and ``\\b``; backreferences, lookarounds, possessive repeats and
+atomic groups are refused with :class:`RegexUnsupported`. Nothing falls back to ``re``.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from patternstudio.ir.models import And, Cmp, Not, Or, Predicate, Ref
 from patternstudio.ir.regex import (  # the first two are names of the engine too
+    CACHE_SIZE,
     RegexUnsupported,  # noqa: F401
     compile_pattern,  # noqa: F401
     searcher,
@@ -38,10 +39,19 @@ _EPS = 1e-9
 _MAX_SHOWN = 80  # characters of a refused pattern in the error
 
 
-@lru_cache(maxsize=512)
-def _searcher(pattern: str) -> Callable[[str], bool]:
-    """Whether a text holds ``pattern``; raises ``ValueError`` when RE2 refuses it."""
-    return searcher(pattern)
+def _found_nowhere(text: str) -> bool:
+    return False
+
+
+@lru_cache(maxsize=CACHE_SIZE)
+def _searcher(pattern: str) -> tuple[Callable[[str], bool], str | None]:
+    """Whether a text holds ``pattern``, and why RE2 refuses it (``None`` if it does not). A refused
+    pattern finds nothing, and is remembered like the others: a pattern that a ``ref`` takes from
+    the events is compiled once, not at every event."""
+    try:
+        return searcher(pattern), None
+    except ValueError as exc:
+        return _found_nowhere, str(exc)
 
 
 def json_type(x: Any) -> str:
@@ -133,7 +143,7 @@ def _compare(value: Any, op: str, target: Any) -> bool:
     if not (isinstance(value, str) and isinstance(target, str)):
         return False
     if op == "regex":
-        return _searcher(target)(value)
+        return _searcher(target)[0](value)
     if op == "in":
         return value in target
     if op == "contains":
@@ -374,12 +384,12 @@ def check_regex(pattern: str) -> Callable[[str], bool]:
     (A pattern that a ``ref`` takes from an event is only known later; :func:`compare` treats a
     refused one as no match.)
     """
-    try:
-        return _searcher(pattern)
-    except ValueError as exc:
+    found, refused = _searcher(pattern)
+    if refused is not None:
         raise RuleValidationError(
-            f"invalid regex {pattern[:_MAX_SHOWN]!r}: {exc}", "regex_unsupported"
-        ) from None
+            f"invalid regex {pattern[:_MAX_SHOWN]!r}: {refused}", "regex_unsupported"
+        )
+    return found
 
 
 def _generic(op: str, target: Any) -> Test:

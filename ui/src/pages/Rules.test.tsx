@@ -85,7 +85,7 @@ test("more pages on request", async () => {
 test("switches a rule off and on; a refusal is explained and changes nothing", async () => {
   const { user, sent } = await open({
     "POST /v2/rules/hot/disable": () => reply(storedOut({ ...RULE, enabled: false })),
-    "POST /v2/rules/hot/enable": () => fail(422, "unsafe_regex"),
+    "POST /v2/rules/hot/enable": () => fail(422, "regex_unsupported"),
   });
   const hot = await row("Too hot");
   await user.click(hot.getByRole("switch"));

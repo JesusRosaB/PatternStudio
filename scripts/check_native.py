@@ -28,6 +28,13 @@ def check_re2() -> None:
         pass
     else:
         raise AssertionError("re2 accepts a backreference")
+    # the call of the engine (patternstudio.ir.regex.searcher): the binding under the wrapper
+    binding = re2.compile(r"a+b", quiet)._regexp
+    unanchored = re2._re2.RE2.Anchor.UNANCHORED
+    found = binding.Match(unanchored, b"xaab", 0, 4)[0][0] != -1
+    missed = binding.Match(unanchored, b"xbba", 0, 4)[0][0] == -1
+    if not (found and missed):
+        raise AssertionError("RE2.Match of the binding does not answer as search")
 
 
 def check_cryptography() -> None:

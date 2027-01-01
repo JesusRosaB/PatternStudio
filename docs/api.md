@@ -1022,8 +1022,10 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
 ## Regular expressions
 
 The `regex` conditions of rules run on [RE2](https://github.com/google/re2) (the `google-re2` package), which
-never backtracks: the time of a search grows with the length of the text times the size of the pattern, and never
-explodes. `(a+)+$`, `(x|xx)*y` and `a*a*a*$b`, which can take seconds or hours in Python `re`, take microseconds.
+never backtracks: the time of a search is at most proportional to the length of the text times the size of the
+pattern, and never explodes. `(a+)+$`, `(x|xx)*y` and `a*a*a*$b`, which can take seconds or hours in Python `re`,
+take microseconds. For large patterns the measured growth with the length of the text is higher than linear (see
+the table below).
 
 **What is refused.** Every pattern that RE2 supports is accepted. These constructs are not, and the rule is
 refused with 422 `regex_unsupported` (a stored rule of 2.1 that has one becomes a broken version, as with
@@ -1036,7 +1038,7 @@ refused with 422 `regex_unsupported` (a stored rule of 2.1 that has one becomes 
 | Lookbehind | `(?<=a)b`, `(?<!a)b` | `a lookbehind at position 0` |
 | Possessive repeat | `a*+`, `a{2}+` | `a possessive repeat at position 1` |
 | Atomic group | `(?>a)` | `an atomic group at position 0` |
-| A pattern that needs more than 8 MiB in RE2 | `\pL{1000}` | `pattern too large: RE2 needs more than 8 MiB for it` |
+| A pattern that needs more than 1 MiB in RE2 | `\pL{1000}`, `.{1000}` 8 times | `pattern too large: RE2 needs more than 1024 KiB for it` |
 
 ```
 regex in an event pattern outside a sequence is not supported: a lookahead at position 1
@@ -1044,32 +1046,50 @@ regex in an event pattern outside a sequence is not supported: a lookahead at po
 
 Anything else that RE2 cannot read gets the same code with its reason: `invalid regex: missing ): (`.
 
+**Per rule**, the same code refuses more than 64 `regex` conditions with a literal pattern, or literal patterns
+that have more than 16 000 characters together (checked before any is compiled):
+
+```
+a rule may have at most 64 regex conditions, this one has 65
+the regexes of a rule may have at most 16000 characters together, these have 16001
+```
+
 **Differences from Python `re`.** A pattern that both accept can match differently:
 
 - `\d`, `\w`, `\s` and `\b` are ASCII only: `^\d$` does not match the Arabic-Indic digit `٣`, and `\w` does not
   match `é`. Write `\pN` for any digit, `\pL` for any letter, or a class such as `[\w\pL]`. `(?i)` folds case
   beyond ASCII in both (`(?i)é` matches `É`).
+- `\s` does not match the vertical tab `\v` in RE2.
 - `$` without `(?m)` matches only at the end of the text; in `re` also before a final line break.
+- `[[:alpha:]]` is a POSIX class in RE2; in `re` it is the set `[:alph` followed by `]`.
 - `\Z`, verbose mode `(?x)` and comments `(?#...)` do not exist: such a pattern is refused. Write `\z` for the end.
+- `a{,3}` and `a{,}` are repeats in `re` and text in RE2. PatternStudio rewrites them to `a{0,3}` and `a{0,}`
+  before compiling, so they keep the meaning of `re`; `a\{,3}` and `[{,3}]` stay text.
 
-**Time.** The engine searches a condition once per event. Texts are limited by `MAX_EVENT_STRING_LEN` (256 by
-default) on ingestion and in dry-runs. Measured on 2027-01-01 on an Intel i7-13620H under Windows, Python 3.12,
-`google-re2` 1.1.20261208:
+**Time and memory.** The engine searches a condition once per event. Texts are limited by `MAX_EVENT_STRING_LEN`
+(256 by default) on ingestion and in dry-runs. Each pattern may take 1 MiB in RE2. Compiled patterns are kept for
+the 128 most recent ones, refused ones too (a pattern that a `ref` takes from an event is compiled once). Measured
+on 2027-01-01 on an Intel i7-13620H under Windows, Python 3.12, `google-re2` 1.1.20261208:
 
 | | |
 |---|---|
-| Slowest search of the corpus (`tests/unit/engine/data/regex_corpus.json`, 209 searches, median of 7) | 0.005 ms |
-| Largest pattern accepted (`.{1000}` 55 times), text of 256 characters | 0.4 ms |
-| The same, 1 024 characters | 5.6 ms |
-| The same, 4 096 characters | 82 ms |
-| Refusing a pattern as too large | 33 ms |
+| Slowest search of the corpus (`tests/unit/engine/data/regex_corpus.json`, 209 searches, median of 7) | 0.003 ms |
+| Largest pattern accepted (`.{1000}` 7 times), text of 256 characters | 0.4 ms |
+| The same, 1 024 characters | 5.3 ms |
+| The same, 4 096 characters | 81 ms |
+| Refusing a pattern as too large | 4 ms |
+| A rule at the budget: 64 such patterns, 14 720 characters: compiling them | 0.22 s |
+| The same: memory of the process after compiling and searching | 11 MiB more |
+| The same: one event of 256 characters through all 64 | 24 ms |
 
 `tests/unit/engine/test_re2.py` checks that every search of the corpus takes less than 10 ms.
 
 **What is not bounded:**
 
-- **The sum over rules.** An event costs the sum of the conditions that look at it, so a rule with many large
-  patterns, or many such rules, add up. In embedded mode this also holds up the other requests of the process.
+- **The sum over rules.** An event costs the sum of the conditions that look at it, and every rule may spend the
+  budget above: 1 000 rules (`MAX_RULES`) at the budget would take about 24 s for one event, and a compile cost and
+  memory of their own (about 11 MiB and 0.2 s each in the measure above). In embedded mode this also holds up the
+  other requests of the process.
 - **Events that do not come through this API.** The Kafka workers do not limit the length of texts: another
   producer on the events topic can send a longer one, and the time grows with its length, as above.
 
