@@ -345,6 +345,20 @@ failing one is counted in ``dead_letter_failures``). An event read again after a
 reset overflows again and is written again; the readers of the topic count it once
 (:class:`~patternstudio.api.incidents.IncidentReader`).
 
+**State limit** (R30). ``WorkerConfig.max_state_bytes`` (``--max-state-bytes``; by default 60 % of
+the memory limit of the container,
+:func:`~patternstudio.runtime.process_memory.default_state_limit`, none without one) bounds the
+estimated bytes of the engine state of all partitions together: one
+:class:`~patternstudio.engine.engine.StateBudget` that every partition engine joins when it is
+installed and leaves when it is dropped. Past the limit the keys updated longest ago go first, in
+any partition: their open runs and windows are dropped. Each one counts in ``state_keys_shed{rule}``
+and goes to the optional ``incident()`` of the dead-letter sink as ``{"kind": "state_shed",
+"rule_id", "key", "ts_ms"}`` (at most 1 000 a minute, the rest count in
+``state_shed_records_omitted``), the first shed is logged, and :meth:`Worker.warnings` has
+``state_shedding`` for a minute after the last one. A partition that lost a key is saved again at
+its next checkpoint, so the key is not restored: a later event of it starts afresh. A restored
+partition counts its states from the oldest last event; it sheds at the next event if it went over.
+
 **Dead letter.** ``dead_letter.put`` failures are counted (``metrics["dead_letter_failures"]``,
 logged once per worker) and the record is still consumed: dead-letter loss is accepted rather
 than blocking the partition. Without a dead-letter sink bad records are only counted. Its optional
@@ -408,7 +422,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
-from patternstudio.engine.engine import Engine
+from patternstudio.engine.engine import Engine, StateBudget
 from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
 from patternstudio.ir.models import Rule
 from patternstudio.ir.validate import run_bounds
@@ -442,6 +456,7 @@ from patternstudio.runtime.event_dedup import (
     SharedKeys,
     read_event_id,
 )
+from patternstudio.runtime.health import STATE_SHEDDING_WARNING
 from patternstudio.runtime.markers import Markers, MarkerWriter
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.routed_order import DEFAULT_MAX_HELD, DEFAULT_MAX_WAIT_S, RoutedOrder
@@ -651,6 +666,7 @@ class WorkerConfig:
     event_dedup_max_keys: int = MAX_KEYS
     routed_max_wait_ms: int = round(DEFAULT_MAX_WAIT_S * 1000)
     routed_max_held: int = DEFAULT_MAX_HELD
+    max_state_bytes: int | None = None
 
     @property
     def events_topics(self) -> tuple[str, ...]:
@@ -692,6 +708,8 @@ class WorkerConfig:
         _positive_int("event_dedup_max_keys", self.event_dedup_max_keys)
         _positive_int("routed_max_wait_ms", self.routed_max_wait_ms)
         _positive_int("routed_max_held", self.routed_max_held)
+        if self.max_state_bytes is not None:
+            _positive_int("max_state_bytes", self.max_state_bytes)
         skew = self.max_future_skew_ms
         if skew is not None and (type(skew) is not int or skew < 0):
             raise ValueError(f"max_future_skew_ms must be None or an int >= 0, got {skew!r}")
@@ -854,6 +872,12 @@ class Worker:
         # one bound on the keys of resent events over the partitions (module doc, Resent events)
         self._event_keys = SharedKeys(config.event_dedup_max_keys)
         self._invalid_id_logged = False
+        # one bound on the engine state over the partitions (module doc, State limit)
+        self._state_budget = StateBudget(
+            config.max_state_bytes, monotonic=lambda: self._monotonic()
+        )
+        self._shed_logged = False
+        self._shed_reported = 0  # ``keys_shed`` of the budget when they were last reported
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -887,6 +911,11 @@ class Worker:
     def pending_partitions(self) -> set[TopicPartition]:
         """Owned partitions without runtime (failed assignment, or backing off)."""
         return set(self._pending)
+
+    @property
+    def state_budget(self) -> StateBudget:
+        """The bound on the engine state of all partitions (module doc, State limit)."""
+        return self._state_budget
 
     @property
     def run_overflows(self) -> dict[str, int]:
@@ -1037,8 +1066,11 @@ class Worker:
         old = self._runtimes.get(tp)
         if old is not None:  # not expected: ``_install`` is for a partition without runtime
             self._event_keys.leave(old.event_dedup)
+            self._state_budget.leave(old.engine)
         self._runtimes[tp] = rt
         self._event_keys.join(rt.event_dedup)
+        if self._state_budget.limit is not None:  # without a limit nothing is measured
+            self._state_budget.join(rt.engine)
         self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
         if policy is not None:
             self._wm_policies[tp] = policy
@@ -1217,6 +1249,7 @@ class Worker:
         rt = self._runtimes.pop(tp, None)
         if rt is not None:
             self._event_keys.leave(rt.event_dedup)
+            self._state_budget.leave(rt.engine)
         self._wm_policies.pop(tp, None)
         self._step_max_ts.pop(tp, None)
         self._asleep.pop(tp, None)
@@ -1884,6 +1917,8 @@ class Worker:
             return False
         for overflow in rt.engine.take_overflows():
             self._overflow(*overflow)
+        if self._state_budget.keys_shed != self._shed_reported:
+            self._report_shed()
         if seen_id is not None:
             rt.event_dedup.seen(seen_id, rec.ts_ms)
             self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
@@ -1978,6 +2013,40 @@ class Worker:
             cap,
             cap,
         )
+
+    def _report_shed(self) -> None:
+        """Report the states shed for the memory limit (module doc, State limit): an incident per
+        shed, and the partitions that lost one are saved again."""
+        budget = self._state_budget
+        self._shed_reported = budget.keys_shed
+        owners = {id(rt.engine): tp for tp, rt in self._runtimes.items()}
+        for engine in budget.take_touched():
+            tp = owners.get(id(engine))
+            if tp is not None:
+                self._dirty.add(tp)
+        if not self._shed_logged:
+            self._shed_logged = True
+            logger.warning(
+                "the engine state went over --max-state-bytes %s: the keys updated longest ago are "
+                "shed, their open windows and sequences lost (metric state_keys_shed, dead-letter "
+                "incidents state_shed, health warning state_shedding; logged once)",
+                budget.limit,
+            )
+        incident = getattr(self.dead_letter, "incident", None)
+        for shed in budget.take_shed():
+            if incident is None:
+                continue
+            try:
+                incident(incident_record("state_shed", *shed))
+            except Exception:
+                self.metrics["dead_letter_failures"] += 1
+                if not self._dl_failure_logged:
+                    self._dl_failure_logged = True
+                    logger.exception(
+                        "a shed state of rule %r could not be handed to the dead letter; it is "
+                        "counted anyway (logged once, counted in metrics['dead_letter_failures'])",
+                        shed.rule_id,
+                    )
 
     def _overflow(self, rule_id: str, key: str, ts_ms: int) -> None:
         """Report a run dropped at its bound (module doc, Run bounds)."""
@@ -2180,6 +2249,8 @@ class Worker:
         self._advance_watermarks(polled)
         self._watch_broker_clocks()
         self._write_markers()
+        if self._state_budget.keys_shed != self._shed_reported:  # a watermark may shed too
+            self._report_shed()
         self._checkpoint_due()
         self._maybe_publish_metrics()
         return len(records) - backing_off
@@ -2569,6 +2640,8 @@ class Worker:
                                 continue
                             for overflow in rt.engine.take_overflows():
                                 self._overflow(*overflow)
+                            if self._state_budget.keys_shed != self._shed_reported:
+                                self._report_shed()
                             if seen_id is not None:
                                 rt.event_dedup.seen(seen_id, rec.ts_ms)
                                 self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
@@ -2650,6 +2723,8 @@ class Worker:
         once a key of resent events was forgotten because of ``event_dedup_max_keys``. For any
         thread."""
         found = [w for w in (self._event_keys.warning, self._routed_warning) if w is not None]
+        if self._state_budget.shedding():
+            found.append(STATE_SHEDDING_WARNING)
         return found
 
     def _shared_stream(self, rec: Record, event: Mapping[str, Any], shared: SharedTopic) -> str:

@@ -174,6 +174,20 @@ class Metrics:
             )
             for rule_id, n in sorted(overflows.items()):
                 out.append(f"patternstudio_run_overflow_total{_labels(rule=rule_id)} {_number(n)}")
+        shed = backend.get("state_keys_shed_by_rule")
+        if isinstance(shed, dict):  # one server: the memory limit of the engine state (R30)
+            family(
+                "patternstudio_state_keys_shed_total",
+                "counter",
+                "Keys of a rule whose state was dropped to stay within the memory limit.",
+            )
+            for rule_id, n in sorted(shed.items()):
+                out.append(
+                    f"patternstudio_state_keys_shed_total{_labels(rule=rule_id)} {_number(n)}"
+                )
+            name = "patternstudio_state_shed_records_omitted_total"
+            family(name, "counter", "Shed keys counted but not written to the alert log.")
+            out.append(f"{name} {_number(backend.get('state_shed_records_omitted'))}")
         family("patternstudio_ai_generate_attempts_total", "counter", "Model attempts.")
         out.append(f"patternstudio_ai_generate_attempts_total {ai_attempts}")
         family("patternstudio_ai_generate_failures_total", "counter", "Failed generations.")

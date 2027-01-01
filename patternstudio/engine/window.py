@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import copy
 import math
+import sys
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from operator import itemgetter
@@ -62,7 +63,12 @@ from typing import Any
 
 from patternstudio.engine.aggregates import aggregate
 from patternstudio.engine.match import RawMatch
-from patternstudio.engine.matcher import MatchContext, expiry_margin, register_matcher
+from patternstudio.engine.matcher import (
+    MatchContext,
+    expiry_margin,
+    register_matcher,
+    value_bytes,
+)
 from patternstudio.engine.predicates import Compiled, check_regex, compare, compile_predicate
 from patternstudio.ir.models import Rule, WindowNode
 
@@ -74,6 +80,18 @@ MARK = 1  # third item of a session entry that only records activity (no number 
 # ``on_close``: the last event of a window, ``[ts_ms, event, event_id]``; the third item of a
 # tumbling bucket, and one per session in ``state["lasts"]`` (in timestamp order)
 Last = list[Any]
+
+
+_sizeof = sys.getsizeof
+_TS_BYTES = _sizeof(2**40)
+"""A time in ms."""
+_ENTRY_BYTES = _sizeof([0, 0.0]) + _TS_BYTES + _sizeof(0.0) + 8
+"""A history entry ``[ts_ms, number]``, and its place in the history."""
+
+
+def _last_bytes(last: Last) -> int:
+    """Estimated bytes of the last event of a window, ``[ts_ms, event, event_id]``."""
+    return _sizeof(last) + _TS_BYTES + value_bytes(last[1]) + value_bytes(last[2])
 
 
 def _to_number(value: Any) -> float | None:
@@ -409,6 +427,26 @@ class WindowMatcher:
             end = state["history"][-1][0] + length
         margin = expiry_margin(length, event_time=self.event_time, lateness_ms=self.lateness)
         return int(end + margin)
+
+    def state_bytes(self, state: dict[str, Any]) -> int:
+        """Estimated bytes of ``state`` (R30): a constant per history entry, the containers, and
+        the last event of each open window of ``on_close``."""
+        n = _sizeof(state) + _TS_BYTES  # ``at``, if any
+        history = state.get("history")
+        if history is not None:
+            n += _sizeof(history) + len(history) * _ENTRY_BYTES
+        buckets = state.get("buckets")
+        if buckets is not None:
+            n += _sizeof(buckets)
+            for bucket in buckets:
+                n += _sizeof(bucket) + _TS_BYTES + _sizeof(bucket[1])
+                n += len(bucket[1]) * _ENTRY_BYTES
+                if len(bucket) > 2 and bucket[2] is not None:
+                    n += _last_bytes(bucket[2])
+        lasts = state.get("lasts")
+        if lasts is not None:
+            n += _sizeof(lasts) + sum(_last_bytes(last) for last in lasts)
+        return n
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}

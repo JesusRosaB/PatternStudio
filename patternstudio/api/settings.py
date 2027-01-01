@@ -98,6 +98,10 @@ class Settings:
     # R26: a rule may state a max_run_events up to this (else 422 max_run_events_above_cap); the
     # embedded engine and dry-run clamp a larger one (a rule stored under a higher cap) to it
     max_run_events_cap: int = DEFAULT_MAX_RUN_EVENTS_CAP
+    # R30, one server: most bytes of engine state (estimated); past it the keys updated longest ago
+    # are shed. None: 60 % of the memory limit of the container (``default_state_limit``), no limit
+    # without one
+    max_state_bytes: int | None = None
     # R27, one server: the event-time watermark of a worker with --event-time, with its options
     # (``--max-out-of-orderness-ms``, 0 when unset, and ``--idle-timeout-ms``); off: processing time
     event_time: bool = False
@@ -277,6 +281,9 @@ class Settings:
         ttl = num("STATE_TTL_MS", 0) if env.get(p + "STATE_TTL_MS", "").strip() else None
         if ttl is not None and ttl < 1:
             raise ValueError(f"{p}STATE_TTL_MS must be >= 1")
+        state_bytes = optional("MAX_STATE_BYTES")
+        if state_bytes is not None and state_bytes < 1:
+            raise ValueError(f"{p}MAX_STATE_BYTES must be >= 1")
         skew = num("MAX_FUTURE_SKEW_MS", d.max_future_skew_ms)
         if skew < 0:
             raise ValueError(f"{p}MAX_FUTURE_SKEW_MS must be >= 0")
@@ -316,6 +323,7 @@ class Settings:
             state_ttl_ms=ttl,
             max_future_skew_ms=skew,
             max_run_events_cap=num("MAX_RUN_EVENTS_CAP", d.max_run_events_cap),
+            max_state_bytes=state_bytes,
             event_time=switch("EVENT_TIME", d.event_time),
             max_out_of_orderness_ms=bound,
             idle_timeout_ms=optional("IDLE_TIMEOUT_MS"),

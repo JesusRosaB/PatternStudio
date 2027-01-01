@@ -38,12 +38,21 @@ late match that would have completed a pair with a match already replaced or dis
 from __future__ import annotations
 
 import copy
+import sys
 from dataclasses import dataclass
 from typing import Any
 
 from patternstudio.engine.match import RawMatch
-from patternstudio.engine.matcher import MatchContext, Matcher, build_matcher, register_matcher
+from patternstudio.engine.matcher import (
+    MatchContext,
+    Matcher,
+    build_matcher,
+    register_matcher,
+    value_bytes,
+)
 from patternstudio.ir.models import AllOf, AnyOf, Rule
+
+_sizeof = sys.getsizeof
 
 
 def _dump(m: RawMatch) -> dict[str, Any]:
@@ -242,6 +251,19 @@ class CompositeMatcher:
         ends = [None if ask is None else ask(child) for ask, child in asks]
         known = [end for end in ends if end is not None]
         return max(known) if known and len(known) == len(ends) else None
+
+    def state_bytes(self, state: dict[str, Any]) -> int:
+        """Estimated bytes of ``state`` (R30): the states of the children and the remembered
+        matches of an ``all_of``."""
+        children, last = state["children"], state["last"]
+        n = _sizeof(state) + _sizeof(children) + _sizeof(last)
+        for i, child in enumerate(self.children):
+            ask = getattr(child, "state_bytes", None)
+            n += _sizeof(children[i]) if ask is None else ask(children[i])
+        for rec in last:
+            if rec is not None:  # its keys are the same few strings in every record
+                n += _sizeof(rec) + sum(value_bytes(value) for value in rec.values())
+        return n
 
     # --------------------------------------------------------------- snapshot
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:

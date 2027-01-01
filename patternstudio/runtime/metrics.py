@@ -32,6 +32,12 @@ job of the deployment layer (Plan 3 Task 7).
   for each rule that lost runs to the second cap since its partition was assigned;
 * ``run_overflow`` with the label ``rule``: the overflows of each rule since the worker started
   (:attr:`~patternstudio.runtime.worker.Worker.run_overflows`, R26);
+* the memory limit of the engine state (R30,
+  :attr:`~patternstudio.runtime.worker.Worker.state_budget`): ``state_keys_shed`` with the label
+  ``rule`` (keys whose state was dropped to stay within ``--max-state-bytes``, since the worker
+  started), ``state_shed_records_omitted`` (sheds that were counted but not written to the
+  dead-letter topic: more than 1 000 a minute), and, with a limit, the gauges
+  ``state_bytes`` (the estimate of the state of the owned partitions) and ``state_bytes_limit``;
 * ``source_<name>`` / ``sink_<name>`` / ``rule_feed_<name>`` / ``state_<name>`` gauges from the
   optional ``metrics()`` method of the worker's source / sink / rule feed / snapshot store (e.g.
   ``source_consumer_errors``, ``source_consumer_errors_transport``,
@@ -82,7 +88,8 @@ replay grows), ``partition_resets`` and ``partition_backoffs`` (a partition keep
 (skipped records were lost), ``rule_errors`` / ``engine_quarantined_slots`` (a rule is
 faulty), ``assign_failures`` (snapshot store unreachable), ``rule_rejected`` (see
 ``Worker.rejected_rules()``). ``partition_lag`` growing means the worker falls behind,
-``process_memory_bytes`` near its limit that the state no longer fits, and
+``process_memory_bytes`` near its limit that the state no longer fits, ``state_keys_shed`` that
+the state went over ``--max-state-bytes`` and open windows and sequences were lost, and
 ``certificate_days_left`` below 30 that a certificate must be renewed.
 """
 
@@ -158,6 +165,10 @@ _HELP: dict[str, str] = {
     "engine_rule_runs_capped": "Sequence runs of one rule dropped: too many events in one run.",
     "engine_state_size": "Live partition states over the owned partitions.",
     "run_overflow": "Sequences of a rule dropped because a step went over its max_run_events.",
+    "state_keys_shed": "Keys of a rule whose state was dropped to stay within --max-state-bytes.",
+    "state_shed_records_omitted": "Shed keys counted but not written to the dead-letter topic.",
+    "state_bytes": "Estimated bytes of the engine state of the owned partitions.",
+    "state_bytes_limit": "The memory limit of the engine state (--max-state-bytes).",
     "certificate_days_left": "Days until the first certificate in the file ends (<0: expired).",
     "certificate_unreadable": "1: the certificate file cannot be read; the log says why.",
     "router_copied": "Copies of events written into routed topics (committed transactions).",
@@ -291,6 +302,13 @@ class Metrics:
             m.set_counter(name, value)
         for rule_id, n in sorted(worker.run_overflows.items()):
             m.set_counter("run_overflow", n, {"rule": rule_id})
+        budget = worker.state_budget
+        for rule_id, n in sorted(budget.shed_by_rule.items()):
+            m.set_counter("state_keys_shed", n, {"rule": rule_id})
+        m.set_counter("state_shed_records_omitted", budget.records_omitted)
+        if budget.limit is not None:  # without a limit the state is not measured
+            m.set_gauge("state_bytes", budget.used)
+            m.set_gauge("state_bytes_limit", budget.limit)
         for stream, n in worker.stream_events.items():
             m.set_counter("stream_events", n, {"stream": stream})
         reasons = getattr(worker.rule_feed, "invalid_reasons", None)

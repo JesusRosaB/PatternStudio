@@ -21,7 +21,9 @@ a Kafka topic.
 
 **Incidents** (P13). A sink may also have ``incident(record)``: the worker hands it what it drops
 for a reason of its own rather than a bad record, such as a run over its bound (R26):
-``{"kind": "overflow", "rule_id": str, "key": str, "ts_ms": int}`` (:func:`incident_record`). In the
+``{"kind": "overflow", "rule_id": str, "key": str, "ts_ms": int}`` (:func:`incident_record`), or the
+state of a key dropped to stay within the memory limit (R30), ``{"kind": "state_shed", "rule_id",
+"key", "ts_ms"}`` (``ts_ms``: the event or watermark that went over the limit). In the
 topic such a record is JSON with the header :data:`INCIDENT_HEADER` naming its kind, which tells it
 from a refused event (whose value could look the same); :func:`read_incident` reads it back.
 """
@@ -48,7 +50,7 @@ DEFAULT_DEAD_LETTER_CAPACITY = 10_000
 INCIDENT_HEADER = "patternstudio-incident"
 """Header of an incident in the dead-letter topic; its value is the kind."""
 
-INCIDENT_KINDS = ("overflow",)
+INCIDENT_KINDS = ("overflow", "state_shed")
 """The kinds of incidents that this release writes."""
 
 

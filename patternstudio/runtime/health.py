@@ -47,6 +47,11 @@ RECONNECT_EVERY_S = 30.0
 """The least time between two reconnects. It doubles while they do not help, up to
 ``RECONNECT_MAX_S``, and starts again once a reconnect helped for ``RECONNECT_MAX_S``."""
 RECONNECT_MAX_S = 300.0
+STATE_SHEDDING_WARNING = "state_shedding"
+"""The warning of ``/healthz`` while the engine state is over its memory limit (R30): a key was shed
+in the last ``SHEDDING_WINDOW_S`` (60 s) of :mod:`patternstudio.engine.engine`. It clears by
+itself a minute after the last shed; the worker stays healthy, it sheds instead of running out of
+memory."""
 
 
 class _Pace:

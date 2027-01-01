@@ -400,7 +400,10 @@ and logs it once per rule. Large bounds are expensive for rules with `skip: "no_
 bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step has a `max` never
 overflow. `PATTERNSTUDIO_API_MAX_RUN_EVENTS` of 2.1 is gone: a server that finds it refuses to start.
 
-Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
+Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_STATE_BYTES` (one server, or `serve --max-state-bytes`: the
+most bytes of engine state, 60 % of the memory limit of the container by default; past it the keys updated longest ago are shed and
+counted in `patternstudio_state_keys_shed_total{rule}`, see
+[The memory limit of the state](runtime.md#the-memory-limit-of-the-state)), `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
 `EVENT_TIME`, `MAX_OUT_OF_ORDERNESS_MS`, `IDLE_TIMEOUT_MS` and `LATENESS_MS` (see
 [Event time on one server](#event-time-on-one-server)),
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,

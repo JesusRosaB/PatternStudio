@@ -914,6 +914,35 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
 A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
 `process_memory_bytes`, `engine_state_size` (open keys, over all rules), `checkpoint_ms` and `partition_lag` in the metrics.
 
+#### The memory limit of the state
+
+A worker does not wait for the system to stop it when its state outgrows its memory: it **sheds** state (R30 of 3.0).
+`--max-state-bytes N` bounds the engine state of all its partitions together. Without the option the bound is **60 % of the memory
+limit of the container** (`memory.max` of cgroups version 2, else `memory/memory.limit_in_bytes` of version 1); without a limit (or
+outside Linux) there is none. One server with `--embedded` has the same bound: `PATTERNSTUDIO_API_MAX_STATE_BYTES` or
+`serve --max-state-bytes`, with the same default. The rest of the limit is for Python, the client libraries, the events that wait
+and a save, which needs 1.3 times the state of the partition it saves on top (above).
+
+- **What is counted** is an estimate, taken after every change of a state: a constant for each key, each open sequence, each window
+  entry and each container, plus the events that a sequence or a window that alerts at its close keeps (their fields and values).
+  `tests/benchmarks/memory_estimate_bench.py` compares it with the memory that the process really takes: 100 000 keys, each with a
+  sliding window of two events and two open sequences, took 584 MB, and the estimate was 557 MB (−4.6 %; Python 3.12, one x86-64
+  laptop with Windows). `tests/unit/engine/test_state_shedding.py` runs it and wants it within 20 %. `state_bytes` in the metrics is the estimate.
+  Taking it costs time at each event that changes a state, the more the more open sequences a key has: on the same laptop 6 µs an event
+  (+40 %) with 50 000 keys of a window and a sequence, 20 µs (+80 %) with 1 000 keys of some ten open sequences each. Without a
+  limit (no option and no container limit) nothing is measured and nothing costs.
+- **Which keys go.** When an event (or a watermark) leaves the state above the bound, the keys that were **updated longest ago** go
+  first, over all rules and partitions of the worker, until it fits again. An event updates a key; a window that closes or a sequence
+  that expires does not. A key that goes loses its open windows and sequences, as if it had never been seen: a later event of it starts
+  afresh. The partition is saved again at its next checkpoint without it, so a restart does not bring it back.
+- **Every key that goes is told.** It counts in `state_keys_shed{rule}`, and goes to the dead-letter topic as
+  `{"kind": "state_shed", "rule_id", "key", "ts_ms"}` (with the header `patternstudio-incident: state_shed`; written with the other dead
+  letters, before the offset is committed). At most 1 000 such records a minute: the rest count in `state_shed_records_omitted`, and
+  still in `state_keys_shed`. One server with `--db` writes them to its alert log instead (table `incident_log`). The first shed is a `WARNING` in
+  the log, and `/healthz` has the warning `state_shedding` for a minute after the last one ([Is a worker healthy?](#is-a-worker-healthy)).
+- **What to do.** Shedding keeps the worker alive, but alerts of the keys that went are lost. Give it more memory, or more workers and
+  partitions, or shorter windows and `within_ms`, or a `--state-ttl-ms`.
+
 **2.0.0 and 2.0.1 with the same events** (one worker each with 512 MB, two partitions, 160 new orders a second, about 930 events a second for an hour; the
 window lasts 150 s and the TTL one hour, so an hour here is like a day with a window of one hour):
 
@@ -1341,7 +1370,7 @@ same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
 `--state-ttl-ms`, `--max-run-events-cap` (10000), `--event-dedup-window-ms` (600000) and `--event-dedup-max-keys` (200000)
-([Resent events](#resent-events)), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
+([Resent events](#resent-events)), `--max-state-bytes` (60 % of the memory limit of the container: [The memory limit of the state](#the-memory-limit-of-the-state)), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
 `--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
 [Signed rules](high-availability.md#signed-rules)), `--routed-events CONFIG_TOPIC` (the routed rules,
@@ -1464,9 +1493,12 @@ The worker goes on trying, and answers 200 again when it succeeds. The change to
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
 
 A client that may see the reasons also gets `"warnings"` when there are any: what is not as it should be but does not make the
-worker unhealthy, with the status code unchanged. So far there is one, `event_dedup_shedding`: keys of resent events were
-forgotten because of `--event-dedup-max-keys` since the start, and a batch sent again may count twice
-([Resent events](#resent-events)). Raise the option, or lower `--event-dedup-window-ms`.
+worker unhealthy, with the status code unchanged:
+
+- `event_dedup_shedding`: keys of resent events were forgotten because of `--event-dedup-max-keys` since the start, and a batch sent
+  again may count twice ([Resent events](#resent-events)). Raise the option, or lower `--event-dedup-window-ms`.
+- `state_shedding`: in the last minute the engine state went over `--max-state-bytes` and the keys updated longest ago were dropped
+  ([The memory limit of the state](#the-memory-limit-of-the-state)). It goes away a minute after the last shed.
 
 **An outage of Kafka makes every worker unhealthy** after 30 s to a minute. So use `/healthz` for alarms and as a readiness check, not
 to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker that has to be restarted. The compose files use it as health check:
@@ -1580,12 +1612,14 @@ start.
   `--events` topic whose header names another stream: the topic is probably a shared one, and needs `--shared-events`),
   `event_repeats_dropped` (resent events dropped before the engine), `event_dedup_keys_shed` (keys of resent events forgotten
   because of `--event-dedup-max-keys`), `event_ids_invalid` (records whose `patternstudio-event-id` was ignored:
-  [Resent events](#resent-events)), and `routed_forced`, `routed_late` and `routed_without_source` (copies of routed topics
+  [Resent events](#resent-events)), `state_keys_shed` (label `rule`) and `state_shed_records_omitted`
+  ([The memory limit of the state](#the-memory-limit-of-the-state)), and `routed_forced`, `routed_late` and `routed_without_source` (copies of routed topics
   run out of the order of their sources, or without a source: [The router](#the-router)).
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
   the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
-  `process_memory_limit_bytes` (see [Capacity](#capacity)), `topics_not_durable` ([Topics and a lost broker](#topics-and-a-lost-broker)), `rules`,
+  `process_memory_limit_bytes` (see [Capacity](#capacity)), `state_bytes` and `state_bytes_limit` (the estimate of the engine state and its
+  bound: [The memory limit of the state](#the-memory-limit-of-the-state)), `topics_not_durable` ([Topics and a lost broker](#topics-and-a-lost-broker)), `rules`,
   `rules_rejected`, `routed_held` (copies of routed topics held for their order), `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `run_overflow` (label `rule`, a counter), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,

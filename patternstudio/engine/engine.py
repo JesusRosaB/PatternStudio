@@ -97,8 +97,10 @@ import copy
 import heapq
 import itertools
 import json
-from collections import deque
-from collections.abc import Iterable, Sequence
+import sys
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, cast
 
@@ -112,6 +114,7 @@ from patternstudio.engine.matcher import (
     StatelessMatcher,
     build_matcher,
     expiry_margin,
+    value_bytes,
 )
 from patternstudio.engine.predicates import Compiled
 from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
@@ -164,6 +167,166 @@ def key_text(key: tuple[Any, ...]) -> str:
     else:
         text = json.dumps(list(key), separators=(",", ":"), default=str)
     return text[:MAX_KEY_TEXT]
+
+
+class Shed(NamedTuple):
+    """The state of ``rule_id`` in the partition ``key`` (:func:`key_text`) was dropped to stay
+    within the memory limit (R30), at the time ``ts_ms`` of the event or watermark that went over
+    it."""
+
+    rule_id: str
+    key: str
+    ts_ms: int
+
+
+SHED_RECORDS_PER_MINUTE = 1000
+"""Sheds that :meth:`StateBudget.take_shed` gives out per minute; the others are only counted."""
+
+SHEDDING_WINDOW_S = 60.0
+"""How long after the last shed :meth:`StateBudget.shedding` stays true."""
+
+MAX_SHED_RULES = 1024
+"""Rules whose sheds :attr:`StateBudget.shed_by_rule` counts by id (the oldest is forgotten)."""
+
+_SLOT_BYTES = 360
+"""What the engine keeps per partition state besides the state and the key: the slot, its place
+in the dict of the rule and on a heap, and its place in the order of the budget (measured on
+CPython 3.12, ``tests/benchmarks/memory_estimate_bench.py``)."""
+
+_BudgetKey = tuple[int, str, PartitionKey]  # (engine token, rule id, partition key)
+
+
+class StateBudget:
+    """A bound on the estimated bytes of the partition states of the engines that joined it (R30).
+
+    Each engine tells the budget the size of a state after every change (:meth:`Matcher.state_bytes
+    <patternstudio.engine.matcher.Matcher.state_bytes>` and a constant per state,
+    ``_SLOT_BYTES``). The budget keeps the states in the order they were last **updated** by an
+    event: an ordered dict in which a state moves to the end at each event (a deadline that fires
+    changes its size but not its place). When an event or a watermark leaves :attr:`used` above
+    :attr:`limit`, the states that were updated longest ago go first, across the rules and engines
+    of the budget, until it is within the limit again; the state just updated is the last to go.
+    Its open runs and windows are dropped, as if the key had never been seen: a later event of it
+    starts afresh.
+
+    Every shed counts in :attr:`shed_by_rule` and :attr:`keys_shed`; :meth:`take_shed` gives the
+    sheds as :class:`Shed` records, at most :data:`SHED_RECORDS_PER_MINUTE` a minute (the others
+    count in :attr:`records_omitted`). :meth:`shedding` is true for :data:`SHEDDING_WINDOW_S` after
+    the last shed. ``limit=None`` bounds nothing (the sizes are still known). Not thread-safe: the
+    engines of one budget run in one thread.
+    """
+
+    def __init__(
+        self,
+        limit: int | None,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+        records_per_minute: int = SHED_RECORDS_PER_MINUTE,
+    ) -> None:
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError(f"limit must be None or a positive int, got {limit!r}")
+        self.limit = limit
+        self.used = 0
+        """Estimated bytes of the states of the engines that joined."""
+        self.keys_shed = 0
+        self.shed_by_rule: dict[str, int] = {}
+        self.records_omitted = 0
+        self._monotonic = monotonic
+        self._per_minute = records_per_minute
+        self._minute: tuple[float, int] | None = None  # start of the minute, records given in it
+        self._last_shed: float | None = None
+        self._order: OrderedDict[_BudgetKey, int] = OrderedDict()  # -> bytes, least recent first
+        self._engines: dict[int, Engine] = {}
+        self._tokens = itertools.count()
+        self._pending: list[Shed] = []
+        self._touched: dict[int, None] = {}  # tokens of engines that shed since the last take
+
+    def join(self, engine: Engine) -> None:
+        """Count the states of ``engine`` from now on (the oldest first, by their last event)."""
+        if engine._budget is self:
+            return
+        if engine._budget is not None:
+            engine._budget.leave(engine)
+        token = next(self._tokens)
+        self._engines[token] = engine
+        engine._budget, engine._budget_token = self, token
+        engine._account_all()
+
+    def leave(self, engine: Engine) -> None:
+        """Stop counting the states of ``engine`` (its partition was revoked or dropped)."""
+        if engine._budget is not self:
+            return
+        token = engine._budget_token
+        for key in [k for k in self._order if k[0] == token]:
+            self.used -= self._order.pop(key)
+        self._engines.pop(token, None)
+        self._touched.pop(token, None)
+        engine._budget, engine._budget_token = None, -1
+
+    def put(self, token: int, rule_id: str, key: PartitionKey, size: int, *, touch: bool) -> None:
+        """The state of ``(rule_id, key)`` of an engine holds ``size`` bytes now; ``touch``: an
+        event updated it."""
+        k = (token, rule_id, key)
+        old = self._order.get(k)
+        self._order[k] = size
+        self.used += size if old is None else size - old
+        if touch and old is not None:
+            self._order.move_to_end(k)
+
+    def drop(self, token: int, rule_id: str, key: PartitionKey) -> None:
+        """The state of ``(rule_id, key)`` of an engine is gone."""
+        size = self._order.pop((token, rule_id, key), None)
+        if size is not None:
+            self.used -= size
+
+    def over(self) -> bool:
+        return self.limit is not None and self.used > self.limit
+
+    def shed(self, ts_ms: int) -> int:
+        """Drop the states updated longest ago until :attr:`used` is within :attr:`limit`; how
+        many went."""
+        n = 0
+        while self.limit is not None and self.used > self.limit and self._order:
+            (token, rule_id, key), size = self._order.popitem(last=False)
+            self.used -= size
+            self._engines[token]._shed_slot(rule_id, key)
+            self._touched[token] = None
+            self._count(rule_id, key, ts_ms)
+            n += 1
+        return n
+
+    def _count(self, rule_id: str, key: PartitionKey, ts_ms: int) -> None:
+        self.keys_shed += 1
+        counts = self.shed_by_rule
+        if rule_id not in counts and len(counts) >= MAX_SHED_RULES:
+            del counts[next(iter(counts))]
+        counts[rule_id] = counts.get(rule_id, 0) + 1
+        now = self._monotonic()
+        self._last_shed = now
+        start, given = self._minute if self._minute is not None else (now, 0)
+        if now - start >= 60.0:
+            start, given = now, 0
+        if given >= self._per_minute:
+            self.records_omitted += 1
+        else:
+            given += 1
+            self._pending.append(Shed(rule_id, key_text(key), ts_ms))
+        self._minute = (start, given)
+
+    def take_shed(self) -> list[Shed]:
+        """The sheds given out since the last call, oldest first."""
+        taken, self._pending = self._pending, []
+        return taken
+
+    def take_touched(self) -> list[Engine]:
+        """The engines that lost a state since the last call: their next save must not hold it."""
+        tokens, self._touched = self._touched, {}
+        return [self._engines[t] for t in tokens if t in self._engines]
+
+    def shedding(self) -> bool:
+        """Whether a state was shed in the last :data:`SHEDDING_WINDOW_S`."""
+        last = self._last_shed
+        return last is not None and self._monotonic() - last < SHEDDING_WINDOW_S
 
 
 STAT_NAMES = ("events", "matches", "late_dropped", "evicted_partitions", "rule_errors")
@@ -459,6 +622,7 @@ class Engine:
         strict: bool = False,
         quarantine_after: int = 3,
         max_run_events_cap: int = MAX_RUN_EVENTS_CAP,
+        state_budget: StateBudget | None = None,
     ) -> None:
         if type(quarantine_after) is not int or quarantine_after <= 0:
             raise ValueError(f"quarantine_after must be a positive int, got {quarantine_after!r}")
@@ -491,6 +655,10 @@ class Engine:
         # shares the ``stats`` dict object: never rebind ``self.stats`` (restore updates it)
         self._ctx = MatchContext(self.stats, max_run_events_cap=max_run_events_cap)
         self._overflows: deque[Overflow] = deque(maxlen=MAX_PENDING_OVERFLOWS)
+        self._budget: StateBudget | None = None  # set by ``StateBudget.join``
+        self._budget_token = -1
+        if state_budget is not None:
+            state_budget.join(self)
 
     # ------------------------------------------------------------------ rules
     def add_rule(self, rule: Rule) -> AddResult:
@@ -550,6 +718,10 @@ class Engine:
         return stream in self._dispatch
 
     def _drop_rule_state(self, rule_id: str) -> None:
+        budget = self._budget
+        if budget is not None:
+            for key in self._partitions.get(rule_id, ()):
+                budget.drop(self._budget_token, rule_id, key)
         self._partitions.pop(rule_id, None)
         self._deadlines.pop(rule_id, None)
         self._alerts.pop(rule_id, None)
@@ -559,6 +731,66 @@ class Engine:
     def state_size(self) -> int:
         """Total number of live partition states across all rules."""
         return sum(len(parts) for parts in self._partitions.values())
+
+    # ------------------------------------------------------------ state budget
+    @property
+    def state_budget(self) -> StateBudget | None:
+        """The :class:`StateBudget` this engine joined, if any (R30)."""
+        return self._budget
+
+    def state_bytes(self) -> int:
+        """Estimated bytes of all partition states, as a :class:`StateBudget` counts them
+        (computed now: it walks every state)."""
+        return sum(
+            self._slot_bytes(rule_id, key, slot)
+            for rule_id, parts in self._partitions.items()
+            for key, slot in parts.items()
+        )
+
+    def _slot_bytes(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> int:
+        ask = getattr(self._matchers[rule_id], "state_bytes", None)
+        size = _SLOT_BYTES + value_bytes(key)
+        return size + (sys.getsizeof(slot.state) if ask is None else int(ask(slot.state)))
+
+    def _account(
+        self, rule_id: str, key: PartitionKey, slot: PartitionSlot, *, touch: bool
+    ) -> None:
+        """Tell the budget the size of a state after a matcher call (``touch``: an event)."""
+        budget = self._budget
+        if budget is None:
+            return
+        parts = self._partitions.get(rule_id)
+        if parts is None or parts.get(key) is not slot:
+            budget.drop(self._budget_token, rule_id, key)  # the call left nothing
+            return
+        try:
+            size = self._slot_bytes(rule_id, key, slot)
+        except Exception:  # a state that cannot be measured still counts
+            if self.strict:
+                raise
+            size = _SLOT_BYTES
+        budget.put(self._budget_token, rule_id, key, size, touch=touch)
+
+    def _forget(self, rule_id: str, key: PartitionKey) -> None:
+        if self._budget is not None:
+            self._budget.drop(self._budget_token, rule_id, key)
+
+    def _account_all(self) -> None:
+        """Tell a budget just joined every state, the one with the oldest last event first."""
+        slots = [
+            (slot.last_seen_ts, i, rule_id, key, slot)
+            for i, (rule_id, parts) in enumerate(self._partitions.items())
+            for key, slot in parts.items()
+        ]
+        slots.sort(key=_by_last_seen)
+        for _, _, rule_id, key, slot in slots:
+            self._account(rule_id, key, slot, touch=True)
+
+    def _shed_slot(self, rule_id: str, key: PartitionKey) -> None:
+        """Drop a state for the budget (which no longer counts it)."""
+        slot = self._partitions.get(rule_id, {}).get(key)
+        if slot is not None:
+            self._drop_slot(rule_id, key, slot)
 
     @property
     def runs_capped_by_rule(self) -> dict[str, int]:
@@ -716,6 +948,11 @@ class Engine:
             if emitted:
                 hits.append((pos, emitted))
             self._settle_safe(rule_id, key, slot)
+            if self._budget is not None:
+                self._account(rule_id, key, slot, touch=True)
+        budget = self._budget
+        if budget is not None and budget.over():
+            budget.shed(event_ts)
         if len(hits) > 1:
             hits.sort(key=_position)  # a group emits for all its members at its first one
         out: list[Match] = []
@@ -819,6 +1056,9 @@ class Engine:
             self._drop_idle(ts_ms)
         if evict and self._overdue:
             self._evict_overdue(ts_ms)
+        budget = self._budget
+        if budget is not None and budget.over():
+            budget.shed(ts_ms)
         return out
 
     def change_clock(self) -> None:
@@ -930,6 +1170,8 @@ class Engine:
             out.extend(self._emit(rule, key, slot, raw))
             slot.armed = None  # force re-arming even if the deadline did not change
             self._settle_safe(rule_id, key, slot)
+            if self._budget is not None:
+                self._account(rule_id, key, slot, touch=False)
         return out
 
     def _settle_safe(self, rule_id: str, key: PartitionKey, slot: PartitionSlot) -> None:
@@ -952,6 +1194,7 @@ class Engine:
         if parts is not None:
             if parts.get(key) is slot:
                 del parts[key]
+                self._forget(rule_id, key)
             if not parts:
                 self._drop_rule_state(rule_id)
 
@@ -968,6 +1211,7 @@ class Engine:
         if matcher.is_empty(slot.state) and not cooling:
             if parts.get(key) is slot:
                 del parts[key]
+                self._forget(rule_id, key)
             if not parts:
                 self._drop_rule_state(rule_id)
             return
@@ -1063,9 +1307,11 @@ class Engine:
                         raise
                     self._ctx.incr("rule_errors")
                     del parts[key]
+                    self._forget(rule_id, key)
                     continue
                 if release is not None and release <= ts_ms:
                     del parts[key]
+                    self._forget(rule_id, key)
                 elif ttl is not None and ttl <= ts_ms:
                     self._overdue.setdefault(rule_id, {})[key] = None
                 else:
@@ -1097,9 +1343,11 @@ class Engine:
                         raise
                     self._ctx.incr("rule_errors")
                     del parts[key]
+                    self._forget(rule_id, key)
                     continue
                 if ttl is not None and ttl <= ts_ms:
                     del parts[key]
+                    self._forget(rule_id, key)
                     evicted += 1
                 else:
                     self._arm_idle(rule_id, key, slot)
@@ -1204,6 +1452,9 @@ class Engine:
         # before any mutation
         entries = {rule_id: _make_entry(rule, matchers[rule_id]) for rule_id, rule in rules.items()}
         table = _build_dispatch(entries.values(), self._use_index)
+        budget = self._budget
+        if budget is not None:  # counted again below, from the restored states
+            budget.leave(self)
         self._rules = rules
         self._matchers = matchers
         self._entries = entries
@@ -1218,10 +1469,16 @@ class Engine:
         self._watermark = self._ctx.watermark = watermark
         self.stats.clear()  # in place: self._ctx shares this dict
         self.stats.update(stats)
+        if budget is not None:
+            budget.join(self)
 
 
 def _position(hit: tuple[int, list[Match]]) -> int:
     return hit[0]
+
+
+def _by_last_seen(item: tuple[int, int, str, PartitionKey, PartitionSlot]) -> tuple[int, int]:
+    return item[0], item[1]
 
 
 def _make_match(

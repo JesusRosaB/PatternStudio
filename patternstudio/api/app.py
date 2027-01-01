@@ -76,6 +76,7 @@ from patternstudio.api.store import RuleStore, SqliteEngineSnapshot, SqliteRuleS
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
 from patternstudio.api.webhook_delivery import WebhookDelivery
 from patternstudio.api.webhooks import WebhookRegistry, Webhooks
+from patternstudio.runtime.process_memory import default_state_limit
 
 if TYPE_CHECKING:
     import sqlite3
@@ -480,6 +481,11 @@ def create_app(
                 state_ttl_ms=settings.state_ttl_ms,
                 max_future_skew_ms=settings.max_future_skew_ms,
                 max_run_events_cap=settings.max_run_events_cap,
+                max_state_bytes=(
+                    default_state_limit()
+                    if settings.max_state_bytes is None
+                    else settings.max_state_bytes
+                ),
                 alert_log=alert_log,
                 snapshots=snapshots,
                 snapshot_interval_s=settings.snapshot_interval_s,

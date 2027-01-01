@@ -155,7 +155,7 @@ def test_refused_events_other_kinds_and_unreadable_records_are_passed_over() -> 
     value, headers = _incident()
     assert not reader.take(value, [("reason", b"not JSON")])  # a refused event that looks alike
     assert not reader.take(value, None)
-    assert not reader.take(*_incident(kind="state_shed"))  # not a kind of this reader
+    assert not reader.take(*_incident(kind="later_kind"))  # not a kind of this reader
     for bad in (b"{", b"[]", b'{"kind":"overflow"}', b'{"kind":"other","rule_id":"r1"}', b""):
         assert not reader.take(bad, headers)
     bad_ts = b'{"kind":"overflow","rule_id":"r1","key":"k","ts_ms":"5"}'

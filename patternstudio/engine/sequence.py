@@ -115,13 +115,34 @@ in snapshots taken before Plan 2 Task 6): the missing positions are ``None``.
 from __future__ import annotations
 
 import copy
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.engine.match import EventId, RawMatch
-from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP, MatchContext, register_matcher
+from patternstudio.engine.matcher import (
+    DEFAULT_MAX_RUN_EVENTS_CAP,
+    MatchContext,
+    register_matcher,
+    value_bytes,
+)
 from patternstudio.engine.predicates import Compiled, compile_predicate
 from patternstudio.ir.models import DEFAULT_MAX_RUN_EVENTS, Rule, SequenceNode, Step
+
+_sizeof = sys.getsizeof
+_PARTS = ("events", "ts", "ids")
+_RUN_BYTES = _sizeof(
+    dict.fromkeys(
+        (*_PARTS, "start_ts", "start_seq", "step", "count", "fresh", "pending", "last_ts"),
+    )
+    | {"last_seq": 0, "end_ts": 0}
+) + 3 * _sizeof({"a": []})
+"""A run: its dict and the three dicts of its bound events, times and ids."""
+_ALIAS_BYTES = 3 * _sizeof([])
+"""A step that a run bound events to: its list in each of the three dicts."""
+_BOUND_BYTES = 3 * 8 + _sizeof(2**40)
+"""A bound event: its place in the three lists, and its time (the times of the run itself are those
+of its events). The event and its id are counted apart."""
 
 MAX_RUNS = 1000
 
@@ -544,6 +565,24 @@ class SequenceMatcher:
 
     def expires_at(self, state: dict[str, Any]) -> int | None:
         return None  # an open run has a deadline, or no limit at all
+
+    def state_bytes(self, state: dict[str, Any]) -> int:
+        """Estimated bytes of ``state`` (R30): a constant per run, per step it bound events to and
+        per bound event, and the events and ids themselves, once each even where runs share them."""
+        runs: list[Run] = state["runs"]
+        bound = [evs for run in runs for evs in run["events"].values()]
+        events = {id(e): e for evs in bound for e in evs}
+        ids = {id(i): i for run in runs for b in run.get("ids", {}).values() for i in b}
+        ids.pop(id(None), None)
+        return (
+            _sizeof(state)
+            + _sizeof(runs)
+            + len(runs) * _RUN_BYTES
+            + len(bound) * _ALIAS_BYTES
+            + sum(map(len, bound)) * _BOUND_BYTES
+            + sum(map(value_bytes, events.values()))
+            + sum(map(_sizeof, ids.values()))
+        )
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {"seq": state["seq"], "runs": copy.deepcopy(state["runs"])}

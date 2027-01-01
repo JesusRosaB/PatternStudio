@@ -68,6 +68,16 @@ kind ``overflow`` (``{"kind", "rule_id", "key", "ts_ms"}``, in a table of its ow
 writer, after the alerts before it). :meth:`EmbeddedBackend.incident_counts` gives the count and
 the last time of a rule: from the log, which keeps them across a restart, or else since the start.
 
+**State limit** (R30). ``max_state_bytes`` bounds the estimated bytes of the engine state
+(:class:`~patternstudio.engine.engine.StateBudget`; ``PATTERNSTUDIO_API_MAX_STATE_BYTES``, by
+default 60 % of the memory limit of the container, none without one). Past it the keys updated
+longest ago are shed, their open windows and sequences dropped: each one counts in
+``info()["state_keys_shed_by_rule"]`` and, with the alert log, is written there as an incident of
+kind ``state_shed`` (at most 1 000 a minute, the rest count in
+``info()["state_shed_records_omitted"]``); :meth:`EmbeddedBackend.incident_counts` gives them as
+for overflows. ``info()["state_shedding"]`` is true for a minute after the last shed. A shed key is
+gone from the next engine snapshot: a later event of it starts afresh.
+
 **Engine snapshot** (``snapshots``, one server with ``--db``, R23). Every ``snapshot_interval_s``
 (5 s) the watermark thread writes the engine state (open windows, sequences, cooldowns, the
 watermark) to the ``engine_snapshot`` row, compressed, in one transaction; only when the state
@@ -124,7 +134,7 @@ from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import BackendError, IngestResult, Rejection
 from patternstudio.api.fairlock import FairLock
 from patternstudio.api.store import EngineSnapshot
-from patternstudio.engine.engine import Engine, Overflow
+from patternstudio.engine.engine import Engine, Overflow, StateBudget
 from patternstudio.engine.match import Match
 from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP
 from patternstudio.ir.models import Rule
@@ -346,7 +356,8 @@ class EmbeddedBackend:
     injectable for tests.
     ``event_dedup_window_ms`` and ``event_dedup_max_keys``: see "Resent events" in the module doc.
     ``event_time``: the watermark policy of event time (module doc, Event time), copied; ``None``
-    (the default) is processing time.
+    (the default) is processing time. ``max_state_bytes``: module doc, State limit (``None``, the
+    default here: no limit).
     """
 
     def __init__(
@@ -368,6 +379,7 @@ class EmbeddedBackend:
         event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
         event_dedup_max_keys: int = MAX_KEYS,
         event_time: EventTimeWatermark | None = None,
+        max_state_bytes: int | None = None,
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
@@ -391,7 +403,13 @@ class EmbeddedBackend:
         # order. The two locks below are only ever held for a few operations, and may be taken
         # while holding this one, never the reverse.
         self._lock = FairLock()
-        self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events_cap=max_run_events_cap)
+        self._state_budget = StateBudget(max_state_bytes, monotonic=monotonic)  # by ``_lock``
+        self._engine = Engine(
+            state_ttl_ms=state_ttl_ms,
+            max_run_events_cap=max_run_events_cap,
+            # without a limit nothing is measured: it costs time at each event
+            state_budget=None if max_state_bytes is None else self._state_budget,
+        )
         self._event_seq = 0
         self._event_time = event_time
         self._policy = copy.deepcopy(event_time)  # by ``_lock``; its one partition is 0
@@ -418,6 +436,10 @@ class EmbeddedBackend:
         self._engine_stats = dict(self._engine.stats)  # copy taken after each engine step
         self._runs_capped: dict[str, int] = {}  # likewise, by rule id
         self._overflows: dict[str, tuple[int, int]] = {}  # rule id -> count, last; by counters
+        self._sheds: dict[str, tuple[int, int]] = {}  # likewise, the recorded state sheds
+        self._shed_counts: dict[str, int] = {}  # every shed, by rule id; by counters
+        self._shed_omitted = 0  # by counters
+        self._shed_logged = False
         self._snapshots = snapshots
         self._snapshot_interval_s = snapshot_interval_s
         self._changed = False  # the engine state changed since the last snapshot; by ``_lock``
@@ -548,10 +570,40 @@ class EmbeddedBackend:
             self._counters[name] += n
 
     def _copy_engine_stats(self) -> None:
-        """Make the engine's counters readable without its lock (which the caller holds)."""
+        """Make the engine's counters readable without its lock (which the caller holds), and
+        report the states shed for the memory limit."""
+        budget = self._state_budget
+        sheds = budget.take_shed()
         with self._counters_lock:
             self._engine_stats = dict(self._engine.stats)
             self._runs_capped = self._engine.runs_capped_by_rule
+            self._shed_counts = dict(budget.shed_by_rule)
+            self._shed_omitted = budget.records_omitted
+            for shed in sheds:
+                count, _ = self._sheds.pop(shed.rule_id, (0, 0))
+                self._sheds[shed.rule_id] = (count + 1, shed.ts_ms)  # newest last
+                if len(self._sheds) > MAX_OVERFLOW_RULES:
+                    del self._sheds[next(iter(self._sheds))]
+        if not sheds:
+            return
+        self._changed = True  # a snapshot must not bring them back
+        if not self._shed_logged:
+            self._shed_logged = True
+            log.warning(
+                "the engine state went over PATTERNSTUDIO_API_MAX_STATE_BYTES (%s): the keys "
+                "updated longest ago are shed, their open windows and sequences lost (metric "
+                "state_keys_shed; logged once)",
+                budget.limit,
+            )
+        if self._writer is not None:
+            for shed in sheds:
+                self._writer.add_incident(incident_record("state_shed", *shed))
+
+    @property
+    def state_budget(self) -> StateBudget:
+        """The bound on the engine state (module doc, State limit); read it under no lock only
+        in tests."""
+        return self._state_budget
 
     # --------------------------------------------------------------- snapshot
     def save_snapshot(self) -> bool:
@@ -868,10 +920,11 @@ class EmbeddedBackend:
         writer = self._writer
         if writer is not None:
             return writer.incident_counts(kind, rule_id)
-        if kind != "overflow":
+        counts = {"overflow": self._overflows, "state_shed": self._sheds}.get(kind)
+        if counts is None:
             return 0, None
         with self._counters_lock:
-            found = self._overflows.get(rule_id)
+            found = counts.get(rule_id)
         return (0, None) if found is None else found
 
     def note_rejected(self, count: int) -> None:
@@ -893,6 +946,8 @@ class EmbeddedBackend:
             }
             runs_capped = dict(self._runs_capped)
             overflows = {rule_id: count for rule_id, (count, _) in self._overflows.items()}
+            shed = dict(self._shed_counts)
+            shed_omitted = self._shed_omitted
         writer = {}
         if self._writer is not None:
             writer = {
@@ -907,6 +962,9 @@ class EmbeddedBackend:
             "late_dropped": engine_stats["late_dropped"],
             "runs_capped_by_rule": runs_capped,
             "run_overflow_by_rule": overflows,
+            "state_keys_shed_by_rule": shed,
+            "state_shed_records_omitted": shed_omitted,
+            "state_shedding": self._state_budget.shedding(),  # two numbers: any thread
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
             "engine": engine_stats,

@@ -178,6 +178,7 @@ from patternstudio.runtime.metrics_http import (
     read_token,
     tls_context,
 )
+from patternstudio.runtime.process_memory import default_state_limit
 from patternstudio.runtime.routed_order import DEFAULT_MAX_HELD
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
@@ -419,6 +420,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="most keys of such ids that the worker keeps over all its partitions; past it the "
         "oldest is forgotten (metric event_dedup_keys_shed, health warning event_dedup_shedding; "
         "default %(default)s)",
+    )
+    w.add_argument(
+        "--max-state-bytes",
+        type=_positive,
+        default=None,
+        help="most bytes that the engine state of all partitions may take, by its estimate; past "
+        "it the keys updated longest ago are shed, their open windows and sequences lost (metric "
+        "state_keys_shed, dead-letter incident state_shed, health warning state_shedding; "
+        "default 60%% of the memory limit of the container, none without one)",
     )
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
@@ -667,6 +677,9 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         max_future_skew_ms=args.max_future_skew_ms,
         event_dedup_window_ms=args.event_dedup_window_ms,
         event_dedup_max_keys=args.event_dedup_max_keys,
+        max_state_bytes=(
+            default_state_limit() if args.max_state_bytes is None else args.max_state_bytes
+        ),
         routed_max_wait_ms=args.routed_max_wait_ms,
         routed_max_held=args.routed_max_held,
         snapshot_every_events=args.snapshot_every_events,

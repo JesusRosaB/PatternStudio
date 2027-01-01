@@ -369,6 +369,14 @@ def build_parser() -> argparse.ArgumentParser:
         "unsafe for backfills",
     )
     s.add_argument(
+        "--max-state-bytes",
+        type=_positive,
+        default=None,
+        help="with --embedded: most bytes that the engine state may take, by its estimate; past it "
+        "the keys updated longest ago are shed (default: PATTERNSTUDIO_API_MAX_STATE_BYTES, else "
+        "60%% of the memory limit of the container, none without one)",
+    )
+    s.add_argument(
         "--insecure-http",
         action="store_true",
         help="serve plain HTTP on an address that is not loopback, such as 0.0.0.0: only behind a "
@@ -1106,6 +1114,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = with_event_time(args, settings)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.max_state_bytes is not None:
+        if not args.embedded:
+            parser.error(
+                "--max-state-bytes is for --embedded: with Kafka the workers match, start them "
+                "with --max-state-bytes"
+            )
+        settings = replace(settings, max_state_bytes=args.max_state_bytes)
     problem = topic_problem(args, settings)
     if problem is not None:
         parser.error(problem)

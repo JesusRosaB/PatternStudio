@@ -16,6 +16,7 @@ matcher modules so their registrations run).
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -140,6 +141,13 @@ class Matcher(Protocol[S]):
         """
         ...
 
+    def state_bytes(self, state: S) -> int:
+        """Estimated bytes that ``state`` holds in memory (R30): a constant per run, window entry
+        or container, plus the events kept (:func:`value_bytes`). Cheap: it does not walk more
+        than the matcher itself walks on an event. Optional: the engine counts a constant
+        without it."""
+        ...
+
     def expires_at(self, state: S) -> int | None:
         """First watermark at which ``state`` can no longer change what any event gives, so that
         it is as good as ``new_state()``; ``None``: never, or not before its deadline.
@@ -209,6 +217,33 @@ def build_matcher(rule: Rule, node: PatternNode | None = None) -> Matcher[Any]:
     if factory is None:
         raise NotImplementedError(f"{target.kind}: planned")
     return factory(rule, target)
+
+
+_sizeof = sys.getsizeof
+
+
+_NESTED = frozenset({dict, list, tuple})
+
+
+def value_bytes(value: Any) -> int:
+    """Estimated bytes that ``value``, a JSON value such as an event, holds in memory: its own
+    size and that of what it contains, counted again where it is shared (R30).
+
+    The keys of a dict count: a decoded event has its own. ``None`` and ``bool`` count as much as a
+    small number (they are one object each in the process: a small excess)."""
+    kind = type(value)
+    if kind is dict:
+        items = value.values()
+        n = _sizeof(value) + sum(map(_sizeof, value)) + sum(map(_sizeof, items))
+        if not _NESTED.isdisjoint(map(type, items)):  # rare: only then look inside
+            n += sum(value_bytes(item) - _sizeof(item) for item in items if type(item) in _NESTED)
+        return n
+    if kind is list or kind is tuple:
+        n = _sizeof(value) + sum(map(_sizeof, value))
+        if not _NESTED.isdisjoint(map(type, value)):
+            n += sum(value_bytes(item) - _sizeof(item) for item in value if type(item) in _NESTED)
+        return n
+    return _sizeof(value)
 
 
 CLOCK_MARGIN_MS = 60_000
@@ -297,6 +332,10 @@ class EventMatcher:
 
     def expires_at(self, state: dict[str, Any]) -> int | None:
         return None
+
+    def state_bytes(self, state: dict[str, Any]) -> int:
+        """Estimated bytes of ``state``: an empty dict (the cooldown is the engine's)."""
+        return _sizeof(state)
 
     def snapshot_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {}

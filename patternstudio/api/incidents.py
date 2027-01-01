@@ -1,9 +1,11 @@
 """Incidents of the workers, counted by rule (P13).
 
 A worker writes what it drops for a reason of its own to its dead-letter topic as an incident, such
-as an overflow of a rule (R26; :mod:`patternstudio.runtime.deadletter`). :class:`IncidentReader`
-reads that topic from its start, like the alert log, and counts the incidents of the kinds it was
-given by rule: :meth:`IncidentReader.counts` answers ``GET /v2/rules/{id}`` (field ``overflow``).
+as an overflow of a rule (R26) or the state of a key shed to stay within ``--max-state-bytes``
+(``state_shed``, R30; :mod:`patternstudio.runtime.deadletter`). :class:`IncidentReader` reads that
+topic from its start, like the alert log, and counts the incidents of the kinds it was given (by
+default both) by rule: :meth:`IncidentReader.counts` answers ``GET /v2/rules/{id}`` (field
+``overflow``); ``counts(rule_id, "state_shed")`` gives the sheds.
 
 * **Refused events** in the same topic have no incident header and are passed over, as are
   incidents of other kinds and those that cannot be read (:attr:`IncidentReader.unreadable`).

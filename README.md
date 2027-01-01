@@ -537,6 +537,7 @@ The server is configured with environment variables. The most used ones:
 | `PATTERNSTUDIO_API_EVENT_KEY_FIELDS` | none | with Kafka: the fields that make the message key. The compose file sets `sensor_id` |
 | `PATTERNSTUDIO_API_INGEST_TIMEOUT_S` | `10` | with Kafka: how long a request waits for the broker to confirm its events |
 | `PATTERNSTUDIO_API_STATE_TTL_MS` | never | one server: forget keys without events for this long. Set it if new keys keep coming and a sequence has no `within_ms` |
+| `PATTERNSTUDIO_API_MAX_STATE_BYTES` | 60 % of the container's memory limit | one server: the most memory the open windows and sequences may take; past it the keys updated longest ago are dropped and counted |
 | `PATTERNSTUDIO_API_CORS` | none | web origins that may call the API |
 | `PATTERNSTUDIO_KAFKA_*` | none | how to connect to Kafka: TLS, user, password |
 
