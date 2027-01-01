@@ -40,10 +40,9 @@ from patternstudio.api.config_records import (
     RuleHead,
     VersionRecord,
     WebhookDefinition,
+    meta_route_need,
     readable_rule,
     readable_version,
-    route_need,
-    routed_topic,
     stored_rule,
     stored_version,
 )
@@ -158,14 +157,7 @@ class _View:
             rule = readable_rule(head).rule
         except UnreadableRule:
             return None
-        need = route_need(
-            rule,
-            events_topic=meta.events_topic,
-            default_stream=meta.default_stream,
-            shared=meta.shared,
-            key_fields=meta.event_key_fields,
-        )
-        return None if need is None else (routed_topic(need[1]), *need)
+        return meta_route_need(rule, meta)
 
     def routed(self, rule_id: str) -> bool:
         """Whether the rule, as this change leaves it, is one of the rules of a route."""

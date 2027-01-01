@@ -44,6 +44,7 @@ from patternstudio.api.config_records import (
     RuleHead,
     RuleStamp,
     readable_rule,
+    rebuilt_routes,
 )
 from patternstudio.api.config_writer import (
     ConfigWriter,
@@ -212,13 +213,16 @@ def settle_meta(
             )
         found = state.meta
         if found is None:
-            return None, Draft([], lambda _: [(("meta",), expected)])
+            first = [(("meta",), expected), *route_records(state, expected)]
+            return None, Draft([], lambda _: first)
         meta = found
         if found.shared != expected.shared:
             meta, sharing = dataclasses.replace(meta, shared=True), True
+        routes = [] if meta == found else route_records(state, meta)  # in its transaction
         if found.format < FORMAT:
-            return None, moved(state, meta, expected.secret_key_id)
-        records: list[tuple[Key, Any]] = [] if meta == found else [(("meta",), meta)]
+            move = moved(state, meta, expected.secret_key_id).config({}) + routes
+            return None, Draft([], lambda _: move)
+        records: list[tuple[Key, Any]] = [] if meta == found else [(("meta",), meta), *routes]
         # written in plain text after the move, by an instance of 2.1 that had not seen it
         plain = sorted(state.plain_webhooks())
         records += [(("webhook", w.id), w) for w in state.webhooks() if w.id in plain]
@@ -240,6 +244,15 @@ def settle_meta(
             "worker must run with --shared-events for the topic",
             *(expected.events_topic, writer.config_topic),
         )
+
+
+def route_records(state: ConfigState, meta: Meta) -> list[tuple[Key, Any]]:
+    """The route records that make the routes of ``state`` those of all its rules under ``meta``
+    (:func:`~patternstudio.api.config_records.rebuilt_routes`): for a change of ``["meta"]``, in
+    the same transaction."""
+    broken = [str(key[1]) for key in state.broken if key[0] == "route"]
+    found = rebuilt_routes(state.rules(), meta, state.routes, broken)
+    return [(("route", topic), route) for topic, route in found.items()]
 
 
 def moved(state: ConfigState, meta: Meta, secret_key_id: str) -> Draft:

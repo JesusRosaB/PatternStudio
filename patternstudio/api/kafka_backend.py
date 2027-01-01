@@ -116,6 +116,7 @@ from patternstudio.api.backend import (
     InvalidStreamName,
     PartitionKeyMismatch,
     Rejection,
+    RouteTopicCollides,
     RouteTopicMissing,
     SplitStreams,
 )
@@ -230,6 +231,10 @@ class TopicAdmin(Protocol):
         """Its ``min.insync.replicas``; ``None`` when it cannot be read."""
         ...
 
+    def names(self) -> Collection[str]:
+        """The topics that this user may see."""
+        ...
+
     def create(
         self, topic: str, partitions: int, replicas: int, config: dict[str, str]
     ) -> None: ...
@@ -252,6 +257,9 @@ class _ConfluentAdmin:
             raise KafkaException(found.error)
         parts = sorted(found.partitions.values(), key=lambda p: p.id)
         return len(parts), len(parts[0].replicas) if parts else 0
+
+    def names(self) -> Collection[str]:
+        return list(self._admin.list_topics(timeout=self._timeout_s).topics)
 
     def min_insync(self, topic: str) -> str | None:
         from confluent_kafka import admin as module
@@ -283,8 +291,14 @@ class AdminRouteTopics:
     ``min.insync.replicas`` of the events topic, and ``LogAppendTime``. A topic that exists is used
     as it is, whatever its partitions: the routers key every copy, so its partitions need not be
     those of the events topic (the workers check its time setting as for every topic they read).
-    The user of the API needs Create and Describe on the topics with the prefix
-    ``patternstudio.routed.``. ``admin`` replaces the client in tests."""
+    A topic whose name differs only in ``.`` and ``_`` cannot be made (Kafka takes them as one):
+    :class:`RouteTopicCollides`. The user of the API needs Create and Describe on the topics with
+    the prefix ``patternstudio.routed.``. ``admin`` replaces the client in tests; one client serves
+    the process.
+
+    No routed topic is ever deleted here, also when its route is gone. A topic that was found or
+    made is not asked for again while the process runs: one deleted by hand meanwhile is made again
+    only after a restart."""
 
     def __init__(
         self,
@@ -295,7 +309,8 @@ class AdminRouteTopics:
         admin: Callable[[], TopicAdmin] | None = None,
     ) -> None:
         config = dict(client_config or {})
-        self._admin = admin or (lambda: _ConfluentAdmin(bootstrap, config, timeout_s))
+        self._new_admin = admin or (lambda: _ConfluentAdmin(bootstrap, config, timeout_s))
+        self._admin: TopicAdmin | None = None
         self._known: set[str] = set()  # topics that exist: asked once per process
         self._lock = threading.Lock()
 
@@ -306,7 +321,11 @@ class AdminRouteTopics:
             if topic in self._known:
                 return
         try:
-            self._ensure(self._admin(), topic, like)
+            with self._lock:
+                if self._admin is None:
+                    self._admin = self._new_admin()
+                admin = self._admin
+            self._ensure(admin, topic, like)
         except BackendError:
             raise
         except Exception as exc:  # noqa: BLE001 - the client raises what it likes
@@ -324,6 +343,10 @@ class AdminRouteTopics:
         shape = admin.shape(like)
         if shape is None or not shape[0]:
             raise BackendError(f"events topic {like!r} is missing: a routed topic copies its shape")
+        same = topic.replace(".", "_")
+        other = next((n for n in admin.names() if n != topic and n.replace(".", "_") == same), None)
+        if other is not None:
+            raise RouteTopicCollides(topic, other)
         config = {"message.timestamp.type": "LogAppendTime"}
         insync = admin.min_insync(like)
         if insync is not None:

@@ -75,6 +75,7 @@ from patternstudio.api.config_records import (
     encode_key,
     encode_value,
     readable_rule,
+    rebuilt_routes,
 )
 from patternstudio.api.config_repair import (
     BATCH_BYTES,
@@ -666,9 +667,9 @@ def _work(
             meta = dataclasses.replace(base, importing=None, imported=mark)
         elif first:
             meta = dataclasses.replace(base, importing=mark, imported=None)
-        heads = [unit for unit in batch if isinstance(unit, _Head)]
+        heads_of_batch = [unit for unit in batch if isinstance(unit, _Head)]
         removals = [unit.rule_id for unit in batch if isinstance(unit, _Removal)]
-        rules = [(unit.head.rule_id, unit.value) for unit in heads]
+        rules = [(unit.head.rule_id, unit.value) for unit in heads_of_batch]
         rules += [(rule_id, None) for rule_id in removals]
 
         def config(offsets: Mapping[str, int]) -> list[tuple[Key, Any]]:
@@ -685,6 +686,14 @@ def _work(
                         unit.head, rules_offset=offsets[rule_id], operation=operation
                     )
                     records.append((("rule", rule_id), head))
+            if last:  # the routes of every rule, the imported ones with those of before
+                heads = {head.rule_id: head for head in state.rules()}
+                heads |= {unit.head.rule_id: unit.head for unit in heads_of_batch}
+                for rule_id in removals:
+                    heads.pop(rule_id, None)
+                broken = [str(key[1]) for key in state.broken if key[0] == "route"]
+                routed = rebuilt_routes(heads.values(), meta or base, state.routes, broken)
+                records += [(("route", topic), route) for topic, route in routed.items()]
             if meta is not None:
                 records.append((("meta",), meta))  # the last record
             return records

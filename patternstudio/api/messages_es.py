@@ -198,6 +198,7 @@ ES = {
     "a deleted rule had this id, and the server cannot read one of its old versions: choose another id": "Una regla borrada tenía este id, y el servidor no puede leer una de sus versiones anteriores. Elige otro id.",
     "Kafka did not take the change; nothing was changed": "Kafka no aceptó el cambio; no se ha cambiado nada.",
     "topic {topic} of this route is missing, and this API may not create it": "Falta el topic {topic} de esta ruta, y esta API no puede crearlo.",
+    "topic {topic} of this route cannot be made: another topic differs only in '.' and '_'": "No se puede crear el topic {topic} de esta ruta: otro topic solo se distingue en '.' y '_'.",
     "Kafka did not give the old versions of the rule in time": "Kafka no devolvió a tiempo las versiones anteriores de la regla.",
     "the rule is too large for the broker": "La regla es demasiado grande para el broker.",
     "the definition is too large for the broker": "La definición es demasiado grande para el broker.",

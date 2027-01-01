@@ -56,6 +56,15 @@ class RouteTopicMissing(BackendError):
         self.topic = topic
 
 
+class RouteTopicCollides(RouteTopicMissing):
+    """The routed topic cannot be made: ``other`` differs from it only in ``.`` and ``_``, which
+    Kafka takes as one character. Another try does not help."""
+
+    def __init__(self, topic: str, other: str) -> None:
+        super().__init__(topic)
+        self.other = other
+
+
 class Rejection(TypedDict):
     index: int
     reason: str

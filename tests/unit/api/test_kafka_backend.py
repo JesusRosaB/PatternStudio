@@ -21,6 +21,7 @@ from patternstudio.api.backend import (
     BackendError,
     InvalidStreamName,
     PartitionKeyMismatch,
+    RouteTopicCollides,
     RouteTopicMissing,
     SplitStreams,
 )
@@ -1160,6 +1161,9 @@ class Admin:
     def min_insync(self, topic: str) -> str | None:
         return "2"
 
+    def names(self) -> list[str]:
+        return list(self.topics)
+
     def create(self, topic: str, partitions: int, replicas: int, config: dict[str, str]) -> None:
         if "create" in self.failing:
             raise self.failing["create"]
@@ -1215,8 +1219,29 @@ def test_a_routed_topic_that_cannot_be_made(
     assert ROUTED in str(found.value)
     if raised is RouteTopicMissing:
         assert found.value.topic == ROUTED  # type: ignore[attr-defined]
+
+
+def test_a_routed_topic_needs_the_events_topic() -> None:
     with pytest.raises(BackendError, match="events topic 'ev' is missing"):
         kafka_backend.AdminRouteTopics("b:9092", admin=Admin).ensure(ROUTED, "ev")
+
+
+def test_a_routed_topic_that_kafka_takes_for_another_is_not_made() -> None:
+    """``user.id`` and ``user_id`` are one name for Kafka."""
+    other = "patternstudio.routed.user.id"
+    admin = Admin({"ev": (6, 3), other: (6, 3)})
+    made = kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin)
+    with pytest.raises(RouteTopicCollides) as found:
+        made.ensure(ROUTED, "ev")
+    assert (found.value.topic, found.value.other, admin.created) == (ROUTED, other, [])
+
+
+def test_one_admin_client_serves_every_routed_topic() -> None:
+    admin, clients = Admin({"ev": (6, 3)}), []
+    made = kafka_backend.AdminRouteTopics("b:9092", admin=lambda: clients.append(1) or admin)
+    made.ensure(ROUTED, "ev")
+    made.ensure("patternstudio.routed.k", "ev")
+    assert len(clients) == 1 and len(admin.created) == 2
 
 
 def routing(cluster: Cluster, **kw: Any) -> KafkaBackend:

@@ -912,7 +912,8 @@ def test_a_rules_topic_created_again_takes_nothing_from_any_instance() -> None:
             with pytest.raises(ApiError) as refused:
                 instance.do(lambda change, rule=rule: change.rules.create(rule))
             assert refused.value.code == "backend_unavailable"
-            assert time.monotonic() - began < 1.0  # at once: another try cannot help
+            # at once: tries again would take the whole timeout of 2 s (a loaded machine took 1.14 s)
+            assert time.monotonic() - began < 1.5
         assert cluster.log.end_of(RULES) == 0
     finally:
         for reader in readers:

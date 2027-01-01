@@ -16,6 +16,7 @@ from patternstudio.api.backend import (
     InvalidStreamName,
     PartitionKeyMismatch,
     Routes,
+    RouteTopicCollides,
     RouteTopicMissing,
     SplitStreams,
 )
@@ -148,6 +149,15 @@ def ensure_route_topic(ctx: ApiContext, rule: Rule) -> None:
         return
     try:
         backend.ensure_route_topic(rule)
+    except RouteTopicCollides as exc:
+        log.error("routed topic %r cannot be made: topic %r collides with it", exc.topic, exc.other)
+        raise ApiError(
+            503,
+            "route_topic_missing",
+            f"topic {exc.topic} of this route cannot be made: another topic differs only in '.' "
+            "and '_'",
+            {"topic": exc.topic, "collides_with": exc.other},
+        ) from None
     except RouteTopicMissing as exc:
         log.error("routed topic %r is missing, and the API may not create it", exc.topic)
         raise ApiError(

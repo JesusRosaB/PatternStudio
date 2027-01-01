@@ -3,6 +3,7 @@ config topic, in the transaction of the rules, which topics the routers copy for
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import sys
@@ -16,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
-from patternstudio.api.backend import RouteTopicMissing
+from patternstudio.api.backend import RouteTopicCollides, RouteTopicMissing
 from patternstudio.api.changes import Change
 from patternstudio.api.config_records import (
     ConfigState,
@@ -26,11 +27,14 @@ from patternstudio.api.config_records import (
     encode_value,
     routed_topic,
 )
+from patternstudio.api.config_repair import settle_meta
+from patternstudio.api.config_transfer import import_db
 from patternstudio.api.config_writer import Draft, WriterUnavailable
 from patternstudio.api.errors import ApiError
 from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.replica import Replica
 from patternstudio.api.settings import Settings
+from patternstudio.api.store import SqliteRuleStore
 from patternstudio.runtime.rule_signing import (
     HEADER,
     RuleSigner,
@@ -183,11 +187,12 @@ def committed_state(cluster: Cluster) -> ConfigState:
 def consistent(state: ConfigState) -> None:
     """Every enabled rule that needs a route is one of its rules, and every rule of a route is
     there."""
-    routes = state.routes
+    routes, shared = state.routes, state.meta is not None and state.meta.shared
     for head in state.rules():
         steps = head.document["pattern"].get("steps", [])
         streams = {s["event"].get("stream", "default") for s in steps}
-        needs = head.enabled and (len(streams) > 1 or "k" not in head.document["partition_by"])
+        split = len(streams) > 1 and not shared
+        needs = head.enabled and (split or "k" not in head.document["partition_by"])
         found = [t for t, r in routes.items() if head.rule_id in r.rules]
         assert found == ([routed_topic(head.document["partition_by"])] if needs else []), head
     for route in routes.values():
@@ -456,3 +461,60 @@ def test_the_instances_agree_on_the_routes(api: Api) -> None:
     assert second.post("/v2/rules", json=keyed("u", "user_id")).json()["routed"] is True
     both = {"patternstudio.routed.k", "patternstudio.routed.user_id"}
     eventually(lambda: set(api.state(0).routes) == set(api.state(1).routes) == both)
+
+
+# ------------------------------------------------------------------ changes of every rule at once
+def test_a_topic_made_shared_rebuilds_the_routes(cluster: Cluster, one: Instance) -> None:
+    """A join of two topics needs no route once they are one shared topic; the route goes in the
+    transaction of ``["meta"]``, not with the next change of that rule."""
+    one.do(create(join("a", "default", "orders")))
+    one.do(create(keyed("u", "user_id")))
+    assert set(one.state.routes) == {"patternstudio.routed.k", "patternstudio.routed.user_id"}
+    settle_meta(one.writer, dataclasses.replace(META, shared=True), {}, timeout_s=10)
+    state = committed_state(cluster)
+    assert state.meta is not None and state.meta.shared
+    consistent(state)
+    assert list(state.routes) == ["patternstudio.routed.user_id"]
+    assert state.routes["patternstudio.routed.user_id"].sources == ("ev",)
+    one.do(create(keyed("b", "k")))  # an unrelated change
+    consistent(committed_state(cluster))
+
+
+def test_imported_rules_get_their_routes(cluster: Cluster, tmp_path: Path) -> None:
+    """A database of 2.0 with one server could hold rules that 2.1 refused in Kafka."""
+    path = tmp_path / "rules.db"
+    store = SqliteRuleStore(str(path))
+    for doc in (join("a"), keyed("u", "user_id"), keyed("fits", "k")):
+        store.create(rule(doc))
+    store.create(rule({**join("off"), "enabled": False}))
+    store.close()
+    fresh = cluster.instance()
+    import_db(path, fresh.changes, expected=META)
+    state = committed_state(cluster)
+    consistent(state)
+    assert {t: r.rules for t, r in state.routes.items()} == {
+        "patternstudio.routed.k": ("a",),
+        "patternstudio.routed.user_id": ("u",),
+    }
+    assert state.routes["patternstudio.routed.k"].sources == ("orders", "payments")
+
+
+def test_a_route_topic_that_kafka_takes_for_another(api: Api) -> None:
+    c = api.start()
+    other = "patternstudio.routed.user.id"
+
+    def collides(topic: str, like: str) -> None:
+        raise RouteTopicCollides(topic, other)
+
+    api.topics.ensure = collides  # type: ignore[method-assign]
+    r = c.post("/v2/rules", json=keyed("u", "user_id"))
+    error = r.json()["error"]
+    assert (r.status_code, error["code"]) == (503, "route_topic_missing")
+    assert error["details"] == {"topic": ROUTED_USER, "collides_with": other}
+    assert ROUTED_USER in error["message"] and len(error["message"]) <= 160
+    assert "Retry-After" not in r.headers
+    es = c.post("/v2/rules", json=keyed("u", "user_id"), headers={"Accept-Language": "es"})
+    assert es.json()["error"]["message"].startswith("No se puede crear el topic")
+
+
+ROUTED_USER = "patternstudio.routed.user_id"

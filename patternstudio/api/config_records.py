@@ -36,7 +36,7 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -756,3 +756,57 @@ def _set(items: dict[str, Any], name: str, value: Any) -> None:
         items.pop(name, None)
     else:
         items[name] = value
+
+
+def meta_route_need(rule: Rule, meta: Meta) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
+    """The routed topic, sources and key fields of the route of ``rule`` under ``meta``, or
+    ``None`` (:func:`route_need`)."""
+    need = route_need(
+        rule,
+        events_topic=meta.events_topic,
+        default_stream=meta.default_stream,
+        shared=meta.shared,
+        key_fields=meta.event_key_fields,
+    )
+    return None if need is None else (routed_topic(need[1]), *need)
+
+
+def rebuilt_routes(
+    heads: Iterable[RuleHead],
+    meta: Meta | None,
+    before: Mapping[str, Route],
+    broken: Collection[str] = (),
+) -> dict[str, Route | None]:
+    """The route records that make the routes those of all ``heads`` under ``meta``: every route
+    that differs from ``before``, and a tombstone (``None``) for a route of ``before`` or a topic
+    of ``broken`` that no rule needs. For a change of ``["meta"]`` and for an import, which
+    concern every rule; a change of some rules needs only theirs
+    (:meth:`patternstudio.api.config_store._View.routes`). A rule that cannot be read keeps the
+    routes that it is in, with their sources."""
+    found: dict[str, tuple[set[str], tuple[str, ...], set[str]]] = {}
+
+    def add(topic: str, sources: Iterable[str], key_fields: tuple[str, ...], rule_id: str) -> None:
+        entry = found.setdefault(topic, (set(), key_fields, set()))
+        entry[0].update(sources)
+        entry[2].add(rule_id)
+
+    for head in heads:
+        if not head.enabled:
+            continue
+        try:
+            rule = readable_rule(head).rule
+        except UnreadableRule:
+            for topic, route in before.items():
+                if head.rule_id in route.rules:
+                    add(topic, route.sources, route.key_fields, head.rule_id)
+            continue
+        need = None if meta is None else meta_route_need(rule, meta)
+        if need is not None:
+            add(need[0], need[1], need[2], head.rule_id)
+    after = {
+        topic: Route(tuple(sorted(sources)), key_fields, topic, tuple(sorted(rules)))
+        for topic, (sources, key_fields, rules) in found.items()
+    }
+    out: dict[str, Route | None] = {t: r for t, r in after.items() if before.get(t) != r}
+    out |= {t: None for t in sorted((before.keys() | set(broken)) - after.keys())}
+    return dict(sorted(out.items()))

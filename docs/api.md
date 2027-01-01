@@ -728,20 +728,27 @@ key fields and it is not empty). A disabled rule needs none.
 
 - **Source topics.** The stream of `--events-topic` is in that topic, and with `--shared-events-topic` every stream
   is. Any other stream is read from the topic with its name: a rule over `orders` and `payments` reads topics
-  `orders` and `payments`. The stream names of a routed rule must be names that a record can carry (1 to 64 letters
+  `orders` and `payments`. There is no setting to read a stream from a topic with another name. The stream names of a routed rule must be names that a record can carry (1 to 64 letters
   without accents, digits, `_`, `.` and `-`, not `.` or `..`), else 409 `stream_name_invalid`.
 - **The internal topic** is `patternstudio.routed.` followed by the `partition_by` fields joined with `.`, as in
   `patternstudio.routed.user_id`, when every field has only letters without accents, digits, `_` and `-` and the name
   has at most 80 characters. Otherwise it is `patternstudio.routed.h` and the first 12 hex digits of the SHA-256 of
   the fields as a compact JSON list (`["usuario ñ"]` gives `patternstudio.routed.h114fc99fb73e`). The rules with
   the same `partition_by` share one topic and one route, whose sources are those of all of them. The route is removed
-  with the last of its rules (deleted, disabled, or changed so that it needs another route or none).
+  with the last of its rules (deleted, disabled, or changed so that it needs another route or none). When an instance
+  makes the events topic a shared one, and when `--import-db` brings rules in, the routes of all rules are written
+  again, in the same transaction.
 - **The API makes the internal topic** before the change, if it is missing: with the partitions, the replicas and
   `min.insync.replicas` of the events topic, and `message.timestamp.type=LogAppendTime`. A topic that exists is used
   as it is, whatever its number of partitions. The user of the API needs Create and Describe on topics with the prefix
   `patternstudio.routed.` ([high-availability.md](high-availability.md) grants them); without them the change answers
   503 `route_topic_missing`, whose `details.topic` and message name the topic, and nothing is changed. Create the
-  topic by hand, or grant the permission, and send the change again.
+  topic by hand, or grant the permission, and send the change again. Kafka takes `.` and `_` in a topic name as one
+  character, so `patternstudio.routed.user_id` (`partition_by` `["user_id"]`) and `patternstudio.routed.user.id`
+  (`["user", "id"]`) cannot both exist: the second answers the same 503 with `details.collides_with`, and sending it
+  again does not help; use other field names for one of the two.
+- **Routed topics are never deleted** by the API, also when their route is gone. An instance asks for a topic once:
+  one deleted by hand while it runs is made again only after a restart of that instance.
 - **Signed routes.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` the route records are signed as the rules are,
   with the config topic as their topic.
 - `POST /v2/rules/validate` warns that a rule is routed.
