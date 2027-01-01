@@ -397,7 +397,9 @@ def _run(
     path = tmp_path / "rules.json"
     path.write_text(json.dumps([r.model_dump(mode="json") for r in rules or [single()]]))
     values = [
-        cmp.DumpRecord(
+        a
+        if isinstance(a, cmp.DumpRecord)
+        else cmp.DumpRecord(
             "alerts", 0, n, None, a if isinstance(a, bytes) else json.dumps(a).encode(), T0
         )
         for n, a in enumerate(alerts)
@@ -640,6 +642,115 @@ def test_the_command_does_not_hold_the_dump_in_memory(tmp_path) -> None:
     report = json.loads(out.getvalue())
     assert report["events"] == 2_000 and report["lost_events"] == []
     assert _Counted.most <= 3
+
+
+# ------------------------------------------------------------------------------ repeats (--dedup)
+def _resent(offset: int, body: dict, ts_ms: int, event_id: bytes, partition: int = 0) -> object:
+    return record(offset, body, ts_ms, partition=partition,
+                  headers=(("patternstudio-event-id", event_id),))  # fmt: skip
+
+
+def _alert_record(partition: int, offset: int, alert: dict) -> cmp.DumpRecord:
+    return cmp.DumpRecord("alerts", partition, offset, None, json.dumps(alert).encode(), T0)
+
+
+def _log(path, alerts: list) -> str:
+    path.write_text("".join(json.dumps({"body": a}) + "\n" for a in alerts), encoding="utf-8")
+    return str(path)
+
+
+def test_dedup_counts_repeats_in_the_raw_topics_and_none_at_the_consumers(tmp_path) -> None:
+    """The events topic holds a batch sent again (the first try stored only its position 1, the
+    retry both), the alerts topic an alert twice; the consumers got each alert once."""
+    first = ORDER | {"number": 2}
+    second = ORDER | {"number": 3}
+    events = [
+        record(0, ORDER, T0),
+        _resent(1, second, T0 + 10, b"b1/1"),
+        _resent(2, first, T0 + 20, b"b1/0"),
+        _resent(3, second, T0 + 20, b"b1/1"),  # the retry: position 1 again, so a repeat
+    ]
+    wanted = list(cmp.replay(changes(single()), events[:3]).values())
+    assert len({a["match_id"] for a in wanted}) == 3
+    topic = [_alert_record(0, n, a) for n, a in enumerate(wanted)]
+    topic.append(_alert_record(1, 0, wanted[0]))  # a copy, in another partition
+    hooks = [_log(tmp_path / f"hook{n}.log", wanted) for n in range(3)]
+    streams = [_log(tmp_path / f"stream{n}.log", wanted[::-1]) for n in range(2)]
+    logs = [x for h in hooks for x in ("--webhook-log", h)]
+    logs += [x for s in streams for x in ("--stream-log", s)]
+
+    code, report = _run(tmp_path, events, topic, "--dedup", *logs, now_ms=T0 + 30)
+    assert code == 0, report
+    assert report["dedup"]["repeated_raw"] == 2
+    assert report["dedup"]["repeated_at_consumers"] == 0
+    assert (report["dedup"]["repeated_alerts"], report["dedup"]["repeated_events"]) == (1, 1)
+    names = ["alerts", "webhook", "webhook-2", "webhook-3", "stream", "stream-2"]
+    assert report["dedup"]["by_consumer"] == dict.fromkeys(names, 0)
+    assert all(
+        report["sources"][n]["missing"] == report["sources"][n]["false"] == [] for n in names
+    )
+
+    # without the event ids the replay runs the resent event again and expects a fourth alert
+    code, report = _run(tmp_path, events, topic, *logs, now_ms=T0 + 30)
+    assert code == 1 and len(report["sources"]["alerts"]["missing"]) == 1
+    assert report["sources"]["alerts"]["repeated"] == 1 and "dedup" not in report
+
+
+def test_dedup_fails_a_run_whose_consumer_got_an_alert_twice(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    alert = _expected(events)
+    hook = _log(tmp_path / "hook.log", [alert, alert])
+    code, report = _run(tmp_path, events, [alert, alert], "--dedup", "--webhook-log", hook)
+    assert code == 1
+    assert report["dedup"]["by_consumer"] == {"alerts": 0, "webhook": 1}
+    assert (report["dedup"]["repeated_raw"], report["dedup"]["repeated_at_consumers"]) == (1, 1)
+
+
+def test_dedup_keeps_a_copy_beyond_the_window_of_the_alerts(tmp_path) -> None:
+    events = [record(0, ORDER, T0)]
+    alert = _expected(events)
+    copy = alert | {"ts_ms": alert["ts_ms"] + 1_001}  # the same match_id, a second later
+    code, report = _run(
+        tmp_path, events, [alert, copy], "--dedup", "--alert-dedup-window-ms", "1000"
+    )
+    assert report["dedup"]["repeated_alerts"] == 0
+    assert report["dedup"]["by_consumer"] == {"alerts": 1}
+    assert code == 1  # a repeat at a consumer fails the run, and the copy differs in its time
+
+
+def test_resent_events_are_dropped_by_id_in_their_partition_within_the_window() -> None:
+    again = ORDER | {"number": 9}
+    events = [
+        _resent(0, ORDER, T0, b"k/0"),
+        _resent(1, ORDER, T0 + 5, b"k/0"),  # a repeat
+        _resent(2, again, T0 + 1_006, b"k/0"),  # past the window of the first copy: runs again
+        _resent(3, ORDER, T0 + 1_007, b"route:events:0:0"),  # the id of a router never drops
+        _resent(4, ORDER, T0 + 1_008, b"route:events:0:0"),
+        _resent(0, ORDER, T0, b"k/0", partition=1),  # another partition
+    ]
+    replayer = cmp.Replay(changes(single()), event_dedup_window_ms=1_000)
+    for r in events:
+        replayer.feed(r)
+    bound = sorted(a["event_ids"][0] for a in replayer.expected.values())
+    assert bound == ["events:0:0", "events:0:2", "events:0:3", "events:0:4", "events:1:0"]
+    assert replayer.repeated_events == 1
+    plain = cmp.Replay(changes(single()))
+    for r in events:
+        plain.feed(r)
+    assert len(plain.expected) == 6 and plain.repeated_events == 0
+
+
+def test_a_resent_event_still_moves_the_time_of_its_partition() -> None:
+    events = [
+        record(0, ORDER, T0),
+        _resent(1, PAY | {"user": "u2"}, T0 + 100, b"k/0"),
+        _resent(2, PAY | {"user": "u2"}, T0 + 10_001, b"k/0"),  # a repeat, past the limit
+    ]
+    replayer = cmp.Replay(changes(absence()), event_dedup_window_ms=600_000)
+    for r in events:
+        replayer.feed(r)
+    assert [a["rule_id"] for a in replayer.expected.values()] == ["no-pay"]
+    assert replayer.repeated_events == 1
 
 
 def test_replay_refuses_records_out_of_order() -> None:

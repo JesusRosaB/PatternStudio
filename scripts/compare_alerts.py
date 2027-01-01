@@ -21,7 +21,7 @@ records (``--allow-trimmed``). 0 otherwise.
 
 **Size.** Both topics and the journal are read as streams: memory grows with the number of alerts
 and of engine keys, not of events (the journal takes one byte per event). Millions of alerts still
-take gigabytes.
+take gigabytes. ``--dedup`` also keeps the event ids (batch keys and positions) of one window.
 
     python scripts/compare_alerts.py --bootstrap 127.0.0.1:29092 --events-topic patternstudio.events
         --rules rules.json --alerts-topic patternstudio.alerts --journal journal.jsonl
@@ -51,6 +51,21 @@ and absences whose limits are far from the gaps between their events. Two matche
 the same records are one alert for it: a rule that can match the same records twice is not judged
 right. Each alert keeps its own ``match_id`` as ``raw_match_id``, so that copies of one alert can be
 told from two alerts of the same records.
+
+**Repeats, as the consumers of 3.0 see them** (``--dedup``, R24 and R25 of 3.0). The raw topics may
+hold copies: a batch that a client sent again with its ``Idempotency-Key`` is in the events topic
+twice with the same ``patternstudio-event-id``, and a worker that crashed raises the alerts since
+its last commit again. The workers drop such an event, and every consumer of the API drops such an
+alert; so does the judge then. The replay drops an event whose id it saw in the same partition at
+most ``--event-dedup-window-ms`` before (by append time; the ids of a router never count), which
+still moves the time of its partition, and the alerts topic is read through
+``patternstudio.runtime.dedup.AlertDedup`` (``--alert-dedup-window-ms``), as an own reader of it
+does. ``repeated`` of each source is then what reached that consumer twice: the alerts topic
+after that rule, and the logs of the receivers and stream clients as they are (``--webhook-log`` and
+``--stream-log`` may be given several times: ``webhook``, ``webhook-2``, ...). The report adds
+``dedup``: ``repeated_raw`` (the copies the rules dropped: ``repeated_alerts`` of the alerts topic
+plus ``repeated_events`` of the events topic), ``repeated_at_consumers`` (their sum over the
+sources, ``by_consumer``), which fails the run unless it is 0.
 """
 
 from __future__ import annotations
@@ -61,7 +76,7 @@ import math
 import sys
 import time
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -80,6 +95,10 @@ from patternstudio.runtime.decode import (
     check_future_skew,
     decode_record,
 )
+from patternstudio.runtime.dedup import DEFAULT_WINDOW_MS as ALERT_DEDUP_WINDOW_MS
+from patternstudio.runtime.dedup import AlertDedup
+from patternstudio.runtime.event_dedup import DEFAULT_WINDOW_MS as EVENT_DEDUP_WINDOW_MS
+from patternstudio.runtime.event_dedup import EVENT_ID_HEADER, EventId, read_event_id
 from patternstudio.runtime.kafka import parse_rule_document
 from patternstudio.runtime.kafka_config import connection_config
 from patternstudio.runtime.serialize import match_to_dict
@@ -180,17 +199,57 @@ def _is_marker(record: LogRecord) -> bool:
     return not record.value and any(name == TIME_HEADER for name, _ in record.headers)
 
 
+class ResentEvents:
+    """The ids of the events of one partition, as a worker drops a resent one (module doc,
+    ``--dedup``): an id whose key was last seen at most ``window_ms`` before, by append time, with
+    this position, is a repeat, and the copy keeps the key in the window. Keys older than the window
+    are forgotten. Unlike a worker, no bound on the number of keys."""
+
+    def __init__(self, window_ms: int) -> None:
+        self.window_ms = window_ms
+        self.repeats = 0
+        # key -> (last seen, positions), the key seen longest ago first
+        self._keys: OrderedDict[str, tuple[int, set[int | None]]] = OrderedDict()
+
+    def seen(self, record: LogRecord) -> bool:
+        """Whether ``record`` is a repeat; its id is remembered either way."""
+        value = next((v for name, v in record.headers if name == EVENT_ID_HEADER), None)
+        ident: EventId | None = read_event_id(value)
+        if ident is None:
+            return False
+        key, position = ident
+        at = record.ts_ms
+        while self._keys:
+            oldest, (last, _) = next(iter(self._keys.items()))
+            if at - last <= self.window_ms:
+                break
+            del self._keys[oldest]
+        last, positions = self._keys.pop(key, (at, set()))
+        if at - last > self.window_ms:  # out of the window, though not first in the order
+            last, positions = at, set()
+        repeat = position in positions
+        positions.add(position)
+        self._keys[key] = (max(at, last), positions)
+        self.repeats += repeat
+        return repeat
+
+
 class _Partition:
     """One engine and the time of one partition (design 4.2)."""
 
     def __init__(
-        self, partition: int, rules: Sequence[RuleChange], create_time: bool = False
+        self,
+        partition: int,
+        rules: Sequence[RuleChange],
+        create_time: bool = False,
+        resent: ResentEvents | None = None,
     ) -> None:
         self.partition = partition
         self.create_time = create_time
         self.engine = Engine()
         self.time: int | None = None
         self.last_offset = -1
+        self.resent = resent
         self._waiting = list(rules)
         self._applied: dict[str, dict[str, Any]] = {}
 
@@ -249,6 +308,8 @@ class _Partition:
             check_future_skew(ts_ms, self.time, max_skew_ms, "the append time")
         except DecodeError:
             return matches  # the worker sends it to the dead letter
+        if self.resent is not None and self.resent.seen(record):
+            return matches  # a resent event: the worker drops it after its time moved
         event_id = f"{record.topic}:{record.partition}:{record.offset}"
         return matches + self.engine.on_event(
             event, ts_ms, stream, event_id=event_id, now_ms=self.time
@@ -297,10 +358,13 @@ class Replay:
         max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
         keep: Callable[[dict[str, Any]], dict[str, Any]] = _whole,
         create_time: bool = False,
+        event_dedup_window_ms: int | None = None,
     ) -> None:
-        """``create_time``: replay records without an append time at their own time."""
+        """``create_time``: replay records without an append time at their own time.
+        ``event_dedup_window_ms``: drop resent events (:class:`ResentEvents`)."""
         self._rules = rules
         self._create_time = create_time
+        self._event_window = event_dedup_window_ms
         self._default_stream = default_stream
         self._max_skew_ms = max_future_skew_ms
         self._keep = keep
@@ -319,11 +383,18 @@ class Replay:
         key = (record.topic, record.partition)
         partition = self._partitions.get(key)
         if partition is None:
-            partition = _Partition(record.partition, self._rules, self._create_time)
+            window = self._event_window
+            resent = None if window is None else ResentEvents(window)
+            partition = _Partition(record.partition, self._rules, self._create_time, resent)
             self._partitions[key] = partition
         self._add(partition.feed(record, self._default_stream, self._max_skew_ms), self.expected)
         if self.newest_ms is None or record.ts_ms > self.newest_ms:
             self.newest_ms = record.ts_ms
+
+    @property
+    def repeated_events(self) -> int:
+        """Events dropped as resent ones."""
+        return sum(p.resent.repeats for p in self._partitions.values() if p.resent is not None)
 
     def finish(self, end_ms: int) -> dict[str, dict[str, Any]]:
         """The overdue alerts: due by ``end_ms``, and no record of the log made them."""
@@ -530,6 +601,36 @@ def read_alert_topic(
     return out, junk
 
 
+class AlertRepeats:
+    """The records of the alerts topic as an own reader of it keeps them: without the repeats that
+    :class:`~patternstudio.runtime.dedup.AlertDedup` drops (R24; module doc, ``--dedup``). Give the
+    records of each partition in offset order. ``dropped`` counts them."""
+
+    def __init__(self, window_ms: int = ALERT_DEDUP_WINDOW_MS) -> None:
+        self.dedup = AlertDedup(window_ms)
+        self.dropped = 0
+
+    def keep(self, records: Iterable[LogRecord]) -> Iterator[LogRecord]:
+        for record in records:
+            try:
+                doc = json.loads(record.value.decode("utf-8"))
+            except (ValueError, RecursionError):
+                doc = None
+            if self._repeat(record.partition, doc):
+                self.dropped += 1
+                continue
+            yield record
+
+    def _repeat(self, partition: int, doc: Any) -> bool:
+        """An alert without a ``match_id`` or an int ``ts_ms`` is judged elsewhere: no repeat."""
+        if not isinstance(doc, dict):
+            return False
+        match_id, ts_ms = doc.get("match_id"), doc.get("ts_ms")
+        if not isinstance(match_id, str) or type(ts_ms) is not int:
+            return False
+        return self.dedup.seen(partition, match_id, ts_ms)
+
+
 def read_rules(text: str) -> list[RuleChange]:
     """The changes of a rules file (module doc)."""
     out: list[RuleChange] = []
@@ -639,8 +740,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--rules", required=True, type=Path, metavar="FILE")
     p.add_argument("--alerts-topic", required=True)
     p.add_argument("--journal", type=Path, metavar="FILE")
-    p.add_argument("--webhook-log", type=Path, metavar="FILE")
-    p.add_argument("--stream-log", type=Path, metavar="FILE")
+    p.add_argument("--webhook-log", type=Path, metavar="FILE", action="append", default=[])
+    p.add_argument("--stream-log", type=Path, metavar="FILE", action="append", default=[])
     p.add_argument("--late-ms", type=int, default=60_000)
     p.add_argument("--default-stream", default="default", help="of events without the header")
     p.add_argument("--kafka-config-file", default=None, metavar="FILE")
@@ -652,6 +753,14 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="compare by rule and bound records, for a topic that had CreateTime (module doc)",
     )
+    p.add_argument(
+        "--dedup",
+        action="store_true",
+        help="drop resent events and repeated alerts as the workers and consumers of 3.0 do, and "
+        "count the repeats that reached a consumer (module doc)",
+    )
+    p.add_argument("--event-dedup-window-ms", type=int, default=EVENT_DEDUP_WINDOW_MS)
+    p.add_argument("--alert-dedup-window-ms", type=int, default=ALERT_DEDUP_WINDOW_MS)
     return p
 
 
@@ -668,7 +777,11 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
                     stored.add(_json_line(line, number, "journal"))
     keep = by_event_ids if args.by_event_ids else _slim
     replayer = Replay(
-        rules, default_stream=args.default_stream, keep=keep, create_time=args.by_event_ids
+        rules,
+        default_stream=args.default_stream,
+        keep=keep,
+        create_time=args.by_event_ids,
+        event_dedup_window_ms=args.event_dedup_window_ms if args.dedup else None,
     )
     events = 0
     # events first: an alert of an event that arrives meanwhile shows as false, never hides one
@@ -686,12 +799,14 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
         if change.rule is not None and change.rule_id in names:
             names[change.rule_id].add(change.rule.name)
 
-    alerts, junk = read_alert_topic(dump(args, args.alerts_topic), keep)
+    repeats = AlertRepeats(args.alert_dedup_window_ms) if args.dedup else None
+    records = dump(args, args.alerts_topic)
+    alerts, junk = read_alert_topic(records if repeats is None else repeats.keep(records), keep)
     sources = {"alerts": (alerts, 0)}
-    for name, path in (("webhook", args.webhook_log), ("stream", args.stream_log)):
-        if path is not None:
+    for kind, paths in (("webhook", args.webhook_log), ("stream", args.stream_log)):
+        for n, path in enumerate(paths, 1):
             with path.open(encoding="utf-8") as lines:
-                sources[name] = read_alert_log(lines, keep)
+                sources[kind if n == 1 else f"{kind}-{n}"] = read_alert_log(lines, keep)
 
     lost, refused = stored.lost(), stored.refused_present()
     failed = bool(lost or refused or overdue or junk)
@@ -729,6 +844,17 @@ def _run(args: argparse.Namespace, dump: Dump, out: TextIO, now_ms: int) -> int:
         "journal": None if args.journal is None else dict(stored.outcomes),
         "inconclusive": inconclusive,
     }
+    if repeats is not None:
+        by_consumer = {name: doc["repeated"] for name, doc in reports.items()}
+        at_consumers = sum(by_consumer.values())
+        failed = failed or at_consumers > 0
+        summary["dedup"] = {
+            "repeated_raw": repeats.dropped + replayer.repeated_events,
+            "repeated_alerts": repeats.dropped,
+            "repeated_events": replayer.repeated_events,
+            "repeated_at_consumers": at_consumers,
+            "by_consumer": by_consumer,
+        }
     print(json.dumps(summary, indent=2), file=out)
     return 1 if failed else 2 if inconclusive else 0
 
