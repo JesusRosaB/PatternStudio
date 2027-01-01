@@ -25,11 +25,15 @@ import binascii
 import hashlib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+# ``cryptography`` is imported where a key is used: a process that signs and verifies nothing
+# (one server, a worker without --rules-public-key) does not load it (some MB of memory)
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
 
 __all__ = [
     "HEADER",
@@ -71,6 +75,8 @@ class KeyFileError(ValueError):
 
 def public_key_id(key: Ed25519PublicKey) -> str:
     """The first 8 bytes of the SHA-256 of the raw public key, in hex."""
+    from cryptography.hazmat.primitives import serialization
+
     raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     return hashlib.sha256(raw).digest()[:8].hex()
 
@@ -104,6 +110,8 @@ def verify_record(
 ) -> None:
     """Raises :class:`SignatureInvalid` unless ``header`` is a valid signature of the record by one
     of ``keys`` (key id to key)."""
+    from cryptography.exceptions import InvalidSignature
+
     if header is None:
         raise SignatureInvalid("missing", f"the record has no header {HEADER}")
     try:
@@ -151,6 +159,9 @@ def _read(path: Path) -> bytes:
 
 def load_private_key(path: Path) -> Ed25519PrivateKey:
     """The Ed25519 private key in the PEM file ``path``. Raises :class:`KeyFileError`."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     data = _read(path)
     try:
         key = serialization.load_pem_private_key(data, password=None)
@@ -172,6 +183,9 @@ def load_private_key(path: Path) -> Ed25519PrivateKey:
 def load_public_key(path: Path) -> Ed25519PublicKey:
     """The Ed25519 public key in the PEM file ``path``. Raises :class:`KeyFileError`, also for a
     private key: that belongs to the API only."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     data = _read(path)
     if b"PRIVATE KEY" in data:
         raise KeyFileError(

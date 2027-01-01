@@ -23,8 +23,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+# ``cryptography`` is imported where a secret is sealed or opened: a server that keeps none does
+# not load it (some MB of memory at start-up)
 
 log = logging.getLogger(__name__)
 
@@ -149,6 +149,8 @@ class SecretBox:
     def seal(self, plaintext: str, aad: bytes) -> dict[str, str]:
         """``plaintext`` sealed with the current key and a new random nonce, bound to ``aad``,
         which must not be empty: it names the record that holds the secret."""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         _check_aad(aad)
         nonce = os.urandom(NONCE_BYTES)
         ciphertext = AESGCM(self.current).encrypt(nonce, plaintext.encode("utf-8"), aad)
@@ -160,6 +162,9 @@ class SecretBox:
 
     def open(self, sealed: Mapping[str, str], aad: bytes) -> str:
         """The plaintext of ``sealed``; ``aad`` must be the one it was sealed with."""
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         _check_aad(aad)
         keys = self._keys()
         kid = sealed.get("kid")

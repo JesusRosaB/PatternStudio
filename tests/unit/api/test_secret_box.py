@@ -6,6 +6,8 @@ import base64
 import hashlib
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -221,3 +223,20 @@ def test_a_key_file_with_mode_600_gives_no_warning(
     path.chmod(0o600)
     assert load_key_file(path) == KEY
     assert "can be read" not in caplog.text
+
+
+def test_a_server_and_a_worker_that_keep_no_secret_do_not_load_cryptography() -> None:
+    # some MB of memory at start-up (design 13 of 3.0: memory of one server and of a worker);
+    # the library is loaded where a secret is sealed or opened, or a rule signed or verified
+    code = (
+        "import sys\n"
+        "import patternstudio.api.__main__, patternstudio.api.app, patternstudio.runtime.__main__\n"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] == 'cryptography'))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=60
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "[]"
+    box = SecretBox(KEY)
+    assert box.open(box.seal("s3cret", AAD), AAD) == "s3cret"  # loads it when needed
