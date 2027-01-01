@@ -432,6 +432,60 @@ def test_workers_come_and_go_while_events_flow_and_rules_change(hot: _Hot) -> No
     assert failures == {"snapshot_corrupt_total": [0, 0], "partition_resets_total": [0, 0]}
 
 
+def test_batch_resent_across_a_worker_kill(hot: _Hot) -> None:
+    """R25: a client sends a batch again with its ``Idempotency-Key``, once while both workers
+    live and once right after one of them was killed. The copies go to the partitions of both, and
+    the other worker takes those of the dead one over from their snapshots: every event alerts
+    once, and every copy is dropped before the engine."""
+    hot.request("POST", "", _rule("each", _on("A")))
+    first, second = hot.add_worker(), hot.add_worker()
+    hot.settled(2)
+    orders = range(120)
+    batch = {"events": [{"t": "A", "o": order} for order in orders]}
+    key = f"t26-{hot.id}"
+
+    def send() -> None:
+        r = hot.api.post("/v2/events", json=batch, headers={"Idempotency-Key": key})
+        assert r.status_code == 202, r.text
+        assert r.json()["accepted"] == len(orders) and r.json()["idempotency_key"] == key
+
+    def repeats(*workers: subprocess.Popen[bytes]) -> int:
+        return sum(int(hot.metrics(w).get("event_repeats_dropped_total", 0)) for w in workers)
+
+    def saved() -> bool:
+        """The group committed every partition to its end: a commit follows the snapshot."""
+        c = ck.Consumer({"bootstrap.servers": BOOTSTRAP, "group.id": hot.topics["group"]})
+        try:
+            parts = [ck.TopicPartition(hot.topics["events"], p) for p in range(6)]
+            ends = [c.get_watermark_offsets(part, timeout=10)[1] for part in parts]
+            done = c.committed(parts, timeout=10)
+            return all(d.offset >= end for d, end in zip(done, ends, strict=True))
+        finally:
+            c.close()
+
+    send()
+    _wait(lambda: set(orders) <= set(hot.found().get("each", ())), "the alerts of the batch")
+    send()  # the answer was lost: the same batch again, both workers alive
+    _wait(lambda: repeats(first, second) >= len(orders), "the first copies dropped")
+    _wait(saved, "the snapshots of the partitions")
+    assert repeats(first, second) == len(orders)
+    before = repeats(second)
+    hot.workers.remove(first)
+    hot.kill(first)  # no last checkpoint
+    send()  # and once more, while the partitions of the dead worker have no owner
+    hot.settled(1)
+    _wait(lambda: repeats(second) >= before + len(orders), "the copies after the kill dropped")
+    time.sleep(3)  # nothing unexpected arrives late
+    found = hot.found()
+    alerts = found["each"]
+    expected = Counter(dict.fromkeys(orders, 1))
+    repeated = repeats(second) - before
+    assert alerts == expected and repeated == len(orders)
+    again = sum(alerts.values()) - len(alerts)
+    assert again == 0  # every order alerted once: no copy reached an engine
+    assert hot.metrics(second)["event_ids_invalid_total"] == 0
+
+
 def _stop(proc: subprocess.Popen[bytes]) -> None:
     """A clean stop: the worker saves its partitions and leaves the group."""
     if sys.platform == "win32":

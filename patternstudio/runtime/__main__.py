@@ -143,6 +143,7 @@ from patternstudio.runtime.certificates import CertificateWatch, certificate_fil
 from patternstudio.runtime.clock import Clock, SystemClock
 from patternstudio.runtime.contracts import FatalSinkError, RuleUpdate
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
+from patternstudio.runtime.event_dedup import DEFAULT_WINDOW_MS, MAX_KEYS
 from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka_config import (
     connection_config,
@@ -360,6 +361,22 @@ def build_parser() -> argparse.ArgumentParser:
         "needs more it is dropped "
         "(metric engine_runs_capped; default %(default)s)",
     )
+    w.add_argument(
+        "--event-dedup-window-ms",
+        type=_positive,
+        default=DEFAULT_WINDOW_MS,
+        help="drop an event whose patternstudio-event-id was read in the same partition at most "
+        "this long before, by the times of the records (metric event_repeats_dropped; default "
+        "%(default)s)",
+    )
+    w.add_argument(
+        "--event-dedup-max-keys",
+        type=_positive,
+        default=MAX_KEYS,
+        help="most keys of such ids that the worker keeps over all its partitions; past it the "
+        "oldest is forgotten (metric event_dedup_keys_shed, health warning event_dedup_shedding; "
+        "default %(default)s)",
+    )
     w.add_argument("--snapshot-every-events", type=_positive, default=1000)
     w.add_argument("--snapshot-every-ms", type=_positive, default=5000)
     w.add_argument(
@@ -519,6 +536,8 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         state_ttl_ms=args.state_ttl_ms,
         max_run_events=args.max_run_events,
         max_future_skew_ms=args.max_future_skew_ms,
+        event_dedup_window_ms=args.event_dedup_window_ms,
+        event_dedup_max_keys=args.event_dedup_max_keys,
         snapshot_every_events=args.snapshot_every_events,
         snapshot_every_ms=args.snapshot_every_ms,
         poll_max=args.poll_max,
@@ -777,9 +796,10 @@ def run(
     source: Any = None
     server: MetricsServer | None = None
     # what the endpoint serves: swapped (atomic reference) once the worker exists
-    endpoint: dict[str, Callable[[], str]] = {
+    endpoint: dict[str, Callable[[], Any]] = {
         "text": lambda: STARTING_TEXT,
         "health": lambda: "starting",
+        "warnings": list,
     }
     code = EXIT_OK
     watchdog.start()
@@ -793,6 +813,7 @@ def run(
                 args.metrics_host,
                 args.metrics_port,
                 health=lambda: endpoint["health"](),
+                warnings=lambda: endpoint["warnings"](),
                 token=metrics_token,
                 tls=metrics_tls,
             )
@@ -898,6 +919,7 @@ def run(
             worker.publish_metrics()
             endpoint["text"] = lambda: worker.metrics_text
             endpoint["health"] = lambda: monitor.why() or "ok"
+            endpoint["warnings"] = worker.warnings
         worker.run(stop, idle_sleep=idle_sleep)  # checkpoints every partition at the end
     except FatalSinkError:
         logger.exception(

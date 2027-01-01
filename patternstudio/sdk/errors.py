@@ -63,7 +63,8 @@ class ApiConnectionError(ApiClientError):
 class IngestError(_SdkError):
     """An ``ingest`` call failed part-way through its chunks.
 
-    ``accepted``: events the server accepted in the chunks that succeeded before the failure.
+    ``accepted``: events that a 202 of the server confirmed: those of the chunks that succeeded
+    before the failure, and those of the failing chunk that a 202 of one of its tries confirmed.
     ``rejected``: their rejections (``index`` relative to the whole input).
     ``failed_from``: index of the first event of the failing chunk. Events before it were
     delivered or rejected; from it on nothing is confirmed. When the cause is a connection error

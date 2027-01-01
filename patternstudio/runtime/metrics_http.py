@@ -14,8 +14,11 @@ anything else ``404``.
 
 With a ``token``, ``/metrics`` needs ``Authorization: Bearer TOKEN`` (else ``401``), and
 ``/healthz`` gives its ``"reasons"`` (what ``health()`` said) only with it; its status code is the
-same either way, so a health check needs no token. Without a token everyone gets the reasons, so
-the default address is ``127.0.0.1``: :func:`check_address` refuses another one without a token,
+same either way, so a health check needs no token. With a ``warnings`` callable, a non-empty list
+that it returns comes as ``"warnings"`` next to the reasons, under the same rule: what is not as it
+should be without making the worker unhealthy (``event_dedup_shedding``). Without a token
+everyone gets the reasons, so the default address is ``127.0.0.1``: :func:`check_address` refuses
+another one without a token,
 unless the caller says that it is insecure. With ``tls`` (:func:`tls_context`) it serves HTTPS;
 the handshake is made in the thread of the connection, within ``REQUEST_TIMEOUT_S``.
 
@@ -174,11 +177,13 @@ class MetricsServer:
         port: int = 0,
         *,
         health: Callable[[], str] | None = None,
+        warnings: Callable[[], list[str]] | None = None,
         token: str | None = None,
         tls: ssl.SSLContext | None = None,
     ) -> None:
         self._text = text
         self._health = health
+        self._warnings = warnings
         self._token = None if token is None else token.encode("ascii")
         self._tls = tls
         self._host = host
@@ -196,6 +201,7 @@ class MetricsServer:
     def start(self) -> None:
         text = self._text
         health = self._health
+        warnings = self._warnings
         token = self._token
 
         class _Handler(BaseHTTPRequestHandler):
@@ -237,8 +243,16 @@ class MetricsServer:
                         answer: dict[str, Any] = {"status": state, "reasons": []}
                     else:
                         answer = {"status": "unhealthy", "reasons": [state]}
+                    try:
+                        warned = [] if warnings is None else list(warnings())
+                    except Exception:
+                        logger.exception("health warnings unavailable")
+                        warned = []
+                    if warned:
+                        answer["warnings"] = warned
                     if not self._allowed():
                         del answer["reasons"]  # they name topics, partitions and brokers
+                        answer.pop("warnings", None)
                     body = (json.dumps(answer) + "\n").encode()
                     self._reply(200 if state == "ok" else 503, JSON_TYPE, body)
                 else:

@@ -586,8 +586,9 @@ The header `Idempotency-Key` makes a resend safe:
   **Send the whole batch again, the same events in the same order, with the same key**, not only `failed`: an event
   whose id was stored counts once, and the others are stored now. A batch stored in part (a timeout after its first
   events, `ingest time budget exceeded`) gets its missing events that way.
-- **Window.** An id counts once while its key was last sent at most 10 minutes before (by the clock of one server, by
-  the time at which Kafka stored the record for the workers of 3.0). A resend after that is stored again.
+- **Window.** An id counts once while its key was last sent at most 10 minutes before (by the clock of one server; for
+  the workers of 3.0 by the time of the record in Kafka: when the broker stored it, or, in a topic without append times,
+  when the API sent it). A resend after that is stored again.
 - **Bound.** At most 200 000 keys are kept (one server; per worker of 3.0 in Kafka mode). Past that the key sent longest ago
   is forgotten first, and a resend of it counts again: the rule is best effort then. The first such key is logged as
   a warning (`event_dedup_shedding`) and `patternstudio_event_dedup_keys_shed_total` counts them.
@@ -598,9 +599,11 @@ The header `Idempotency-Key` makes a resend safe:
   counts twice.
 - **Kafka mode.** The API stores each event with the header `patternstudio-event-id: <key>/<index>`; the API itself
   drops nothing. **Workers of 3.0** drop a record whose id they saw in the same partition within the window, before
-  the engine ([runtime](runtime.md)). A worker of 2.x ignores the header and matches both copies. The raw events
-  topic always holds both copies. A producer that writes to the topic itself may set that header to any text that
-  is unique per event.
+  the engine, and keep what they saw in the partition state, so a takeover does not count a copy again
+  ([Resent events](runtime.md#resent-events)). A worker of 2.x ignores the header and matches both copies. The raw
+  events topic always holds both copies. A producer that writes to the topic itself may set that header to any text
+  that is unique per event, with at most 128 characters before the last `/<number>` (or in all, without one): a
+  longer or empty one is ignored, and that record is never dropped.
 - Without a key nothing changes: no header, no dedup, and a resent event is stored again.
 - The Python SDK sets a fresh key per batch and sends a batch again by itself ([Python SDK](#python-sdk)).
 

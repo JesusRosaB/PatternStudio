@@ -260,6 +260,35 @@ offset was committed; the same match may be emitted more than once.
 - **Processing-time match sets are not replay-deterministic** (see Watermarks): the replayed set of
   matches can differ from the original, only each match's id is stable.
 
+### Resent events
+
+A client that did not learn whether a batch was stored sends it again. Each copy is a record of its own, with an offset of its
+own, so its matches get other `match_id`s and no dedup of alerts finds them. With an `Idempotency-Key` the API writes the
+header `patternstudio-event-id: <key>/<position>` on each record
+([Sending a batch again](api.md#sending-a-batch-again-idempotency-key)); a
+producer that writes to the events topic itself may set it to any text that is unique per event.
+
+- A worker drops a record whose id it saw **in the same partition** at most `--event-dedup-window-ms` (600000, 10 minutes)
+  before. The time is that of the records in the log: the append time of the broker, or the time that the producer gave in a
+  topic without append times, never the clock of the worker. So a worker that takes a partition over, or reads it again from a
+  snapshot, decides as the first one did. A copy that was appended more than the window after the last copy of its key counts
+  again. The dropped record is consumed and counted in `event_repeats_dropped`; the raw events topic still holds both copies.
+- An id is noted once the engine has processed its event: a record that went to the dead letter, or whose processing failed,
+  is not seen, and a good copy after it is processed.
+- **Never dropped:** a record without the header, and one whose id has an empty key or a key longer than 128 characters (the
+  text before the last `/<position>`, or the whole text if there is no position): such an id is ignored, counted in
+  `event_ids_invalid` and logged once.
+- The seen ids are in the partition state (`event_seen` of the engine part of the snapshot), kept per key as ranges of
+  positions, so a batch is one entry. They are saved with the partition and survive a crash, a rebalance and a takeover. A
+  snapshot of 2.x has none: the ids of the events before the upgrade are not known.
+- **Bound.** The partitions of one worker keep at most `--event-dedup-max-keys` (200000) different keys together: a batch whose
+  events went to several partitions is held in each of them and counts once. Past the bound the key whose last copy was read
+  longest ago is forgotten in all of them, and a resend of it counts again: `event_dedup_keys_shed` counts them, the first one
+  is a `WARNING` in the log, and `/healthz` gives the warning `event_dedup_shedding` ([Is a worker healthy?](#is-a-worker-healthy)).
+  In spike V8 (20 000 events/s, a full window, 12 partitions) the seen state of the largest partition was at most 3.9 MB of
+  JSON, far below `--max-snapshot-bytes`; batches of fewer than about 60 events at that rate fill the bound.
+- A worker of 2.x ignores the header and matches both copies.
+
 ## Checkpoint order
 
 For each partition: **flush the sink, then save the snapshot, then commit the offset.**
@@ -1136,7 +1165,8 @@ a stream whose name no record can carry (letters, digits, `_`, `.` and `-`, at m
 same options. Common options:
 `--group` (default `patternstudio-worker`), `--rules-topic` (`patternstudio.rules`), `--alerts-topic`
 (`patternstudio.alerts`), `--event-time`, `--max-out-of-orderness-ms`, `--idle-timeout-ms`, `--max-future-skew-ms` (3600000),
-`--state-ttl-ms`, `--max-run-events` (200), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
+`--state-ttl-ms`, `--max-run-events` (200), `--event-dedup-window-ms` (600000) and `--event-dedup-max-keys` (200000)
+([Resent events](#resent-events)), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
 `--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
 [Signed rules](high-availability.md#signed-rules)), `--rules-catchup-timeout-s`
@@ -1255,6 +1285,11 @@ that the worker connects again: [When a broker is cut off](#when-a-broker-is-cut
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
 
+A client that may see the reasons also gets `"warnings"` when there are any: what is not as it should be but does not make the
+worker unhealthy, with the status code unchanged. So far there is one, `event_dedup_shedding`: keys of resent events were
+forgotten because of `--event-dedup-max-keys` since the start, and a batch sent again may count twice
+([Resent events](#resent-events)). Raise the option, or lower `--event-dedup-window-ms`.
+
 **An outage of Kafka makes every worker unhealthy** after 30 s to a minute. So use `/healthz` for alarms and as a readiness check, not
 to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker that has to be restarted. The compose files use it as health check:
 `docker compose ps` shows `unhealthy`, and Docker does not restart a container for that.
@@ -1363,7 +1398,10 @@ start.
   when an absence is due, [Time markers](#the-time-setting-of-the-events-topic)),
   `stream_events` (label `stream`: events of each stream, for the first 100 names, the rest under `other`), `events_without_rule`
   (events of a stream that no enabled rule reads: a misspelled name, for example) and `foreign_stream_events` (events of an
-  `--events` topic whose header names another stream: the topic is probably a shared one, and needs `--shared-events`).
+  `--events` topic whose header names another stream: the topic is probably a shared one, and needs `--shared-events`),
+  `event_repeats_dropped` (resent events dropped before the engine), `event_dedup_keys_shed` (keys of resent events forgotten
+  because of `--event-dedup-max-keys`) and `event_ids_invalid` (records whose `patternstudio-event-id` was ignored:
+  [Resent events](#resent-events)).
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
   the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
@@ -1387,7 +1425,7 @@ start.
   `partition_resets` and `partition_backoffs` (a partition keeps failing), `records_quarantined`,
   `dead_letter_failures` and `dead_letter_undelivered` (skipped records were lost), `rule_errors` and `engine_quarantined_slots` (a
   rule is faulty), `assign_failures` (snapshot store unreachable), `rule_rejected`,
-  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `state_save_failures`, `state_hung_calls` (each Kafka client left behind keeps its threads, which count against the `pids_limit` of `docker-compose.ha.yml`: restart the worker if it grows), and a growing `partition_lag` (the worker falls behind). On `process_memory_bytes` near `process_memory_limit_bytes`. Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
+  `semantics_mismatch`, `future_timestamps` (a producer's clock is wrong), `event_dedup_keys_shed` (resent batches may count twice), `state_save_failures`, `state_hung_calls` (each Kafka client left behind keeps its threads, which count against the `pids_limit` of `docker-compose.ha.yml`: restart the worker if it grows), and a growing `partition_lag` (the worker falls behind). On `process_memory_bytes` near `process_memory_limit_bytes`. Also on `/healthz` other than 200, on `partitions_pending` above 0 for more than
   a minute, and on `patternstudio_rules_position` of the API above `patternstudio_rule_feed_position` of a worker for more than a minute.
 
 ## Docker compose

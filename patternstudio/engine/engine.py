@@ -125,7 +125,9 @@ SNAPSHOT_VERSION = 2
 """Version of :meth:`Engine.snapshot`. ``restore`` reads 1 (2.0 and 2.1, see :func:`convert_v1`)
 and 2. Version 2 has a numeric window history (R11 of 3.0), ``event_seen`` (event dedup state)
 and ``closes`` (windows still to close, ``[rule_id, key, end_ms]``, R8); both sections are
-optional on read."""
+optional on read. ``event_seen`` belongs to the owner of the engine: the engine writes ``{}`` and
+does not read it; a worker's partition puts its seen ids there
+(:class:`~patternstudio.runtime.partition.PartitionRuntime`, R25)."""
 
 READ_VERSIONS = (1, 2)
 
@@ -1100,7 +1102,8 @@ class Engine:
         Pending deadlines live in the matcher states; the heaps are rebuilt on ``restore``.
         ``closes`` lists the windows that are still to close (``emit: on_close``) as ``[rule_id,
         partition key, window end]``, in rule and partition order: for readers of the snapshot.
-        The states hold the same, and ``restore`` takes them from there.
+        The states hold the same, and ``restore`` takes them from there. ``event_seen`` is ``{}``:
+        the owner of the engine fills it (``SNAPSHOT_VERSION``).
         """
         partitions: dict[str, list[dict[str, Any]]] = {}
         closes: list[list[Any]] = []

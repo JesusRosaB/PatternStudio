@@ -52,6 +52,14 @@ event carries a non-finite float; the snapshot stores reject such data on save).
 travel inside the engine snapshot.
 The returned dict may share event objects with the live engine: serialise it (a
 :class:`~patternstudio.runtime.snapshot.SnapshotStore` does) before the engine moves on.
+
+**Resent events** (R25). :attr:`PartitionRuntime.event_dedup` holds the ids of the events that the
+partition saw (:class:`~patternstudio.runtime.event_dedup.EventDedup`); the worker asks it before
+the engine. It is saved in the field ``event_seen`` of the engine snapshot
+(:meth:`EventDedup.snapshot`; ``{}`` while no id was seen, as the engine writes it), so a takeover
+and a replay from the snapshot know the ids that its state holds. A snapshot without the field (2.x)
+restores an empty one; one whose field cannot be read restores an empty one as well, and keeps the
+rest (:attr:`PartitionRuntime.event_seen_error` says why, without the ids).
 """
 
 from __future__ import annotations
@@ -70,6 +78,7 @@ from patternstudio.ir.upgrade import UpgradeError, upgrade
 from patternstudio.ir.validate import RuleValidationError, refusal
 from patternstudio.runtime.broker_time import BrokerClock
 from patternstudio.runtime.contracts import RuleUpdate
+from patternstudio.runtime.event_dedup import DEFAULT_WINDOW_MS, MAX_KEYS, EventDedup
 
 SNAPSHOT_VERSION = 1
 
@@ -158,7 +167,8 @@ class PartitionRuntime:
     it after each processed record). ``strict`` (rule errors raise instead of being isolated)
     and ``max_run_events`` (cap on the events bound to one sequence run) are passed to the
     :class:`Engine`; they are construction parameters, never snapshotted, so :meth:`restore`
-    takes them again.
+    takes them again, as ``event_dedup_window_ms`` and ``event_dedup_max_keys`` of
+    :attr:`event_dedup`.
     """
 
     def __init__(
@@ -172,6 +182,8 @@ class PartitionRuntime:
         next_offset: int = 0,
         strict: bool = False,
         max_run_events: int = MAX_RUN_EVENTS,
+        event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
+        event_dedup_max_keys: int = MAX_KEYS,
     ) -> None:
         if not isinstance(topic, str):
             raise TypeError(f"topic must be a str, got {type(topic).__name__}")
@@ -191,6 +203,8 @@ class PartitionRuntime:
         self.engine = Engine(
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events=max_run_events
         )
+        self.event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)
+        self.event_seen_error: str | None = None  # why ``restore`` could not read ``event_seen``
         self._versions: dict[str, int] = {}
         self._applied: dict[str, str] = {}  # rule_id -> JSON dump of applied rule
         self._apply_rule_set(rules, versions)
@@ -388,6 +402,8 @@ class PartitionRuntime:
             "watermark": self.watermark,
             "saved_at_ms": now_ms if self.stopped_ms is None else self.stopped_ms,
         }
+        if len(self.event_dedup):
+            data["engine"]["event_seen"] = self.event_dedup.snapshot()
         if self.clock is not None:
             data["broker_time"] = {"t": self.clock.time_ms, "newest": self.clock.newest_ms}
         return data
@@ -402,6 +418,8 @@ class PartitionRuntime:
         versions: Mapping[str, int] | None = None,
         strict: bool = False,
         max_run_events: int = MAX_RUN_EVENTS,
+        event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
+        event_dedup_max_keys: int = MAX_KEYS,
     ) -> PartitionRuntime:
         """Rebuild a runtime from :meth:`snapshot` data, then reconcile it with ``rules``.
 
@@ -427,8 +445,11 @@ class PartitionRuntime:
         The runtime comes back in broker time if the snapshot was taken in it; else asleep if the
         snapshot holds its wall time (module doc, Timers).
 
-        ``strict`` and ``max_run_events`` are engine options (see the constructor; not part of
-        ``data``).
+        ``strict`` and ``max_run_events`` are engine options, ``event_dedup_window_ms`` and
+        ``event_dedup_max_keys`` those of :attr:`event_dedup` (see the constructor; not part of
+        ``data``). The seen ids come from ``event_seen`` of the engine snapshot (module doc): when
+        they are more than ``event_dedup_max_keys``, the newest are kept and the others count in
+        ``event_dedup.shed``.
 
         A rule of the snapshot that is well formed but that :func:`validate_rule` refuses (the
         checks grew stricter since it was saved) is left out with its state and version, so that
@@ -490,6 +511,8 @@ class PartitionRuntime:
             next_offset=next_offset,
             strict=strict,
             max_run_events=max_run_events,
+            event_dedup_window_ms=event_dedup_window_ms,
+            event_dedup_max_keys=event_dedup_max_keys,
         )
         rt.skipped_rules = _refused_rules(engine_snap)
         if rt.skipped_rules:
@@ -520,4 +543,12 @@ class PartitionRuntime:
             rt._first_advance = True
         rt._applied = {r["id"]: _rule_json(upgrade(r)) for r in engine_snap["rules"]}
         rt._apply_rule_set(rules, versions)
+        seen = engine_snap.get("event_seen")
+        if seen:  # ``None`` (2.x) and ``{}``: no id seen
+            try:
+                rt.event_dedup = EventDedup.restore(
+                    seen, event_dedup_window_ms, event_dedup_max_keys
+                )
+            except ValueError as exc:  # the ids are not named: they come from the clients
+                rt.event_seen_error = str(exc)
         return rt

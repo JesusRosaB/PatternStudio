@@ -159,6 +159,23 @@ The default stream of a shared topic may be a stream of ``WorkerConfig.topics`` 
 then accepted from both, with or without the name, and rules that keep state on it are rejected
 (:mod:`patternstudio.runtime.topics`), so nothing is split.
 
+**Resent events** (R25). A record with the header ``patternstudio-event-id`` (the API writes
+``<key>/<position>`` with an ``Idempotency-Key``, a producer may write any text unique per event) is
+dropped before the engine when its id was seen in the same partition at most
+``WorkerConfig.event_dedup_window_ms`` before, by the timestamps of the records in the log (the
+append time of the broker, or the time of the producer in a topic without append times): a takeover
+and a replay decide the same way as the first reading. A dropped record is consumed and counted
+(``metrics["event_repeats_dropped"]``), its copy keeps the id in the window. An id is noted only
+once the engine processed its event, so a record that went to the dead-letter path or failed is not
+seen. A record without the header is never dropped, nor is one whose id has an empty key or one
+longer than 128 characters (``metrics["event_ids_invalid"]``, logged once). The ids are in the
+partition state (:class:`~patternstudio.runtime.partition.PartitionRuntime`, ``event_seen`` of its
+snapshot). All partitions of the worker together keep at most ``WorkerConfig.event_dedup_max_keys``
+different keys (:class:`~patternstudio.runtime.event_dedup.SharedKeys`: a key in several partitions
+counts once): past that the key whose last copy was read longest ago is forgotten in all of them
+(``metrics["event_dedup_keys_shed"]``), the first time with a warning in the log, and
+:meth:`Worker.warnings` has ``event_dedup_shedding`` from then on.
+
 A misspelled stream is a valid name that matches nothing. :attr:`Worker.stream_events` counts the
 events of each stream, for at most ``MAX_STREAM_SERIES`` names and the rest under ``"other"``, and
 ``metrics["events_without_rule"]`` those that no enabled rule reads.
@@ -370,6 +387,15 @@ from patternstudio.runtime.decode import (
     check_future_skew,
     decode_record,
 )
+from patternstudio.runtime.event_dedup import (
+    DEFAULT_WINDOW_MS,
+    EVENT_ID_HEADER,
+    MAX_KEY_CHARS,
+    MAX_KEYS,
+    EventId,
+    SharedKeys,
+    read_event_id,
+)
 from patternstudio.runtime.markers import Markers, MarkerWriter
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
 from patternstudio.runtime.snapshot import SnapshotStore
@@ -427,6 +453,9 @@ METRIC_NAMES = (
     "time_marker_errors",
     "events_without_rule",
     "foreign_stream_events",
+    "event_repeats_dropped",
+    "event_dedup_keys_shed",
+    "event_ids_invalid",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
 
@@ -525,6 +554,9 @@ class WorkerConfig:
     bind; a run that needs more is dropped and counted in the engine's ``runs_capped``) are
     passed to every partition engine. ``max_future_skew_ms`` (int ``>= 0`` or ``None``) is how far
     ahead an event may be before it is dead-lettered (see the module doc).
+    ``event_dedup_window_ms`` and ``event_dedup_max_keys`` (positive ints) are the window of
+    resent events and the most keys of them that the worker keeps over all its partitions (module
+    doc, Resent events).
     ``snapshot_every_events`` / ``snapshot_every_ms`` (checkpoint cadence, Task 4) and ``poll_max``
     (records per poll) are positive ints. ``watermark`` is the watermark policy prototype
     (default: a fresh
@@ -556,6 +588,8 @@ class WorkerConfig:
     max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS
     max_run_events: int = MAX_RUN_EVENTS
     shared_topics: Mapping[str, SharedTopic] = field(default_factory=dict)
+    event_dedup_window_ms: int = DEFAULT_WINDOW_MS
+    event_dedup_max_keys: int = MAX_KEYS
 
     @property
     def events_topics(self) -> tuple[str, ...]:
@@ -593,6 +627,8 @@ class WorkerConfig:
         _positive_int("snapshot_every_ms", self.snapshot_every_ms)
         _positive_int("poll_max", self.poll_max)
         _positive_int("max_run_events", self.max_run_events)
+        _positive_int("event_dedup_window_ms", self.event_dedup_window_ms)
+        _positive_int("event_dedup_max_keys", self.event_dedup_max_keys)
         skew = self.max_future_skew_ms
         if skew is not None and (type(skew) is not int or skew < 0):
             raise ValueError(f"max_future_skew_ms must be None or an int >= 0, got {skew!r}")
@@ -737,6 +773,9 @@ class Worker:
         self._stall_ms: float = getattr(source, "stall_ms", None) or math.inf
         self._seen_ms: int | None = None  # the clock when the worker was last seen running
         self._unconfirmed = False  # stalled, and the source has not confirmed the ownership since
+        # one bound on the keys of resent events over the partitions (module doc, Resent events)
+        self._event_keys = SharedKeys(config.event_dedup_max_keys)
+        self._invalid_id_logged = False
         source.on_rebalance(self._on_revoked, self._on_assigned)
         self._on_assigned(source.assign())
 
@@ -912,7 +951,12 @@ class Worker:
         self._pending.discard(tp)
         self._seek_check[tp] = False
         self._lost.discard(tp)
+        old = self._runtimes.get(tp)
+        if old is not None:  # not expected: ``_install`` is for a partition without runtime
+            self._event_keys.leave(old.event_dedup)
         self._runtimes[tp] = rt
+        self._event_keys.join(rt.event_dedup)
+        self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
         if policy is not None:
             self._wm_policies[tp] = policy
         if self._event_time:
@@ -960,6 +1004,8 @@ class Worker:
                 versions=self._versions,
                 strict=self.config.strict,
                 max_run_events=self.config.max_run_events,
+                event_dedup_window_ms=self.config.event_dedup_window_ms,
+                event_dedup_max_keys=self.config.event_dedup_max_keys,
             )
         except Exception as exc:  # noqa: BLE001  (any restore failure: corrupt snapshot)
             self._corrupt(tp, f"invalid snapshot: {exc}")
@@ -989,6 +1035,13 @@ class Worker:
                 tp,
                 rule_id,
                 why[:_MAX_REASON],
+            )
+        if rt.event_seen_error is not None:
+            logger.error(
+                "partition %s: the ids of resent events in the snapshot cannot be read (%s): a "
+                "batch sent again now may count twice",
+                tp,
+                rt.event_seen_error[:_MAX_REASON],
             )
         if self._rules_ready:
             self._check_rules_read(rt)
@@ -1034,6 +1087,8 @@ class Worker:
             next_offset=0 if committed is None else committed,
             strict=self.config.strict,
             max_run_events=self.config.max_run_events,
+            event_dedup_window_ms=self.config.event_dedup_window_ms,
+            event_dedup_max_keys=self.config.event_dedup_max_keys,
         )
 
     def _corrupt(self, tp: TopicPartition, why: str) -> None:
@@ -1073,7 +1128,9 @@ class Worker:
         self._resume(tp)
 
     def _drop(self, tp: TopicPartition) -> None:
-        self._runtimes.pop(tp, None)
+        rt = self._runtimes.pop(tp, None)
+        if rt is not None:
+            self._event_keys.leave(rt.event_dedup)
         self._wm_policies.pop(tp, None)
         self._step_max_ts.pop(tp, None)
         self._asleep.pop(tp, None)
@@ -2048,42 +2105,51 @@ class Worker:
                         self._log_skip(rec, failed, exc.reason)
                         self._dead_letter(rec, exc.reason)
                     else:
-                        event_id = f"{rec.topic}:{rec.partition}:{rec.offset}"
-                        seen = max_ts.get(tp)
-                        if seen is None or ts_ms > seen:
-                            max_ts[tp] = ts_ms
-                        try:
-                            matches = rt.engine.on_event(
-                                event, ts_ms, stream, event_id=event_id, now_ms=rule_now
-                            )
-                        except Exception as exc:  # engine error: poisonable
-                            logger.exception(
-                                "engine failed on %s offset %d; resetting", tp, rec.offset
-                            )
-                            self._failed(tp, rec, exc, poisonable=True)
-                            continue
-                        n_events += 1
-                        if stream in stream_events:  # ``_count_stream`` without a call
-                            stream_events[stream] += 1
-                            if not rt.engine.reads(stream):
-                                self.metrics["events_without_rule"] += 1
+                        seen_id = self._event_id(rec) if rec.headers else None
+                        if seen_id is not None and rt.event_dedup.is_repeat(seen_id, rec.ts_ms):
+                            # a resent event: consumed, not run; the copy keeps its id in the window
+                            rt.event_dedup.seen(seen_id, rec.ts_ms)
+                            self.metrics["event_repeats_dropped"] += 1
                         else:
-                            self._count_stream(rt, stream)
-                        if rec.headers and shared is None:
-                            self._check_foreign(rec, stream)
-                        try:
-                            for m in matches:
-                                emit(m)
-                                n_matches += 1
-                        except FatalSinkError:
-                            raise
-                        except Exception as exc:  # sink error: never poison
-                            logger.exception(
-                                "sink emit failed for %s offset %d; resetting", tp, rec.offset
-                            )
-                            self._failed(tp, rec, exc, poisonable=False)
-                            continue
-                        event_ts = ts_ms
+                            event_id = f"{rec.topic}:{rec.partition}:{rec.offset}"
+                            seen = max_ts.get(tp)
+                            if seen is None or ts_ms > seen:
+                                max_ts[tp] = ts_ms
+                            try:
+                                matches = rt.engine.on_event(
+                                    event, ts_ms, stream, event_id=event_id, now_ms=rule_now
+                                )
+                            except Exception as exc:  # engine error: poisonable
+                                logger.exception(
+                                    "engine failed on %s offset %d; resetting", tp, rec.offset
+                                )
+                                self._failed(tp, rec, exc, poisonable=True)
+                                continue
+                            if seen_id is not None:
+                                rt.event_dedup.seen(seen_id, rec.ts_ms)
+                                self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
+                            n_events += 1
+                            if stream in stream_events:  # ``_count_stream`` without a call
+                                stream_events[stream] += 1
+                                if not rt.engine.reads(stream):
+                                    self.metrics["events_without_rule"] += 1
+                            else:
+                                self._count_stream(rt, stream)
+                            if rec.headers and shared is None:
+                                self._check_foreign(rec, stream)
+                            try:
+                                for m in matches:
+                                    emit(m)
+                                    n_matches += 1
+                            except FatalSinkError:
+                                raise
+                            except Exception as exc:  # sink error: never poison
+                                logger.exception(
+                                    "sink emit failed for %s offset %d; resetting", tp, rec.offset
+                                )
+                                self._failed(tp, rec, exc, poisonable=False)
+                                continue
+                            event_ts = ts_ms
                 if failures:
                     self._progress(tp, "record", rec.offset)
                 rt.next_offset = rec.offset + 1
@@ -2113,6 +2179,34 @@ class Worker:
             metrics["records_discarded"] += n_discarded
             self._collect_rule_errors(touched)
         return n_backoff
+
+    def _event_id(self, rec: Record) -> EventId | None:
+        """The id of a resent event in the header of ``rec``, if it has one that counts (module
+        doc, Resent events)."""
+        for name, value in rec.headers:
+            if name == EVENT_ID_HEADER:
+                found = read_event_id(value)
+                if found is None and value is not None:
+                    self.metrics["event_ids_invalid"] += 1
+                    if not self._invalid_id_logged:
+                        self._invalid_id_logged = True
+                        logger.warning(
+                            "a record of %s has a header %s whose key is empty or longer than %d "
+                            "characters: it is processed, and never dropped as a resent event "
+                            "(metric event_ids_invalid; logged once)",
+                            (rec.topic, rec.partition),
+                            EVENT_ID_HEADER,
+                            MAX_KEY_CHARS,
+                        )
+                return found
+        return None
+
+    def warnings(self) -> list[str]:
+        """What is not as it should be without making the worker unhealthy: ``event_dedup_shedding``
+        once a key of resent events was forgotten because of ``event_dedup_max_keys``. For any
+        thread."""
+        warning = self._event_keys.warning
+        return [] if warning is None else [warning]
 
     def _shared_stream(self, rec: Record, event: Mapping[str, Any], shared: SharedTopic) -> str:
         """The stream of a record of a shared topic (module doc, Shared topics); raises

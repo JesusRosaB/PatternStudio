@@ -19,7 +19,14 @@ The state is kept per key, as the set of positions seen (runs of positions as ra
   again.
 * **Size.** At most ``max_keys`` keys (``MAX_KEYS``) are kept; past that the key seen longest ago
   is forgotten first, and the rule is best effort. ``shed`` counts them, the first one is logged,
-  and :attr:`EventDedup.warning` is the health warning ``event_dedup_shedding`` from then on.
+  and :attr:`EventDedup.warning` is the health warning ``event_dedup_shedding`` from then on. A
+  worker keeps one state per partition and one bound over all of them, in which a key counts once
+  however many partitions hold it (a batch whose events have different partition keys is in
+  several): :class:`SharedKeys`.
+
+A worker takes the id from the header with :func:`read_event_id`, which refuses a key longer than
+an ``Idempotency-Key`` may be (``MAX_KEY_CHARS``) or an empty one: such an event has no id, and is
+never dropped.
 
 :meth:`EventDedup.snapshot` and :meth:`EventDedup.restore` carry the state over a restart (one
 server: in its engine snapshot) or a takeover (a worker: in the partition snapshot).
@@ -43,6 +50,8 @@ MAX_KEYS = 200_000
 """Most keys that one state keeps."""
 SHEDDING_WARNING = "event_dedup_shedding"
 """The health warning once a key was shed because of ``max_keys``."""
+MAX_KEY_CHARS = 128
+"""Longest key of an id that a worker takes, as the longest ``Idempotency-Key``."""
 
 EventId = tuple[str, int | None]
 """The key, and the position of the event in its batch (``None``: the whole id is the key)."""
@@ -63,6 +72,18 @@ def parse_event_id(value: bytes) -> EventId:
     if slash and tail.isascii() and tail.isdigit() and (tail == "0" or tail[0] != "0"):
         return key, int(tail)
     return text, None
+
+
+def read_event_id(value: bytes | None) -> EventId | None:
+    """The id in the value of :data:`EVENT_ID_HEADER` (:func:`parse_event_id`), or ``None`` when
+    it has none that counts: no value, an empty key, or a key of more than ``MAX_KEY_CHARS``
+    characters. A direct producer may write any header, and each key takes memory."""
+    if value is None or len(value) > 4 * MAX_KEY_CHARS + 21:  # UTF-8, a slash and an int64
+        return None
+    key, position = parse_event_id(value)
+    if not key or len(key) > MAX_KEY_CHARS:
+        return None
+    return key, position
 
 
 class SnapshotError(ValueError):
@@ -125,6 +146,8 @@ class EventDedup:
         self.repeats = 0
         """Events found to be repeats."""
         self._keys: OrderedDict[str, _Seen] = OrderedDict()  # the key seen longest ago first
+        self._snapshot: dict[str, Any] | None = None  # that of the state as it is, once made
+        self._shared: SharedKeys | None = None  # the bound, when it is shared (``SharedKeys``)
 
     def __len__(self) -> int:
         """How many keys are kept."""
@@ -153,13 +176,17 @@ class EventDedup:
     def seen(self, event_id: EventId, at_ms: int) -> bool:
         """Whether the event is a repeat of one seen before. It is remembered either way."""
         key, position = event_id
+        self._snapshot = None
         self._expire(at_ms)
         entry = self._keys.get(key)
+        new = entry is None
         if entry is None or at_ms - entry.last_ms > self.window_ms:
             entry = self._keys[key] = _Seen(at_ms)
         else:
             entry.last_ms = max(entry.last_ms, at_ms)
         self._keys.move_to_end(key)
+        if self._shared is not None:
+            self._shared._saw(key, new)
         repeat = entry.add(position)
         if repeat:
             self.repeats += 1
@@ -173,9 +200,19 @@ class EventDedup:
             first = next(iter(self._keys.values()))
             if first.last_ms >= horizon:
                 return
-            self._keys.popitem(last=False)
+            key, _ = self._keys.popitem(last=False)
+            if self._shared is not None:
+                self._shared._forgot(key)
+
+    def _forget(self, key: str) -> None:
+        """Drop ``key`` because of the shared bound, which has counted it."""
+        if self._keys.pop(key, None) is not None:
+            self._snapshot = None
 
     def _bound(self) -> None:
+        if self._shared is not None:
+            self._shared.bound()
+            return
         while len(self._keys) > self.max_keys:
             self._keys.popitem(last=False)
             self.shed += 1
@@ -190,13 +227,21 @@ class EventDedup:
     # ------------------------------------------------------------------ snapshot
     def snapshot(self) -> dict[str, Any]:
         """JSON-ready state: ``{"keys": [[key, last_ms, [[start, end], ...], bare], ...]}``, the
-        key seen longest ago first."""
-        return {
-            "keys": [
-                [key, s.last_ms, [[a, b] for a, b in zip(s.starts, s.ends, strict=True)], s.bare]
-                for key, s in self._keys.items()
-            ]
-        }
+        key seen longest ago first. A state that did not change since the last call gives the
+        same object again, which the caller must not change."""
+        if self._snapshot is None:
+            self._snapshot = {
+                "keys": [
+                    [
+                        key,
+                        s.last_ms,
+                        [[a, b] for a, b in zip(s.starts, s.ends, strict=True)],
+                        s.bare,
+                    ]
+                    for key, s in self._keys.items()
+                ]
+            }
+        return self._snapshot
 
     @classmethod
     def restore(cls, data: Mapping[str, Any], window_ms: int, max_keys: int) -> EventDedup:
@@ -230,6 +275,103 @@ class EventDedup:
             out._keys.popitem(last=False)
             out.shed += 1
         return out
+
+
+class SharedKeys:
+    """One bound of ``max_keys`` keys over several states, as a worker has for its partitions. A
+    key counts once however many of the states hold it; past the bound the key whose last copy was
+    read longest ago, in any state, is forgotten in all of them. ``shed`` counts them, the first
+    one is logged, and :attr:`warning` is ``event_dedup_shedding`` from then on. A state takes part
+    from :meth:`join` until :meth:`leave`. Not thread-safe."""
+
+    def __init__(self, max_keys: int = MAX_KEYS) -> None:
+        if type(max_keys) is not int or max_keys < 1:
+            raise ValueError(f"max_keys must be a positive int, got {max_keys!r}")
+        self.max_keys = max_keys
+        self.shed = 0
+        """Keys forgotten because of ``max_keys``, also those that a state restored past its own
+        bound had forgotten (:meth:`join`)."""
+        # key -> how many states hold it, the key whose last copy was read longest ago first
+        self._order: OrderedDict[str, int] = OrderedDict()
+        self._states: list[EventDedup] = []
+        self._logged = False
+
+    def __len__(self) -> int:
+        """How many different keys the states hold."""
+        return len(self._order)
+
+    @property
+    def warning(self) -> str | None:
+        """:data:`SHEDDING_WARNING` once a key was shed, else ``None``."""
+        return SHEDDING_WARNING if self.shed else None
+
+    def join(self, state: EventDedup) -> None:
+        """Count the keys of ``state`` in the bound from now on, and keep to it. The keys of all
+        states are put in the order of the time at which each was last seen in any of them."""
+        if state._shared is self:
+            return
+        if state._shared is not None:
+            raise ValueError("the state is bound by other shared keys")
+        state._shared = self
+        self._states.append(state)
+        if state.shed:
+            self._count_shed(state.shed)
+            state.shed = 0
+        newest: dict[str, int] = {}
+        held: dict[str, int] = {}
+        for member in self._states:
+            for key, entry in member._keys.items():
+                held[key] = held.get(key, 0) + 1
+                if newest.get(key, entry.last_ms) <= entry.last_ms:
+                    newest[key] = entry.last_ms
+        old = list(self._order)  # on equal times the order of before
+        rank = {key: n for n, key in enumerate(old)}
+        ordered = sorted(newest, key=lambda key: (newest[key], rank.get(key, len(old))))
+        self._order = OrderedDict((key, held[key]) for key in ordered)
+        self.bound()
+
+    def leave(self, state: EventDedup) -> None:
+        """Stop counting the keys of ``state`` (a partition that the worker no longer has)."""
+        if state._shared is not self:
+            return
+        state._shared = None
+        self._states = [member for member in self._states if member is not state]
+        for key in state._keys:
+            self._forgot(key)
+
+    def _saw(self, key: str, new: bool) -> None:
+        """A state read a copy of ``key``; ``new``: it did not hold the key before."""
+        self._order[key] = self._order.get(key, 0) + 1 if new else self._order.get(key, 1)
+        self._order.move_to_end(key)
+
+    def _forgot(self, key: str) -> None:
+        """A state no longer holds ``key`` (out of the window)."""
+        held = self._order.get(key)
+        if held is None:
+            return
+        if held <= 1:
+            del self._order[key]
+        else:
+            self._order[key] = held - 1
+
+    def bound(self) -> None:
+        """Forget keys in every state until at most ``max_keys`` are left."""
+        while len(self._order) > self.max_keys:
+            key, _ = self._order.popitem(last=False)
+            for state in self._states:
+                state._forget(key)
+            self._count_shed(1)
+
+    def _count_shed(self, n: int) -> None:
+        self.shed += n
+        if not self._logged:
+            self._logged = True
+            log.warning(
+                "more than %d keys of resent events to remember: the oldest are forgotten, "
+                "and a resend of one of them is counted again (%s)",
+                self.max_keys,
+                SHEDDING_WARNING,
+            )
 
 
 def _is_int(value: object) -> bool:
