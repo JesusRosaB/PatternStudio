@@ -123,7 +123,7 @@ def ask_foreign(
             logger.warning(
                 "the members of group %r could not be asked (%s): this process cannot tell "
                 "whether instances of another major version are in it. Stop every older one "
-                'before the new ones start (docs/high-availability.md, "Upgrade")',
+                'before the new ones start (docs/high-availability.md, "Upgrade from 2.1")',
                 group,
                 why,
             )

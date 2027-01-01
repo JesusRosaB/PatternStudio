@@ -236,7 +236,7 @@ class Replica:
                 f"an older version still run: {', '.join(older)}. This instance would move the "
                 "topic to a format that they do not read. Stop every instance and worker of 2.1 "
                 "first: the workers, then the API instances (docs/high-availability.md, "
-                "\"Upgrade\"). Releases before 3.0 show the client id 'rdkafka'"
+                "\"Upgrade from 2.1\"). Releases before 3.0 show the client id 'rdkafka'"
             )
 
     def _import(self, path: Path) -> None:
