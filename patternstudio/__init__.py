@@ -23,7 +23,9 @@ Quickstart::
     assert match.event_ids == ("t:0:42",)  # match.match_id is computed on first read
     engine.on_watermark(2_000)  # advance time: fires absences / expiries of sequence rules
 
-The IR node and predicate classes live in :mod:`patternstudio.ir`.
+The IR node and predicate classes live in :mod:`patternstudio.ir`. A reader of the alerts topic
+of the runtime drops repeated alerts (the same ``match_id`` again after a worker restart) with
+:class:`patternstudio.runtime.dedup.AlertDedup`, the rule that the API applies.
 """
 
 from patternstudio.engine import Engine, Match

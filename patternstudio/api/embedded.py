@@ -57,7 +57,11 @@ an idle server does not write (L11). The alerts that the state already raised ar
 alert log first: the restored engine would not raise them again. :meth:`EmbeddedBackend.stop`
 writes one after the alerts. The first :meth:`EmbeddedBackend.start`, which the app calls after the
 stored rules were applied, restores it: a rule keeps its state only if it is the same rule as in the
-snapshot (its version there is a digest of its JSON), else it starts empty, as in a worker. So a
+snapshot (its version there is a digest of its JSON), else it starts empty, as in a worker. When a
+rule lost its state that way, and after each rule change from then on, a snapshot is written at
+once: a rule changed A, B, A and a crash must not get the state of the first A back. Alerts that
+:meth:`EmbeddedBackend.flush` could not write are lost, and no snapshot is written after them: it
+would hold a state that does not raise them again. So a
 graceful restart loses nothing, and a crash loses at most the last ``snapshot_interval_s`` of open
 state plus the time of one save. A window close or an absence that fell due while the server was
 down fires at the first tick; if the server dies before the next snapshot, the restored engine
@@ -150,7 +154,10 @@ class AlertWriter:
         """Batches that the log refused; they are tried again."""
         self.added = 0
         """Alerts given to :meth:`add` so far (by ``_cond``)."""
-        self._settled = 0  # of those, the ones written, or lost by ``flush``; by ``_cond``
+        self._settled = 0  # of those, the first ones that were all written; by ``_cond``
+        self.lost = 0
+        """Alerts that ``flush`` gave up. From them on no alert counts as settled, so no snapshot is
+        written: it would hold a state that does not raise them again."""
         for alert in alert_log.newest_alerts(buffer.size):
             seq = alert.pop("seq")
             buffer.publish(alert, seq=seq)
@@ -204,17 +211,26 @@ class AlertWriter:
                     lost = len(self._pending)
                     self._pending.clear()
                     self._arrived.clear()
-                    self._settled += lost
+                    self.lost += lost
                 log.error("%d alerts could not be written to the alert log and are lost", lost)
                 return
 
     def settle(self, mark: int) -> bool:
         """Write the first ``mark`` alerts given to :meth:`add`, in the caller's thread if need be;
-        false if the log refused them (they stay pending)."""
+        false if the log refused them (they stay pending) or ``flush`` lost one of them."""
         while True:
             with self._cond:
                 if self._settled >= mark:
                     return True
+                empty = not self._pending
+            if empty:
+                with self._writing:  # a batch that the thread is writing
+                    pass
+                with self._cond:
+                    if self._settled >= mark:
+                        return True
+                    if not self._pending:  # lost: they never will be
+                        return False
             if not self._write_batch():
                 return False
 
@@ -255,7 +271,8 @@ class AlertWriter:
                 log.error("alerts could not be written to the alert log: %s", type(exc).__name__)
                 return False
             with self._cond:
-                self._settled += count
+                if not self.lost:  # after a loss, the alerts before are not all written
+                    self._settled += count
             for alert, seq in zip(batch, seqs, strict=True):
                 if seq > self._buffer.latest_seq:
                     self._buffer.publish(alert, seq=seq)
@@ -351,7 +368,8 @@ class EmbeddedBackend:
         with self._lifecycle:
             if not self._restored:
                 self._restored = True
-                self._restore()
+                if self._restore():  # the snapshot holds state that is gone now
+                    self.save_snapshot()
             if self._writer is not None:
                 self._writer.start()
             if self._ticker is not None:
@@ -478,16 +496,18 @@ class EmbeddedBackend:
         self._count("engine_snapshot_failures")
         log.error("the engine snapshot was not written: %s", type(exc).__name__)
 
-    def _restore(self) -> None:
+    def _restore(self) -> bool:
         """Bring back the state of the snapshot, for each applied rule of the same version (the
         same rule); the state of the others is dropped. An unreadable snapshot is logged, by the
-        kind of its fault only, and the engine starts empty."""
+        kind of its fault only, and the engine starts empty. Whether the snapshot holds the state
+        of a rule that is now dropped: it must be written again before the rule can come back (a
+        rule changed A, B, A and a crash would else get the state of the first A)."""
         if self._snapshots is None:
-            return
+            return False
         try:
             found = self._snapshots.read()
             if found is None:
-                return
+                return False
             snap = json.loads(zlib.decompress(found.data))
             if not isinstance(snap, dict) or not isinstance(snap.get("partitions"), dict):
                 raise TypeError("not an engine snapshot")
@@ -518,7 +538,7 @@ class EmbeddedBackend:
                 "open windows and sequences of the last run",
                 type(exc).__name__,
             )
-            return
+            return False  # it cannot bring back anything either
         dropped = sorted(set(found.rule_versions) - kept)
         log.info(
             "engine snapshot restored: the state of %d rules is back; %d rules changed or are gone "
@@ -526,6 +546,10 @@ class EmbeddedBackend:
             len(kept),
             len(dropped),
         )
+        if dropped:
+            with self._lock:
+                self._changed = True
+        return bool(dropped)
 
     # ------------------------------------------------------------------ rules
     def check_rule(self, rule: Rule) -> None:
@@ -554,6 +578,7 @@ class EmbeddedBackend:
             # start the snapshot is still to be restored, and a rule change there is no change)
             self._changed = self._changed or self._restored
             self._set_regex_fields(rule.id, fields)
+        self._save_after_rule_change()
         if rule.time_semantics == "event":
             self._count("semantics_mismatch")
             log.warning(
@@ -568,9 +593,18 @@ class EmbeddedBackend:
                 self._engine.remove_rule(rule_id)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not removed ({type(exc).__name__})") from None
-            if self._applied.pop(rule_id, None) is not None:
+            removed = self._applied.pop(rule_id, None) is not None
+            if removed:
                 self._changed = self._changed or self._restored
             self._set_regex_fields(rule_id, None)
+        if removed:
+            self._save_after_rule_change()
+
+    def _save_after_rule_change(self) -> None:
+        """At once, not at the next interval: a crash before it would restore the state that the
+        rule had before it changed, if it is changed back (A, B, A)."""
+        if self._restored:
+            self.save_snapshot()
 
     def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:
         """Record the regex fields of a loaded rule (``None``: no longer loaded)."""

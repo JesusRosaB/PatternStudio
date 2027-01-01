@@ -311,13 +311,16 @@ class FakeProducer:
         partition: int = -1,
         headers: list[tuple[str, bytes | None]] | None = None,
         on_delivery: Any = None,
+        timestamp: int = 0,
     ) -> None:
         if self.full_forever or len(self.queue) >= self.capacity:
             raise BufferError("Local: Queue full")
         too_large = self.max_bytes is not None and len(value or b"") > self.max_bytes
         if too_large and self.size_check_in_produce:
             raise FakeKafkaException(FakeError(10, "MSG_SIZE_TOO_LARGE"))
-        msg = FakeMessage(topic, max(partition, 0), -1, key, value, _headers=headers)
+        # 0: the client takes the time of sending (CreateTime)
+        when = (1, timestamp) if timestamp else (1, 1000)
+        msg = FakeMessage(topic, max(partition, 0), -1, key, value, when, _headers=headers)
         self.queue.append((msg, on_delivery))
 
     def fire_error(self, err: FakeError) -> None:

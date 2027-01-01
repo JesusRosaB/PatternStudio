@@ -278,6 +278,8 @@ class Metrics:
             name = "patternstudio_alert_log_write_failures_total"
             family(name, "counter", "Batches the alert log refused; they are tried again.")
             out.append(f"{name} {_number(backend.get('alert_log_write_failures'))}")
+        if backend.get("alert_repeats_dropped") is not None:
+            # one server: the alert log; Kafka: the reader of the alerts topic (R24)
             name = "patternstudio_alert_repeats_dropped_total"
             family(name, "counter", "Alerts dropped because their match_id came before.")
             out.append(f"{name} {_number(backend.get('alert_repeats_dropped'))}")

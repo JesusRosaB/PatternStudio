@@ -21,6 +21,7 @@ from patternstudio.api.backend import AlertsNotRead, StreamStep, TooManyReplays
 from patternstudio.api.config_records import ConfigState
 from patternstudio.api.cursor import Cursor
 from patternstudio.api.kafka_backend import KafkaBackend
+from patternstudio.api.settings import Settings
 from patternstudio.api.sse import CursorStream
 
 from .fake_alerts import EOF_CODE, OUT_OF_RANGE, TOPIC, AlertTopic, Msg
@@ -466,7 +467,7 @@ def test_a_lost_end_does_not_hold_up_a_replay(start: Instances) -> None:
     while len(alerts_of(got)) < 17:
         got += steps(stream, None)
     assert len(alerts_of(got)) == 17 and not any(s.gap for s in got)
-    assert len(topic.consumers) <= before + 1  # one was enough
+    assert len(topic.replay_clients(before)) <= 1  # one was enough
     assert stream.cursor() == at(25, 20)
 
 
@@ -569,8 +570,9 @@ def test_replays_have_small_buffers(start: Instances) -> None:
     topic.fill(60)
     log = start(topic, alert_buffer=6)
     steps(log.subscribe_from(at(0, 0, 0)), None)
-    [reader, replay] = topic.consumers
-    assert replay.conf.items() >= TEMPORARY_CONSUMER.items()
+    reader, *temporary = topic.consumers  # the readback at the start (R24), the replay
+    assert len(temporary) == 2
+    assert all(c.conf.items() >= TEMPORARY_CONSUMER.items() for c in temporary)
     assert TEMPORARY_CONSUMER["queued.max.messages.kbytes"] <= 4096
     assert not reader.conf.keys() & TEMPORARY_CONSUMER.keys()
 
@@ -581,7 +583,7 @@ def test_a_limit_for_producers_does_not_break_a_replay(start: Instances) -> None
     topic.fill(60)
     log = start(topic, alert_buffer=6, client_config={"message.max.bytes": 9_000_000})
     steps(log.subscribe_from(at(0, 0, 0)), None)
-    assert "message.max.bytes" not in topic.consumers[1].conf
+    assert all("message.max.bytes" not in c.conf for c in topic.consumers[1:])
 
 
 def test_retention_during_an_outage_of_the_reader(start: Instances) -> None:
@@ -687,3 +689,85 @@ def test_a_topic_that_no_longer_fits_is_named_again_before_it_is_read() -> None:
     assert reader.identify()
     _read(reader, topic)
     assert log.latest() == Cursor("topic-B", (1, 1, 1)) and sorted(names(log)) == sorted(new)
+
+
+# ------------------------------------------------------------------------------ repeats (R24)
+def test_every_consumer_drops_it() -> None:
+    """The API, the stream and a webhook all get the alert once, and the repeat counts once."""
+    from .test_webhook_delivery import World
+
+    world = World()
+    try:
+        m = world.alerts.add(0)
+        world.alerts.copy(m)
+        world.hook("a", start=Cursor("topic-A", (0, 0, 0)))
+        log = world.log()
+        world.instance(log)
+        world.settled("a")
+        stream = log.subscribe_from(at(0, 0, 0))
+        alerts_api, streamed = names(log), alerts_of(steps(stream, None))
+        webhook = world.receiver.of("a")
+        assert (alerts_api, streamed, webhook) == ([m], [m], [m])
+        assert world.backends[0].info()["alert_repeats_dropped"] == 1
+    finally:
+        world.close()
+
+
+def test_a_repeat_that_comes_while_the_instance_runs(start: Instances) -> None:
+    topic = AlertTopic()
+    log = start(topic)
+    m = topic.add(1)
+    topic.copy(m)
+    topic.copy(m, 2)  # a copy in another partition too (R-A)
+    other = topic.add(0)
+    wait_until(lambda: other in names(log) and log.repeats == 2)
+    assert sorted(names(log)) == sorted([other, m])
+
+
+def test_a_repeat_of_one_older_than_the_memory_is_dropped_after_a_start(start: Instances) -> None:
+    """At the start the instance reads back before its memory to know the alerts to compare."""
+    topic = AlertTopic()
+    old = topic.fill(60)
+    topic.copy(old[0])  # partition 0, offset 20
+    topic.copy(old[1], 0)  # from partition 1, offset 21
+    log = start(topic, alert_buffer=6)
+    assert old[0] not in names(log) and old[1] not in names(log)
+    assert log.repeats == 2 and topic.time_searches == 1
+
+
+def test_no_readback_when_the_memory_holds_the_whole_topic(start: Instances) -> None:
+    topic = AlertTopic()
+    m = topic.add(0)
+    topic.copy(m)
+    log = start(topic)
+    assert names(log) == [m] and topic.time_searches == 0
+
+
+def test_a_replay_drops_repeats_of_alerts_before_its_cursor(start: Instances) -> None:
+    topic = AlertTopic()
+    old = topic.fill(60)
+    topic.copy(old[0])  # partition 0, offset 20: after the cursor below, before the memory
+    topic.copy(old[4], 0)  # of partition 1, offset 1: at the cursor, so that one is sent
+    more = topic.fill(30)
+    log = start(topic, alert_buffer=6)
+    stream = log.subscribe_from(at(1, 1, 0))
+    got: list[str] = []
+    end = time.monotonic() + 20
+    while len(got) < 88 or stream.replaying:
+        got += alerts_of(steps(stream, None))
+        assert time.monotonic() < end, got
+    wanted = [n for n in old + more if n not in {old[0], old[1]}]
+    assert sorted(got) == sorted(wanted) and len(got) == len(set(got))
+
+
+def test_the_dedup_window_setting() -> None:
+    """R24: PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S, 900 by default, greater than 0."""
+    assert Settings().alert_dedup_window_s == 900.0
+    assert Settings().alert_dedup_window_ms == 900_000
+    env = {"PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S": "60"}
+    assert Settings.from_env(env).alert_dedup_window_ms == 60_000
+    for bad in ("0", "-1", "nan", "inf", "x"):
+        with pytest.raises(ValueError, match="ALERT_DEDUP_WINDOW_S"):
+            Settings.from_env({"PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S": bad})
+    with pytest.raises(ValueError, match="alert_dedup_window_s"):
+        Settings(alert_dedup_window_s=0)

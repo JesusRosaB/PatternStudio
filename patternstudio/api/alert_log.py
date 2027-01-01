@@ -7,8 +7,14 @@ instance with a :class:`Cursor`, the next offset of every partition.
 **What the memory covers.** ``floor`` has for each partition the offset from which on every alert is
 in memory. A cursor that is not below it is served from memory. Any other is served from the topic
 through a temporary consumer, at most ``MAX_REPLAYS`` at a time, until it reaches the floor
-(:class:`LogStream`). Alerts are never compared by ``match_id``: one that was written twice is sent
-twice.
+(:class:`LogStream`).
+
+**Repeats** (R24). A worker that restarts writes the alerts since its last commit again, with the
+same ``match_id``. The log drops such a repeat before the memory
+(:mod:`patternstudio.runtime.dedup`), so ``GET /v2/alerts``, the streams and the webhooks never
+get it, and counts it in ``repeats``. At the start it reads back from the topic what lies a
+window before its memory; a stream that reads old alerts from the topic reads back before its
+cursor in the same way, and keeps its own set for the rest of its life.
 
 **A gap** is told only if alerts between the cursor and the next alert are gone: retention removed
 them, the topic was created again, or it lost its end. The same goes for a cursor that says
@@ -46,7 +52,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
 from patternstudio.api.alerts import (
     MAX_BYTES,
@@ -62,6 +68,7 @@ from patternstudio.api.cursor import SAFE_PARTITIONS, Cursor
 from patternstudio.api.limits import exceeds_depth
 from patternstudio.runtime.contracts import TopicPartition
 from patternstudio.runtime.decode import MAX_DEPTH
+from patternstudio.runtime.dedup import DEFAULT_WINDOW_MS, AlertDedup, Readback
 from patternstudio.runtime.kafka import (
     CONSUMER_TOLERATED,
     ERR_PARTITION_EOF,
@@ -107,6 +114,8 @@ _OFFSETS_TIMEOUT_S = 5.0
 _GRACE_S = 3.0
 _BATCH_RECORDS = 500
 _BATCH_BYTES = 1_000_000
+_READBACK_IDLE_S = 10.0
+"""A readback that gets nothing for so long fails (and is tried again)."""
 
 
 def parse_alert(value: bytes | None) -> dict[str, Any] | None:
@@ -190,6 +199,7 @@ class AlertLog(AlertBuffer):
         max_replays: int = MAX_REPLAYS,
         retry_s: float = 1.0,
         monotonic: Callable[[], float] = time.monotonic,
+        dedup_window_ms: int = DEFAULT_WINDOW_MS,
     ) -> None:
         super().__init__(
             size,
@@ -217,6 +227,11 @@ class AlertLog(AlertBuffer):
         self._former: tuple[str, tuple[int, ...]] = ("", ())
         self._streams: set[LogStream] = set()
         self._replays = 0
+        self.dedup_window_ms = dedup_window_ms
+        AlertDedup(dedup_window_ms)  # checks the window
+        self._readback: Readback | None = None  # for the thread that reads
+        self.repeats = 0
+        """Alerts of the topic that were dropped as repeats (R24)."""
 
     # -- for the thread that reads ------------------------------------------------------------
 
@@ -268,14 +283,20 @@ class AlertLog(AlertBuffer):
         starts: Sequence[int],
         history: Sequence[tuple[int, int, dict[str, Any]]],
         positions: Sequence[int],
+        readback: Readback | None = None,
     ) -> None:
         """From now on the log is known. ``history`` has every alert (partition, offset, alert)
-        between ``starts`` and ``positions``."""
+        between ``starts`` and ``positions``. ``readback`` knows the alerts before ``starts`` that
+        the repeats among them need; ``None``: there are none."""
+        if readback is None:
+            readback = Readback(AlertDedup(self.dedup_window_ms), (), lambda *_: ())
+        self._readback = readback
         with self._lock:
             self._positions, self._floor = list(starts), list(starts)
         self._filled_from = topic_id
         for p, offset, alert in history:
-            self.publish(alert, (p, offset))
+            if not self._repeat(p, offset, alert):
+                self.publish(alert, (p, offset))
         with self._lock:
             _advance(self._positions, positions)
             self._topic_id = topic_id
@@ -283,11 +304,21 @@ class AlertLog(AlertBuffer):
             self._behind_since, self._unnamed = {}, {}
 
     def add(self, partition: int, offset: int, alert: dict[str, Any] | None) -> None:
-        """A record was read; ``alert`` is ``None`` if it holds none."""
-        if alert is None:
+        """A record was read; ``alert`` is ``None`` if it holds none. Raises if the readback that
+        a repeat needs fails (it is read again then)."""
+        if alert is None or self._repeat(partition, offset, alert):
             self.move(partition, offset + 1)
         else:
             self.publish(alert, (partition, offset))
+
+    def _repeat(self, partition: int, offset: int, alert: Mapping[str, Any]) -> bool:
+        readback = self._readback
+        if readback is None or not readback.seen(
+            partition, offset, alert["match_id"], alert["ts_ms"]
+        ):
+            return False
+        self.repeats += 1
+        return True
 
     def move(self, partition: int, position: int) -> None:
         """There is no alert before ``position`` that was not added."""
@@ -300,6 +331,7 @@ class AlertLog(AlertBuffer):
             if self._topic_id is not None:
                 self._former = (self._topic_id, self._known_ends())
             self._topic_id = None
+            self._readback = None
             self._behind_since, self._unnamed = {}, {}
             self._positions, self._floor = [], []
             self._ends = (float("-inf"), {})
@@ -404,7 +436,13 @@ class AlertLog(AlertBuffer):
                     raise TooManyReplays
                 self._replays += 1
             stream = LogStream(
-                self, self._topic_id, position, gap=gap, replay=replay, counted=counted
+                self,
+                self._topic_id,
+                position,
+                gap=gap,
+                replay=replay,
+                counted=counted,
+                known=count,
             )
             self._streams.add(stream)
             if not replay:
@@ -469,6 +507,99 @@ class AlertLog(AlertBuffer):
             return None if out == list(position) else out
 
 
+class TopicSource(Protocol):
+    """What :func:`read_back` needs; an :class:`AlertLog` is one. ``connect`` makes a consumer
+    without commits, with ``enable.partition.eof`` and an error for an offset that is not there."""
+
+    topic: str
+    calls: BoundedCalls
+
+    def connect(self) -> Any: ...
+
+    def topic_partition(self, topic: str, partition: int, offset: int = ...) -> Any: ...
+
+
+@dataclass
+class Topic:
+    """A :class:`TopicSource` of its own."""
+
+    topic: str
+    connect: Callable[[], Any]
+    topic_partition: TopicPartitionFactory = _TopicPartition
+    calls: BoundedCalls = field(default_factory=lambda: BoundedCalls(_GRACE_S))
+
+
+def read_back(
+    log: TopicSource, start: Sequence[int], since_ms: int, until_ms: int | None
+) -> list[tuple[int, str, int]]:
+    """``Fetch`` of a :class:`~patternstudio.runtime.dedup.Readback` at ``start``: ``(partition,
+    match_id, ts_ms)`` of the alerts before ``start`` from ``offsets_for_times(since_ms)`` on, up to
+    ``offsets_for_times(until_ms)``, through a temporary consumer. Raises if that fails."""
+    wanted = [p for p, end in enumerate(start) if end > 0]
+    if not wanted:
+        return []
+    client = log.connect()
+    try:
+
+        def first_at(when: int) -> dict[int, int]:
+            # a time below 0 names the ends of a partition; no record is older than 0
+            parts = [log.topic_partition(log.topic, p, max(when, 0)) for p in wanted]
+            found = log.calls.run(
+                lambda timeout_s: client.offsets_for_times(parts, timeout=timeout_s),
+                _OFFSETS_TIMEOUT_S,
+            )
+            out = {}
+            for part in found:
+                if part.error is not None:
+                    raise _ReplayError("the offsets of a time were not found")
+                end = start[part.partition]
+                out[part.partition] = end if part.offset < 0 else min(part.offset, end)
+            return out
+
+        lo = first_at(since_ms)
+        hi = {p: start[p] for p in wanted} if until_ms is None else first_at(until_ms)
+        spans = {p: (lo[p], hi[p]) for p in wanted if lo.get(p, 0) < hi.get(p, 0)}
+        if not spans:
+            return []
+        parts = [log.topic_partition(log.topic, p, begin) for p, (begin, _) in spans.items()]
+        log.calls.run(lambda _: client.assign(parts), _OFFSETS_TIMEOUT_S)
+        return _read_spans(log, client, spans)
+    finally:
+        _drop(client)
+
+
+def _read_spans(
+    log: TopicSource, client: Any, spans: Mapping[int, tuple[int, int]]
+) -> list[tuple[int, str, int]]:
+    out: list[tuple[int, str, int]] = []
+    left = set(spans)
+    idle_until = time.monotonic() + _READBACK_IDLE_S
+    while left:
+        batch = log.calls.run(partial(_read_batch, client), _READ_S)
+        if batch:
+            idle_until = time.monotonic() + _READBACK_IDLE_S
+        elif time.monotonic() > idle_until:
+            raise _ReplayError("the readback got nothing")
+        for msg in batch:
+            p, err = msg.partition(), msg.error()
+            if p not in left:
+                continue
+            if err is not None:
+                code = _code(err)
+                if code == ERR_PARTITION_EOF:
+                    left.discard(p)
+                elif code not in CONSUMER_TOLERATED:
+                    raise _ReplayError(f"code {code}")
+                continue
+            offset, end = msg.offset(), spans[p][1]
+            alert = parse_alert(msg.value()) if offset < end else None
+            if alert is not None:
+                out.append((p, alert["match_id"], alert["ts_ms"]))
+            if offset >= end - 1:
+                left.discard(p)
+    return out
+
+
 def _public(alert: Mapping[str, Any]) -> dict[str, Any]:
     """Without ``seq``, which means nothing on another instance."""
     return {name: value for name, value in alert.items() if name != "seq"}
@@ -487,7 +618,10 @@ class LogStream:
         gap: bool,
         replay: bool,
         counted: bool = True,
+        known: int | None = None,
     ) -> None:
+        """``known``: the partitions that the log knows (all of ``position`` by default)."""
+        known = len(position) if known is None else known
         self.topic_id = topic_id
         self.counted = counted
         self.position = position
@@ -506,6 +640,14 @@ class LogStream:
         self._client: Any = None
         self._assigned: frozenset[int] = frozenset()  # the partitions that the client reads
         self._again_at = 0.0  # not before that a new client for other partitions
+        # the memory holds no repeats, but one that reads the topic must find them itself
+        self._readback = self._new_readback(known) if replay else None
+
+    def _new_readback(self, known: int) -> Readback:
+        # a partition that this instance does not know yet has nothing to read back here
+        start = tuple(self.position[:known])
+        dedup = AlertDedup(self._log.dedup_window_ms)
+        return Readback(dedup, start, partial(read_back, self._log, start))
 
     @property
     def dropped(self) -> bool:
@@ -558,7 +700,7 @@ class LogStream:
 
     def enter(self, kept: Sequence[tuple[int, int, dict[str, Any]]], sub: Subscription) -> None:
         """Called by the log, which holds its lock."""
-        self._waiting.extend(kept)
+        self._waiting.extend(self._checked(*item) for item in kept)
         self._sub = sub
         self._settled = True
 
@@ -596,8 +738,21 @@ class LogStream:
                 if self._gap:
                     continue
                 return None
-            self._waiting.append((alert.place.partition, alert.place.offset, alert))
+            self._waiting.append(self._checked(alert.place.partition, alert.place.offset, alert))
         return None
+
+    def _checked(
+        self, partition: int, offset: int, alert: dict[str, Any] | None
+    ) -> tuple[int, int, dict[str, Any] | None]:
+        """Without the alert if this stream has a set of its own, and the alert is a repeat."""
+        readback = self._readback
+        if (
+            readback is not None
+            and alert is not None
+            and readback.dedup.seen(partition, alert["match_id"], alert["ts_ms"])
+        ):
+            return partition, offset, None
+        return partition, offset, alert
 
     def _take(self, partition: int, offset: int, alert: dict[str, Any] | None) -> StreamStep | None:
         _advance(self.position, [0] * (partition + 1))
@@ -636,6 +791,8 @@ class LogStream:
             return False
         self.position, self._gap = shorter, True
         self._since = dict.fromkeys(range(len(shorter)), self._log.monotonic())
+        if self._readback is not None:  # what it had read is gone, and the offsets come again
+            self._readback = self._new_readback(len(self._readback.start))
         with self._using:  # what it fetched before would move the position up again
             client, self._client = self._client, None
         _drop(client)
@@ -676,6 +833,7 @@ class LogStream:
         """Raises for an error only after all that is good was taken."""
         now = self._log.monotonic()
         failed: dict[int, int] = {}  # code by partition
+        good: list[tuple[int, int, dict[str, Any] | None]] = []
         for msg in batch:
             p, err = msg.partition(), msg.error()
             code = None if err is None else _code(err)
@@ -685,9 +843,13 @@ class LogStream:
             elif p not in failed:  # else alerts could be missing in between
                 self._since[p] = now
                 if err is None:
-                    self._waiting.append((p, msg.offset(), parse_alert(msg.value())))
+                    good.append((p, msg.offset(), parse_alert(msg.value())))
                 else:
-                    self._waiting.append((p, msg.offset() - 1, None))
+                    good.append((p, msg.offset() - 1, None))
+        times = [alert["ts_ms"] for _, _, alert in good if alert is not None]
+        if self._readback is not None and times:
+            self._readback.cover(min(times))  # if it fails, the batch is read again
+        self._waiting.extend(self._checked(*item) for item in good)
         if failed:
             raise _ReplayError(f"code {next(iter(failed.values()))}")
 
@@ -760,6 +922,7 @@ class _Filling:
     positions: list[int]
     kept: list[deque[tuple[int, int, dict[str, Any], int]]]  # time, offset, alert, bytes
     sizes: list[int]
+    low: list[int]  # the oldest offsets: nothing to read back before them
 
     @property
     def complete(self) -> bool:
@@ -872,8 +1035,9 @@ class AlertLogReader:
             each = -(-self.alerts.size // count)
             ends = [offsets[p][1] for p in range(count)]
             starts = [max(offsets[p][0], end - each) for p, end in enumerate(ends)]
+            low = [offsets[p][0] for p in range(count)]
             self._filling = _Filling(
-                starts, ends, list(starts), [deque() for _ in starts], [0] * count
+                starts, ends, list(starts), [deque() for _ in starts], [0] * count, low
             )
         for part in partitions:
             part.offset = starts[part.partition]
@@ -917,9 +1081,16 @@ class AlertLogReader:
         filling = self._filling
         if filling is None or not filling.complete or self._topic_id is None:
             return
-        self._filling = None
         history = list(filling.in_order())
-        self.alerts.begin(self._topic_id, filling.starts, history, filling.positions)
+        alerts = self.alerts
+        before = [start if start > low else 0 for start, low in zip(filling.starts, filling.low)]
+        readback = Readback(
+            AlertDedup(alerts.dedup_window_ms), before, partial(read_back, alerts, before)
+        )
+        if history:  # raises if it fails: the memory is filled again
+            readback.cover(min(alert["ts_ms"] for _, _, alert in history))
+        self._filling = None
+        alerts.begin(self._topic_id, filling.starts, history, filling.positions, readback)
 
     def watch(self, stopping: threading.Event, every_s: float) -> None:
         """Thread body: notice when the topic is another one, or shorter than what was read."""

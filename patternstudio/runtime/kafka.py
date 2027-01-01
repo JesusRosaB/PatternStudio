@@ -1677,9 +1677,12 @@ class KafkaSink:
         def on_delivery(err: Any, msg: Any) -> None:
             self._on_delivery(err, match, truncated)
 
+        # the record time is the alert's ``ts_ms`` (V6), so that a reader can find where to read
+        # back from with ``offsets_for_times`` (R24); 0 and below would mean "now" or be refused
+        when = {"timestamp": match.ts_ms} if match.ts_ms > 0 else {}
         for attempt in range(retries + 1):
             try:
-                producer.produce(self.topic, key=key, value=value, on_delivery=on_delivery)
+                producer.produce(self.topic, key=key, value=value, on_delivery=on_delivery, **when)
             except BufferError as exc:
                 if attempt >= retries:
                     raise TransientSinkError(

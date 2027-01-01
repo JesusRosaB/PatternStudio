@@ -31,6 +31,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from patternstudio.runtime.dedup import DEFAULT_WINDOW_MS, AlertDedup
 from patternstudio.sdk.errors import (
     MAX_MESSAGE_CHARS,
     ApiClientError,
@@ -749,6 +750,7 @@ class Client:
         reconnect: bool = True,
         max_reconnects: int = 5,
         read_timeout_s: float = 60.0,
+        dedup_window_ms: int = DEFAULT_WINDOW_MS,
     ) -> Generator[JsonDict, None, None]:
         """Live alerts as dicts (``GET /v2/alerts/stream``). Close it (``.close()`` or leaving a
         ``contextlib.closing`` block) to end the connection.
@@ -767,7 +769,12 @@ class Client:
         connection; only opening it goes through the addresses once. ``read_timeout_s`` must
         exceed the server heartbeat (15 s). HTTP errors on connect (401, 429, ...) are raised;
         502 and 503 count as failures.
+
+        An alert whose ``match_id`` came before in this stream with a ``ts_ms`` within
+        ``dedup_window_ms`` (15 min, the default of the server) is a repeat and not yielded, also
+        when the server sends it with another ``seq`` or after a reconnection (R24).
         """
+        repeats = AlertDedup(dedup_window_ms)
         last = _last_id(last_event_id)
         count = len(self._bases)
         failures = 0
@@ -806,7 +813,8 @@ class Client:
                             event = _event_of(frame)
                             if event is not None:
                                 progressed = True
-                                yield event
+                                if not _repeat(repeats, event):
+                                    yield event
                             elif frame.name == "dropped":
                                 break
             except NOT_SENT:
@@ -827,6 +835,14 @@ class Client:
                 raise ApiConnectionError("the alert stream could not be kept open")
             if not (refused and failures < count):
                 self._sleep(self._delay(max(failures - 1, 0), retry_after))
+
+
+def _repeat(repeats: AlertDedup, event: JsonDict) -> bool:
+    """Whether ``event`` is an alert that came before (a gap is none)."""
+    match_id, ts_ms = event.get("match_id"), event.get("ts_ms")
+    if event.get("event") == "gap" or not isinstance(match_id, str) or type(ts_ms) is not int:
+        return False
+    return repeats.seen(0, match_id, ts_ms)
 
 
 def _retry_after(response: httpx.Response) -> float | None:

@@ -69,7 +69,9 @@ def build_alerts_stream_router(ctx: ApiContext) -> APIRouter:
 
         With a config topic an id is valid on every instance, and alerts that are no longer in
         memory are read from Kafka. ``gap`` then has a ``cursor`` in place of ``oldest_seq``: the
-        id from which the stream goes on. A frame with only an ``id`` moves the position.
+        id from which the stream goes on. A frame with only an ``id`` moves the position. An
+        alert whose ``match_id`` came before, with a ``ts_ms`` within ``ALERT_DEDUP_WINDOW_S`` of
+        its own, is a repeat and not sent.
         """
         feed = ctx.backend.alerts()
         last = _last_id(last_event_id_header, last_event_id, isinstance(feed, CursorFeed))

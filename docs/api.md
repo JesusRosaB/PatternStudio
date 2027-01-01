@@ -361,6 +361,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Alerts in memory | 10 000 and 64 MiB of JSON | `ALERT_BUFFER`, `ALERT_BUFFER_BYTES` | the oldest are forgotten |
 | Alerts in the alert log of one server (`--embedded --db`) | 10 000 | `ALERT_LOG_MAX` | the oldest are deleted |
 | Engine snapshot of one server (`--embedded --db`) | every 5 s, when the state changed | `SNAPSHOT_INTERVAL_S` | a crash loses the open state of that long |
+| Window for repeated alerts (Kafka mode) | 900 s, greater than 0 | `ALERT_DEDUP_WINDOW_S` | a copy of an alert whose `ts_ms` is further apart is not a repeat |
 | Alert stream clients | 99 | fixed | 503 `too_many_subscribers` |
 | Webhooks | 20 | fixed | 409 `webhook_limit` |
 | Registered streams | 200, of 500 fields | fixed | 409 `stream_limit`, 422 |
@@ -695,7 +696,26 @@ same on every instance. Treat them as opaque text.
 - Partitions that are added to the alerts topic are read from their start, and cursors from before stay valid. Keep
   to 48 partitions at most: with more, a cursor can get longer than the 1000 characters that are accepted.
 
-Alerts can repeat, for example after a worker restart. Deduplicate by `match_id`.
+**Repeated alerts are dropped** (R24). A worker that restarts raises the alerts since its last commit again, with the same
+`match_id` and `ts_ms`. An alert is a repeat if an alert with the same `match_id` came earlier in the alerts topic with a
+`ts_ms` within `PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S` of its own (900 s, 15 min, by default; inclusive). The instance
+drops repeats as it reads the topic, before its memory, so `GET /v2/alerts`, the stream and the webhooks never get them;
+they count in `patternstudio_alert_repeats_dropped_total`. The rule depends only on the topic, so every instance and every
+restart agrees:
+
+- After a start, and when a stream or a webhook reads old alerts from the topic, the instance first reads back the alerts of
+  one window before its position (by record time, which a worker of 3.0 sets to `ts_ms`). A copy that comes much later than
+  the alert it repeats costs one more readback then.
+- One set for the whole topic, not one per partition: a copy that lands in another partition, because partitions were
+  added to the alerts topic or a producer uses another partitioner, is a repeat too. Which of two such copies a
+  client gets can differ between instances, but it gets one.
+- An instance remembers the alerts of a partition while their `ts_ms` is at most four windows older than the newest alert
+  it read there. A copy that comes later than that is not recognised.
+- Without `--config-topic` the instance shows the alerts from its start on, and drops repeats among them and of the alerts
+  of one window before its start. With one server (`--embedded --db`) the alert log drops every alert whose `match_id` it
+  holds ([One server](#one-server)).
+- The Python SDK's stream drops a repeated `match_id` as well. Own readers of the alerts topic can use
+  `patternstudio.runtime.dedup.AlertDedup`, with `Readback` for the start.
 
 An alert has two times, in epoch milliseconds. `ts_ms` is when the match happened, or when an absence was due. `emitted_at_ms` is when the alert
 was sent, by the clock of the worker (embedded mode: of the server). After an outage it can be much later, and it differs when an
@@ -838,7 +858,7 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
   no owner in the group `patternstudio-api-webhooks`, the log has a `WARNING` that names the topic and the group, `webhook_delivery_up` is 0, and it joins
   again with a new consumer. To ask the group it needs Describe on it, which Read gives. The question holds up the delivery for 5 s at most; each
   of its calls may take 10 s, for a connection with TLS and SASL, and a later answer counts at the next look.
-- **Repeats.** After a change of the instance an alert can be sent again. Each request has the headers `Idempotency-Key` and
+- **Repeats.** Repeats in the alerts topic are never sent (see [Alerts](#alerts)). After a change of the instance an alert can be sent again. Each request has the headers `Idempotency-Key` and
   `PatternStudio-Match-Id` with the `match_id` of the alert, and the signature (see [Signed deliveries](#signed-deliveries)): remove repeats by it. Alerts of different partitions can arrive in another order than they were written.
 - **Beginning.** A new webhook gets the alerts that are written after its creation. If the instance has not read the alerts topic
   yet, `POST /v2/webhooks` answers 503 `alerts_unavailable`.
@@ -1059,6 +1079,8 @@ with Client("http://127.0.0.1:8000", token) as client:
   settings of the environment (`trust_env=False`), so the token goes to the addresses and nowhere else. To go
   through a proxy, pass your own `http=httpx.Client(proxy=...)`; then the proxy gets the requests too, and with
   `http://` addresses it reads the token.
+- **Repeats.** `stream_alerts` drops an alert whose `match_id` it yielded before with a `ts_ms` within
+  `dedup_window_ms` (15 min, as the server), also when it comes with another `seq` or after a reconnection.
 - **Timeout.** `timeout_s` is 15 s, longer than the default `INGEST_TIMEOUT_S` of the server. Raise it above a
   higher `INGEST_TIMEOUT_S`: `docker-compose.ha.yml` sets 30 s, so use `timeout_s=40` there.
 - **TLS.** `verify=` takes `False`, the path of a CA file or an `ssl.SSLContext`, for an API that serves a

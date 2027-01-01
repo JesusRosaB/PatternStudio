@@ -753,6 +753,26 @@ def test_stream_alerts_resumes_with_last_event_id(sleeps: Sleeps) -> None:
     assert seen == ["0", "2"]  # 0 given, then the last id received (2)
 
 
+def match_frame(seq: int, match_id: str, ts_ms: int = 1_000) -> str:
+    alert = {"seq": seq, "rule_id": "r", "match_id": match_id, "ts_ms": ts_ms}
+    return f"id: {seq}\nevent: alert\ndata: {json.dumps(alert)}\n\n"
+
+
+def test_sdk_stream_drops_repeats(sleeps: Sleeps) -> None:
+    """The server sends m1 twice, with another seq (as a server of 2.1 does after a worker
+    restart, or another one after a reconnection)."""
+    script = [sse(match_frame(1, "m1"), match_frame(2, "m1")), sse(match_frame(3, "m2"))]
+    script.append(sse(match_frame(4, "m1"), match_frame(5, "m1", 1_000 + 900_001)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return script.pop(0) if script else httpx.Response(503, json=err_body("shutting_down"))
+
+    with mock_client(handler, sleeps) as c, closing(c.stream_alerts(max_reconnects=1)) as stream:
+        got = [next(stream) for _ in range(3)]
+    assert [a["match_id"] for a in got] == ["m1", "m2", "m1"]
+    assert [a["seq"] for a in got] == [1, 3, 5]  # the last is further from the first than 15 min
+
+
 def test_stream_alerts_does_not_loop_forever(sleeps: Sleeps) -> None:
     calls = 0
 

@@ -341,3 +341,22 @@ def test_after_a_step_back_a_window_closes_when_the_clock_is_past_the_watermark(
     assert found == []
     [again] = engine.on_watermark(200_001)
     assert (again.ts_ms, again.event_ts["_"]) == (120_000, [62_000])
+
+
+# ------------------------------------------------------------------ the id of a close (R24)
+@pytest.mark.parametrize("kind", ["tumbling", "session"])
+def test_the_id_of_a_close_names_the_end(kind: str) -> None:
+    """The same close raised again (a restart from a snapshot) keeps its id, so the consumers drop
+    it; an every-event alert that bound the same last event has another one."""
+    rule = _rule(kind)
+    first, again = _engine(rule), Engine(strict=True)
+    end = _end(kind, FIVE[0][0], FIVE[-1][0])
+    _feed(first, FIVE)
+    snapshot = first.snapshot()
+    [close] = first.on_watermark(end)
+    again.restore(snapshot)
+    [repeat] = again.on_watermark(end)
+    assert repeat.match_id == close.match_id and close.branch == f"close@{end}"
+    every = _engine(_rule(kind, emit="every_event"))
+    bound = [m.match_id for m in _feed(every, FIVE)]
+    assert close.match_id not in bound and close.event_ids == (f"t:0:{FIVE[-1][0]}",)

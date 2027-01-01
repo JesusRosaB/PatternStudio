@@ -101,6 +101,15 @@ class Part:
     topic: str
     partition: int
     offset: int = -1001
+    error: Any = None
+
+
+def _ts_of(body: bytes | None) -> int:
+    try:
+        ts = json.loads(body or b"").get("ts_ms", 0)
+    except (ValueError, AttributeError):
+        return 0
+    return ts if type(ts) is int else 0
 
 
 @dataclass
@@ -151,6 +160,16 @@ class Consumer:
         if parts:
             self.position = parts[0].offset
 
+    def offsets_for_times(self, parts: list[Part], timeout: float) -> list[Part]:
+        """For a readback (R24): the first alert whose ``ts_ms`` is at least the time asked for."""
+        self.cluster.time_searches += 1
+        out = []
+        for part in parts:
+            times = [_ts_of(body) for body in self.cluster.alerts]
+            found = next((i for i, ts in enumerate(times) if ts >= part.offset), -1)
+            out.append(Part(part.topic, part.partition, found))
+        return out
+
     def poll(self, timeout: float) -> Msg | None:
         if not self.cluster.assignable:
             time.sleep(0.005)
@@ -162,6 +181,8 @@ class Consumer:
             time.sleep(0.005)
             return None
         if self.position is None:
+            if self.on_assign is None:  # a readback that has nothing to read
+                return None
             self.on_assign(self, [Part(self.topics[0], 0)])
         if self.cluster.poll_script:
             step = self.cluster.poll_script.popleft()
@@ -208,6 +229,7 @@ class Cluster:
         self.silent: set[int] = set()  # the same, and their messages have not timed out yet
         self.looks = 0  # how often the partitions were asked for
         self.empty_assignments = 0  # so many new consumers get no partition
+        self.time_searches = 0  # calls of offsets_for_times
 
     def sent_after(self, done: int) -> list[tuple[str, bytes, bytes | None]]:
         """The messages delivered after the first ``done`` (``scripts/console_demo.py`` uses it)."""

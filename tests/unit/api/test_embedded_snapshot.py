@@ -399,3 +399,47 @@ def test_a_rule_changed_and_changed_back_does_not_get_its_old_state(
     second.ingest("default", [{"t": "b", "k": 1}])
     second.stop()
     assert logged(alert_log) == []
+
+
+def test_a_rule_changed_while_down_and_changed_back_does_not_get_its_old_state(
+    fake_clock: ManualClock, db: Path, opened: list[Any]
+) -> None:
+    """A -> B over a restart, then B -> A, then a crash: the snapshot must not bring back the
+    state of A from before the restart (carry of Task 23)."""
+    first, _, _ = backend_on(db, fake_clock, opened, pair("seq"))
+    first.start()
+    first.ingest("default", [{"t": "a", "k": 1}])
+    first.stop()
+    second, _, snapshots = backend_on(db, fake_clock, opened, pair("seq") | {"description": "B"})
+    second.start()  # the state of A is dropped, and the snapshot says so at once
+    assert len(snapshots.writes) == 1
+    second.apply_rule(rule(pair("seq")))  # back to A, and a crash right after
+    third, alert_log, _ = backend_on(db, fake_clock, opened, pair("seq"))
+    third.start()
+    third.ingest("default", [{"t": "b", "k": 1}])
+    third.flush()
+    assert logged(alert_log) == []
+    third.stop()
+    second.stop()
+
+
+def test_alerts_that_flush_lost_block_the_snapshot(
+    fake_clock: ManualClock, db: Path, opened: list[Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Lost alerts are not settled: a snapshot after them would not raise them again."""
+
+    class Refusing(SqliteAlertLog):
+        def append_many(self, alerts: Any) -> list[int]:
+            raise sqlite3.OperationalError("disk I/O error")
+
+    alert_log = Refusing(connect(str(db)))
+    snapshots = Recording(connect(str(db)))
+    opened += [alert_log, snapshots]
+    backend = EmbeddedBackend(clock=fake_clock, alert_log=alert_log, snapshots=snapshots)
+    backend.apply_rule(rule(pair("seq")))
+    backend.ingest("default", [{"t": "a", "k": 1}, {"t": "b", "k": 1}])
+    with caplog.at_level(logging.ERROR):
+        backend.flush()
+    assert "1 alerts could not be written to the alert log and are lost" in caplog.text
+    assert not backend.save_snapshot() and snapshots.writes == []
+    assert backend.info()["engine_snapshot_failures"] == 1

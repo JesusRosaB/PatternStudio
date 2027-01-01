@@ -2074,7 +2074,7 @@
     },
     "/v2/alerts/stream": {
       "get": {
-        "description": "New alerts as they happen. Send the last ``id`` back unread to go on after it.\n\nWith a last event id (the ``Last-Event-ID`` header wins over the parameter) the later\nalerts still in memory come first, after a ``gap`` event when some were forgotten or\nthe server restarted. A ``dropped`` event ends the stream of a client that reads too\nslowly: reconnect with the last id. The token goes in the ``Authorization`` header.\n\nWith a config topic an id is valid on every instance, and alerts that are no longer in\nmemory are read from Kafka. ``gap`` then has a ``cursor`` in place of ``oldest_seq``: the\nid from which the stream goes on. A frame with only an ``id`` moves the position.",
+        "description": "New alerts as they happen. Send the last ``id`` back unread to go on after it.\n\nWith a last event id (the ``Last-Event-ID`` header wins over the parameter) the later\nalerts still in memory come first, after a ``gap`` event when some were forgotten or\nthe server restarted. A ``dropped`` event ends the stream of a client that reads too\nslowly: reconnect with the last id. The token goes in the ``Authorization`` header.\n\nWith a config topic an id is valid on every instance, and alerts that are no longer in\nmemory are read from Kafka. ``gap`` then has a ``cursor`` in place of ``oldest_seq``: the\nid from which the stream goes on. A frame with only an ``id`` moves the position. An\nalert whose ``match_id`` came before, with a ``ts_ms`` within ``ALERT_DEDUP_WINDOW_S`` of\nits own, is a repeat and not sent.",
         "operationId": "stream_alerts_v2_alerts_stream_get",
         "parameters": [
           {

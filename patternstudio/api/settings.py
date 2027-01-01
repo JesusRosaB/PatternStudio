@@ -84,6 +84,9 @@ class Settings:
     alert_log_max: int = 10_000
     # one server with --db: the engine snapshot is written this often, when its state changed (R23)
     snapshot_interval_s: float = 5.0
+    # R24: an alert whose match_id came before in the alerts topic within this many seconds of its
+    # ts_ms is a repeat, and dropped by GET /v2/alerts, the stream and the webhooks
+    alert_dedup_window_s: float = 900.0
     ingest_batch_budget_s: float = 5.0
     # Kafka backend: how long the events of a request may wait for the broker
     ingest_timeout_s: float = 10.0
@@ -153,6 +156,8 @@ class Settings:
             raise ValueError("dryrun_max_concurrent must be >= 1")
         if not 0 < self.snapshot_interval_s <= 3600:
             raise ValueError("snapshot_interval_s must be > 0 and at most 3600")
+        if not math.isfinite(self.alert_dedup_window_s) or self.alert_dedup_window_s < 0.001:
+            raise ValueError("alert_dedup_window_s must be a finite number of at least 0.001")
         if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:
             raise ValueError("ingest_batch_budget_s must be a finite number > 0")
         if not 0 < self.ingest_timeout_s <= 120:
@@ -185,6 +190,10 @@ class Settings:
             raise ValueError("max_future_skew_ms must be >= 0")
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
             raise ValueError(f"alert_buffer_bytes must be >= {MIN_ALERT_BUFFER_BYTES}")
+
+    @property
+    def alert_dedup_window_ms(self) -> int:
+        return round(self.alert_dedup_window_s * 1000)
 
     @property
     def ingest_places(self) -> int:
@@ -254,6 +263,7 @@ class Settings:
             alert_buffer_bytes=buffer_bytes,
             alert_log_max=num("ALERT_LOG_MAX", d.alert_log_max),
             snapshot_interval_s=seconds("SNAPSHOT_INTERVAL_S", d.snapshot_interval_s),
+            alert_dedup_window_s=seconds("ALERT_DEDUP_WINDOW_S", d.alert_dedup_window_s),
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
             ingest_timeout_s=seconds("INGEST_TIMEOUT_S", d.ingest_timeout_s),
             state_ttl_ms=ttl,

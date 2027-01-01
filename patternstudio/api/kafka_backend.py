@@ -90,7 +90,14 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from patternstudio.api.alert_log import AlertLog, AlertLogReader, bounded, parse_alert
+from patternstudio.api.alert_log import (
+    AlertLog,
+    AlertLogReader,
+    Topic,
+    bounded,
+    parse_alert,
+    read_back,
+)
 from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import (
     BackendError,
@@ -112,6 +119,7 @@ from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.assignment import EMPTY_S, IdleMember
 from patternstudio.runtime.contracts import Headers, TopicPartition
+from patternstudio.runtime.dedup import DEFAULT_WINDOW_MS, AlertDedup, Readback
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
     CONSUMER_TOLERATED,
@@ -765,6 +773,7 @@ class KafkaBackend:
         look_every_s: float = 10.0,
         empty_s: float = EMPTY_S,
         signer: RuleSigner | None = None,
+        alert_dedup_window_ms: int = DEFAULT_WINDOW_MS,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -813,8 +822,14 @@ class KafkaBackend:
                 topic_partition=self._tp,
                 max_bytes=alert_buffer_bytes,
                 retry_s=retry_s,
+                dedup_window_ms=alert_dedup_window_ms,
             )
             self._log_reader = AlertLogReader(self._alerts, look)
+        self._dedup_window_ms = alert_dedup_window_ms
+        AlertDedup(alert_dedup_window_ms)  # checks the window
+        # without ``rules_from``: the repeats among the alerts from the start on (R24)
+        self._readback: Readback | None = None
+        self._repeats = 0
 
         def publisher(topic: str, timeout_s: float, of_events: bool) -> _Publisher:
             return _Publisher(
@@ -1123,6 +1138,14 @@ class KafkaBackend:
                 except Exception as exc:  # noqa: BLE001
                     self._poll_error(type(exc).__name__)
             part.offset = positions.get(part.partition, OFFSET_END)
+        if self._readback is None and partitions:
+            start = [0] * (max(part.partition for part in partitions) + 1)
+            for p, at in positions.items():
+                if p < len(start):
+                    start[p] = at
+            topic = Topic(self._alerts_topic, self._temporary_consumer, self._tp)
+            dedup = AlertDedup(self._dedup_window_ms)
+            self._readback = Readback(dedup, start, partial(read_back, topic, start))
         consumer.assign(partitions)
         self._find_rules_end(consumer)
         if partitions:
@@ -1191,7 +1214,7 @@ class KafkaBackend:
             if err is None and reader is not None:
                 self._count_alert(reader.take(msg))
             elif err is None:
-                self._receive(msg.value())
+                self._receive(msg)
                 positions[msg.partition()] = msg.offset() + 1
             elif _code(err) == ERR_PARTITION_EOF:
                 if reader is not None:
@@ -1229,11 +1252,28 @@ class KafkaBackend:
         if total == 1 or total % 100 == 0:
             log.warning("alert consumer error (%d so far): %s", total, what)
 
-    def _receive(self, value: bytes | None) -> None:
-        alert = parse_alert(value)
+    def _receive(self, msg: Any) -> None:
+        """Raises if the readback that a repeat needs fails: the alert is read again then."""
+        alert = parse_alert(msg.value())
+        readback = self._readback
+        if (
+            alert is not None
+            and readback is not None
+            and readback.seen(msg.partition(), msg.offset(), alert["match_id"], alert["ts_ms"])
+        ):
+            self._repeats += 1
+            return
         if alert is not None:
             self._alerts.publish(alert)
         self._count_alert(None if alert is None else True)
+
+    def _temporary_consumer(self) -> Any:
+        """For a readback: without commits, it reports the end of a partition."""
+        conf = self._consumer_options() | {
+            "auto.offset.reset": "error",
+            "enable.partition.eof": True,
+        }
+        return self._new_consumer(bounded(conf))
 
     def _count_alert(self, new: bool | None) -> None:
         """``None``: it was no alert; false: one from before the start."""
@@ -1262,4 +1302,7 @@ class KafkaBackend:
             **counters,
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
+            "alert_repeats_dropped": (
+                self._alerts.repeats if isinstance(self._alerts, AlertLog) else self._repeats
+            ),
         }

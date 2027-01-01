@@ -58,6 +58,7 @@ class AlertTopic:
         self.hold_reader = False
         self.fail_replays = 0  # so many polls of a replay fail
         self.empty_assignments = 0  # so many new readers of the group get no partition
+        self.time_searches = 0  # calls of offsets_for_times
         self.lock = threading.RLock()
 
     def add(self, p: int = 0, rule_id: str = "r", **extra: Any) -> str:
@@ -68,6 +69,17 @@ class AlertTopic:
             doc = {"match_id": name, "rule_id": rule_id, "ts_ms": 1, "written": self.count}
             self.logs[p].append(json.dumps(doc | extra).encode())
             return name
+
+    def copy(self, match_id: str, p: int | None = None) -> None:
+        """A copy of the alert ``match_id`` at the end of partition ``p`` (its own by default), as
+        a worker writes it again after a crash: the same record, with the same times."""
+        with self.lock:
+            for q, log in enumerate(self.logs):
+                for body in log:
+                    if body is not None and json.loads(body)["match_id"] == match_id:
+                        self.logs[q if p is None else p].append(body)
+                        return
+        raise KeyError(match_id)
 
     def write(self, doc: dict[str, Any]) -> int:
         """An alert as it is, on the partitions in turn (``scripts/console_demo.py`` uses it); its
@@ -107,10 +119,18 @@ class AlertTopic:
         self.consumers.append(made)
         return made
 
+    def replay_clients(self, since: int = 0) -> list[Consumer]:
+        """The temporary consumers made after the first ``since`` consumers, readbacks left out."""
+        return [c for c in self.consumers[since:] if c.on_assign is None and not c.read_back]
+
     @property
     def replays(self) -> list[Consumer]:
-        """The temporary consumers that are open."""
-        return [c for c in list(self.consumers) if c.on_assign is None and not c.closed]
+        """The temporary consumers that are open, readbacks (R24) left out."""
+        return [
+            c
+            for c in list(self.consumers)
+            if c.on_assign is None and not c.closed and not c.read_back
+        ]
 
     def look(self, parts: Collection[tuple[str, int]]) -> View:
         with self.lock:
@@ -129,6 +149,7 @@ class Consumer:
         self.assigned = 0
         self.turn = 0
         self.empty = False  # the group gives it nothing
+        self.read_back = False  # it was asked for offsets by time: it reads back (R24)
 
     def subscribe(self, topics: list[str], on_assign: Any) -> None:
         self.on_assign = on_assign
@@ -146,6 +167,24 @@ class Consumer:
     def get_watermark_offsets(self, part: Any, timeout: float, cached: bool) -> tuple[int, int]:
         with self.topic.lock:
             return self.topic.low[part.partition], len(self.topic.logs[part.partition])
+
+    def offsets_for_times(self, parts: list[Any], timeout: float) -> list[Any]:
+        """The first offset whose record time (``written``) is at least the one asked for; -1 if
+        none is."""
+        out = []
+        self.read_back = True
+        with self.topic.lock:
+            self.topic.time_searches += 1
+            for part in parts:
+                log, low = self.topic.logs[part.partition], self.topic.low[part.partition]
+                times = [
+                    (i, json.loads(log[i]).get("written", 0))
+                    for i in range(low, len(log))
+                    if log[i]
+                ]
+                found = next((i for i, written in times if written >= part.offset), -1)
+                out.append(_TopicPartition(TOPIC, part.partition, found))
+        return out
 
     def assign(self, parts: list[Any]) -> None:
         self.at = {part.partition: part.offset for part in parts}
@@ -169,7 +208,7 @@ class Consumer:
                 if self.topic.fail_replays:
                     self.topic.fail_replays -= 1
                     raise RuntimeError("broker-7.internal hunter2")
-                if self.topic.hold_replays:
+                if self.topic.hold_replays and not self.read_back:  # not a readback (R24)
                     return None
             elif self.topic.hold_reader:
                 return None

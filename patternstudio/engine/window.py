@@ -254,8 +254,14 @@ class WindowMatcher:
         match = self._evaluate(history, ts_ms, last)
         return [] if match is None else [match]
 
-    def _evaluate(self, history: History, ts_ms: int, last: Last | None) -> RawMatch | None:
-        """The match of a window that holds ``history``, at ``ts_ms``, binding ``last``."""
+    def _evaluate(
+        self, history: History, ts_ms: int, last: Last | None, *, close: bool = False
+    ) -> RawMatch | None:
+        """The match of a window that holds ``history``, at ``ts_ms``, binding ``last``. The match
+        of a ``close`` names the end of its window in its ``match_id`` (``branch`` ``close@<end>``):
+        two closes that bind the same last event, or one that binds the event of an earlier
+        every-event alert, are different alerts, while the same close raised again after a restart
+        keeps its id, so the consumers drop it as a repeat (R24)."""
         if not history:
             return None
         node = self.node
@@ -275,6 +281,7 @@ class WindowMatcher:
             event_ts={"_": [event_ts]},
             details={"agg": node.agg, "value": float(result), "count": len(values)},
             event_ids={} if event_id is None else {"_": [event_id]},
+            branch=f"close@{ts_ms}" if close else "",
         )
 
     # ------------------------------------------------------------------ on_close
@@ -360,7 +367,7 @@ class WindowMatcher:
             for bucket in sorted((b for b in buckets if b[0] + size <= due), key=_TS):
                 buckets.remove(bucket)
                 last = bucket[2] if len(bucket) > 2 else None
-                match = self._evaluate(bucket[1], bucket[0] + size, last)
+                match = self._evaluate(bucket[1], bucket[0] + size, last, close=True)
                 if match is not None:
                     out.append(match)
             return out
@@ -378,7 +385,7 @@ class WindowMatcher:
             del history[: k + 1]
             mine = [r for r in lasts if r[0] <= final]
             lasts[:] = [r for r in lasts if r[0] > final]
-            match = self._evaluate(session, final + gap, mine[-1] if mine else None)
+            match = self._evaluate(session, final + gap, mine[-1] if mine else None, close=True)
             if match is not None:
                 out.append(match)
         return out

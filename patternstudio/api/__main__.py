@@ -576,6 +576,7 @@ def build_backend(
         client_config=connection_config(args.kafka_config_file),
         rules_from=None if replica is None else replica.state,
         signer=signer,
+        alert_dedup_window_ms=settings.alert_dedup_window_ms,
     )
 
 

@@ -957,6 +957,28 @@ def test_alert_consumer_fills_buffer_and_survives_poll_error(
     assert conf["session.timeout.ms"] <= 10_000  # an old session delays the alerts by as much
 
 
+def test_one_instance_drops_repeats_also_of_alerts_before_its_start(cluster: Cluster) -> None:
+    """Without a config topic (R24): from the start on, with a readback of the window before."""
+    cluster.alert("old", ts_ms=5_000)
+    cluster.alert("older", ts_ms=1)
+    b = mk(cluster, alert_dedup_window_ms=1_000)
+    b.start()
+    try:
+        cluster.alert("old", ts_ms=5_000)  # a copy of one from before the start
+        cluster.alert("older", ts_ms=1)  # over four windows older than the newest: forgotten
+        cluster.alert("m1", ts_ms=6_000)
+        cluster.alert("m1", ts_ms=6_000)
+        cluster.alert("m1", ts_ms=7_001)  # outside the window of the first one
+        wait_until(lambda: len(ids(b)) == 3)
+        assert ids(b) == ["older", "m1", "m1"] and b.info()["alert_repeats_dropped"] == 2
+        assert cluster.time_searches >= 1
+        text = Metrics().render(backend=b.info(), rules_by_status=None, webhooks={}, sse={})
+        assert "\npatternstudio_alert_repeats_dropped_total 2\n" in text
+        assert "patternstudio_alert_log_pending" not in text  # of one server only
+    finally:
+        b.stop()
+
+
 @pytest.mark.parametrize("code", [29, 30])  # the topic, the group
 def test_a_missing_permission_for_the_alerts_is_no_empty_list(
     cluster: Cluster, caplog: pytest.LogCaptureFixture, code: int

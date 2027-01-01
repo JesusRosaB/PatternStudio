@@ -8,7 +8,8 @@ partition delivers it. If an instance dies, Kafka gives its partitions to the ot
 goes on from there; a webhook without a record begins at the ``start`` in its definition. Progress
 is written after a delivery, at most once per second and webhook, and when the partition is given
 away. So an alert can be sent twice, always with the same ``Idempotency-Key`` (its ``match_id``),
-but none is left out.
+but none is left out. A repeat in the alerts topic (a worker that wrote an alert again) is never
+sent: the :class:`~patternstudio.api.alert_log.AlertLog` drops it before a webhook reads it (R24).
 
 **An owner that was replaced and does not know it** can only repeat deliveries. To keep that short,
 nothing is sent unless the group has confirmed the membership within the session timeout. The proof

@@ -34,7 +34,8 @@ class RawMatch:
     ``event_ids``; a matcher that leaves ``event_ids`` empty yields ``None`` ids.
 
     ``branch`` names the ``any_of`` branches that produced the match (``""`` for none), so two
-    branches satisfied by the same events give two ``match_id`` values.
+    branches satisfied by the same events give two ``match_id`` values. The close of a window
+    names its end there (``close@<end>``), so each close has an id of its own.
     """
 
     ts_ms: int

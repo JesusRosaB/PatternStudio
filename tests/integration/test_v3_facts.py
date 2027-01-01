@@ -32,17 +32,16 @@ of this spike) 25 of 40 ``match_id``s had copies in two partitions. It holds onl
 topic keeps its number of partitions: after three partitions are added to the three, the copies of
 some ``match_id``s land in another partition than their first copy (always that one or that one plus
 three: the same CRC32 modulo six), ``test_copies_after_partitions_are_added_can_move``. So Task 24
-keeps the dedup set per partition, and its answer to a partition added to the alerts topic (review
-focus 2) cannot rely on V2: for that case the plan's fallback, a dedup set per topic, or a refusal to
-add partitions to the alerts topic, is for the controller to choose.
+keeps one dedup set per topic (the ruling on review focus 2): a copy in another partition is found
+too (``patternstudio.runtime.dedup``).
 
 **V6 holds once the worker writes the time: go, with a change in Task 24.** The alerts topic as
 ``deploy/ha/init.sh`` and ``docker-compose.runtime.yml`` make it keeps the producer's time
 (``CreateTime``); Kafka 3.8 takes a time seven days in the past and 30 minutes in the future, and a
 record written with ``timestamp=ts_ms`` comes back with ``(TIMESTAMP_CREATE_TIME, ts_ms)``. But the
-worker of today (``KafkaSink.emit``, as in 2.1) gives no time: its records carry the time of sending
-(``emitted_at_ms``), not ``ts_ms``, so P3 needs ``KafkaSink`` to pass ``timestamp=match.ts_ms``
-(Task 24), and ``test_alert_timestamp_is_its_ts_ms`` must then be changed with it. With the time
+worker of 2.1 (``KafkaSink.emit``) gave no time: its records carried the time of sending
+(``emitted_at_ms``), not ``ts_ms``. Since Task 24 ``KafkaSink`` passes ``timestamp=match.ts_ms``, and
+``test_alert_timestamp_is_its_ts_ms`` checks that. With the time
 written, ``offsets_for_times(t - W)`` gives exactly the first offset whose ``ts_ms`` is at least
 ``t - W`` for 1000 alerts over 30 s with ``ts_ms`` out of order by up to 2 s, across several segments:
 every offset before it holds an older alert, while later ones can still hold older alerts. The
@@ -346,7 +345,8 @@ def _match(ts_ms: int, n: int) -> Match:
 
 
 def test_alert_timestamp_is_its_ts_ms(cluster: Any) -> None:
-    """V6, P3: the alerts topic keeps the time that the producer gives; the 2.1 worker gives none."""
+    """V6, P3: the alerts topic keeps the time that the producer gives, and the worker gives
+    ``ts_ms`` since Task 24 (2.1 gave none: its records had the time of sending)."""
     _needs_kafka()
     topics = _topics(
         uuid.uuid4().hex[:8], {"alerts": (ALERTS_PARTITIONS, {"cleanup.policy": "delete"})}
@@ -361,7 +361,7 @@ def test_alert_timestamp_is_its_ts_ms(cluster: Any) -> None:
             value = json.dumps({"match_id": match.match_id, "ts_ms": ts_ms, "how": "timestamp"})
             writer.write(alerts, match.match_id, value, timestamp=ts_ms)
         writer.done()
-        sink = KafkaSink(BOOTSTRAP, alerts)  # as the worker of 2.1 writes
+        sink = KafkaSink(BOOTSTRAP, alerts)  # as the worker writes
         for n, ts_ms in enumerate(times, start=len(times)):
             sink.emit(_match(ts_ms, n))
         sink.flush()
@@ -374,10 +374,7 @@ def test_alert_timestamp_is_its_ts_ms(cluster: Any) -> None:
             assert r.timestamp() == (ck.TIMESTAMP_CREATE_TIME, alert["ts_ms"])
         assert len(by_sink) == len(times)
         for r, alert in by_sink:
-            kind, stamp = r.timestamp()
-            assert kind == ck.TIMESTAMP_CREATE_TIME
-            assert abs(stamp - alert["emitted_at_ms"]) < 5_000  # the time of sending
-            assert alert["ts_ms"] == now or stamp != alert["ts_ms"]
+            assert r.timestamp() == (ck.TIMESTAMP_CREATE_TIME, alert["ts_ms"])
     finally:
         _delete([alerts])
 

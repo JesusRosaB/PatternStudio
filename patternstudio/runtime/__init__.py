@@ -19,6 +19,7 @@ from patternstudio.runtime.contracts import (
 )
 from patternstudio.runtime.deadletter import DeadLetterSink, MemoryDeadLetter
 from patternstudio.runtime.decode import DecodeError, decode_record
+from patternstudio.runtime.dedup import AlertDedup, Readback
 from patternstudio.runtime.markers import MarkerDone, MarkerWriter
 from patternstudio.runtime.memory import (
     MemoryBroker,
@@ -41,6 +42,7 @@ from patternstudio.runtime.watermark import (
 from patternstudio.runtime.worker import Worker, WorkerConfig
 
 __all__ = [
+    "AlertDedup",
     "Clock",
     "CommitFailedError",
     "DeadLetterSink",
@@ -62,6 +64,7 @@ __all__ = [
     "Metrics",
     "PartitionRuntime",
     "ProcessingTimeWatermark",
+    "Readback",
     "RebalanceCallback",
     "Record",
     "RuleFeed",

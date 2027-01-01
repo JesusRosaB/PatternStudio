@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -1164,6 +1165,19 @@ def test_sink_produces_json_keyed_by_match_id() -> None:
     assert value.isascii()  # ensure_ascii
     assert b"\\u00e9" in value
     assert json.loads(value) == match_to_dict(m, NOW)
+
+
+def test_the_record_time_is_the_ts_of_the_alert() -> None:
+    """V6 (R24): readers find where to read back from with ``offsets_for_times``. The truncated
+    copy of a large alert has it too; a time of 0 or below is left to the client."""
+    m = _match(n=1)
+    sink, producer = _sink()
+    sink.emit(m)
+    producer.max_bytes = len(match_to_truncated_json(m, NOW))
+    sink.emit(m)
+    sink.emit(replace(m, ts_ms=0))
+    sink.flush()
+    assert [msg.timestamp() for msg in producer.sent] == [(1, 1234), (1, 1234), (1, 1000)]
 
 
 def test_emitted_at() -> None:
