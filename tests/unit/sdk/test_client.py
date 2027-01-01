@@ -773,6 +773,12 @@ def test_sdk_stream_drops_repeats(sleeps: Sleeps) -> None:
     assert [a["seq"] for a in got] == [1, 3, 5]  # the last is further from the first than 15 min
 
 
+@pytest.mark.parametrize("bad", [0, -5, 1.5])
+def test_a_bad_dedup_window_is_refused_at_the_call(sleeps: Sleeps, bad: Any) -> None:
+    with mock_client(lambda request: sse(), sleeps) as c, pytest.raises(ValueError, match="window"):
+        c.stream_alerts(dedup_window_ms=bad)  # not iterated
+
+
 def test_stream_alerts_does_not_loop_forever(sleeps: Sleeps) -> None:
     calls = 0
 

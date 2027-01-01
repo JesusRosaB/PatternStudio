@@ -1139,6 +1139,9 @@ class KafkaBackend:
                     self._poll_error(type(exc).__name__)
             part.offset = positions.get(part.partition, OFFSET_END)
         if self._readback is None and partitions:
+            # a partition whose end could not be asked for has no position: it counts as starting
+            # at 0, so nothing of it is read back, and a repeat of an alert there from before the
+            # start is not recognised
             start = [0] * (max(part.partition for part in partitions) + 1)
             for p, at in positions.items():
                 if p < len(start):

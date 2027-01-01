@@ -965,15 +965,16 @@ def test_one_instance_drops_repeats_also_of_alerts_before_its_start(cluster: Clu
     b.start()
     try:
         cluster.alert("old", ts_ms=5_000)  # a copy of one from before the start
-        cluster.alert("older", ts_ms=1)  # over four windows older than the newest: forgotten
+        cluster.alert("older", ts_ms=1)  # a copy too: with one alert read, nothing is forgotten
         cluster.alert("m1", ts_ms=6_000)
         cluster.alert("m1", ts_ms=6_000)
         cluster.alert("m1", ts_ms=7_001)  # outside the window of the first one
-        wait_until(lambda: len(ids(b)) == 3)
-        assert ids(b) == ["older", "m1", "m1"] and b.info()["alert_repeats_dropped"] == 2
+        wait_until(lambda: len(ids(b)) == 2)
+        assert ids(b) == ["m1", "m1"]
+        wait_until(lambda: b.info()["alert_repeats_dropped"] == 3)
         assert cluster.time_searches >= 1
         text = Metrics().render(backend=b.info(), rules_by_status=None, webhooks={}, sse={})
-        assert "\npatternstudio_alert_repeats_dropped_total 2\n" in text
+        assert "\npatternstudio_alert_repeats_dropped_total 3\n" in text
         assert "patternstudio_alert_log_pending" not in text  # of one server only
     finally:
         b.stop()

@@ -735,6 +735,37 @@ def test_a_repeat_of_one_older_than_the_memory_is_dropped_after_a_start(start: I
     assert log.repeats == 2 and topic.time_searches == 1
 
 
+def test_a_late_copy_reads_back_only_what_is_missing(start: Instances) -> None:
+    """The start read back from 45; a copy of an alert of 42 needs 32 up to 45 (``until``)."""
+    topic = AlertTopic()
+    old = topic.fill(60)  # ts_ms 1 ... 60
+    log = start(topic, alert_buffer=6, alert_dedup_window_ms=5)  # keeps 20 ms
+    assert topic.asked == [45]
+    topic.copy(old[41])  # ts_ms 42, partition 2, before the memory
+    wait_until(lambda: log.repeats == 1)
+    assert topic.asked == [45, 32, 45] and names(log).count(old[41]) == 0
+
+
+def test_the_start_reads_back_no_further_than_the_set_keeps(start: Instances) -> None:
+    topic = AlertTopic()
+    topic.fill(90)  # ts_ms 1 ... 90; the memory has 31 ... 90
+    start(topic, alert_buffer=60, alert_dedup_window_ms=5)
+    assert topic.asked == [60]  # 90 - 20, then two windows back; not 31 - 10
+
+
+def test_a_readback_that_takes_too_long_stops(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from patternstudio.api import alert_log
+
+    topic = AlertTopic()
+    topic.fill(30)
+    monkeypatch.setattr(alert_log, "_READBACK_BUDGET_S", -1.0)
+    source = alert_log.Topic("slow-topic", lambda: topic.consumer({"enable.partition.eof": True}))
+    assert alert_log.read_back(source, [10, 10, 10], 0, None) == []
+    assert "reading back alerts topic 'slow-topic' took more than" in caplog.text
+
+
 def test_no_readback_when_the_memory_holds_the_whole_topic(start: Instances) -> None:
     topic = AlertTopic()
     m = topic.add(0)

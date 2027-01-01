@@ -774,7 +774,20 @@ class Client:
         ``dedup_window_ms`` (15 min, the default of the server) is a repeat and not yielded, also
         when the server sends it with another ``seq`` or after a reconnection (R24).
         """
-        repeats = AlertDedup(dedup_window_ms)
+        repeats = AlertDedup(dedup_window_ms)  # a bad window raises here, not at the first alert
+        return self._stream_alerts(
+            last_event_id, rule_id, reconnect, max_reconnects, read_timeout_s, repeats
+        )
+
+    def _stream_alerts(
+        self,
+        last_event_id: int | str | None,
+        rule_id: str | None,
+        reconnect: bool,
+        max_reconnects: int,
+        read_timeout_s: float,
+        repeats: AlertDedup,
+    ) -> Generator[JsonDict, None, None]:
         last = _last_id(last_event_id)
         count = len(self._bases)
         failures = 0

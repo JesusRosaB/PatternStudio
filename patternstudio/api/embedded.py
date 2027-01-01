@@ -358,6 +358,7 @@ class EmbeddedBackend:
         self._changed = False  # the engine state changed since the last snapshot; by ``_lock``
         self._restored = False  # the snapshot was read (at the first start)
         self._saving = threading.Lock()  # one snapshot at a time
+        self._told_blocked = False  # that lost alerts block the snapshots (logged once)
         self._lifecycle = threading.Lock()
         self._ticker: tuple[threading.Thread, threading.Event] | None = None
 
@@ -481,9 +482,23 @@ class EmbeddedBackend:
                 self._changed = False
             try:
                 if self._writer is not None and not self._writer.settle(raised):
+                    if self._writer.lost:
+                        raise _BlockedByLoss
                     raise OSError("the alert log refused the alerts before the snapshot")
                 blob = zlib.compress(data.encode(), SNAPSHOT_COMPRESSION)
                 self._snapshots.write(EngineSnapshot(versions, blob, written_ms))
+            except _BlockedByLoss:
+                with self._lock:
+                    self._changed = True
+                self._count("engine_snapshot_failures")
+                if not self._told_blocked:  # once: it stays so until a restart
+                    self._told_blocked = True
+                    log.error(
+                        "no engine snapshot is written any more: alerts were lost before the "
+                        "alert log had them, and a snapshot after them would not raise them "
+                        "again. Restart the server to write snapshots again"
+                    )
+                return False
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self._changed = True
@@ -716,6 +731,10 @@ class EmbeddedBackend:
             **writer,
             **(snapshot_counters if self._snapshots is not None else {}),
         }
+
+
+class _BlockedByLoss(Exception):
+    """Alerts that the state raised were lost: no snapshot may be written after them."""
 
 
 def _version(text: str) -> str:

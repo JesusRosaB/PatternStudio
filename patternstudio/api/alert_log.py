@@ -116,6 +116,9 @@ _BATCH_RECORDS = 500
 _BATCH_BYTES = 1_000_000
 _READBACK_IDLE_S = 10.0
 """A readback that gets nothing for so long fails (and is tried again)."""
+_READBACK_BUDGET_S = 30.0
+"""A readback that takes longer stops there: the alerts further back are not known, and a repeat of
+one of them is not recognised (logged)."""
 
 
 def parse_alert(value: bytes | None) -> dict[str, Any] | None:
@@ -574,7 +577,11 @@ def _read_spans(
     out: list[tuple[int, str, int]] = []
     left = set(spans)
     idle_until = time.monotonic() + _READBACK_IDLE_S
+    over_at = time.monotonic() + _READBACK_BUDGET_S
     while left:
+        if time.monotonic() > over_at:
+            log_readback_cut(log.topic, len(out))
+            return out
         batch = log.calls.run(partial(_read_batch, client), _READ_S)
         if batch:
             idle_until = time.monotonic() + _READBACK_IDLE_S
@@ -598,6 +605,19 @@ def _read_spans(
             if offset >= end - 1:
                 left.discard(p)
     return out
+
+
+READBACKS_CUT = LogLimit()
+
+
+def log_readback_cut(topic: str, read: int) -> None:
+    more = READBACKS_CUT.check(topic)
+    if more is not None:
+        log.warning(
+            "reading back alerts topic %r took more than %.0f s and stopped after %d alerts: a "
+            "repeat of an older alert is not recognised%s",
+            *(topic, _READBACK_BUDGET_S, read, left_out(more)),
+        )
 
 
 def _public(alert: Mapping[str, Any]) -> dict[str, Any]:
@@ -701,6 +721,9 @@ class LogStream:
     def enter(self, kept: Sequence[tuple[int, int, dict[str, Any]]], sub: Subscription) -> None:
         """Called by the log, which holds its lock."""
         self._waiting.extend(self._checked(*item) for item in kept)
+        # from now on only what the log let through comes, which has no repeats: its own set is no
+        # longer needed (copies in two partitions that the log met in another order stay a limit)
+        self._readback = None
         self._sub = sub
         self._settled = True
 
@@ -1084,11 +1107,13 @@ class AlertLogReader:
         history = list(filling.in_order())
         alerts = self.alerts
         before = [start if start > low else 0 for start, low in zip(filling.starts, filling.low)]
-        readback = Readback(
-            AlertDedup(alerts.dedup_window_ms), before, partial(read_back, alerts, before)
-        )
-        if history:  # raises if it fails: the memory is filled again
-            readback.cover(min(alert["ts_ms"] for _, _, alert in history))
+        dedup = AlertDedup(alerts.dedup_window_ms)
+        times = [alert["ts_ms"] for _, _, alert in history]
+        # no further back than the set keeps behind the newest of the history
+        oldest = max(times) - dedup.keep_ms if times else None
+        readback = Readback(dedup, before, partial(read_back, alerts, before), not_before_ms=oldest)
+        if times:  # raises if it fails: the memory is filled again
+            readback.cover(min(times))
         self._filling = None
         alerts.begin(self._topic_id, filling.starts, history, filling.positions, readback)
 

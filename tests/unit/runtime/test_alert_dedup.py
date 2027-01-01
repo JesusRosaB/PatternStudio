@@ -152,11 +152,11 @@ def test_the_same_id_outside_the_window_is_new_and_starts_a_window_of_its_own() 
     assert dedup.seen(0, "a", 2 * W + 1)  # within the window of the second one
 
 
-def test_memory_is_bounded_by_the_newest_alert_of_each_partition() -> None:
+def test_memory_is_bounded_by_the_second_newest_alert_of_each_partition() -> None:
     dedup = AlertDedup(1_000)  # keeps 4 000 ms
     for n in range(100):
         dedup.seen(0, f"m{n}", n * 100)
-    assert len(dedup) == 41  # 5 900 ... 9 900
+    assert len(dedup) == 42  # 5 800 ... 9 900: behind 9 800, the second newest
     dedup.seen(1, "quiet", 0)  # another partition keeps its own
     for n in range(100, 200):
         dedup.seen(0, f"m{n}", n * 100)
@@ -175,7 +175,7 @@ def test_readback_goes_back_again_only_for_an_older_alert() -> None:
     assert fetches[1] == (10 * 60_000 - 2 * W, 50 * 60_000 - 2 * W)
 
 
-def test_readback_reads_nothing_before_the_start_of_a_partition_that_it_does_not_know() -> None:
+def test_an_alert_of_a_partition_beyond_the_start_is_decided_after_a_readback() -> None:
     readback = Readback(AlertDedup(), [], lambda since, until: [(0, "x", 5)])
     assert readback.seen(3, 0, "x", 5)  # the fetch told of one in partition 0
 
@@ -195,3 +195,67 @@ def test_the_reference_fetch_starts_at_the_first_record_that_is_new_enough() -> 
     records = [Rec(0, "a", 10), Rec(0, "b", 5), Rec(0, "c", 20)]
     fetch = topic_fetch(records, [3], [])
     assert [m for _, m, _ in fetch(8, None)] == ["a", "b", "c"]  # b is older, but after a
+
+
+# ------------------------------------------------------------------ a time far in the future
+FAR = 10**13
+
+
+def test_one_alert_far_in_the_future_does_not_switch_dedup_off() -> None:
+    dedup = AlertDedup()
+    assert not dedup.seen(0, "a", 1_000_000)
+    assert not dedup.seen(0, "bogus", FAR)
+    assert dedup.seen(0, "a", 1_000_000)
+    assert not dedup.seen(0, "b", 1_000_000) and dedup.seen(0, "b", 1_000_000)
+    assert len(dedup) == 3
+
+
+def test_a_second_one_does() -> None:
+    """The documented limit: two such alerts in one partition move the horizon."""
+    dedup = AlertDedup()
+    dedup.seen(0, "a", 1_000_000)
+    dedup.seen(0, "bogus", FAR)
+    dedup.seen(0, "bogus2", FAR + 1)
+    assert dedup.too_old(0, 1_000_000) and not dedup.seen(0, "a", 1_000_000)
+
+
+@st.composite
+def with_one_from_the_future(draw: st.DrawFn) -> tuple[list[Rec], int]:
+    log = draw(alert_logs(partitions=3, repeat_rate=0.2, disorder_ms=2_000))
+    at = draw(st.integers(0, len(log)))
+    log.insert(at, Rec(draw(st.integers(0, 2)), "bogus", FAR))
+    return log, draw(st.integers(0, len(log)))
+
+
+@given(case=with_one_from_the_future())
+def test_one_alert_from_the_future_changes_no_decision_and_a_restart_agrees(
+    case: tuple[list[Rec], int],
+) -> None:
+    log, cut = case
+    streaming = decisions(AlertDedup(), log)
+    assert streaming == reference(log)
+    assert restarted_at(log, cut) == streaming[cut:]
+
+
+# ------------------------------------------------------------------ size
+def test_past_the_cap_the_oldest_are_forgotten(caplog: pytest.LogCaptureFixture) -> None:
+    dedup = AlertDedup(max_entries=3)
+    for n, p in enumerate([0, 1, 0, 1, 0]):
+        dedup.seen(p, f"m{n}", n)
+    assert len(dedup) == 3 and dedup.overflowed == 2
+    assert not dedup.seen(1, "m0", 0)  # forgotten: best effort
+    assert dedup.seen(0, "m4", 4)
+    assert caplog.text.count("are forgotten") == 1
+
+
+# ------------------------------------------------------------------ cost of a readback
+def test_no_readback_for_an_alert_older_than_what_is_kept() -> None:
+    fetches: list[tuple[int, int | None]] = []
+    readback = Readback(
+        AlertDedup(1_000), [5], lambda since, until: fetches.append((since, until)) or []
+    )
+    readback.seen(0, 5, "a", 100_000)
+    readback.seen(0, 6, "b", 100_001)
+    assert len(fetches) == 1
+    assert not readback.seen(0, 7, "late", 1_000)  # 4 000 behind 100 000 is the horizon
+    assert len(fetches) == 1

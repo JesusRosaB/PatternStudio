@@ -442,4 +442,27 @@ def test_alerts_that_flush_lost_block_the_snapshot(
         backend.flush()
     assert "1 alerts could not be written to the alert log and are lost" in caplog.text
     assert not backend.save_snapshot() and snapshots.writes == []
-    assert backend.info()["engine_snapshot_failures"] == 1
+    assert not backend.save_snapshot()  # told once, counted each time
+    assert backend.info()["engine_snapshot_failures"] == 2
+    assert caplog.text.count("no engine snapshot is written any more") == 1
+
+
+def test_a_rule_changed_and_changed_back_then_a_crash_does_not_get_its_old_state(
+    fake_clock: ManualClock, db: Path, opened: list[Any]
+) -> None:
+    """The snapshot after each rule change is written at once: A with state and a snapshot of it,
+    then A -> B -> A and a crash before the next interval."""
+    first, _, snapshots = backend_on(db, fake_clock, opened, pair("seq"))
+    first.start()
+    first.ingest("default", [{"t": "a", "k": 1}])
+    assert first.save_snapshot()
+    first.apply_rule(rule(pair("seq") | {"description": "B"}))
+    first.apply_rule(rule(pair("seq")))
+    assert len(snapshots.writes) == 3  # no stop: the crash comes now
+    second, alert_log, _ = backend_on(db, fake_clock, opened, pair("seq"))
+    second.start()
+    second.ingest("default", [{"t": "b", "k": 1}])
+    second.flush()
+    assert logged(alert_log) == []
+    second.stop()
+    first.stop()

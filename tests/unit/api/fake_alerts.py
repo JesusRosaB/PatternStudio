@@ -59,6 +59,7 @@ class AlertTopic:
         self.fail_replays = 0  # so many polls of a replay fail
         self.empty_assignments = 0  # so many new readers of the group get no partition
         self.time_searches = 0  # calls of offsets_for_times
+        self.asked: list[int] = []  # the time of each of them
         self.lock = threading.RLock()
 
     def add(self, p: int = 0, rule_id: str = "r", **extra: Any) -> str:
@@ -66,7 +67,8 @@ class AlertTopic:
         with self.lock:
             self.count += 1
             name = f"m{self.count}"
-            doc = {"match_id": name, "rule_id": rule_id, "ts_ms": 1, "written": self.count}
+            # the record time is ``ts_ms``, as a worker of 3.0 writes it (V6)
+            doc = {"match_id": name, "rule_id": rule_id, "ts_ms": self.count, "written": self.count}
             self.logs[p].append(json.dumps(doc | extra).encode())
             return name
 
@@ -175,6 +177,7 @@ class Consumer:
         self.read_back = True
         with self.topic.lock:
             self.topic.time_searches += 1
+            self.topic.asked.append(parts[0].offset if parts else -1)
             for part in parts:
                 log, low = self.topic.logs[part.partition], self.topic.low[part.partition]
                 times = [

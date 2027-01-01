@@ -6,11 +6,17 @@ commit again, with the same ``match_id`` and ``ts_ms``. The rule that every cons
     An alert is a **repeat** if an alert with the same ``match_id`` came earlier in the alerts
     topic with a ``ts_ms`` within ``window_ms`` of its own (``|Δ| <= window_ms``).
 
-The rule depends only on the topic, so all readers and restarts agree, with two limits:
+The rule depends only on the topic, so all readers and restarts agree, with three limits:
 
-* **Memory.** A reader remembers the alerts of a partition while their ``ts_ms`` is at most
-  ``keep_ms`` (4 windows by default) older than the newest alert it read there. A copy that comes
-  after the alerts of its partition have moved on further than that is not recognised.
+* **Time.** A reader remembers the alerts of a partition while their ``ts_ms`` is at most
+  ``keep_ms`` (4 windows by default) older than the *second* newest ``ts_ms`` it read there. A copy
+  that comes after the alerts of its partition have moved on further than that is not recognised,
+  and no readback is made for it. The second newest, not the newest: one alert with a time far in
+  the future (a worker with a wrong clock) must not make the reader forget the partition and
+  treat every later alert as too old. Two such alerts in one partition do.
+* **Size.** At most ``max_entries`` (``MAX_ENTRIES``) alerts are remembered; past that the oldest
+  ``ts_ms`` is forgotten first, and the rule is best effort. ``overflowed`` counts them, and the
+  first one is logged.
 * **Partitions.** The set is one for the topic, not one per partition, so a copy that lands in
   another partition, because partitions were added to the topic or a producer uses another
   partitioner, is still a repeat. Which of such copies is kept depends on the order in which a
@@ -29,12 +35,17 @@ part that talks to Kafka.
 from __future__ import annotations
 
 import heapq
+import logging
 from collections.abc import Callable, Iterable, Sequence
+
+log = logging.getLogger("patternstudio.dedup")
 
 DEFAULT_WINDOW_MS = 900_000
 """15 minutes, ``PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S`` of the API."""
 KEEP_WINDOWS = 4
-"""How many windows a reader remembers behind the newest alert of a partition."""
+"""How many windows a reader remembers behind the second newest alert of a partition."""
+MAX_ENTRIES = 200_000
+"""Most alerts that one set remembers (some tens of MB)."""
 
 Fetch = Callable[[int, int | None], Iterable[tuple[int, str, int]]]
 """``fetch(since_ms, until_ms)``: ``(partition, match_id, ts_ms)`` of the alerts before the start of
@@ -45,21 +56,39 @@ partition (up to the start when ``until_ms`` is ``None``, or when no record is t
 class AlertDedup:
     """The rule of the module doc for one reader. Not thread-safe."""
 
-    def __init__(self, window_ms: int = DEFAULT_WINDOW_MS, *, keep_ms: int | None = None) -> None:
+    def __init__(
+        self,
+        window_ms: int = DEFAULT_WINDOW_MS,
+        *,
+        keep_ms: int | None = None,
+        max_entries: int = MAX_ENTRIES,
+    ) -> None:
         if type(window_ms) is not int or window_ms <= 0:
             raise ValueError(f"window_ms must be a positive int, got {window_ms!r}")
         keep = KEEP_WINDOWS * window_ms if keep_ms is None else keep_ms
         if type(keep) is not int or keep < 2 * window_ms:
             raise ValueError(f"keep_ms must be an int of at least two windows, got {keep!r}")
+        if type(max_entries) is not int or max_entries < 1:
+            raise ValueError(f"max_entries must be a positive int, got {max_entries!r}")
         self.window_ms = window_ms
         self.keep_ms = keep
+        self.max_entries = max_entries
+        self.overflowed = 0
+        """Alerts forgotten because the set was full."""
         self._seen: dict[str, list[tuple[int, int]]] = {}  # match_id: (ts_ms, partition)
         self._order: dict[int, list[tuple[int, str]]] = {}  # by partition: heap of (ts_ms, id)
-        self._newest: dict[int, int] = {}  # by partition: the newest ts_ms read
+        self._top: dict[int, tuple[int, int | None]] = {}  # by partition: newest, second newest
+        self._size = 0
 
     def __len__(self) -> int:
         """How many alerts are remembered."""
-        return sum(len(found) for found in self._seen.values())
+        return self._size
+
+    def too_old(self, partition: int, ts_ms: int) -> bool:
+        """Whether an alert of ``ts_ms`` is older than what the set keeps of ``partition``: it is
+        not remembered, and nothing is read back for it."""
+        horizon = self._horizon(partition)
+        return horizon is not None and ts_ms < horizon
 
     def seen(self, partition: int, match_id: str, ts_ms: int) -> bool:
         """Whether the alert is a repeat of one that came before. It is remembered either way: a
@@ -80,28 +109,54 @@ class AlertDedup:
         an alert of ``start_ts_ms``: ``offsets_for_times`` of it is where to begin."""
         return start_ts_ms - self.window_ms
 
+    def _horizon(self, partition: int) -> int | None:
+        second = self._top.get(partition, (0, None))[1]
+        return None if second is None else second - self.keep_ms
+
     def _move(self, partition: int, ts_ms: int) -> None:
-        newest = self._newest.get(partition)
-        if newest is not None and ts_ms <= newest:
+        top = self._top.get(partition)
+        if top is None:
+            self._top[partition] = (ts_ms, None)
             return
-        self._newest[partition] = ts_ms
+        newest, second = top
+        if ts_ms > newest:
+            newest, second = ts_ms, newest
+        elif second is None or ts_ms > second:
+            second = ts_ms
+        else:
+            return
+        self._top[partition] = (newest, second)
         order = self._order.get(partition)
-        horizon = ts_ms - self.keep_ms
+        horizon = second - self.keep_ms
         while order and order[0][0] < horizon:
-            ts, match_id = heapq.heappop(order)
-            found = self._seen[match_id]
-            found.remove((ts, partition))
-            if not found:
-                del self._seen[match_id]
+            self._forget(partition, *heapq.heappop(order))
+
+    def _forget(self, partition: int, ts_ms: int, match_id: str) -> None:
+        found = self._seen[match_id]
+        found.remove((ts_ms, partition))
+        self._size -= 1
+        if not found:
+            del self._seen[match_id]
 
     def _note(self, partition: int, match_id: str, ts_ms: int) -> None:
-        newest = self._newest.get(partition)
-        if newest is not None and ts_ms < newest - self.keep_ms:
+        if self.too_old(partition, ts_ms):
             return  # it would be forgotten at once
         found = self._seen.setdefault(match_id, [])
-        if (ts_ms, partition) not in found:
-            found.append((ts_ms, partition))
-            heapq.heappush(self._order.setdefault(partition, []), (ts_ms, match_id))
+        if (ts_ms, partition) in found:
+            return
+        found.append((ts_ms, partition))
+        heapq.heappush(self._order.setdefault(partition, []), (ts_ms, match_id))
+        self._size += 1
+        while self._size > self.max_entries:
+            oldest = min((o for o in self._order.items() if o[1]), key=lambda o: o[1][0][0])
+            self._forget(oldest[0], *heapq.heappop(oldest[1]))
+            self.overflowed += 1
+            if self.overflowed == 1:
+                log.warning(
+                    "more than %d alerts to remember for repeats: the oldest are forgotten, and a "
+                    "repeat of one of them is no longer recognised",
+                    self.max_entries,
+                )
 
 
 class Readback:
@@ -109,17 +164,28 @@ class Readback:
     partition): before it decides an alert at or after the start, it fetches the alerts before the
     start that the window of that alert reaches, as far as it has not fetched them yet. An alert
     before the start, such as one that a reader that is ahead of another gives it, is remembered
-    without a fetch. Not thread-safe."""
+    without a fetch. ``not_before_ms``: no fetch reaches further back than for an alert of this
+    time, whatever alert comes. Not thread-safe."""
 
-    def __init__(self, dedup: AlertDedup, start: Sequence[int], fetch: Fetch) -> None:
+    def __init__(
+        self,
+        dedup: AlertDedup,
+        start: Sequence[int],
+        fetch: Fetch,
+        *,
+        not_before_ms: int | None = None,
+    ) -> None:
         self.dedup = dedup
         self.start = tuple(start)
+        self.not_before_ms = not_before_ms
         self._fetch = fetch
         self._from: int | None = None  # the alerts before the start from this record time on
 
     def cover(self, ts_ms: int) -> None:
         """Fetch what an alert of ``ts_ms`` needs. A fetch goes one window further back than that,
         so that the next alert, which is a little older, does not need another one."""
+        if self.not_before_ms is not None:
+            ts_ms = max(ts_ms, self.not_before_ms)
         need = self.dedup.readback_from(ts_ms)
         if self._from is not None and need >= self._from:
             return
@@ -129,7 +195,9 @@ class Readback:
         self._from = since
 
     def seen(self, partition: int, offset: int, match_id: str, ts_ms: int) -> bool:
-        """:meth:`AlertDedup.seen`, after the fetch that it needs."""
-        if offset >= (self.start[partition] if partition < len(self.start) else 0):
+        """:meth:`AlertDedup.seen`, after the fetch that it needs. An alert older than what the set
+        keeps of its partition gets no fetch: it could not be recognised anyway."""
+        after = offset >= (self.start[partition] if partition < len(self.start) else 0)
+        if after and not self.dedup.too_old(partition, ts_ms):
             self.cover(ts_ms)
         return self.dedup.seen(partition, match_id, ts_ms)

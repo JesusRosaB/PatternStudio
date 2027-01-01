@@ -709,13 +709,26 @@ restart agrees:
 - One set for the whole topic, not one per partition: a copy that lands in another partition, because partitions were
   added to the alerts topic or a producer uses another partitioner, is a repeat too. Which of two such copies a
   client gets can differ between instances, but it gets one.
-- An instance remembers the alerts of a partition while their `ts_ms` is at most four windows older than the newest alert
-  it read there. A copy that comes later than that is not recognised.
+- An instance remembers the alerts of a partition while their `ts_ms` is at most four windows older than the second newest
+  alert it read there (not the newest: one alert with a time far in the future, from a worker with a wrong clock, does not
+  make it forget the partition; two do). A copy that comes later than that is not recognised, and nothing is read back for it.
+- Past 200 000 remembered alerts in one set (the instance, and each stream or webhook while it reads old alerts) the oldest
+  are forgotten, and the rule is best effort; the first time is logged as a `WARNING`.
+- A readback reaches at most four windows behind the newest alert of the memory, and stops after 30 s (logged as a
+  `WARNING`); a repeat of an alert further back is then not recognised.
 - Without `--config-topic` the instance shows the alerts from its start on, and drops repeats among them and of the alerts
   of one window before its start. With one server (`--embedded --db`) the alert log drops every alert whose `match_id` it
   holds ([One server](#one-server)).
 - The Python SDK's stream drops a repeated `match_id` as well. Own readers of the alerts topic can use
   `patternstudio.runtime.dedup.AlertDedup`, with `Readback` for the start.
+
+**The record time of an alert is its `ts_ms`** (since 3.0; a worker of 2.1 wrote the time of sending). So the readback can
+find where to begin. It has side effects for alerts whose `ts_ms` is old, such as those of event-time rules during a
+backfill, or an absence that was due long ago: retention by time (`retention.ms` of the alerts topic) can delete them
+sooner than their sending suggests, and a webhook that has not got them yet counts them in `patternstudio_webhook_lost_total`;
+a broker with `log.message.timestamp.before.max.ms` or `log.message.timestamp.after.max.ms` (Kafka 3.6 and later; check the
+defaults of your version) refuses records whose time is further off, and the worker then fails to write the alert. Keep `retention.ms` of the alerts topic well above the oldest `ts_ms` you expect, and leave those two broker
+settings unlimited for the alerts topic.
 
 An alert has two times, in epoch milliseconds. `ts_ms` is when the match happened, or when an absence was due. `emitted_at_ms` is when the alert
 was sent, by the clock of the worker (embedded mode: of the server). After an outage it can be much later, and it differs when an

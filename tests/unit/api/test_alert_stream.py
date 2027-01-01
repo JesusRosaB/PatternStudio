@@ -352,7 +352,7 @@ def test_a_cursor_as_id_and_an_id_only_frame_on_connect() -> None:
         frame = sse.event()
         assert frame["id"] == "v1.topic-A.1-2-1" and frame["event"] == "alert"
         assert json.loads(frame["data"]) == {
-            "match_id": "m4", "rule_id": "r", "ts_ms": 1, "written": 4
+            "match_id": "m4", "rule_id": "r", "ts_ms": 4, "written": 4
         }  # fmt: skip
         sse.close()
         for path, extra in (
