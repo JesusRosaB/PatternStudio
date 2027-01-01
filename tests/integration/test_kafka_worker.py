@@ -33,15 +33,15 @@ from typing import Any
 import pytest
 
 from patternstudio.engine.match import make_match_id
+from tests.skips import skip_for
 
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-ck: Any = pytest.importorskip("confluent_kafka")
-admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
-
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
+import confluent_kafka as ck
+import confluent_kafka.admin as admin_mod
 from cluster import REPLICAS, make_topics
 
 REPO = Path(__file__).resolve().parents[2]
@@ -272,7 +272,6 @@ def _step(t: str, **quantifier: Any) -> dict[str, Any]:
 def test_a_run_over_its_bound_is_an_overflow_in_the_dead_letter_topic(tmp_path: Path) -> None:
     """R26: a run of 1 001 events overflows a bound of 1 000; the dead-letter topic, the metric of
     the worker and ``GET /v2/rules/{id}`` of an API with ``--dead-letter-topic`` all show it."""
-    pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
     from patternstudio.api.app import create_app

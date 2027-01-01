@@ -15,6 +15,7 @@ from patternstudio.runtime.health import Monitor
 from patternstudio.runtime.kafka import KafkaRuleFeed, check_topic_keeps_everything
 from patternstudio.runtime.kafka_probe import Answer, KafkaProbe, View
 from patternstudio.runtime.process_memory import MemoryUse, read_memory
+from tests.skips import skip_when
 from tests.unit.runtime.fakes import (
     FakeCluster,
     FakeConsumer,
@@ -489,7 +490,7 @@ def test_a_worker_that_fills_its_memory_is_not_healthy() -> None:
     assert monitor.why() is None
 
 
-@pytest.mark.skipif(not hasattr(os, "sysconf"), reason="needs a POSIX system")
+@skip_when(not hasattr(os, "sysconf"), "platform", "needs a POSIX system")
 @pytest.mark.parametrize(
     ("file", "text", "limit"),
     [

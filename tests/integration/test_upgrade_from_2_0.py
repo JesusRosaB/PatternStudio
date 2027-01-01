@@ -50,13 +50,13 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if os.environ.get("PATTERNSTUDIO_UPGRADE") != "1":
-    pytest.skip("PATTERNSTUDIO_UPGRADE is not 1", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
-httpx = pytest.importorskip("httpx")
-
+    skip_for("docker", "PATTERNSTUDIO_UPGRADE is not 1")
+import httpx
 from ha import REPO, docker
 
 sys.path.insert(0, str(REPO))

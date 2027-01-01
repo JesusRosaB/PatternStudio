@@ -15,10 +15,12 @@ import ssl
 import httpx
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if os.environ.get("PATTERNSTUDIO_HA") != "1":
-    pytest.skip("PATTERNSTUDIO_HA is not 1", allow_module_level=True)
+    skip_for("docker", "PATTERNSTUDIO_HA is not 1")
 
 from ha import BOOTSTRAP, JOIN, METRICS, NODES, STRANGER, WRITE, HaStack, docker, wait
 

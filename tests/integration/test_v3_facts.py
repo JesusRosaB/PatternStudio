@@ -86,11 +86,12 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
-ck: Any = pytest.importorskip("confluent_kafka")
-admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
-
+import confluent_kafka as ck
+import confluent_kafka.admin as admin_mod
 from cluster import NETWORK, REPLICAS, make_topics, wait_known
 
 from patternstudio.engine.match import Match
@@ -110,7 +111,7 @@ WORKER_GROUP = "patternstudio-worker"  # of docker-compose.ha.yml and deploy/ha/
 
 def _needs_kafka() -> None:
     if not BOOTSTRAP:
-        pytest.skip("PATTERNSTUDIO_KAFKA is not set")
+        skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 
 def _admin() -> Any:
@@ -478,7 +479,9 @@ def _source_2_1(directory: Path) -> Path:
         check=False,
     )
     if archive.returncode:
-        pytest.skip(f"no {REF_2_1} in this repository: {archive.stderr.decode().strip()}")
+        pytest.fail(
+            f"no {REF_2_1} in this repository: {archive.stderr.decode().strip()}: git fetch --tags"
+        )
     (directory / "source").mkdir()
     (directory / "source.tar").write_bytes(archive.stdout)
     subprocess.run(["tar", "-x", "-f", "source.tar", "-C", "source"], cwd=directory, check=True)
@@ -640,7 +643,7 @@ print("said:", json.dumps(said))
 def workers(request: pytest.FixtureRequest) -> Any:
     """The three nodes of ``ha_stack`` (``ha.HaStack``); only with ``PATTERNSTUDIO_HA=1``."""
     if os.environ.get("PATTERNSTUDIO_HA") != "1":
-        pytest.skip("PATTERNSTUDIO_HA is not 1")
+        skip_for("docker", "PATTERNSTUDIO_HA is not 1")
     return request.getfixturevalue("ha_stack")
 
 

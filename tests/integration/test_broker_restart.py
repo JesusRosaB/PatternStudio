@@ -25,13 +25,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 RESTART = os.environ.get("PATTERNSTUDIO_TEST_KAFKA_RESTART", "")
 if not RESTART:
-    pytest.skip("PATTERNSTUDIO_TEST_KAFKA_RESTART is not set", allow_module_level=True)
-ck = pytest.importorskip("confluent_kafka")
-
+    skip_for("docker", "PATTERNSTUDIO_TEST_KAFKA_RESTART is not set")
+import confluent_kafka as ck
 from test_hot_deploy import THREE, _Hot, _on, _rule
 from test_kafka_time import _pair, _wait
 

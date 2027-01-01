@@ -29,12 +29,12 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.skips import skip_for, skip_when
+
 pytestmark = pytest.mark.integration
 
 if not os.environ.get("PATTERNSTUDIO_KAFKA"):
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
-pytest.importorskip("fastapi")
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 import shared_writer as sw
 from cluster import CLUSTER, Cluster
@@ -48,7 +48,7 @@ UNREADY_S = 35.0
 """A deliberate change from the brief's 30 s: the product is not ready 30 s after the last
 confirmation (design 6.4), and confirmations are asked for every 5 s, so up to 35 s after a cut."""
 OLD_TAG = "v2.0.0"
-needs_cluster = pytest.mark.skipif(not CLUSTER, reason="PATTERNSTUDIO_CLUSTER is not 1")
+needs_cluster = skip_when(not CLUSTER, "docker", "PATTERNSTUDIO_CLUSTER is not 1")
 
 
 def _code(answer: httpx.Response) -> str | None:
@@ -448,7 +448,9 @@ def _old_code(tmp_path: Path) -> Path:
         check=False,
     )
     if done.returncode:
-        pytest.skip(f"no tag {OLD_TAG}: {done.stderr.decode(errors='replace').strip()}")
+        pytest.fail(
+            f"no tag {OLD_TAG}: {done.stderr.decode(errors='replace').strip()}: git fetch --tags"
+        )
     where = tmp_path / "2.0"
     zipfile.ZipFile(io.BytesIO(done.stdout)).extractall(where)
     return where

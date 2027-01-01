@@ -1706,6 +1706,8 @@ docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-c
 
 All ports are published on `127.0.0.1` only. **Use Docker 28 or newer:** with older releases, computers in the same network segment
 can reach ports that are published on `127.0.0.1`, [as Docker says](https://docs.docker.com/engine/network/port-publishing/).
+The service `kafka-init` refuses Docker Engine below 28 when Compose passes its version:
+`export PATTERNSTUDIO_DOCKER_ENGINE=$(docker version --format '{{.Server.Version}}')` before `docker compose`.
 Without `PATTERNSTUDIO_API_TOKENS` in the environment the API refuses everything but its health check and the files of the
 [web console](api.md#authentication), which is at <https://localhost:8000/ui/>. Each service has a memory limit (`mem_limit`; for the
 workers `PATTERNSTUDIO_WORKER_MEMORY`), the workers can write only to `/tmp`, and the API to its volume and `/tmp`. Docker keeps up to

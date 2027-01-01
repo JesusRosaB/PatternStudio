@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.skips import skip_for
+
 
 @dataclass(frozen=True)
 class TestCerts:
@@ -37,7 +39,7 @@ def make_test_certs(directory: Path, names: Sequence[str], days: int = 30) -> Te
     if openssl is None:
         if os.environ.get("CI"):
             pytest.fail("the openssl program is needed to make certificates")
-        pytest.skip("no openssl program")
+        skip_for("platform", "no openssl program")
     if not names:
         raise ValueError("a certificate needs at least one name")
 

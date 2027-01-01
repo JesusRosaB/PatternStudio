@@ -446,10 +446,6 @@ def test_2_1_snapshot_continues_identically(case: Case, cut: int) -> None:
     assert names <= ALLOWED
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Task 40 writes the CHANGELOG of 3.0; then this mark goes (strict: a pass fails)",
-)
 def test_every_allowed_difference_is_in_the_changelog() -> None:
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = re.search(r"^## 3\.0\.0.*?(?=^## )", text, re.MULTILINE | re.DOTALL)

@@ -31,10 +31,9 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-ck: Any = pytest.importorskip("confluent_kafka")
-admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
-
 import cluster as cluster_module
+import confluent_kafka as ck
+import confluent_kafka.admin as admin_mod
 from cluster import BROKERS, Cluster, make_topics
 
 CREATE, APPEND = ck.TIMESTAMP_CREATE_TIME, ck.TIMESTAMP_LOG_APPEND_TIME

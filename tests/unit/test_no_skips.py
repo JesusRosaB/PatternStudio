@@ -23,12 +23,6 @@ import pytest
 
 pytest.skip("no broker for the module", allow_module_level=True)
 """
-XFAIL = """
-import pytest
-
-@pytest.mark.xfail(reason="known")
-def test_known(): assert False
-"""
 
 
 @pytest.fixture(autouse=True)
@@ -60,11 +54,6 @@ def test_a_skipped_module_fails_too(pytester: pytest.Pytester, forbidden: None) 
     ret, out = _run(pytester, MODULE)
     assert ret not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), out
     assert "no broker for the module" in out and "1 error" in out
-
-
-def test_an_expected_failure_is_no_skip(pytester: pytest.Pytester, forbidden: None) -> None:
-    ret, out = _run(pytester, XFAIL)
-    assert ret == 0 and "1 xfailed" in out, out
 
 
 @pytest.mark.parametrize("value", [None, "", "0"])

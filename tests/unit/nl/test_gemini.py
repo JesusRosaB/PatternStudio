@@ -120,7 +120,8 @@ def test_default_model_is_the_settings_default() -> None:
 
 def test_config_is_accepted_by_the_real_sdk_types(monkeypatch: pytest.MonkeyPatch) -> None:
     """The keyword names must exist in the installed SDK (its pydantic models reject unknown ones)."""
-    genai = pytest.importorskip("google.genai")
+    from google import genai
+
     seen: list[Any] = []
 
     class Models:
@@ -194,7 +195,8 @@ def test_http_status_of_the_sdk_error_is_kept_as_a_number(
 
 
 def test_real_sdk_error_has_the_code_we_read() -> None:
-    errors = pytest.importorskip("google.genai.errors")
+    from google.genai import errors
+
     assert errors.APIError(503, {"error": {"code": 503, "message": "busy"}}).code == 503
 
 

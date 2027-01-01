@@ -26,11 +26,13 @@ NO_SKIPS = os.environ.get("PATTERNSTUDIO_NO_SKIPS") == "1"
 
 
 def _forbid_skip(report: Any) -> Any:
-    # an expected failure is reported as skipped too, but it did run
-    if NO_SKIPS and report.skipped and not hasattr(report, "wasxfail"):
+    # the suite has no expected failure (tests/unit/test_suite_markers.py): one that came back fails too
+    if NO_SKIPS and report.skipped:
         report.outcome = "failed"
         reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
         report.longrepr = f"skipped, and PATTERNSTUDIO_NO_SKIPS=1 forbids it: {reason}"
+        if hasattr(report, "wasxfail"):  # else pytest does not count the failure in its exit code
+            del report.wasxfail
     return report
 
 
@@ -49,7 +51,11 @@ def pytest_make_collect_report() -> Generator[None, Any, Any]:
 def cluster() -> Iterator[Cluster]:
     """The brokers of ``tests/integration/docker-compose.three.yml``, all well before and after."""
     if os.environ.get("PATTERNSTUDIO_CLUSTER") != "1":
-        pytest.skip("PATTERNSTUDIO_CLUSTER is not 1")
+        from tests.skips import (
+            skip_for,  # here: tests/unit/test_no_skips.py copies this file elsewhere
+        )
+
+        skip_for("docker", "PATTERNSTUDIO_CLUSTER is not 1")
     from cluster import Cluster  # beside the tests that use it
 
     brokers = Cluster()

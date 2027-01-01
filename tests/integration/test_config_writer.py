@@ -23,14 +23,15 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-ck: Any = pytest.importorskip("confluent_kafka")
-admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
-
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
+import confluent_kafka as ck
+import confluent_kafka.admin as admin_mod
 import shared_writer as sw
 from cluster import CLUSTER, REPLICAS, make_topics
 

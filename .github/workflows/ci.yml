@@ -5,7 +5,7 @@ on:
   pull_request:
   schedule:
     - cron: "30 2 * * *"  # UTC; only for the integration jobs
-  workflow_dispatch:  # by hand: the quick jobs and the nightly jobs (ha-faults, upgrade, move, kafka4)
+  workflow_dispatch:  # by hand: the quick jobs and the nightly jobs (ha-faults, upgrade, move, renewal, kafka4)
 
 permissions:
   contents: read
@@ -24,8 +24,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0  # the tag v2.0.0: tests/unit/api/test_config_transfer.py reads its modules
+          fetch-tags: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
@@ -45,11 +48,11 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
       PATTERNSTUDIO_ORACLE_FALLBACK_REF: origin/v2.1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0  # the tag v2.1.0, or the branch of the fallback
           fetch-tags: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev]"
@@ -77,8 +80,8 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -110,11 +113,11 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -123,7 +126,7 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps ${{ matrix.browser }}
       - run: npm run e2e -- --project=${{ matrix.browser }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: playwright-report-${{ matrix.browser }}
@@ -138,8 +141,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20  # a few minutes; without a limit, a hung broker would hold the runner for six hours
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
@@ -156,8 +159,11 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0  # the tag v2.0.0: tests/unit/api/test_config_transfer.py reads its modules
+          fetch-tags: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python scripts/lower_bounds.py > lower-bounds.txt
@@ -181,8 +187,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
       - run: "python -m pip install --only-binary=:all: google-re2 cryptography"
@@ -206,7 +212,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           for image in runtime api; do
             tag="patternstudio-$image:native-check"
@@ -233,22 +239,24 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
       PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0  # the tag v2.0.0, for the workers of 2.0 (test_replicated_faults.py)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      # test_ha_stack.py and test_certificate_renewal.py start brokers of their own: job integration-tls; the
-      # upgrade too: job upgrade; the move to three brokers too: job move; test_ha_faults.py too: job ha-faults; the
-      # stacks as shipped (test_stack_ports.py, test_quick_start.py): job stack.
+      # test_ha_stack.py starts brokers of its own: job integration-tls; the certificates too
+      # (test_certificate_renewal.py, test_certificate_files.py): job renewal; the upgrade too: job upgrade; the move
+      # to three brokers too: job move; test_ha_faults.py too: job ha-faults; the stacks as shipped
+      # (test_stack_ports.py, test_quick_start.py): job stack.
       # tests/unit/test_ci.py checks that each file of tests/integration runs in one of these jobs
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
-          --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_ha_faults.py
+          --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_certificate_files.py
+          --ignore=tests/integration/test_ha_faults.py
           --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
           --ignore=tests/integration/test_stack_ports.py --ignore=tests/integration/test_quick_start.py
           --durations=20
@@ -256,7 +264,7 @@ jobs:
       - name: Logs of the brokers
         if: failure() || cancelled()
         run: docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > kafka.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: kafka-log
@@ -274,16 +282,14 @@ jobs:
       PATTERNSTUDIO_HA_LOGS: ha-logs
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
-      # the renewal last: it leaves the stack with a new CA. About 30 min on one computer (6 and 21), so the limit
-      # leaves room for a slower runner. Not test_ha_faults.py: more than an hour, job ha-faults
-      - run: >-
-          python -m pytest -m integration tests/integration/test_ha_stack.py
-          tests/integration/test_certificate_renewal.py --durations=20
+      # About 6 min on one computer. Not test_certificate_renewal.py: job renewal; not test_ha_faults.py: more
+      # than an hour, job ha-faults
+      - run: python -m pytest -m integration tests/integration/test_ha_stack.py --durations=20
         timeout-minutes: 70  # less than the job, so that the logs are still written
       # The test writes the logs when its stack stops; if the time limit kills it, its containers are left behind
       # (prefix ps-ha), and their logs are taken here
@@ -293,7 +299,7 @@ jobs:
           for c in $(docker ps -a --filter name=ps-ha --format '{{.Names}}'); do
             docker logs --timestamps "$c" > "ha-logs/$c.at-the-end.log" 2>&1 || true
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: ha-logs
@@ -314,8 +320,8 @@ jobs:
       PATTERNSTUDIO_HA_LOGS: stack-logs/ha
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
@@ -329,7 +335,7 @@ jobs:
           for c in $(docker ps -a --filter name=ps- --format '{{.Names}}'); do
             docker logs --timestamps "$c" > "stack-logs/$c.at-the-end.log" 2>&1 || true
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: stack-logs
@@ -347,8 +353,8 @@ jobs:
       PATTERNSTUDIO_HA_LOGS: ha-faults-logs
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
@@ -363,7 +369,7 @@ jobs:
           for c in $(docker ps -a --filter name=ps-ha --format '{{.Names}}'); do
             docker logs --timestamps "$c" > "ha-faults-logs/$c.at-the-end.log" 2>&1 || true
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: ha-faults-logs
@@ -378,11 +384,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - run: |
           for platform in linux/amd64 linux/arm64; do
             for image in runtime api; do
@@ -406,22 +412,24 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
       PATTERNSTUDIO_TEST_KAFKA_RESTART: docker restart patternstudio-three-kafka2-1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0  # the tag v2.0.0, for the workers of 2.0 (test_replicated_faults.py)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      # test_ha_stack.py and test_certificate_renewal.py start brokers of their own: job integration-tls; the
-      # upgrade too: job upgrade; the move to three brokers too: job move; test_ha_faults.py too: job ha-faults; the
-      # stacks as shipped (test_stack_ports.py, test_quick_start.py): job stack.
+      # test_ha_stack.py starts brokers of its own: job integration-tls; the certificates too
+      # (test_certificate_renewal.py, test_certificate_files.py): job renewal; the upgrade too: job upgrade; the move
+      # to three brokers too: job move; test_ha_faults.py too: job ha-faults; the stacks as shipped
+      # (test_stack_ports.py, test_quick_start.py): job stack.
       # tests/unit/test_ci.py checks that each file of tests/integration runs in one of these jobs
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
-          --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_ha_faults.py
+          --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_certificate_files.py
+          --ignore=tests/integration/test_ha_faults.py
           --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
           --ignore=tests/integration/test_stack_ports.py --ignore=tests/integration/test_quick_start.py
           --durations=20
@@ -429,7 +437,7 @@ jobs:
       - name: Logs of the brokers
         if: failure() || cancelled()
         run: docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > kafka.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: kafka4-log
@@ -448,10 +456,10 @@ jobs:
       PATTERNSTUDIO_UPGRADE_LOGS: upgrade-logs
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0  # the tag v2.0.0: its Compose file and the source of its images
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
@@ -465,7 +473,7 @@ jobs:
           for c in $(docker ps -a --filter name=t38- --format '{{.Names}}'); do
             docker logs --timestamps "$c" > "upgrade-logs/$c.at-the-end.log" 2>&1 || true
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: upgrade-logs
@@ -474,7 +482,9 @@ jobs:
   # From one broker to three, both ways of docs/high-availability.md: docker-compose.runtime.yml and three nodes of
   # docker-compose.ha.yml on one runner
   move:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/v3.0')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -482,8 +492,8 @@ jobs:
       PATTERNSTUDIO_MOVE_LOGS: move-logs
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
@@ -497,8 +507,44 @@ jobs:
           for c in $(docker ps -a --filter name=t39- --format '{{.Names}}'); do
             docker logs --timestamps "$c" > "move-logs/$c.at-the-end.log" 2>&1 || true
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: move-logs
           path: move-logs
+
+  # The certificates of docker-compose.ha.yml (R33 of 3.0: this never ran on GitHub in 2.1). test_certificate_files.py
+  # makes a bind mount inside a container, which it starts with --cap-add SYS_ADMIN --security-opt
+  # apparmor=unconfined, as a runner of GitHub allows; test_certificate_renewal.py renews them on three nodes while
+  # events arrive, about 21 min on one computer, and leaves its stack with a new CA, so it has a stack of its own here
+  renewal:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/v3.0')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      PATTERNSTUDIO_HA: "1"
+      PATTERNSTUDIO_HA_LOGS: renewal-logs
+      PATTERNSTUDIO_NO_SKIPS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      - run: >-
+          python -m pytest -m integration tests/integration/test_certificate_files.py
+          tests/integration/test_certificate_renewal.py --durations=20
+        timeout-minutes: 65  # less than the job, so that the logs are still written
+      - if: failure() || cancelled()
+        run: |
+          mkdir -p renewal-logs
+          for c in $(docker ps -a --filter name=ps-ha --format '{{.Names}}'); do
+            docker logs --timestamps "$c" > "renewal-logs/$c.at-the-end.log" 2>&1 || true
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() || cancelled()
+        with:
+          name: renewal-logs
+          path: renewal-logs

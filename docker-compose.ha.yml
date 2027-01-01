@@ -76,6 +76,7 @@ services:
       EXTRA_ARGS: -name kafkaServer
       LOG_DIR: /tmp/logs  # Kafka makes this directory, and it stays empty
       PATTERNSTUDIO_CLOCK_CHECK: ${PATTERNSTUDIO_CLOCK_CHECK:-wait}
+      PATTERNSTUDIO_DOCKER_ENGINE: ${PATTERNSTUDIO_DOCKER_ENGINE:-}  # refused below 28 (deploy/ha/init.sh)
       # for the check that the env file is the one of this machine
       PATTERNSTUDIO_NODE: ${PATTERNSTUDIO_NODE:?1, 2 or 3}
       PATTERNSTUDIO_HOST: ${PATTERNSTUDIO_HOST:?how the other machines reach this one}
@@ -169,6 +170,7 @@ services:
       LOG_DIR: /tmp/logs
       BOOTSTRAP: *bootstrap
       BROKER_PASSWORD: ${PATTERNSTUDIO_BROKER_PASSWORD:?}
+      PATTERNSTUDIO_DOCKER_ENGINE: ${PATTERNSTUDIO_DOCKER_ENGINE:-}  # refused below 28 (deploy/ha/init.sh)
       # at most this many workers have something to do, on all machines together; read only when the topic is
       # made, and changing it later mixes up which worker has which key
       EVENT_PARTITIONS: ${PATTERNSTUDIO_EVENT_PARTITIONS:-6}

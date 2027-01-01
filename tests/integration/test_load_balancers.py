@@ -28,12 +28,12 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if not os.environ.get("PATTERNSTUDIO_KAFKA"):
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
-pytest.importorskip("fastapi")
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 import httpx
 from replicated import BOOTSTRAP, REPO, TOKEN, Api, Topics, wait
@@ -68,7 +68,7 @@ def free_port() -> int:
 @pytest.fixture(scope="module")
 def certs(tmp_path_factory: pytest.TempPathFactory) -> TestCerts:
     if shutil.which("docker") is None or docker("version", check=False).returncode != 0:
-        pytest.skip("Docker does not answer")
+        skip_for("docker", "Docker does not answer")
     for image in LB_IMAGES.values():
         if docker("image", "inspect", image, check=False).returncode != 0:
             docker("pull", "-q", image)

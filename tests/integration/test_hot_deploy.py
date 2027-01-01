@@ -27,14 +27,14 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-ck: Any = pytest.importorskip("confluent_kafka")
-pytest.importorskip("fastapi")
-
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
+import confluent_kafka as ck
 from fastapi.testclient import TestClient
 from test_kafka_time import _pair, _Run, _wait
 from test_kafka_worker import STATE_TOPIC

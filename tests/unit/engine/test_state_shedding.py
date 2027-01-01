@@ -28,6 +28,7 @@ from patternstudio.runtime import (
     WorkerConfig,
 )
 from patternstudio.runtime.metrics import Metrics
+from tests.skips import skip_for
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -241,9 +242,10 @@ RSS_TEST_BYTES = 1536 * 1024 * 1024
 
 
 def test_estimate_within_20_percent_of_rss() -> None:
-    psutil = pytest.importorskip("psutil")
+    import psutil
+
     if psutil.virtual_memory().available < RSS_TEST_BYTES:
-        pytest.skip("less than 1.5 GB of free memory for 100 000 keys")
+        skip_for("platform", "less than 1.5 GB of free memory for 100 000 keys")
     bench = ROOT / "tests" / "benchmarks" / "memory_estimate_bench.py"
     done = subprocess.run(
         [sys.executable, str(bench), "--keys", "100000", "--json"],

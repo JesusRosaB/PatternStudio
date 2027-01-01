@@ -43,6 +43,7 @@ from patternstudio.api.config_writer import OutcomeUnknown
 from patternstudio.api.replica import Replica
 from patternstudio.api.store import SqliteRuleStore
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
+from tests.skips import skip_for
 
 from .fake_log import BOOTSTRAP, FakeLog
 from .kafka_changes import (
@@ -676,7 +677,9 @@ def released(name: str) -> Any:
             check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
-        pytest.skip("the history of the repository, with tag v2.0.0, is not there")
+        pytest.fail(
+            "the history of the repository, with tag v2.0.0, is not there: git fetch --tags"
+        )
     spec = importlib.util.spec_from_loader(f"released_{name}", loader=None)
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
@@ -957,7 +960,7 @@ def test_a_link_is_followed_before_the_wal_is_looked_at(
     try:
         link.symlink_to(db)
     except OSError:
-        pytest.skip("this system makes no symbolic links for this user")
+        skip_for("platform", "this system makes no symbolic links for this user")
     db.with_name(db.name + "-wal").write_bytes(b"changes")
     opened = config_transfer._opened
 
@@ -1067,7 +1070,7 @@ def not_writable(where: Path) -> Iterator[None]:
             subprocess.run(["icacls", str(where), "/remove:d", sid], check=True)
     else:
         if os.geteuid() == 0:
-            pytest.skip("root writes any directory")
+            skip_for("platform", "root writes any directory")
         where.chmod(0o555)
         try:
             yield

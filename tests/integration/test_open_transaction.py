@@ -24,11 +24,12 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if not os.environ.get("PATTERNSTUDIO_KAFKA"):
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 from cluster import REPLICAS, make_topics
 

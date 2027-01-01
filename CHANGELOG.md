@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.0.0 (unreleased)
+
+This section is not complete yet. It lists the differences in matching from 2.1.0 that the upgrade allows.
+
+### Rules that match differently after the upgrade
+
+- **No coercion between types (R9).** A text is never read as a number, so `"75"` no longer equals `75`, and a
+  number is never searched as text, so `contains "7"` no longer matches `75`. A boolean is not a number: `true` does not equal `1`, and `true > 0` does not hold.
+  `in` compares the members of its list with `==`, not their text, so `5` is in `[5.0]`.
+- **Comparisons need numbers (R10).** `>`, `>=`, `<`, `<=` and `between` need numeric values. A stored rule version
+  with another value never matched anything in 2.1; after the upgrade it is kept and listed as broken, not deployed.
+- **`rate` spans numbers only (R11).** A window no longer keeps an entry for a value that is not a number, so
+  `rate` spans the time between its first and its last numeric entry.
+- **Run bound of upgraded rules (P6).** A repeating step of an upgraded rule without its own `max_run_events`
+  holds up to 1000 events, the default of 3.0, where 2.1 held 200.
+
 ## 2.1.0 (not released yet)
 
 PatternStudio for production: it keeps working, and loses nothing that it confirmed, when one of three machines

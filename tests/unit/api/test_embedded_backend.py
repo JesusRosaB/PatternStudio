@@ -14,6 +14,7 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.store import MemoryRuleStore
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.clock import ManualClock
+from patternstudio.runtime.watermark import EventTimeWatermark
 from tests.rules import window
 
 from ..timing import within
@@ -377,12 +378,16 @@ def test_the_clock_is_read_for_every_event_of_a_batch() -> None:
     assert b.info()["alerts"] == 9
 
 
-def _rate_alerts(events: list[tuple[int, dict[str, Any]]], window: dict[str, Any]) -> int:
+def _rate_alerts(
+    events: list[tuple[int, dict[str, Any]]],
+    window: dict[str, Any],
+    event_time: EventTimeWatermark | None = None,
+) -> int:
     """Alerts of ``rate > 50`` for ``(clock, event)`` pairs."""
     clock = ManualClock(events[0][0])
     pattern = {"kind": "window", "window": window, "field": "v", "agg": "rate"}
     pattern["emit"] = "every_event"  # an alert at each reading of the burst
-    b = EmbeddedBackend(clock=clock)
+    b = EmbeddedBackend(clock=clock, event_time=event_time)
     b.apply_rule(
         Rule.model_validate({"id": "r", "name": "r", "pattern": pattern | {"op": ">", "value": 50}})
     )
@@ -418,17 +423,23 @@ def test_wrong_event_times_do_not_hide_a_burst(window: dict[str, Any], clocks: s
     assert _rate_alerts(events, window) == 499
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="docs/runtime.md, Backlog: in processing time the readings of a batch are a burst",
-)
 @pytest.mark.parametrize("window", RATE_WINDOWS, ids=lambda w: w["type"])
-def test_readings_sent_in_a_batch_are_not_a_burst(window: dict[str, Any]) -> None:
+def test_readings_sent_in_a_batch_are_a_burst_in_processing_time(window: dict[str, Any]) -> None:
     """One reading a second, ten at a time. The timestamps cannot settle it: a batch of one device
-    looks the same as ten devices whose clocks differ by a second and that really send at once."""
+    looks the same as ten devices whose clocks differ by a second and that really send at once.
+    In processing time they are a burst (docs/runtime.md, Backlog)."""
     batch = [(NOW + i, {"v": 1, "timestamp": NOW - 10_000 + i * 1000}) for i in range(10)]
-    assert _rate_alerts(batch, window) == 0
+    assert _rate_alerts(batch, window) == 9
+
+
+@pytest.mark.parametrize("window", RATE_WINDOWS, ids=lambda w: w["type"])
+def test_readings_sent_in_a_batch_are_not_a_burst_in_event_time(window: dict[str, Any]) -> None:
+    """The same batch with event time: the readings keep their seconds, and only a real burst
+    (the same ten readings 10 ms apart) alerts."""
+    batch = [(NOW + i, {"v": 1, "timestamp": NOW - 10_000 + i * 1000}) for i in range(10)]
+    burst = [(NOW + i, {"v": 1, "timestamp": NOW - 10_000 + i * 10}) for i in range(10)]
+    assert _rate_alerts(batch, window, EventTimeWatermark()) == 0
+    assert _rate_alerts(burst, window, EventTimeWatermark()) == 9
 
 
 def test_an_equal_rule_keeps_the_open_windows() -> None:

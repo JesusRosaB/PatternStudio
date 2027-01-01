@@ -96,11 +96,12 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
-ck: Any = pytest.importorskip("confluent_kafka")
-admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
-
+import confluent_kafka as ck
+import confluent_kafka.admin as admin_mod
 from cluster import BROKERS, REPLICAS, make_topics
 from copy_loop import EVENT_ID, CopyLoop, copy_key, event_id
 
@@ -121,7 +122,7 @@ WAIT_S = 600.0
 
 def _needs_kafka() -> None:
     if not BOOTSTRAP:
-        pytest.skip("PATTERNSTUDIO_KAFKA is not set")
+        skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 
 class _Run:

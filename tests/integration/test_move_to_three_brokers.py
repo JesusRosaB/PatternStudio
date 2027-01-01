@@ -38,13 +38,13 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if os.environ.get("PATTERNSTUDIO_MOVE") != "1":
-    pytest.skip("PATTERNSTUDIO_MOVE is not 1", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
-httpx = pytest.importorskip("httpx")
-
+    skip_for("docker", "PATTERNSTUDIO_MOVE is not 1")
+import httpx
 from ha import BOOTSTRAP, REPO, HaStack, docker
 from runtime_stack import RuntimeStack, free_ports, fresh_clone
 

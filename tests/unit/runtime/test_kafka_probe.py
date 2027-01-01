@@ -13,7 +13,8 @@ from patternstudio.runtime.kafka_probe import ask_broker
 def test_asking_about_a_topic_never_creates_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """An admin client is a producer inside, so it creates a missing topic that it asks about: a
     config topic that somebody deleted came back empty, and only because of the probe."""
-    admin = pytest.importorskip("confluent_kafka.admin")
+    from confluent_kafka import admin
+
     asked: list[dict[str, Any]] = []
 
     class Admin:
@@ -38,8 +39,8 @@ def test_the_ends_of_a_reader_leave_out_open_transactions(
 ) -> None:
     """A reader never gets the records of an open transaction: the end that counts for it is the
     last stable offset (4 here), not the high watermark (9)."""
-    kafka = pytest.importorskip("confluent_kafka")
-    admin = pytest.importorskip("confluent_kafka.admin")
+    import confluent_kafka as kafka
+    from confluent_kafka import admin
 
     class Admin:
         def __init__(self, conf: dict[str, Any]) -> None:

@@ -113,9 +113,6 @@ def test_embedded_library_example(tmp_path: Path) -> None:
 
 
 def test_api_quickstart_example(tmp_path: Path) -> None:
-    pytest.importorskip("fastapi")
-    pytest.importorskip("uvicorn")
-    pytest.importorskip("httpx")
     token = secrets.token_hex(16)
     with _embedded_server(tmp_path, token) as url:
         done = _run("api_quickstart.py", tmp_path, PATTERNSTUDIO_URL=url, PATTERNSTUDIO_TOKEN=token)
@@ -133,9 +130,6 @@ def test_api_quickstart_example(tmp_path: Path) -> None:
 
 
 def test_api_quickstart_takes_several_addresses(tmp_path: Path) -> None:
-    pytest.importorskip("fastapi")
-    pytest.importorskip("uvicorn")
-    pytest.importorskip("httpx")
     token = secrets.token_hex(16)
     with socket.create_server(("127.0.0.1", 0)) as closed:
         nobody = f"http://127.0.0.1:{closed.getsockname()[1]}"
@@ -149,7 +143,6 @@ def test_api_quickstart_takes_several_addresses(tmp_path: Path) -> None:
 
 
 def test_api_quickstart_without_a_token_says_what_to_set(tmp_path: Path) -> None:
-    pytest.importorskip("httpx")
     done = _run("api_quickstart.py", tmp_path)
     assert done.returncode == 2 and "PATTERNSTUDIO_TOKEN" in done.stderr
 
@@ -170,7 +163,6 @@ KEY_VALUES = st.one_of(
 def test_the_shared_topic_producer_makes_the_keys_of_the_api(
     event: dict[str, Any], fields: list[str]
 ) -> None:
-    pytest.importorskip("confluent_kafka")
     from examples import shared_topic_producer as example
     from patternstudio.api.kafka_backend import event_key
 
@@ -179,7 +171,6 @@ def test_the_shared_topic_producer_makes_the_keys_of_the_api(
 
 @pytest.mark.parametrize("value", [[1], {"a": 1}, float("inf"), "\ud800"])
 def test_the_shared_topic_producer_refuses_a_key_that_it_cannot_make(value: Any) -> None:
-    pytest.importorskip("confluent_kafka")
     from examples import shared_topic_producer as example
 
     for fields in (["a"], ["a", "b"]):
@@ -188,6 +179,5 @@ def test_the_shared_topic_producer_refuses_a_key_that_it_cannot_make(value: Any)
 
 
 def test_the_shared_topic_producer_says_how_it_is_called(tmp_path: Path) -> None:
-    pytest.importorskip("confluent_kafka")
     done = _run("shared_topic_producer.py", tmp_path)
     assert done.returncode == 2 and "usage:" in done.stderr

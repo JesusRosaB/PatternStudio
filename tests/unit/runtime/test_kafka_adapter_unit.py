@@ -326,10 +326,8 @@ def test_poll_says_which_timestamps_are_append_times() -> None:
 
 
 def test_append_time_type_matches_confluent_kafka_when_installed() -> None:
-    try:
-        import confluent_kafka
-    except ImportError:
-        pytest.skip("confluent_kafka not installed")
+    import confluent_kafka
+
     assert confluent_kafka.TIMESTAMP_LOG_APPEND_TIME == 2
 
 
@@ -410,10 +408,8 @@ TOLERATED_NAMES = (
 
 
 def test_error_code_table_matches_confluent_kafka_when_installed() -> None:
-    try:
-        import confluent_kafka
-    except ImportError:
-        pytest.skip("confluent_kafka not installed")
+    import confluent_kafka
+
     for name, code in KAFKA_ERROR_CODES.items():
         assert getattr(confluent_kafka.KafkaError, name) == code, name
 

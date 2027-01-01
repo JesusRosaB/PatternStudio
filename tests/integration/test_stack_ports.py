@@ -23,11 +23,12 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if os.environ.get("PATTERNSTUDIO_STACK") != "1":
-    pytest.skip("PATTERNSTUDIO_STACK is not 1", allow_module_level=True)
-pytest.importorskip("httpx")
+    skip_for("docker", "PATTERNSTUDIO_STACK is not 1")
 
 import probes
 from runtime_stack import RuntimeStack, free_ports, fresh_clone, new_name
@@ -124,7 +125,7 @@ def _ha_results(stack: Any) -> dict[str, list[Any]]:
 @pytest.mark.parametrize("name", ["runtime", "ha"])
 def test_every_published_port_refuses_strangers(name: str, request: pytest.FixtureRequest) -> None:
     if name == "ha" and os.environ.get("PATTERNSTUDIO_HA") != "1":
-        pytest.skip("PATTERNSTUDIO_HA is not 1")
+        skip_for("docker", "PATTERNSTUDIO_HA is not 1")
     if name == "runtime":
         results = _runtime_results(request.getfixturevalue("runtime"))
     else:

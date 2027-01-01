@@ -15,7 +15,6 @@ machine, so it needs Docker. Both images are fetched if they are not there.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import random
@@ -29,13 +28,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.skips import skip_for, skip_when
+
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-ck: Any = pytest.importorskip("confluent_kafka")
-
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
+import confluent_kafka as ck
 from test_kafka_time import _Run, _wait
 from test_kafka_worker import STATE_TOPIC
 
@@ -65,13 +65,6 @@ DEADLINE_S = 240.0
 APPEND_TIME = {"message.timestamp.type": "LogAppendTime"}
 ARABIC = ("-Duser.language=ar", "-Duser.country=EG")
 """A locale of Java that has digits of its own, which must not get into a key."""
-
-
-def _require(there: bool, what: str) -> None:
-    """Skip without it, or fail with ``PATTERNSTUDIO_NO_SKIPS=1``, as in the jobs of CI."""
-    if not there:
-        no_skips = os.environ.get("PATTERNSTUDIO_NO_SKIPS") == "1"
-        (pytest.fail if no_skips else pytest.skip)(f"{what} is not installed")
 
 
 # ------------------------------------------------------------------------------------ joins
@@ -244,8 +237,8 @@ def test_join_over_three_streams_with_the_owner_killed_between_the_steps(joins: 
     joins.finish()
 
 
-@pytest.mark.skipif(
-    os.environ.get("PATTERNSTUDIO_CLUSTER") != "1", reason="PATTERNSTUDIO_CLUSTER is not 1"
+@skip_when(
+    os.environ.get("PATTERNSTUDIO_CLUSTER") != "1", "docker", "PATTERNSTUDIO_CLUSTER is not 1"
 )
 def test_leader_change_during_a_join(cluster: Cluster, joins: _Joins) -> None:
     """All leaders move after the first step, and one of them dies after the second."""
@@ -298,7 +291,10 @@ def _run_python(_: Path, args: list[str], lines: bytes) -> str:
 
 
 def _run_java(tmp: Path, args: list[str], lines: bytes) -> str:
-    _require(shutil.which("docker") is not None, "Docker")
+    if (
+        shutil.which("docker") is None
+    ):  # a failure with PATTERNSTUDIO_NO_SKIPS=1, as in the jobs of CI
+        skip_for("docker", "Docker is not installed")
     libs = tmp / "libs"
     if not libs.exists():
         container = _checked(["docker", "create", KAFKA_IMAGE]).split()[-1]
@@ -362,7 +358,6 @@ def test_producers_agree_on_the_partition(
 ) -> None:
     """The same 1000 events through the API and the example, keyed by one field and by two: equal
     partitions, keys, headers and events."""
-    _require(importlib.util.find_spec("fastapi") is not None, "fastapi")
     from fastapi.testclient import TestClient
 
     from patternstudio.api.app import create_app

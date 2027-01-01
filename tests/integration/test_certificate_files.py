@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[2]
@@ -38,7 +40,7 @@ def _docker_works() -> bool:
 
 
 if not _docker_works():
-    pytest.skip("Docker is not running", allow_module_level=True)
+    skip_for("docker", "Docker is not running")
 
 from scripts.lab.labels import with_label  # labelled only under the lab runner
 from tests.unit.certs import make_test_certs

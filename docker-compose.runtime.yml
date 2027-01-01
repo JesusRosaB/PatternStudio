@@ -205,6 +205,7 @@ services:
       LOG_DIR: /tmp/logs
       BOOTSTRAP: kafka:9092
       REPLICAS: 1
+      PATTERNSTUDIO_DOCKER_ENGINE: ${PATTERNSTUDIO_DOCKER_ENGINE:-}  # refused below 28 (deploy/ha/init.sh)
       # at most this many workers have something to do; read only when the topic is made, and changing it later
       # mixes up which worker has which key
       EVENT_PARTITIONS: ${PATTERNSTUDIO_EVENT_PARTITIONS:-3}

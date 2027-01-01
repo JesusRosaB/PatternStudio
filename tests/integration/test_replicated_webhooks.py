@@ -26,12 +26,12 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for, skip_when
+
 pytestmark = pytest.mark.integration
 
 if not os.environ.get("PATTERNSTUDIO_KAFKA"):
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
-pytest.importorskip("fastapi")
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 import processes
 from cluster import CLUSTER
@@ -360,7 +360,7 @@ def alone(three_apis: ThreeApis, tmp_path: Path, cut: threading.Event) -> Iterat
             proxy.close()
 
 
-needs_proxy = pytest.mark.skipif(not PROXIED, reason="PATTERNSTUDIO_PROXIED is not set")
+needs_proxy = skip_when(not PROXIED, "docker", "PATTERNSTUDIO_PROXIED is not set")
 
 
 @needs_proxy

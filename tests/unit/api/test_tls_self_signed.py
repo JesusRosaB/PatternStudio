@@ -32,6 +32,7 @@ from patternstudio.api.tls import (
 )
 from patternstudio.sdk.client import Client
 from patternstudio.sdk.errors import ApiConnectionError
+from tests.skips import skip_when
 
 from ..envs import clean_env
 from .conftest import TOKEN
@@ -295,7 +296,7 @@ def test_the_fingerprint_is_that_of_the_file_read_back(
     )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+@skip_when(os.name == "nt", "platform", "POSIX permissions")
 def test_a_kept_key_that_others_can_read_is_made_private(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

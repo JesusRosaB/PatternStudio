@@ -10,6 +10,20 @@
 set -u
 trap 'exit 143' TERM INT
 
+# Docker Engine below 28 lets the other computers of the network segment reach the ports that it publishes on
+# 127.0.0.1 (R22 of 3.0). Compose passes its version in PATTERNSTUDIO_DOCKER_ENGINE when the shell that starts it
+# has it: export PATTERNSTUDIO_DOCKER_ENGINE=$(docker version --format '{{.Server.Version}}'). The same function
+# is in init.sh and check-node.sh (tests/unit/test_docker_version.py)
+docker_engine_ok() {
+  case ${1%%.*} in
+    '' | *[!0-9]*) ;;
+    *) [ "${1%%.*}" -ge 28 ] && return 0 ;;
+  esac
+  echo "PatternStudio needs Docker Engine 28 or later, and this one is '$1': older ones let other computers reach the ports published on 127.0.0.1" >&2
+  return 1
+}
+[ -z "${PATTERNSTUDIO_DOCKER_ENGINE:-}" ] || docker_engine_ok "$PATTERNSTUDIO_DOCKER_ENGINE" || exit 1
+
 CERTS=${CERTS:-/certs}
 DATA=${KAFKA_LOG_DIRS:-/var/lib/kafka/data}
 SYS=${SYS:-/sys}

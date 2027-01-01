@@ -22,6 +22,7 @@ from patternstudio.api.secret_box import (
     load_key_file,
 )
 from patternstudio.api.settings import Settings
+from tests.skips import skip_when
 
 KEY = bytes(range(32))  # dummy keys, only for these tests
 OTHER = bytes(range(100, 132))
@@ -161,7 +162,7 @@ def test_create_key_file_asks_for_mode_600(tmp_path: Path, monkeypatch: pytest.M
     assert modes == [0o600]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+@skip_when(os.name == "nt", "platform", "POSIX permissions")
 def test_a_created_key_file_has_mode_600(tmp_path: Path) -> None:
     path = tmp_path / "a.key"
     create_key_file(path)
@@ -211,7 +212,7 @@ def test_a_key_file_that_others_can_read_gives_a_warning(
     assert KEY.hex() not in caplog.text
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+@skip_when(os.name == "nt", "platform", "POSIX permissions")
 def test_a_key_file_with_mode_600_gives_no_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

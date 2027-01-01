@@ -412,7 +412,6 @@ def test_the_value_of_a_refused_option_is_not_logged(
     check: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """It can be a secret in the wrong place. The client library quotes it."""
-    pytest.importorskip("confluent_kafka")
     options = {"security.protocol": "hunter2"}
     slept: list[float] = []
     if check == "durability":
@@ -455,7 +454,8 @@ def _admin(
     partitions: Mapping[str, list[Sequence[int]] | Exception],
     settings: Mapping[str, Mapping[str, Any] | Exception],
 ) -> list[dict[str, Any]]:
-    module = pytest.importorskip("confluent_kafka.admin")
+    from confluent_kafka import admin as module
+
     made: list[dict[str, Any]] = []
 
     class Admin:

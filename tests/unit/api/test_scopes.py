@@ -23,6 +23,7 @@ from patternstudio.api.scopes import (
     routes_of,
 )
 from patternstudio.api.settings import Settings
+from tests.skips import skip_when
 
 LIMITED = tuple(s for s in SCOPES if s != "admin")
 SECRET = {s: f"fake-{s}-only-secret" for s in SCOPES}
@@ -266,7 +267,7 @@ def test_settings_name_the_variable_of_a_bad_item(tmp_path: Path) -> None:
         Settings(tokens=("a:read:fake-1", "a:write:fake-2"))
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+@skip_when(os.name == "nt", "platform", "POSIX permissions")
 def test_token_file_readable_by_others_warns(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

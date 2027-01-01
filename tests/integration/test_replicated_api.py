@@ -22,12 +22,12 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if not os.environ.get("PATTERNSTUDIO_KAFKA"):
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-pytest.importorskip("confluent_kafka")
-pytest.importorskip("fastapi")
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 import shared_writer as sw
 from replicated import BOOTSTRAP, REPO, TOKEN, Api, ThreeApis, documents, rule, wait

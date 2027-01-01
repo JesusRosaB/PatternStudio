@@ -25,10 +25,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 if os.environ.get("PATTERNSTUDIO_STACK") != "1":
-    pytest.skip("PATTERNSTUDIO_STACK is not 1", allow_module_level=True)
+    skip_for("docker", "PATTERNSTUDIO_STACK is not 1")
 
 from runtime_stack import REPO, RuntimeStack, fresh_clone, new_name
 

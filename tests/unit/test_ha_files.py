@@ -15,6 +15,8 @@ from pathlib import Path, PurePosixPath
 import pytest
 import yaml
 
+from tests.skips import skip_for, skip_when
+
 ROOT = Path(__file__).resolve().parents[2]
 HA = ROOT / "deploy" / "ha"
 COMPOSE = (ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8")
@@ -507,7 +509,7 @@ def _bash() -> str | None:
 
 
 BASH = _bash()
-needs_bash = pytest.mark.skipif(BASH is None, reason="bash is not installed")
+needs_bash = skip_when(BASH is None, "platform", "bash is not installed")
 
 
 def _run(script: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -747,7 +749,7 @@ class Node:
 @pytest.fixture
 def node(tmp_path: Path) -> Node:
     if BASH is None:
-        pytest.skip("bash is not installed")
+        skip_for("platform", "bash is not installed")
     return Node(tmp_path)
 
 
@@ -883,7 +885,7 @@ def test_a_clock_that_cannot_be_read_is_only_a_warning(node: Node) -> None:
     assert done.stdout == "started\n" and "cannot be read" in done.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs symbolic links and names with a colon")
+@skip_when(sys.platform == "win32", "platform", "needs symbolic links and names with a colon")
 @pytest.mark.parametrize("kind, warned", [("SD", True), ("MMC", False)])
 def test_an_sd_card_gives_a_warning_and_an_emmc_does_not(
     node: Node, kind: str, warned: bool

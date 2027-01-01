@@ -82,14 +82,15 @@ from typing import Any
 
 import pytest
 
+from tests.skips import skip_for
+
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
-    pytest.skip("PATTERNSTUDIO_KAFKA is not set", allow_module_level=True)
-ck: Any = pytest.importorskip("confluent_kafka")
-admin_mod: Any = pytest.importorskip("confluent_kafka.admin")
-
+    skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
+import confluent_kafka as ck
+import confluent_kafka.admin as admin_mod
 import shared_writer as sw
 from cluster import REPLICAS, make_topics
 from shared_writer import BARRIER, CALL_S, Call, attempt, must_write, open_writer, write
@@ -408,7 +409,7 @@ def forgetful() -> Iterator[str]:
         yield given
         return
     if shutil.which("docker") is None:
-        pytest.skip("needs docker, or PATTERNSTUDIO_KAFKA_FORGETFUL")
+        skip_for("docker", "needs docker, or PATTERNSTUDIO_KAFKA_FORGETFUL")
     name, port = f"ps-sw-{uuid.uuid4().hex[:8]}", "27192"
     settings = {
         "NODE_ID": "1",

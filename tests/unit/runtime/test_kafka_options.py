@@ -89,7 +89,8 @@ def test_variables_that_kubernetes_adds_are_ignored() -> None:
 
 
 def test_refused_options_are_named_without_their_values() -> None:
-    ck = pytest.importorskip("confluent_kafka")
+    import confluent_kafka as ck
+
     for secret, name, conf in (
         (SECRET, "security.protocol", {"security.protocol": SECRET}),
         (SECRET, "sasl.mechanism", {"security.protocol": "SASL_SSL", "sasl.mechanism": SECRET}),
@@ -207,7 +208,6 @@ def test_takeovers_are_left_out_and_other_fatal_errors_never(
 def test_real_client_logs_through_logging_not_stderr(
     caplog: pytest.LogCaptureFixture, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    pytest.importorskip("confluent_kafka")
     logger = client_logger()
     assert client_logger() is logger and len(logger.filters) == 1
     # port 1 of this machine: nothing listens there, and no name is resolved
@@ -294,7 +294,6 @@ class _KafkaException(Exception):
 
 
 def test_the_real_client_refuses_a_large_record_and_takes_its_position() -> None:
-    pytest.importorskip("confluent_kafka")
     dl = KafkaDeadLetter("127.0.0.1:1", "dead", flush_timeout_s=0.0)
     dl.put(Record("t", 2, 7, b"k", b"x" * 1_000_000, 1234), "why")
     # len(producer) counts events of the client too, such as the refused connection: purge the

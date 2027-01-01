@@ -262,7 +262,6 @@ def test_cli_missing_kafka_extra_exit_3(missing: str, args: list[str], hint: str
     [("SECURITY_PROTOCOL", "security.protocol"), ("ACKS", "PATTERNSTUDIO_KAFKA_ACKS")],
 )
 def test_bad_kafka_options_exit_2_without_their_values(variable: str, shown: str) -> None:
-    pytest.importorskip("confluent_kafka")
     out = subprocess.run(
         [sys.executable, "-m", "patternstudio.api", "serve", "--bootstrap", "127.0.0.1:1"],
         check=False,
@@ -277,7 +276,6 @@ def test_bad_kafka_options_exit_2_without_their_values(variable: str, shown: str
 
 
 def test_a_stop_signal_ends_a_start_that_waits_for_kafka(tmp_path: Path) -> None:
-    pytest.importorskip("confluent_kafka")
     log = tmp_path / "api.log"
     options = ["--port", "0", "--bootstrap", "127.0.0.1:1", "--config-topic", "cfg"]
     with log.open("wb") as out:
@@ -640,7 +638,6 @@ def _check_ended() -> bool:
 def test_topics_that_do_not_survive_a_lost_broker_are_in_the_metrics(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    pytest.importorskip("confluent_kafka")
     topics: list[list[str]] = []
 
     def describe(names: Any) -> ClusterAnswer:
@@ -661,7 +658,6 @@ def test_topics_that_do_not_survive_a_lost_broker_are_in_the_metrics(
 def test_no_answer_about_the_topics_does_not_stop_the_api(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    pytest.importorskip("confluent_kafka")
 
     def describe(names: Any) -> ClusterAnswer:
         raise RuntimeError("no broker")
@@ -674,7 +670,6 @@ def test_no_answer_about_the_topics_does_not_stop_the_api(
 
 
 def test_the_api_does_not_wait_for_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("confluent_kafka")
     asked, release = threading.Event(), threading.Event()
 
     def describe(names: Any) -> ClusterAnswer:

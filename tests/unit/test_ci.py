@@ -3,6 +3,7 @@ and every job that starts containers has a time limit and keeps its logs when it
 
 from __future__ import annotations
 
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 INTEGRATION = ROOT / "tests" / "integration"
 # the jobs that own the files of tests/integration: each file runs in one of them
-OWNERS = ("integration", "integration-tls", "upgrade", "move", "ha-faults", "stack")
+OWNERS = ("integration", "integration-tls", "renewal", "upgrade", "move", "ha-faults", "stack")
 # files that no job of CI runs, only the lab or a person; each with the reason
 MANUAL_ONLY: dict[str, str] = {
     "test_v3_facts.py": "spike of version 3.0; needs the 2.1.0 tag and the HA stack, run by hand",
@@ -94,6 +95,7 @@ def test_the_jobs_of_three_nodes_keep_their_logs_when_they_fail() -> None:
         "integration",
         "integration-tls",
         "integration-kafka4",
+        "renewal",
         "upgrade",
         "move",
         "ha-faults",
@@ -154,3 +156,99 @@ def test_the_parity_tests_run_in_their_own_job_against_2_1_0() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert 'testpaths = ["tests/unit", "tests/integration"]' in pyproject
     assert '"parity: ' in pyproject
+
+
+# ------------------------------------------------------------ R22 and R33 of 3.0
+WORKFLOWS = ROOT / ".github" / "workflows"
+# the jobs that never ran on GitHub in 2.1: they run at each push of the branch of 3.0, and at night
+ON_PUSH_OF_3_0 = ("move", "renewal")
+# the flags with which test_certificate_files.py runs its container: a bind mount inside it (renewal job)
+MOUNT_FLAGS = '"--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined"'
+
+
+def uses_lines() -> list[str]:
+    """What follows ``uses:`` on each line of every workflow, with its comment."""
+    return [
+        line.split("uses:", 1)[1].strip()
+        for path in sorted(WORKFLOWS.glob("*.y*ml"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.lstrip().removeprefix("- ").startswith("uses:")
+    ]
+
+
+def _on() -> dict[str, Any]:
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    loaded = yaml.safe_load(text)
+    on: dict[str, Any] = loaded.get("on", loaded.get(True))  # YAML 1.1 reads the key on as True
+    return on
+
+
+def test_every_action_is_pinned_by_sha() -> None:
+    uses = uses_lines()
+    assert len(uses) >= 6
+    assert [u for u in uses if not re.fullmatch(r"[^@]+@[0-9a-f]{40} # v\S+", u)] == []
+
+
+def test_dependabot_covers_four_ecosystems() -> None:
+    config = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    updates = config["updates"]
+    ecosystems = {u["package-ecosystem"] for u in updates}
+    assert ecosystems == {"github-actions", "docker", "pip", "npm"}
+    for update in updates:
+        assert update["schedule"]["interval"] == "weekly", update
+        groups = update.get("groups", {}).values()
+        assert [g["update-types"] for g in groups] == [["minor", "patch"]], update
+        dirs = update.get("directories") or [update["directory"]]
+        # each directory holds what the ecosystem reads
+        for d in dirs:
+            names = {p.name for p in (ROOT / d.strip("/")).iterdir()}
+            wanted = {
+                "github-actions": lambda n: n == ".github",
+                "docker": lambda n: n.startswith("Dockerfile"),
+                "pip": lambda n: n in {"pyproject.toml", "requirements.txt"},
+                "npm": lambda n: n == "package.json",
+            }[update["package-ecosystem"]]
+            assert any(wanted(n) for n in names), (update["package-ecosystem"], d)
+    dockerfiles = {p.parent for p in ROOT.rglob("Dockerfile*") if "node_modules" not in p.parts}
+    docker = next(u for u in updates if u["package-ecosystem"] == "docker")
+    assert {ROOT / d.strip("/") for d in docker["directories"]} == dockerfiles
+
+
+def test_the_jobs_that_never_ran_run_on_each_push_of_3_0_and_at_night() -> None:
+    on = _on()
+    assert on["push"] is None or "v3.0" in on["push"].get(
+        "branches", ["v3.0"]
+    )  # every branch, or v3.0 named
+    assert on["schedule"] and "workflow_dispatch" in on
+    jobs = _jobs()
+    for name in ON_PUSH_OF_3_0:
+        condition = " ".join(str(jobs[name]["if"]).split())
+        assert "github.event_name == 'schedule'" in condition, name
+        assert "github.event_name == 'workflow_dispatch'" in condition, name
+        assert "(github.event_name == 'push' && github.ref == 'refs/heads/v3.0')" in condition, name
+
+
+def test_the_certificate_files_run_in_the_renewal_job_with_a_mount_inside_the_container() -> None:
+    jobs = _jobs()
+    assert _integration_files(jobs["renewal"]) == {
+        "test_certificate_files.py",
+        "test_certificate_renewal.py",
+    }
+    assert "test_certificate_files.py" not in _integration_files(jobs["integration"])
+    assert "test_certificate_renewal.py" not in _integration_files(jobs["integration-tls"])
+    source = (INTEGRATION / "test_certificate_files.py").read_text(encoding="utf-8")
+    assert (
+        MOUNT_FLAGS in source
+    )  # a runner of GitHub allows them: the job has no step of its own for that
+
+
+def test_the_jobs_of_the_unit_tests_have_the_tags() -> None:
+    """tests/unit/api/test_config_transfer.py reads modules of v2.0.0, and fails without the tag: it never skips."""
+    jobs = _jobs()
+    for name, job in jobs.items():
+        if not any(re.search(r"\bpytest tests/unit\b", run) for run in _runs(job)):
+            continue
+        checkout = next(
+            s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
+        )
+        assert checkout["with"]["fetch-depth"] == 0 and checkout["with"]["fetch-tags"] is True, name

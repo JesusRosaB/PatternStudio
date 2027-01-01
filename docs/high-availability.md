@@ -49,7 +49,10 @@ nodes in containers that run Docker.
 ## What you need
 
 - **Three machines** in one private network, each with a fixed IPv4 address or a name that the others can resolve, at least 4 GB of memory, and a
-  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The four services have memory limits of 2.2 GB in all
+  64-bit Linux with Docker Engine 28 or later and the Compose plugin 2.24 or newer: older engines let the computers of the same
+  network segment reach ports published on `127.0.0.1`. Kafka and `init` refuse an older engine when Compose passes its version:
+  `export PATTERNSTUDIO_DOCKER_ENGINE=$(docker version --format '{{.Server.Version}}')` before `docker compose`, or the same
+  variable in the env file (a container cannot ask Docker itself). The four services have memory limits of 2.2 GB in all
   (the router 192 MB), and limits of processes, threads included (`pids_limit`: Kafka 1024, a worker 1024, the router 512, the API
   2048). These are estimates of a few times the peak (about 500 threads for the API during a change of leader), not yet measured on
   real machines.
