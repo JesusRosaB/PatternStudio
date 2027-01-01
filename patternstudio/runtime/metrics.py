@@ -42,6 +42,9 @@ job of the deployment layer (Plan 3 Task 7).
   if the container has one);
 * ``partitions_owned``, ``partitions_pending`` (owned, runtime missing: failed assignment or
   backoff), ``partitions_backing_off``, ``rules``, ``rules_rejected``;
+* ``routed_held``: copies of routed topics held back until every source partition is past them
+  (:mod:`patternstudio.runtime.routed_order`; the counters ``routed_forced``, ``routed_late`` and
+  ``routed_without_source`` say what was run out of that order or refused);
 * ``partitions_broker_time`` (they take the time from the append times of their log) and
   ``partitions_create_time`` (their last record had no append time: the worker's clock is used, or,
   if the partition was in broker time, its time stands still). Both are 0 with an event-time policy;
@@ -59,7 +62,8 @@ job of the deployment layer (Plan 3 Task 7).
 :meth:`Metrics.from_router` builds the registry of a :class:`~patternstudio.runtime.router.Router`
 (R28): the counters ``router_copied``, ``router_transactions``, ``router_aborts``,
 ``router_producers_replaced``, ``router_dead_lettered``, ``router_dead_letter_failures``,
-``router_time_markers_skipped``, ``router_older_than_route``, ``router_consumer_errors`` and
+``router_time_markers_skipped``, ``router_older_than_route``, ``router_consumer_errors``,
+``router_progress_records`` and
 ``router_route_records_invalid`` (label ``reason``), the gauges ``router_routes``,
 ``router_dead_letter_delivered`` and ``router_dead_letter_undelivered`` (of the dead-letter
 producer) and ``router_lag`` (labels ``topic``,
@@ -170,6 +174,11 @@ _HELP: dict[str, str] = {
     "router_dead_letter_delivered": "Refused records that the dead-letter topic confirmed.",
     "router_dead_letter_undelivered": "Refused records that the dead-letter topic lost.",
     "router_lag": "Log end offset of a route source partition minus the position of the router.",
+    "router_progress_records": "Progress records written into routed partitions.",
+    "routed_forced": "Copies of routed topics run early: they waited too long.",
+    "routed_late": "Copies of routed topics that came after a later copy ran: run at once.",
+    "routed_without_source": "Records of routed topics without a source header: dead-lettered.",
+    "routed_held": "Copies of routed topics held back until every source is past them.",
 }
 
 
@@ -320,6 +329,7 @@ class Metrics:
             if memory.limit is not None:
                 m.set_gauge("process_memory_limit_bytes", memory.limit)
         m.set_gauge("rules", len(worker.rules))
+        m.set_gauge("routed_held", worker.routed_held())
         m.set_gauge("rules_rejected", len(worker.rejected_rules()))
         for attr, prefix_ in (
             ("source", "source_"),

@@ -158,6 +158,7 @@ class RoutedTopics:
         self._source = source
         self._meta: Meta | None = None
         self._topics: frozenset[str] = frozenset()
+        self._sources: dict[str, tuple[str, ...]] = {}
 
     @property
     def topics(self) -> frozenset[str]:
@@ -175,7 +176,13 @@ class RoutedTopics:
         topics = frozenset(routes) if meta is not None else frozenset()
         changed = (topics != self._topics, meta != self._meta)
         self._topics, self._meta = topics, meta
+        self._sources = {t: tuple(sorted(r.sources)) for t, r in routes.items()}
         return changed
+
+    def sources(self, topic: str) -> tuple[str, ...]:
+        """The source topics of the route of a routed topic, as of the last :meth:`refresh`; none
+        once its route is gone."""
+        return self._sources.get(topic, ())
 
     def home(self, rule: Rule) -> str | None:
         """The routed topic on whose partitions ``rule`` runs, or ``None``: the events topics."""

@@ -448,8 +448,8 @@ def _allowed(user: str) -> set[tuple[str, str, str]]:
 def test_one_router_on_each_machine() -> None:
     """R28: the three machines run this file, so three routers of one group, each with an id of its own: one that
     starts again settles its open transaction at once, and the brokers abort one that a paused router holds after
-    10 s. The router reads the events and the routes (the config topic), and writes the routed topics, the
-    prefix only, and its dead letters."""
+    10 s; another router takes the sources of a lost one after 10 s, as a worker does. The router reads the events
+    and the routes (the config topic), and writes the routed topics, the prefix only, and its dead letters."""
     router = _service("router")
     command = re.findall(r"^      - (\S+)", router, re.MULTILINE)
     assert command[0] == "route" and f"--bootstrap={THREE}" in command
@@ -457,6 +457,7 @@ def test_one_router_on_each_machine() -> None:
     assert "--group=patternstudio-router" in command
     assert "--instance-id=node${PATTERNSTUDIO_NODE:?}" in command
     assert "--transaction-timeout-ms=10000" in command
+    assert "--consumer-config=session.timeout.ms=10000" in command  # a takeover as fast
     assert "--dead-letter-topic=patternstudio.dead-letter" in command
     assert "replicas:" not in router and "--scale" not in router  # one per machine
     assert ":9100/healthz" in router and "    restart: unless-stopped\n" in router
@@ -480,13 +481,13 @@ def test_one_router_on_each_machine() -> None:
 
 
 def test_the_workers_read_the_routed_topics() -> None:
-    """``--routed-events``: the routes of the config topic, and the routed topics, where the workers also write
-    their time markers. Only the API makes them."""
+    """``--routed-events``: the routes of the config topic, and the routed topics, which only the routers write (the
+    workers take their time from the progress records of the routers). Only the API makes them."""
     for user in ("worker", "worker-extra"):
         allowed = _allowed(user)
         assert {("Read", "topic prefix", "patternstudio.routed."),
-                ("Write", "topic prefix", "patternstudio.routed."),
                 ("Read", "topic", "patternstudio.config")} <= allowed  # fmt: skip
+        assert ("Write", "topic prefix", "patternstudio.routed.") not in allowed
         assert ("Write", "topic", "patternstudio.config") not in allowed
     creators = [
         line for line in INIT.splitlines() if "Create" in line and line.startswith("allow ")

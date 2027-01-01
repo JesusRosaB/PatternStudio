@@ -153,10 +153,10 @@ allow worker,worker-extra Read --group patternstudio-worker
 allow worker,worker-extra Describe --group patternstudio-rules- --resource-pattern-type prefixed
 allow worker,worker-extra Describe --group patternstudio-worker-state-reader- --resource-pattern-type prefixed
 allow worker,worker-extra Write --transactional-id patternstudio-worker-state- --resource-pattern-type prefixed
-# --routed-events: the routes and ["meta"] of the config topic, and the routed topics, with their time markers (R28)
+# --routed-events: the routes and ["meta"] of the config topic, and the routed topics, which only the routers write (R28)
 allow worker,worker-extra Read,DescribeConfigs --topic $topic.config
 allow worker,worker-extra Describe --group patternstudio-config- --resource-pattern-type prefixed
-allow worker,worker-extra Read,Write --topic $topic.routed. --resource-pattern-type prefixed
+allow worker,worker-extra Read --topic $topic.routed. --resource-pattern-type prefixed
 allow api Read,Write,DescribeConfigs --topic $topic.rules --topic $topic.config --topic $topic.webhooks
 allow api Write,DescribeConfigs --topic $topic.events
 allow api Read,DescribeConfigs --topic $topic.alerts

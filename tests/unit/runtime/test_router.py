@@ -24,6 +24,7 @@ from patternstudio.runtime.__main__ import EXIT_USAGE, build_parser, run_router
 from patternstudio.runtime.deadletter import MemoryDeadLetter
 from patternstudio.runtime.kafka import OFFSET_BEGINNING, _TopicPartition
 from patternstudio.runtime.metrics import Metrics
+from patternstudio.runtime.routed_order import PROGRESS_HEADER, SOURCE_HEADER
 from patternstudio.runtime.router import (
     ROUTE_COPY_FAILED,
     ROUTE_KEY_MISSING,
@@ -116,6 +117,7 @@ class Out:
     key: bytes
     value: bytes
     headers: dict[str, bytes | None]
+    partition: int | None = None
 
 
 @dataclass
@@ -128,6 +130,8 @@ class Cluster:
     on_fail: dict[str, Callable[[], None]] = field(default_factory=dict)
     on_consume: Callable[[], None] | None = None
     """Called once at the end of the next poll: a rebalance in it."""
+    low: dict[tuple[str, int], int] = field(default_factory=dict)
+    """The first offset of a partition, where it is not 0 (records deleted)."""
     refused_values: set[bytes] = field(default_factory=set)
     """Values that the broker refuses at delivery (MSG_SIZE_TOO_LARGE)."""
     producers: list[FakeProducer] = field(default_factory=list)
@@ -161,7 +165,19 @@ class Cluster:
             raise KafkaExc(error)
 
     def copies(self, topic: str | None = None) -> list[Out]:
-        return [o for o in self.out if topic is None or o.topic == topic]
+        return [
+            o
+            for o in self.out
+            if (topic is None or o.topic == topic) and PROGRESS_HEADER not in o.headers
+        ]
+
+    def progress(self, topic: str | None = None) -> list[tuple[int | None, dict[str, Any]]]:
+        """The progress records committed: (partition, the JSON of the header)."""
+        return [
+            (o.partition, json.loads(o.headers[PROGRESS_HEADER] or b""))
+            for o in self.out
+            if (topic is None or o.topic == topic) and PROGRESS_HEADER in o.headers
+        ]
 
 
 class FakeProducer:
@@ -188,10 +204,11 @@ class FakeProducer:
         key: bytes | None = None,
         headers: list[tuple[str, bytes | None]] | None = None,
         on_delivery: Any = None,
+        partition: int | None = None,
     ) -> None:
         self.cluster.calls.append("produce")
         self.cluster.raise_if("produce")
-        out = Out(topic, key or b"", value or b"", dict(headers or []))
+        out = Out(topic, key or b"", value or b"", dict(headers or []), partition)
         assert len(out.headers) == len(headers or []), "a header is repeated"
         self.pending.append((out, on_delivery))
 
@@ -231,6 +248,15 @@ class FakeProducer:
         self.cluster.calls.append("abort")
         self.cluster.raise_if("abort")
         self.pending, self.offsets = [], []
+
+
+@dataclass
+class _Meta:
+    """A topic of the metadata (``partitions``, ``error``), or the metadata (``topics``)."""
+
+    partitions: dict[int, None]
+    error: Any
+    topics: dict[str, Any] = field(default_factory=dict)
 
 
 class FakeConsumer:
@@ -311,7 +337,18 @@ class FakeConsumer:
     def get_watermark_offsets(
         self, partition: Any, timeout: float | None = None, cached: bool = False
     ) -> tuple[int, int]:
-        return 0, len(self.cluster.logs.get((partition.topic, partition.partition), []))
+        where = (partition.topic, partition.partition)
+        if cached and self.positions.get(where, 0) < 0:
+            return NO_OFFSET, NO_OFFSET  # as librdkafka before a fetch
+        log = self.cluster.logs.get(where, [])
+        return self.cluster.low.get(where, 0), len(log)
+
+    def list_topics(self, topic: str, timeout: float = -1) -> Any:
+        self.cluster.calls.append("list_topics")
+        self.cluster.raise_if("list_topics")
+        n = sum(1 for t, _ in self.cluster.logs if t == topic)
+        found = {topic: _Meta(dict.fromkeys(range(n)), None)} if n else {}
+        return _Meta(found, None, topics=found)
 
     def close(self) -> None:
         self.closed = True
@@ -391,6 +428,7 @@ def _router(
     dead: Any = None,
     **kw: Any,
 ) -> Router:
+    kw.setdefault("progress_every_s", None)  # the tests of progress give it
     return Router(
         {"bootstrap.servers": "fake:9092"},
         CONFIG,
@@ -884,6 +922,192 @@ def test_a_shorter_transaction_timeout() -> None:
     assert cluster.producers[0].conf["transaction.timeout.ms"] == 10_000
 
 
+def test_consumer_config_is_given_to_the_consumer_only() -> None:
+    """The HA stack sets a 10 s session so that another router takes over as fast as a worker."""
+    cluster = Cluster()
+    _opened(cluster, consumer_config={"session.timeout.ms": "10000"})
+    assert cluster.consumers[0].conf["session.timeout.ms"] == "10000"
+    assert "session.timeout.ms" not in cluster.producers[0].conf
+
+
+# -- source and progress (the order of routed copies) -----------------------------------------
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _progressing(cluster: Cluster, wall: float, **kw: Any) -> tuple[Router, Config, Clock, str]:
+    clock = Clock()
+    router, config = _opened(
+        cluster, monotonic=clock, wall=lambda: wall, progress_every_s=0.2, **kw
+    )
+    topic = config.route(("payments",), ("user",))
+    cluster.topic(topic, 2)
+    return router, config, clock, topic
+
+
+def test_a_copy_carries_its_source_partition_offset_and_time() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.write("payments", {"user": "u2"}, ts=777)
+    _steps(router)
+    assert [o.headers[SOURCE_HEADER] for o in cluster.copies()] == [
+        b"payments:0:0:1000",
+        b"payments:0:1:777",
+    ]
+
+
+def test_a_forged_source_header_is_replaced() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"}, headers=[(SOURCE_HEADER, b"x:0:0:1")])
+    _steps(router)
+    [out] = cluster.copies()
+    assert out.headers[SOURCE_HEADER] == b"payments:0:0:1000"
+
+
+def test_progress_goes_to_every_routed_partition_with_the_bounds_of_the_sources() -> None:
+    cluster = Cluster()
+    cluster.topic("payments", 2)
+    router, _, clock, topic = _progressing(cluster, wall=0.5)  # heartbeats below the copies
+    cluster.write("payments", {"user": "u1"})
+    cluster.write("payments", {"user": "u2"})
+    _steps(router)
+    assert cluster.progress() == []  # not due yet
+    clock.now = 0.3
+    router.step()
+    want = {"s": {"payments:0": [1001, 2], "payments:1": [-500, 0]}, "n": {"payments": 2}}
+    assert cluster.progress(topic) == [(0, want), (1, want)]
+    assert router.metrics["router_progress_records"] == 2
+    [copy] = cluster.copies()[:1]
+    assert copy.partition is None  # copies go by key
+
+
+def test_a_caught_up_source_partition_is_bounded_by_the_wall_time_less_the_margin() -> None:
+    cluster = Cluster()
+    router, _, clock, topic = _progressing(cluster, wall=100.0, progress_margin_ms=2500)
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    clock.now = 0.3
+    router.step()
+    [(_, got), _] = cluster.progress(topic)
+    assert got["s"] == {"payments:0": [97_500, 1]}
+
+
+def test_a_source_partition_with_records_still_to_copy_has_no_heartbeat() -> None:
+    cluster = Cluster()
+    cluster.topic("payments", 2)
+    router, _, clock, topic = _progressing(cluster, wall=100.0, batch=1)
+    for n in range(10):
+        cluster.write("payments", {"user": f"u{n}"})
+    cluster.write("payments", {"user": "v"}, partition=1)
+    router.step()
+    clock.now = 0.3
+    router.step()
+    got = cluster.progress(topic)[-1][1]["s"]
+    assert "payments:1" not in got  # never copied, not caught up
+    ts, nxt = got["payments:0"]
+    assert (ts, nxt) == (1000 + nxt - 1, nxt) and nxt < 10  # its copies, not a heartbeat
+
+
+def test_a_source_partition_not_fetched_yet_is_bounded_from_its_committed_offset_or_start() -> None:
+    """Before its first fetch librdkafka knows neither the position of a partition (-1001) nor
+    its end: the router asks the committed offset and the end. An empty partition is never
+    fetched with anything, and must not hold back the routed rules for ever."""
+    cluster = Cluster()
+    cluster.topic("payments", 3)
+    router, _, clock, topic = _progressing(cluster, wall=100.0)
+    cluster.write("payments", {"user": "u1"})
+    cluster.write("payments", {"user": "u2"}, partition=1)
+    cluster.write("payments", {"user": "u3"}, partition=2)
+    cluster.committed[("payments", 1)] = 1
+    cluster.low[("payments", 2)] = 1  # deleted: it starts after it
+    _steps(router)
+    consumer = cluster.consumers[0]
+    for p in (1, 2):
+        consumer.positions[("payments", p)] = NO_OFFSET
+    clock.now = 0.3
+    router.step()
+    got = cluster.progress(topic)[-1][1]["s"]
+    assert got == {
+        "payments:0": [99_000, 1],
+        "payments:1": [99_000, 1],
+        "payments:2": [99_000, 1],
+    }
+    cluster.write("payments", {"user": "u4"}, partition=1)  # not copied yet
+    clock.now = 0.6
+    consumer.positions[("payments", 1)] = NO_OFFSET
+    cluster.calls.clear()
+    router._progress(router.table.routes())  # as a step would, without reading first
+    got = cluster.progress(topic)[-1][1]["s"]
+    assert "payments:1" not in got
+
+
+def test_the_ends_are_asked_by_a_client_of_their_own_that_reads_uncommitted() -> None:
+    """The consumer would ask after its fetch, which waits at each broker; an open transaction of
+    a source holds records older than the clock of the router, so its end counts."""
+    cluster = Cluster()
+    router, _, clock, _ = _progressing(cluster, wall=100.0)
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    clock.now = 0.3
+    router.step()
+    main, ends = cluster.consumers
+    assert (ends.conf["group.id"], ends.conf["isolation.level"]) == (
+        main.conf["group.id"],
+        "read_uncommitted",
+    )
+    assert ends.subscriptions == []  # never joins
+    router.close()
+    assert ends.closed and main.closed
+
+
+def test_an_aborted_batch_gives_no_bound() -> None:
+    cluster = Cluster()
+    router, _, clock, topic = _progressing(cluster, wall=0.5)
+    cluster.write("payments", {"user": "u1"}, ts=5000)
+    cluster.fail["commit"] = [Err("_FENCED", abort=True)]
+    router.step()
+    assert cluster.copies() == [] and "abort" in cluster.calls
+    assert router._copied == {}
+    _steps(router)
+    clock.now = 0.3
+    router.step()
+    [(_, got), _] = cluster.progress(topic)
+    assert got["s"] == {"payments:0": [5000, 1]}
+
+
+def test_no_progress_while_the_partitions_of_a_source_are_unknown() -> None:
+    cluster = Cluster()
+    router, _, clock, _ = _progressing(cluster, wall=0.5)
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    cluster.fail["list_topics"] = [Err("_TRANSPORT")] * 4
+    clock.now = 0.3
+    router.step()
+    assert cluster.progress() == []
+
+
+def test_a_failed_progress_transaction_is_aborted_and_counted_nowhere() -> None:
+    cluster = Cluster()
+    router, _, clock, _ = _progressing(cluster, wall=0.5)
+    cluster.write("payments", {"user": "u1"})
+    _steps(router)
+    clock.now = 0.3
+    cluster.fail["commit"] = [Err("_TIMED_OUT", abort=True)]
+    router.step()
+    assert cluster.progress() == [] and router.metrics["router_progress_records"] == 0
+    assert "abort" in cluster.calls
+
+
 # -- metrics and health -----------------------------------------------------------------------
 
 
@@ -1182,11 +1406,20 @@ def test_route_command_builds_the_router(tmp_path: Path) -> None:
     argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c", "--group", "g"]
     argv += ["--rules-public-key", str(_public_key(tmp_path, 0)), "--watchdog-s", "0"]
     argv += ["--instance-id", "node1", "--transaction-timeout-ms", "10000"]
+    argv += ["--consumer-config", "session.timeout.ms=10000", "--progress-margin-ms", "2500"]
     assert run_router(build_parser().parse_args(argv), router_factory=factory) == 0
     assert made["ran"] and (made["topic"], made["group"]) == ("c", "g")
     assert made["client_config"]["bootstrap.servers"] == "b:9092"
+    assert "session.timeout.ms" not in made["client_config"]  # only the consumer's
     assert len(made["public_keys"]) == 1
     assert (made["instance"], made["transaction_timeout_ms"]) == ("node1", 10_000)
+    assert made["consumer_config"] == {"session.timeout.ms": "10000"}
+    assert made["progress_margin_ms"] == 2500
+
+
+def test_route_command_progress_margin_defaults_to_a_second() -> None:
+    args = build_parser().parse_args(["route", "--bootstrap", "b", "--config-topic", "c"])
+    assert (args.progress_margin_ms, args.consumer_config) == (1000, None)
 
 
 def _no_router(*args: Any, **kw: Any) -> Any:

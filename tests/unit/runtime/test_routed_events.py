@@ -1,7 +1,8 @@
 """Workers on routed topics (R28): ``--routed-events`` reads the routed topics of the routes of the
-config topic as shared topics, a routed rule runs there and nowhere else, and time markers keep its
-absences on time. The router and its copies are in ``test_router.py``; here the copies are written
-into the routed topic by hand, as the router writes them (the stream header and the event id)."""
+config topic as shared topics, a routed rule runs there and nowhere else, and on the time of the
+sources, in their order (:mod:`patternstudio.runtime.routed_order`). The router and its copies are
+in ``test_router.py``; here the copies and the progress records are written into the routed topic by
+hand, as the router writes them (the stream, the event id and the source of each copy)."""
 
 from __future__ import annotations
 
@@ -26,6 +27,12 @@ from patternstudio.runtime import (
 from patternstudio.runtime.__main__ import build_parser
 from patternstudio.runtime.contracts import Headers
 from patternstudio.runtime.event_dedup import EVENT_ID_HEADER
+from patternstudio.runtime.routed_order import (
+    PROGRESS_HEADER,
+    SOURCE_HEADER,
+    encode_progress,
+    encode_source,
+)
 from patternstudio.runtime.router import RouteTable
 from patternstudio.runtime.streams import STREAM_HEADER, SharedTopic
 from patternstudio.runtime.topics import RoutedTopics
@@ -54,7 +61,7 @@ def _join(rule_id: str, key: str = "user") -> Rule:
 
 
 def _absence(rule_id: str) -> Rule:
-    """A payment that does not follow an order of the same user within 10 s."""
+    """An order that no payment of the same user follows within 10 s."""
     steps = [_on("default"), {**_on("payments"), "mode": "not"}]
     pattern = {"kind": "sequence", "within_ms": 10_000, "steps": steps}
     return _rule(rule_id, pattern, partition_by=["user"])
@@ -76,8 +83,12 @@ class _World:
         routed: bool = True,
         meta: bool = True,
         topics: dict[str, str] | None = None,
+        progress: bool = True,
+        max_wait_ms: int = 300_000,
     ) -> None:
         self.topics = topics or {}
+        self.progressing = progress  # as the routers do: progress records at each ``at``
+        self.max_wait_ms = max_wait_ms
         self.broker = MemoryBroker({EVENTS: 2, "payments": 1, BY_USER: 2, BY_CARD: 1})
         self.table = RouteTable(CONFIG)
         self.offset = 0
@@ -107,7 +118,11 @@ class _World:
             self.sink,
             self.store,
             self.clock,
-            WorkerConfig(topics=self.topics, shared_topics={EVENTS: SharedTopic()}),
+            WorkerConfig(
+                topics=self.topics,
+                shared_topics={EVENTS: SharedTopic()},
+                routed_max_wait_ms=self.max_wait_ms,
+            ),
             marker_writer=(
                 MemoryMarkerWriter(self.broker, self.clock.now_ms) if self.markers else None
             ),
@@ -136,15 +151,39 @@ class _World:
         value = json.dumps(event).encode()
         self.broker.produce(topic, key, value, T0 + at, append_time=True, headers=headers)
 
-    def copy(self, stream: str, at: int, n: int, topic: str = BY_USER, **event: Any) -> None:
-        """A copy of event ``n`` of a source, as the router writes it into ``topic``."""
+    def copy(
+        self, stream: str, at: int, n: int, topic: str = BY_USER, src: int = 0, **event: Any
+    ) -> None:
+        """A copy of event ``n`` (the offset in partition ``src`` of its source) appended ``at``
+        ms after T0 in the source, as the router writes it into ``topic``, later."""
+        source = "payments" if stream == "payments" else EVENTS
         headers: Headers = (
             (STREAM_HEADER, stream.encode()),
-            (EVENT_ID_HEADER, f"route:{EVENTS}:0:{n}".encode()),
+            (EVENT_ID_HEADER, f"route:{source}:{src}:{n}".encode()),
+            (SOURCE_HEADER, encode_source(source, src, n, T0 + at)),
         )
         key = json.dumps([event["user"]]).encode()
         value = json.dumps(event).encode()
-        self.broker.produce(topic, key, value, T0 + at, append_time=True, headers=headers)
+        self.broker.produce(topic, key, value, T0 + at + 5, append_time=True, headers=headers)
+
+    def progress(self, ms: int, topic: str = BY_USER, **only: int) -> None:
+        """Progress records of the routers in every partition of ``topic``: every source
+        partition is past ``ms`` after T0, or, with ``only``, those named ``<topic>_<p>``."""
+        bounds = {(EVENTS, 0): (T0 + ms, 10**6), (EVENTS, 1): (T0 + ms, 10**6)}
+        bounds[("payments", 0)] = (T0 + ms, 10**6)
+        if only:
+            names = {
+                "events_0": (EVENTS, 0),
+                "events_1": (EVENTS, 1),
+                "payments_0": ("payments", 0),
+            }
+            bounds = {names[n]: bounds[names[n]] for n in only}
+        value = encode_progress(bounds, {EVENTS: 2, "payments": 1})
+        for p in range(self.broker.partitions(topic)):
+            self.broker.produce(
+                topic, None, b"", T0 + ms, partition=p, append_time=True,
+                headers=((PROGRESS_HEADER, value),),
+            )  # fmt: skip
 
     def both(self, stream: str, at: int, n: int, **event: Any) -> None:
         """An event in its source and its copy in the routed topic of users."""
@@ -153,6 +192,9 @@ class _World:
 
     def at(self, ms: int) -> None:
         self.clock.set(T0 + ms)
+        if self.progressing:
+            for topic in (BY_USER, BY_CARD):
+                self.progress(ms, topic)
 
     def run(self) -> None:
         for _ in range(50):
@@ -224,8 +266,9 @@ def test_without_the_option_every_rule_runs_on_the_events_topic() -> None:
 
 
 def test_absence_on_a_quiet_routed_partition_fires() -> None:
-    """In broker time only a record moves a partition: the worker writes a time marker into the
-    quiet routed partition, and the absence alerts although nothing else comes."""
+    """Nothing but the progress of the sources comes: it moves the time of the routed partition,
+    and the absence alerts. The worker writes no time marker there: its time is that of the
+    sources."""
     world = _World(_absence("late"))
     world.route(BY_USER, "late")
     world.run()
@@ -236,14 +279,13 @@ def test_absence_on_a_quiet_routed_partition_fires() -> None:
         world.at(second * 1000)
         world.run()
     assert world.fired("late") == [("u1",)]
-    assert world.worker.metrics["time_markers_written"] >= 1
-    tp = next(tp for tp, rt in world.worker.partition_runtimes.items() if rt.clock is not None)
-    assert tp[0] == BY_USER
+    assert world.worker.metrics["time_markers_written"] == 0
 
 
-def test_without_markers_the_absence_waits_for_the_next_record() -> None:
-    """The same without a marker writer: proof that the marker made it fire."""
-    world = _World(_absence("late"), markers=False)
+def test_without_progress_a_routed_partition_waits() -> None:
+    """The same without progress records: a source partition may still send an older payment, so
+    the order is held back and no time passes. Proof that the progress made the absence fire."""
+    world = _World(_absence("late"), progress=False)
     world.route(BY_USER, "late")
     world.run()
     world.copy("default", 0, 0, user="u1")
@@ -251,6 +293,96 @@ def test_without_markers_the_absence_waits_for_the_next_record() -> None:
         world.at(second * 1000)
         world.run()
     assert world.fired("late") == []
+    assert world.worker.routed_held() == 1
+
+
+def test_copies_run_in_the_order_of_their_sources() -> None:
+    """A router that catches up copies one source after the other: the payment is copied before
+    the order that came first. The join sees them in the order of the sources."""
+    world = _World(_join("joined"), progress=False)
+    world.route(BY_USER, "joined")
+    world.run()
+    world.copy("payments", 200, 0, user="u1")
+    world.copy("default", 100, 0, user="u1")
+    world.run()
+    assert world.fired("joined") == []  # not before every source is past them
+    world.progress(300)
+    world.run()
+    assert world.fired("joined") == [("u1",)]
+
+
+def test_an_absence_does_not_fire_while_a_router_stands_still() -> None:
+    """The order, then a long pause of the routers, then the payment that came 5 s after the order:
+    copy time would say 60 s; the time of the sources says 5 s, and nothing fires."""
+    world = _World(_absence("late"), progress=False)
+    world.route(BY_USER, "late")
+    world.run()
+    world.copy("default", 0, 0, user="u1")
+    world.progress(1000)
+    world.run()
+    for second in range(2, 61):  # the routers stand still: nothing new in the routed topic
+        world.clock.set(T0 + second * 1000)
+        world.run()
+    world.copy("payments", 5000, 0, user="u1")
+    world.progress(70_000)
+    world.run()
+    assert world.fired("late") == []
+
+
+def test_one_source_partition_without_progress_holds_the_others_back() -> None:
+    world = _World(_join("joined"), progress=False)
+    world.route(BY_USER, "joined")
+    world.run()
+    world.copy("default", 100, 0, user="u1")
+    world.copy("payments", 200, 0, user="u1")
+    world.progress(300, events_0=1, payments_0=1)  # partition 1 of the events: nothing yet
+    world.run()
+    assert world.fired("joined") == []
+    world.progress(300, events_1=1)
+    world.run()
+    assert world.fired("joined") == [("u1",)]
+
+
+def test_held_copies_are_read_again_after_a_restart_and_run_once() -> None:
+    """The saved offset of a routed partition is that of its oldest held copy; a copy that ran
+    before the save is passed over when it is read again (``u2`` and ``u4`` share a partition)."""
+    world = _World(_join("joined"), _absence("late"), progress=False)
+    world.route(BY_USER, "joined", "late")
+    world.run()
+    world.copy("default", 150, 1, user="u4")  # copied first, though later in its source
+    world.copy("default", 100, 0, user="u2")
+    world.progress(120)  # u2's order runs, u4's is held: the save is from u4's copy on
+    world.run()
+    world.copy("payments", 200, 0, user="u4")
+    world.run()
+    for tp in list(world.worker.partition_runtimes):
+        world.worker._checkpoint(tp)
+    world.broker.leave("g", f"w{world.lives}", graceful=False)  # killed after its last save
+    world.start()  # a new worker of the group: from the snapshots
+    world.run()
+    world.progress(30_000)
+    world.run()
+    assert sorted(world.fired("joined")) == [("u4",)]
+    assert sorted(world.fired("late")) == [("u2",)]  # once, though u2 was read again
+    orders = [rt.routed for rt in world.worker.partition_runtimes.values() if rt.routed]
+    assert sum(order.passed for order in orders) == 1
+
+
+def test_a_copy_that_waited_too_long_runs_out_of_order() -> None:
+    """No router says anything about the other sources: after the longest wait the copy runs,
+    counted; an older copy that comes after it is late, and runs at once."""
+    world = _World(_join("joined"), progress=False, max_wait_ms=10_000)
+    world.route(BY_USER, "joined")
+    world.run()
+    world.copy("payments", 200, 0, user="u1")
+    world.run()
+    world.clock.set(T0 + 11_000)
+    world.run()
+    assert world.worker.metrics["routed_forced"] == 1
+    world.copy("default", 100, 0, user="u1")
+    world.run()
+    assert world.worker.metrics["routed_late"] == 1
+    assert world.worker.routed_held() == 0
 
 
 def test_a_route_removed_while_running_drops_the_partition_state() -> None:
@@ -350,6 +482,29 @@ def test_a_rule_refused_for_its_topics_is_taken_when_meta_routes_it() -> None:
     table_first.run()
     assert "split" in table_first.worker.rules
     assert "split" not in table_first.worker.rejected_rules()
+
+
+def test_a_held_rule_keeps_its_version_against_an_older_update_read_again() -> None:
+    """A rule held for another ``["meta"]`` has no entry among the versions that run; an older
+    update of it read again (a replay of the rules topic) must not take its place."""
+    world = _World(_count("each"), meta=False, topics={"payments": "payments"})
+    world.run()
+
+    def split(within_ms: int) -> Rule:
+        items = [_on("default")["event"], _on("payments")["event"]]
+        pattern = {"kind": "all_of", "within_ms": within_ms, "items": items}
+        return _rule("split", pattern, partition_by=["sensor"])
+
+    world.versions = 10
+    world.publish(split(60_000))  # version 11, held
+    world.run()
+    world.broker.publish_rule(RuleUpdate("split", split(5_000), 3))  # older, read again
+    world.run()
+    world.config_record(
+        ("meta",), Meta(2, ("sensor",), EVENTS, "r", "default", False, None, None, "k1")
+    )
+    world.run()
+    assert world.worker.rules["split"] == split(60_000)
 
 
 def test_the_option_names_the_config_topic() -> None:

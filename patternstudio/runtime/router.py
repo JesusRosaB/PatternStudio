@@ -28,7 +28,21 @@ read. Routers of one group share the partitions of the sources; any number may r
   API (:func:`~patternstudio.api.config_records.route_need`): a topic other than the events topic of
   ``["meta"]`` holds the stream of its name; the events topic holds the default stream, or, if it is
   shared, the stream that the header of the record names (the default stream without one). A header
-  that the event had is replaced by this one, except in a shared events topic.
+  that the event had is replaced by this one, except in a shared events topic;
+* ``patternstudio-source``: ``<topic>:<partition>:<offset>:<time>`` of the source record, its
+  timestamp being its time (:mod:`patternstudio.runtime.routed_order`).
+
+**Progress** (:mod:`patternstudio.runtime.routed_order`). Every ``progress_every_s`` the router
+writes a progress record into every partition of the routed topic of each route, in a transaction
+of its own: for each source partition of the route that it copies, the bound of the copies still to
+come. After a record that it copied (committed), that is its time and the next offset. For a
+partition that it has read to its end (its position is the end of the log, asked of the broker),
+it is also the wall time of the router, taken before it asked, less ``progress_margin_ms``: any
+record written later has a later append time, as long as the clocks of the router and of the
+brokers differ by less than that. With the number of partitions of each source. The workers run a
+routed copy only once every source partition is past it, so a source that is quiet still lets the
+others through, and a router that stands still holds them back instead of letting them through out
+of order.
 
 **Refused records.** A time marker of a source (no value, header ``patternstudio-time``) is not
 an event: it is skipped. A record whose value is not a JSON object, or that lacks a key field of a
@@ -53,9 +67,11 @@ record of that source with an older timestamp is consumed without a copy for tha
 until the broker aborts it after ``transaction.timeout.ms`` (``transaction_timeout_ms``,
 ``--transaction-timeout-ms``; 60 s by default in librdkafka), a ``read_committed`` reader of the
 routed partitions it wrote to reads nothing past it, the workers included. Its partitions go to
-another router of the group after the session timeout of its consumer (45 s). One that is killed and
-started again with the same ``--instance-id`` settles its open transaction at once
-(``init_transactions``): the HA compose file gives each machine's router a fixed one.
+another router of the group after the session timeout of its consumer (45 s by default of
+librdkafka; ``consumer_config``, ``--consumer-config session.timeout.ms=10000`` in the HA compose
+file, as for the workers). One that is killed and started again with the same ``--instance-id``
+settles its open transaction at once (``init_transactions``): the HA compose file gives each
+machine's router a fixed one.
 
 **Routes change while it runs.** Before each batch the router takes the routes and subscribes to
 the union of their sources, so a route added or removed is followed without a restart. Nothing is
@@ -98,6 +114,12 @@ from patternstudio.runtime.kafka import (
     _verifying_keys,
 )
 from patternstudio.runtime.kafka_config import connection_options
+from patternstudio.runtime.routed_order import (
+    PROGRESS_HEADER,
+    SOURCE_HEADER,
+    encode_progress,
+    encode_source,
+)
 from patternstudio.runtime.streams import STREAM_HEADER
 
 if TYPE_CHECKING:
@@ -129,6 +151,12 @@ COMMIT_TRIES = 10
 """Tries of one commit that fails with a retriable error; then a new producer settles it."""
 LAG_EVERY_S = 1.0
 IDLE_S = 0.1
+PROGRESS_EVERY_S = 0.2
+"""How often the router writes progress records (module doc, Progress)."""
+PROGRESS_MARGIN_MS = 1000
+"""How far the clocks of the router and of the brokers may differ."""
+COUNTS_EVERY_S = 30.0
+"""How long the number of partitions of a topic is taken as known."""
 
 ROUTER_METRIC_NAMES = (
     "router_copied",
@@ -140,6 +168,7 @@ ROUTER_METRIC_NAMES = (
     "router_time_markers_skipped",
     "router_older_than_route",
     "router_consumer_errors",
+    "router_progress_records",
 )
 """The counters of :attr:`Router.metrics`."""
 
@@ -345,6 +374,10 @@ class Router:
         batch: int = BATCH,
         call_s: float = CALL_S,
         transaction_timeout_ms: int | None = None,
+        consumer_config: Mapping[str, Any] | None = None,
+        progress_every_s: float | None = PROGRESS_EVERY_S,
+        progress_margin_ms: int = PROGRESS_MARGIN_MS,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         bootstrap = client_config.get("bootstrap.servers")
         if not bootstrap:
@@ -365,10 +398,20 @@ class Router:
         self._batch = batch
         self._call_s = call_s
         self._transaction_timeout_ms = transaction_timeout_ms
+        self._consumer_config = dict(consumer_config or {})
+        self._progress_every_s = progress_every_s
+        self._margin_ms = progress_margin_ms
+        self._wall = wall
+        self._progress_sent = monotonic()
+        self._copied: dict[tuple[str, int], tuple[int, int]] = {}
+        """Per source partition: the time of the last record of it in a committed transaction, and
+        the next offset."""
+        self._counts: dict[str, tuple[float, int]] = {}  # topic -> (when asked, partitions)
         self._stopping = threading.Event()
         self._done = threading.Event()
         self._opened = False
         self._consumer: Any = None
+        self._ends: Any = None  # asks the ends of the source partitions (_bounds)
         self._producer: Any = None
         self._subscribed: tuple[str, ...] = ()
         self._rewind_needed = False
@@ -379,9 +422,9 @@ class Router:
         self._lag_at = float("-inf")
         self._no_meta_logged = False
         self._failing: tuple[float, str] | None = None
+        """Since when transactions fail without one committed in between, and the last error."""
         self._refused: list[tuple[Record, str]] = []
         """The refused records of the batch under way, with their reasons."""
-        """Since when transactions fail without one committed in between, and the last error."""
 
     # -- life -------------------------------------------------------------------------------------
 
@@ -427,6 +470,7 @@ class Router:
                 "isolation.level": "read_committed",
                 "enable.auto.commit": False,
                 "auto.offset.reset": "earliest",
+                **self._consumer_config,
             }
         )
         self._start_producer()
@@ -435,6 +479,8 @@ class Router:
 
     def close(self) -> None:
         try:
+            if self._ends is not None:
+                self._ends.close()
             if self._consumer is not None:
                 self._consumer.close()
             if self._producer is not None:
@@ -484,6 +530,8 @@ class Router:
                 del self._poison[where]
         if records and meta is not None:
             self._copy(records, routes, starts, meta)
+        if meta is not None and not self._rewind_needed:
+            self._progress(routes)
         self.update_lag()
 
     def _follow(self, routes: Mapping[str, Route]) -> None:
@@ -531,11 +579,130 @@ class Router:
             self._refused = []  # they come again with their records
             self._recover(step, err)
             return
+        for msg in records:  # in offset order within each partition
+            self._copied[(msg.topic(), msg.partition())] = (msg.timestamp()[1], msg.offset() + 1)
         self.metrics["router_copied"] += copies
         self.metrics["router_transactions"] += 1
         self._progress_at = self._monotonic()
         self._failing = None
         self._put_refused()
+
+    def _progress(self, routes: Mapping[str, Route]) -> None:
+        """Write the progress records when they are due (module doc, Progress)."""
+        every = self._progress_every_s
+        now = self._monotonic()
+        if every is None or not routes or now - self._progress_sent < every:
+            return
+        self._progress_sent = now
+        bounds = self._bounds()
+        if not bounds:
+            return
+        out: list[tuple[str, int, bytes]] = []
+        for route in routes.values():
+            mine = {where: b for where, b in bounds.items() if where[0] in route.sources}
+            counts = {source: self._count(source) for source in route.sources}
+            partitions = self._count(route.topic)
+            if not mine or partitions is None or None in counts.values():
+                continue
+            value = encode_progress(mine, {t: n for t, n in counts.items() if n is not None})
+            out += [(route.topic, p, value) for p in range(partitions)]
+        if not out:
+            return
+        step = "begin_transaction"
+        try:
+            self._producer.begin_transaction()
+            step = "produce"
+            for topic, partition, value in out:
+                self._producer.produce(
+                    topic, partition=partition, value=None, headers=[(PROGRESS_HEADER, value)]
+                )
+            self._producer.poll(0)
+            step = "commit_transaction"
+            self._commit()
+        except Exception as exc:
+            err = _txn_error(exc)
+            if err is None:
+                raise
+            self._recover(step, err)
+            return
+        self.metrics["router_progress_records"] += len(out)
+        self._failing = None
+
+    def _bounds(self) -> dict[tuple[str, int], tuple[int, int]]:
+        """The bound of each source partition that this router copies, where it knows one."""
+        assigned = self._consumer.assignment()
+        owned = {(p.topic, p.partition) for p in assigned}
+        self._copied = {where: b for where, b in self._copied.items() if where in owned}
+        bounds: dict[tuple[str, int], tuple[int, int]] = dict(self._copied)
+        try:
+            positions = self._consumer.position(assigned)
+        except Exception:
+            logger.debug("positions of the router unknown", exc_info=True)
+            return bounds
+        unread = [p for p in positions if p.offset < 0]  # nothing fetched yet
+        starts: dict[tuple[str, int], int] = {}
+        if unread:
+            try:
+                committed = self._consumer.committed(unread, self._call_s)
+            except Exception:
+                logger.debug("committed offsets of the router unknown", exc_info=True)
+                committed = []
+            starts = {(c.topic, c.partition): c.offset for c in committed}
+        for p in positions:
+            where = (p.topic, p.partition)
+            at = p.offset if p.offset >= 0 else starts.get(where, -1)
+            if bounds.get(where, (0, -1))[1] > at >= 0:
+                continue
+            try:
+                if p.offset >= 0:  # what it fetched says whether it is at the end: no call
+                    _, high = self._consumer.get_watermark_offsets(p, cached=True)
+                    if high < 0 or high > at:
+                        continue  # records to copy: their own times will say
+                wall_ms = int(self._wall() * 1000)  # before the broker is asked
+                low, high = self._end_client().get_watermark_offsets(p, self._call_s, cached=False)
+                if at < 0:  # no committed offset either: it starts at the beginning
+                    at = low
+            except Exception:
+                logger.debug("end of %s unknown", where, exc_info=True)
+                continue
+            if at >= 0 and high == at:
+                known = bounds.get(where)
+                time_ms = wall_ms - self._margin_ms
+                bounds[where] = (time_ms if known is None else max(known[0], time_ms), at)
+        return bounds
+
+    def _end_client(self) -> Any:
+        """A client of its own for the ends of the source partitions: the consumer would send the
+        question after its fetch, which waits up to ``fetch.wait.max.ms`` (500 ms) at each broker.
+        It reads uncommitted, so the end is that of the log, an open transaction included: a
+        record in it may have an older append time than the wall clock of the router."""
+        if self._ends is None:
+            self._ends = self._new_consumer(
+                {
+                    **self._client_config,
+                    "group.id": self.group,  # never joins: no other permission is needed
+                    "isolation.level": "read_uncommitted",
+                    "enable.auto.commit": False,
+                }
+            )
+        return self._ends
+
+    def _count(self, topic: str) -> int | None:
+        """The partitions of ``topic``, asked again after ``COUNTS_EVERY_S``; ``None``: unknown."""
+        now = self._monotonic()
+        known = self._counts.get(topic)
+        if known is not None and now - known[0] < COUNTS_EVERY_S:
+            return known[1]
+        try:
+            found = self._end_client().list_topics(topic, self._call_s).topics.get(topic)
+            n = len(found.partitions) if found is not None and found.error is None else 0
+        except Exception:
+            logger.debug("partitions of %s unknown", topic, exc_info=True)
+            return None if known is None else known[1]
+        if n <= 0:
+            return None if known is None else known[1]
+        self._counts[topic] = (now, n)
+        return n
 
     def _route(
         self, msg: Any, by_source: Mapping[str, list[tuple[Route, int | None]]], meta: Meta
@@ -806,4 +973,5 @@ def _copy_headers(record: Record, stream: bytes) -> list[tuple[str, bytes | None
         where = f"{record.topic}:{record.partition}:{record.offset}".encode()
         headers.append((EVENT_ID_HEADER, ROUTE_ID_PREFIX + where))
     headers.append((STREAM_HEADER, stream))
-    return headers
+    where = encode_source(record.topic, record.partition, record.offset, record.ts_ms)
+    return [(k, v) for k, v in headers if k != SOURCE_HEADER] + [(SOURCE_HEADER, where)]

@@ -1166,6 +1166,8 @@ python -m patternstudio.runtime route --bootstrap kafka:9092 --config-topic patt
 
 Required: `--bootstrap` and `--config-topic` (that of the API). Options: `--group` (default `patternstudio-router`),
 `--instance-id` (see below), `--transaction-timeout-ms` (see below; default that of librdkafka, 60000),
+`--consumer-config KEY=VALUE` (repeatable, for the consumer of the sources only, as
+`session.timeout.ms=10000`), `--progress-margin-ms` (1000, below),
 `--rules-public-key FILE` (at most twice), `--dead-letter-topic`, `--kafka-config-file` and the
 `PATTERNSTUDIO_KAFKA_*` variables ([Connecting with TLS and SASL](#connecting-with-tls-and-sasl)), `--metrics-port`,
 `--metrics-host`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`, `--metrics-insecure` (as for a worker,
@@ -1185,7 +1187,17 @@ the group or of the transactions is away (a broker restarts), the copies stop fo
 open at once. One that stands still (a paused container, a host that sleeps) keeps it open until the broker aborts it after
 `--transaction-timeout-ms`: until then no `read_committed` reader of the routed partitions that it wrote to reads past it, so
 the routed rules there wait, and its partitions go to another router of the group after the session timeout of its consumer
-(45 s). The HA file gives each router its own id and 10 s.
+(45 s by default of librdkafka). The HA file gives each router its own id, a transaction timeout of 10 s and a session
+timeout of 10 s (`--consumer-config session.timeout.ms=10000`), as for the workers.
+
+**Source and progress.** Each copy has the header `patternstudio-source` = `<topic>:<partition>:<offset>:<append time>` of
+the event that it copies (one that the source record had is replaced). Every fifth of a second a router with routes writes a
+*progress record* into every partition of each routed topic, in a transaction of its own: no value, the header
+`patternstudio-progress` with, for each source partition that it reads, the append time and the next offset of the last
+record in a committed transaction, and the number of partitions of each source topic. A source partition with nothing left to
+copy (its position is its end, asked of the broker) is bounded by the clock of the router, read before it asked, less
+`--progress-margin-ms` (1000): an event appended later has a later append time as long as the clocks of the router and of the
+brokers differ by less than that. Keep them within it (NTP, [Clocks](high-availability.md)).
 
 **The workers of routed rules.** A worker started with `--routed-events CONFIG_TOPIC` (the config topic of the API) follows
 its routes and `["meta"]`, and reads the routed topics of the routes besides its events topics, as shared topics. A routed
@@ -1193,17 +1205,29 @@ topic is joined when a route names it, and left when its route is removed, witho
 group. Whether a rule needs a route, and which, the worker decides from the rule and `["meta"]`, as the API did, not from the
 route records: the rules topic may be read ahead of the config topic. A routed rule runs on the partitions of its routed
 topic and on no other, every other rule on those of the events topics only, so no event counts twice, once in its source and
-once as a copy. Time markers go into a quiet routed partition as into an events topic, so an absence of a routed rule alerts
-on time. The worker needs Read and DescribeConfigs on the config topic, Describe on the groups with the prefix
-`patternstudio-config-`, and Read and Write (the markers) on the topics with the prefix `patternstudio.routed.`. With
+once as a copy. The worker needs Read and DescribeConfigs on the config topic, Describe on the groups with the prefix
+`patternstudio-config-`, and Read on the topics with the prefix `patternstudio.routed.`; it writes nothing there. With
 `--rules-public-key` only signed route records count; `["meta"]` is not signed (below). Every worker of a group needs the
 option: one without it runs a routed rule on the events topic, where the events of one key of the rule are spread over the
 partitions. A routed rule runs on the copies only, which start with its route (no backfill, below), and it is one hop later
 than a rule on the events topic; the extra latency is measured in `tests/integration/test_routed_rules.py` (on the
-development PC at 200 events per second, p99 157 ms against 78 ms for a rule on the events topic). The order of the copies
-is that of each source partition, not that between sources: a router that starts or catches up can copy an event of one
-topic before an earlier one of another, and a sequence over the two then does not match. A source topic other than the
-events topic (a stream of another topic) needs Read for the routers too.
+development PC at 200 events per second). A source topic other than the events topic (a stream of another topic) needs Read
+for the routers too.
+
+**Order and time of a routed partition.** The worker runs the copies of a routed partition in the order of their sources,
+by append time, then topic, partition and offset, not in the order in which the routers wrote them, and its time is that of
+the sources: it holds each copy until every partition of every source topic of the routes is past it, by the copies and the
+progress records, and then moves the time of the partition to the least of those bounds. So a routed rule sees the events as
+a rule on one topic of all of them would, and an absence fires when the sources say that its time is up: a router that
+fails over, is killed or stands still makes the routed rules wait, it does not reorder them, nor make an absence fire early.
+No time marker goes into a routed topic; the progress records of a router whose sources are quiet move the time. The wait is
+a fifth of a second and the margin when all is well. A copy held longer than `--routed-max-wait-ms` (300000), or beyond
+`--routed-max-held` copies in one partition (100000), is run anyway, in order, with the time that it brings
+(`routed_forced`); a copy that comes after a later one ran is run at once, at the time reached (`routed_late`). Each is logged
+once per partition, and a copy held for a minute gives the warning `routed_waiting` in `/healthz`. The checkpoint of a routed
+partition keeps the last copy that ran and the bounds, and commits the offset of the oldest copy still held: after a restart
+or a rebalance those copies are read again, and the ones that ran are passed over. A record of a routed topic without the
+source header goes to the dead letter (`routed_without_source`).
 
 **No backfill.** A route copies only the events that arrive after it: for each source of a route the router keeps the time of
 the route record that first named that source (its timestamp in the config topic), and does not copy a record of the source
@@ -1268,7 +1292,8 @@ it changes: disable one of its rules and enable it again (each change writes the
 
 **Metrics** (same endpoint, token and TLS options as a worker): counters `router_copied` (copies in committed transactions),
 `router_transactions`, `router_aborts`, `router_producers_replaced`, `router_dead_lettered`, `router_dead_letter_failures`,
-`router_time_markers_skipped`, `router_older_than_route`, `router_consumer_errors`, `router_route_records_invalid` (label
+`router_time_markers_skipped`, `router_older_than_route`, `router_consumer_errors`, `router_progress_records`,
+`router_route_records_invalid` (label
 `reason`); gauges `router_routes`, `router_dead_letter_delivered` and `router_dead_letter_undelivered` (of the dead-letter topic),
 `router_lag` (labels `topic`, `partition`: the end of a source partition minus the position of the router) and
 `process_memory_bytes`. `/healthz` is `starting` until the config topic is read, and `unhealthy` when the config topic cannot be
@@ -1304,7 +1329,8 @@ same options. Common options:
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
 `--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
 [Signed rules](high-availability.md#signed-rules)), `--routed-events CONFIG_TOPIC` (the routed rules,
-[The router](#the-router)), `--rules-catchup-timeout-s`
+[The router](#the-router)), `--routed-max-wait-ms` (300000) and `--routed-max-held` (100000) (how long and how many copies of
+a routed partition are held for their order, [The router](#the-router)), `--rules-catchup-timeout-s`
 (0 = wait forever), `--watchdog-s` (120), `--dead-letter-topic`, `--kafka-config-file`,
 `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of
@@ -1537,13 +1563,14 @@ start.
   (events of a stream that no enabled rule reads: a misspelled name, for example) and `foreign_stream_events` (events of an
   `--events` topic whose header names another stream: the topic is probably a shared one, and needs `--shared-events`),
   `event_repeats_dropped` (resent events dropped before the engine), `event_dedup_keys_shed` (keys of resent events forgotten
-  because of `--event-dedup-max-keys`) and `event_ids_invalid` (records whose `patternstudio-event-id` was ignored:
-  [Resent events](#resent-events)).
+  because of `--event-dedup-max-keys`), `event_ids_invalid` (records whose `patternstudio-event-id` was ignored:
+  [Resent events](#resent-events)), and `routed_forced`, `routed_late` and `routed_without_source` (copies of routed topics
+  run out of the order of their sources, or without a source: [The router](#the-router)).
 - Gauges: `partitions_owned`, `partitions_pending`, `partitions_backing_off`, `partitions_broker_time` (they take the time from
   the append times of the log), `partitions_create_time` (their last record had no append time), `broker_clock_difference_ms`
   (clock of the broker minus clock of the worker, the largest over the partitions; absent while it is not known), `checkpoint_pause_ms`, `process_memory_bytes`,
   `process_memory_limit_bytes` (see [Capacity](#capacity)), `topics_not_durable` ([Topics and a lost broker](#topics-and-a-lost-broker)), `rules`,
-  `rules_rejected`, `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
+  `rules_rejected`, `routed_held` (copies of routed topics held for their order), `engine_late_dropped`, `engine_rule_errors`, `engine_evicted_partitions`,
   `engine_quarantined_slots`, `engine_runs_evicted`, `engine_runs_capped`, `engine_rule_runs_capped` (label `rule`), `run_overflow` (label `rule`, a counter), `engine_state_size`, per
   partition `partition_next_offset` and `partition_lag` (labels `topic`, `partition`), `sink_*`, `rule_feed_*`, `source_*`, `state_*` and `dead_letter_*` from the components. With a state topic: `state_saves`,
   `state_save_failures`, `state_saved_bytes`, `state_loads`, `state_hung_calls`.

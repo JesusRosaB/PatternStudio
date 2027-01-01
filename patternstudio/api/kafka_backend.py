@@ -290,7 +290,10 @@ class AdminRouteTopics:
     """Makes the routed topics (P15): with the partitions, the replicas and the
     ``min.insync.replicas`` of the events topic, and ``LogAppendTime``. A topic that exists is used
     as it is, whatever its partitions: the routers key every copy, so its partitions need not be
-    those of the events topic (the workers check its time setting as for every topic they read).
+    those of the events topic. Nor does its time setting matter: the workers take no time from a
+    routed topic, they run its copies on the append times of their sources, which each copy and the
+    progress records of the routers carry (:mod:`patternstudio.runtime.routed_order`); the sources
+    are events topics, whose ``LogAppendTime`` the workers check at their start.
     A topic whose name differs only in ``.`` and ``_`` cannot be made (Kafka takes them as one):
     :class:`RouteTopicCollides`. The user of the API needs Create and Describe on the topics with
     the prefix ``patternstudio.routed.``. ``admin`` replaces the client in tests; one client serves

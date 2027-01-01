@@ -170,10 +170,23 @@ its routed topic only, and every other rule on the partitions of the events topi
 counts twice, once in its source and once as a copy; a partition forgets a rule that runs
 elsewhere, with its state (:meth:`PartitionRuntime.forget_rule`), also one of its snapshot. The
 records of a routed topic name their stream, which may be one that ``WorkerConfig.topics`` feeds.
-Time markers are written to a quiet routed partition as to any other, so that an absence of a
-routed rule alerts in time. When
-``["meta"]`` changes, every rule is placed again; a rule that no partition here can run then is
+When ``["meta"]`` changes, every rule is placed again; a rule that no partition here can run then is
 refused, and taken again if a later ``["meta"]`` allows it.
+
+A routed partition runs on the time of the sources, not on its own append times
+(:mod:`patternstudio.runtime.routed_order`): each copy names its source record (topic, partition,
+offset, append time), and the routers write progress records that bound what each source partition
+may still bring. The worker holds the copies of each routed partition and runs them in the order of
+the sources (append time, topic, partition, offset) once every source partition of the routes is
+past them; its time is then the least of those bounds, so an absence of a routed rule fires when the
+sources say so, not when the router is quick, and neither a paused nor a restarted router reorders
+anything. No time marker is written into a routed topic: the heartbeats of the routers move the time
+of a quiet one. A copy held longer than ``WorkerConfig.routed_max_wait_ms``, or beyond
+``routed_max_held`` copies, is run anyway (``metrics["routed_forced"]``); a copy that comes after a
+later one ran is run at once at the time reached (``metrics["routed_late"]``); both are logged once
+per partition. A copy held for ``ROUTED_WARN_S`` gives the warning ``routed_waiting``. The
+checkpoint of a routed partition keeps its order (the last copy run, the bounds) and commits the
+offset of the oldest copy held, so a restart reads the held copies again and passes those that ran.
 
 **Resent events** (R25). A record with the header ``patternstudio-event-id`` (the API writes
 ``<key>/<position>`` with an ``Idempotency-Key``, a producer may write any text unique per event) is
@@ -387,7 +400,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -427,6 +440,7 @@ from patternstudio.runtime.event_dedup import (
 )
 from patternstudio.runtime.markers import Markers, MarkerWriter
 from patternstudio.runtime.partition import PartitionRuntime, is_watermark
+from patternstudio.runtime.routed_order import DEFAULT_MAX_HELD, DEFAULT_MAX_WAIT_S, RoutedOrder
 from patternstudio.runtime.snapshot import SnapshotStore
 from patternstudio.runtime.streams import (
     STREAM_HEADER,
@@ -485,8 +499,14 @@ METRIC_NAMES = (
     "event_repeats_dropped",
     "event_dedup_keys_shed",
     "event_ids_invalid",
+    "routed_forced",
+    "routed_late",
+    "routed_without_source",
 )
 """Counters every worker's ``metrics`` holds (starting at 0)."""
+
+ROUTED_WARN_S = 60.0
+"""A copy of a routed partition held back for longer gives the warning ``routed_waiting``."""
 
 MAX_STREAM_SERIES = 100
 """Streams that :attr:`Worker.stream_events` counts by name."""
@@ -625,6 +645,8 @@ class WorkerConfig:
     shared_topics: Mapping[str, SharedTopic] = field(default_factory=dict)
     event_dedup_window_ms: int = DEFAULT_WINDOW_MS
     event_dedup_max_keys: int = MAX_KEYS
+    routed_max_wait_ms: int = round(DEFAULT_MAX_WAIT_S * 1000)
+    routed_max_held: int = DEFAULT_MAX_HELD
 
     @property
     def events_topics(self) -> tuple[str, ...]:
@@ -664,6 +686,8 @@ class WorkerConfig:
         _positive_int("max_run_events_cap", self.max_run_events_cap)
         _positive_int("event_dedup_window_ms", self.event_dedup_window_ms)
         _positive_int("event_dedup_max_keys", self.event_dedup_max_keys)
+        _positive_int("routed_max_wait_ms", self.routed_max_wait_ms)
+        _positive_int("routed_max_held", self.routed_max_held)
         skew = self.max_future_skew_ms
         if skew is not None and (type(skew) is not int or skew < 0):
             raise ValueError(f"max_future_skew_ms must be None or an int >= 0, got {skew!r}")
@@ -748,6 +772,7 @@ class Worker:
         self._joined: frozenset[str] = frozenset()  # read now
         self._homes: dict[str, str] = {}  # rule id -> routed topic, of the routed rules
         self._held: dict[str, RuleUpdate] = {}  # refused for their topics, until meta changes
+        self._routed_warning: str | None = None  # for any thread
         if routed is not None:
             routed.refresh()
             self._join(routed.topics)  # the caller subscribed the source to them already
@@ -1504,7 +1529,12 @@ class Worker:
         now = self.clock.now_ms()
         for tp, rt in self._runtimes.items():
             clock = rt.clock
-            if clock is not None and rt.topic in self._events_topics and tp not in self._lost:
+            if (
+                clock is not None
+                and rt.topic in self._events_topics
+                and rt.topic not in self._routed_topics  # its time is that of the sources
+                and tp not in self._lost
+            ):
                 if clock.last_ms is not None and clock.last_ms > now:
                     markers.seen(tp, clock.last_ms)
                 markers.consider(tp, rt.engine.next_alert_deadline())
@@ -1624,6 +1654,9 @@ class Worker:
             version < known or (version == known and (rule is None or rule_id not in self._rules))
         ):
             return  # stale, replayed, or same-version tombstone semantics
+        held = self._held.get(rule_id)
+        if held is not None and version < held.version:
+            return  # older than the update that waits for another ["meta"]
         self._held.pop(rule_id, None)
         if rule is not None:
             try:
@@ -1743,6 +1776,151 @@ class Worker:
             f"; joined {', '.join(joined)}" if joined else "",
             f"; left {', '.join(left)}" if left else "",
         )
+
+    # -- routed partitions (module doc, Routed topics) --------------------------------------
+
+    def _take_routed(
+        self, tp: TopicPartition, rt: PartitionRuntime, rec: Record, arrival: int
+    ) -> bool:
+        """Note a record of a routed partition, and run the copies that are due; ``False`` if that
+        failed and the partition was reset."""
+        order = rt.routed
+        if order is None:
+            order = rt.routed = RoutedOrder(rt.next_offset)
+        assert self._routed is not None
+        order.sources = self._routed.sources(rec.topic)
+        kind = order.take(rec, self._monotonic())
+        if kind == "other" and rec.value:
+            self.metrics["routed_without_source"] += 1
+            reason = "routed_without_source: the copy has no header patternstudio-source"
+            self._log_skip(rec, "invalid", reason)
+            self._dead_letter(rec, reason)
+        return self._release_routed(tp, rt, arrival)
+
+    def _release_routed(self, tp: TopicPartition, rt: PartitionRuntime, arrival: int) -> bool:
+        """Run the copies of a routed partition that are due, in the order of their sources, then
+        move its time to where the sources are; ``False`` if that failed and it was reset."""
+        order = rt.routed
+        assert order is not None
+        order.max_wait_s = self.config.routed_max_wait_ms / 1000
+        order.max_held = self.config.routed_max_held
+        for rec, key, how in order.release(self._monotonic()):
+            if how:
+                self.metrics[f"routed_{how}"] += 1
+                if (tp, how) not in self._skips_logged:
+                    self._skips_logged.add((tp, how))
+                    logger.warning(
+                        "routed partition %s: a copy is run %s (source %s:%d offset %d): %s "
+                        "(logged once; metrics routed_forced and routed_late)",
+                        tp,
+                        "out of the order of its sources" if how == "late" else "before its turn",
+                        key[1],
+                        key[2],
+                        key[3],
+                        "a copy with a later source time was run before it"
+                        if how == "late"
+                        else "a source partition has said nothing for too long",
+                    )
+            if not self._offer_routed(tp, rt, rec, key, arrival):
+                return False
+        time_ms = order.time_ms()
+        if time_ms is not None and not self._event_time:
+            clock = rt.clock
+            if clock is None or clock.time_ms is None or time_ms > clock.time_ms:
+                at = Record(tp[0], tp[1], max(order.read_offset - 1, 0), None, b"", time_ms, True)
+                if self._read_time(tp, rt, at, arrival) is None:
+                    return False
+        rt.next_offset = order.low()
+        return True
+
+    def _offer_routed(
+        self,
+        tp: TopicPartition,
+        rt: PartitionRuntime,
+        copy: Record,
+        key: tuple[int, str, int, int],
+        arrival: int,
+    ) -> bool:
+        """Run one copy at the time of its source; ``False`` if that failed and the partition was
+        reset. Its event id is where its source record is, as for the rules of the events topic."""
+        rec = replace(copy, ts_ms=key[0], append_time=True)
+        rule_now: int | None = None
+        if not self._event_time:
+            rule_now = self._read_time(tp, rt, rec, arrival)
+            if rule_now is None:
+                return False
+        poison = self._poison.get(tp)
+        if poison and rec.offset in poison:
+            return True  # quarantined: already dead-lettered
+        try:
+            event, ts_ms = decode_record(rec)
+            stream = self._shared_stream(rec, event, self._shared_topics[rec.topic])
+        except DecodeError as exc:
+            self._log_skip(rec, "invalid", exc.reason)
+            self._dead_letter(rec, exc.reason)
+            return True
+        seen_id = self._event_id(rec) if rec.headers else None
+        if seen_id is not None and rt.event_dedup.is_repeat(seen_id, rec.ts_ms):
+            rt.event_dedup.seen(seen_id, rec.ts_ms)
+            self.metrics["event_repeats_dropped"] += 1
+            return True
+        try:
+            matches = rt.engine.on_event(
+                event, ts_ms, stream, event_id=f"{key[1]}:{key[2]}:{key[3]}", now_ms=rule_now
+            )
+        except Exception as exc:  # engine error: poisonable
+            logger.exception("engine failed on %s offset %d; resetting", tp, rec.offset)
+            self._failed(tp, rec, exc, poisonable=True)
+            return False
+        for overflow in rt.engine.take_overflows():
+            self._overflow(*overflow)
+        if seen_id is not None:
+            rt.event_dedup.seen(seen_id, rec.ts_ms)
+            self.metrics["event_dedup_keys_shed"] = self._event_keys.shed
+        self.metrics["events"] += 1
+        self._count_stream(rt, stream)
+        n_matches = 0
+        try:
+            for m in matches:
+                self.sink.emit(m)
+                n_matches += 1
+        except FatalSinkError:
+            raise
+        except Exception as exc:  # sink error: never poison
+            logger.exception("sink emit failed for %s offset %d; resetting", tp, rec.offset)
+            self._failed(tp, rec, exc, poisonable=False)
+            return False
+        finally:
+            self.metrics["matches"] += n_matches
+        self._dirty.add(tp)
+        policy = self._wm_policies.get(tp)
+        if self._event_time and policy is not None:
+            wm = self._next_watermark(tp, rt, policy, ts_ms, self.clock.now_ms())
+            if wm is not None and not self._apply_watermark(tp, rt, wm):
+                return False
+        return True
+
+    def _routed_tick(self) -> None:
+        """Run the copies that waited too long although no record came (module doc, Routed
+        topics), and note the warning of those that wait."""
+        if not self._routed_topics:
+            return
+        now_s = self._monotonic()
+        waited = 0.0
+        for tp, rt in list(self._runtimes.items()):
+            order = rt.routed
+            if order is None or not order.held() or tp in self._skip:
+                continue
+            due = order.waited_s(now_s) >= order.max_wait_s or order.held() > order.max_held
+            if due and self._release_routed(tp, rt, self.clock.now_ms()):
+                self._dirty.add(tp)
+            if rt.routed is not None:
+                waited = max(waited, rt.routed.waited_s(now_s))
+        self._routed_warning = "routed_waiting" if waited >= ROUTED_WARN_S else None
+
+    def routed_held(self) -> int:
+        """Copies held back over the routed partitions (for the metrics)."""
+        return sum(rt.routed.held() for rt in self._runtimes.values() if rt.routed is not None)
 
     def _rehome(self) -> None:
         """``["meta"]`` changed: a rule may run elsewhere now, or nowhere, or again."""
@@ -1980,6 +2158,7 @@ class Worker:
             return 0
         self._beat()
         backing_off = self._process(records) if records else 0
+        self._routed_tick()
         self._tick()
         if self._unconfirmed:  # the next step asks
             self._step_max_ts.clear()
@@ -2061,6 +2240,8 @@ class Worker:
                 policy = self._wm_policies.get(tp)
                 if rt is None or policy is None or rt.topic not in topics or tp in self._asleep:
                     continue  # dropped by a reset earlier in this loop / unconfigured topic
+                if rt.topic in self._routed_topics:
+                    continue  # the progress of the sources moves its time
                 if rt.clock is not None:
                     continue  # only its log moves the time
                 wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), now)
@@ -2246,6 +2427,7 @@ class Worker:
         skip.clear()
         seek_check = self._seek_check
         stall_ms = self._stall_ms
+        routed_topics = self._routed_topics
         try:
             for i, rec in enumerate(records):
                 beat()
@@ -2281,6 +2463,21 @@ class Worker:
                 if seek_check and tp in seek_check and self._seek_gap(tp, rt, rec):
                     n_discarded += 1
                     skip.add(tp)
+                    continue
+                if routed_topics and rec.topic in routed_topics:
+                    touched.add(tp)
+                    if not self._take_routed(tp, rt, rec, arrival):
+                        continue  # reset: the rest of the batch is redelivered
+                    if failures:
+                        self._progress(tp, "record", rec.offset)
+                    n_records += 1
+                    dirty.add(tp)
+                    n = since.get(tp, 0) + 1
+                    since[tp] = n
+                    if n >= every and not (
+                        0 <= clock_ms() - self._last_ckpt_ms[tp] < self.checkpoint_pause_ms()
+                    ):
+                        self._checkpoint(tp)
                     continue
                 stream = topics.get(rec.topic)
                 shared = shared_topics.get(rec.topic) if stream is None else None
@@ -2434,8 +2631,8 @@ class Worker:
         """What is not as it should be without making the worker unhealthy: ``event_dedup_shedding``
         once a key of resent events was forgotten because of ``event_dedup_max_keys``. For any
         thread."""
-        warning = self._event_keys.warning
-        return [] if warning is None else [warning]
+        found = [w for w in (self._event_keys.warning, self._routed_warning) if w is not None]
+        return found
 
     def _shared_stream(self, rec: Record, event: Mapping[str, Any], shared: SharedTopic) -> str:
         """The stream of a record of a shared topic (module doc, Shared topics); raises

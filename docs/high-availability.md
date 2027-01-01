@@ -752,8 +752,9 @@ nothing: `config topic 'patternstudio.config' holds secrets sealed with the key 
 
 **From 2.1.** The first API of 3.0 that starts moves the config topic to format 2 in one transaction: `["meta"]` with the id of the key,
 then each webhook encrypted. APIs of 2.1 stop reading the topic then (they answer reads and refuse changes), so upgrade all of them.
-The records that 2.1 wrote, with the secrets in plain text, stay in the segments of the topic until compaction removes them. To force
-that, after the upgrade:
+The records that 2.1 wrote, with the secrets in plain text, stay in the segments of the topic until compaction removes them. Force
+that after the upgrade, and before any router or worker with `--routed-events` starts: their users read the config topic too
+([Routers](#routers)):
 
 ```bash
 ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.config \
@@ -902,11 +903,22 @@ and the workers run it there (`--routed-events=patternstudio.config`). The answe
   events topic, and copy in Kafka transactions, so each event is in the routed topic once ([The router](runtime.md#the-router)).
   They log in as the user `router`, which may read the events topic and the config topic, and write only the routed topics and
   the dead letters.
-- **When a router fails** the two others take its partitions after 45 s, the session timeout of its consumer; until then the
-  routed rules of those partitions wait, they do not miss events. A router that is killed, or whose machine starts again, has
-  the same id (`--instance-id=node1` to `node3`), so it settles the transaction that it left open at once. One that stands still
-  holds its transaction open until the brokers abort it, after 10 s (`--transaction-timeout-ms=10000`): the workers read nothing
-  of its routed partitions past it meanwhile. With a machine lost, the two other routers copy.
+- **When a router fails** the two others take its partitions after 10 s, the session timeout of its consumer
+  (`--consumer-config=session.timeout.ms=10000`, as for the workers); until then the routed rules wait, they do not miss events.
+  A router that is killed, or whose machine starts again, has the same id (`--instance-id=node1` to `node3`), so it settles the
+  transaction that it left open at once. One that stands still holds its transaction open until the brokers abort it, after
+  10 s (`--transaction-timeout-ms=10000`): the workers read nothing of its routed partitions past it meanwhile. With a machine
+  lost, the two other routers copy.
+- **Order and time.** Each copy names the event it copies (topic, partition, offset and append time), and the routers write
+  progress records into the routed topics, five a second, that say how far each source partition is copied; a source partition
+  with nothing left to copy is past the clock of its router less one second (`--progress-margin-ms`: keep the clocks of the
+  machines within that, with NTP). The workers run the copies in the order of the events topic's append times once every source
+  partition is past them, so a failover, a killed or a paused router changes neither the order nor what an absence says: a
+  routed rule gives the alerts that it would give on the events in the order in which Kafka took them. While a router is away,
+  its routed rules wait, absences included. A copy that waits longer than 5 minutes (`--routed-max-wait-ms`), or beyond 100,000
+  held in one partition (`--routed-max-held`), is run anyway and counted (`patternstudio_routed_forced_total`); a copy that comes
+  after one that ran later is counted as `patternstudio_routed_late_total`. Both are logged, and a copy held for a minute gives the
+  warning `routed_waiting` in `/healthz`; alert on either counter and on `patternstudio_routed_held`.
 - **Its health:** `ha ps` shows `unhealthy` for a router that cannot follow the config topic, whose transactions fail for a
   minute, or that copies nothing for a minute while events wait; Docker does not restart it for that. One whose call to Kafka
   hangs for two minutes ends by itself and is restarted. Its metrics are on `127.0.0.1:9131` with the token of the workers:
@@ -915,13 +927,17 @@ and the workers run it there (`--routed-events=patternstudio.config`). The answe
 - **Known limits.** A route copies only what arrives after it: no event from before the rule change. Once the config topic is
   compacted (after 7 days by default), a router started long after a route may take the time of a newer record of it and skip
   what came between. `["meta"]` of the config topic, which says where a rule runs, is not signed. A routed rule is one hop
-  later than a rule on the events topic. A router keeps the order of each partition of a source, not the order between two
-  sources: when it starts or catches up (after a failover or a pause), a payment can be copied before an order that was
-  written a little earlier, and a sequence of the two then does not match. A source topic other than `patternstudio.events` (with `--events-topic`, a stream of
+  later than a rule on the events topic, and waits for the slowest source partition besides (a fifth of a second and the
+  margin of a second when all is well). A source topic other than `patternstudio.events` (with `--events-topic`, a stream of
   its own topic) needs `Read` for `router` by hand.
 - **A cluster made before routers** has no user `router`: add a line `PATTERNSTUDIO_ROUTER_PASSWORD=` with a new password
   (`openssl rand -hex 24`) to the env file of each of the three machines, run `ha up -d kafka` on them one after the other and
-  `ha --profile init run --rm init` for the permissions, then `ha up -d` on each.
+  `ha --profile init run --rm init` for the permissions, then `ha up -d` on each. The `worker.env` of each machine without a
+  broker needs the line `PATTERNSTUDIO_ROUTER_PASSWORD=none` too (Compose asks for it; that machine runs no router).
+- **Before the first router of a cluster upgraded from 2.1**: the routers and the workers with `--routed-events` read the config
+  topic, where 2.1 wrote the secrets of the webhooks in plain text. The first API of 3.0 writes every webhook again, sealed;
+  then force the compaction of the topic and wait until it is done ([Secret key](#secret-key), From 2.1), and only then start
+  the routers and the workers with `--routed-events` ([SECURITY.md](../SECURITY.md)).
 
 ## Clients of the API
 
@@ -981,7 +997,7 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `worker`, `worker-extra` | transactional ids with the prefix `patternstudio-worker-state-` | Write |
 | `worker`, `worker-extra` | topic `patternstudio.config` (the routes) | Read, DescribeConfigs |
 | `worker`, `worker-extra` | groups with the prefix `patternstudio-config-` | Describe |
-| `worker`, `worker-extra` | topics with the prefix `patternstudio.routed.` (the routed rules, and their time markers) | Read, Write |
+| `worker`, `worker-extra` | topics with the prefix `patternstudio.routed.` (the routed rules; only the routers write them) | Read |
 | `api` | topics `patternstudio.rules`, `patternstudio.config`, `patternstudio.webhooks` | Read, Write, DescribeConfigs |
 | `api` | topic `patternstudio.events` | Write, DescribeConfigs |
 | `api` | topic `patternstudio.alerts` | Read, DescribeConfigs |

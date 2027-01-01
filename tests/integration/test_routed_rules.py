@@ -13,18 +13,23 @@ after itself, so its routed topic (``patternstudio.routed.<field>``) is its own 
       PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094 \\
       python -m pytest -m integration tests/integration/test_routed_rules.py
 
-* **Join over two topics with another key** (``test_join_over_two_topics_with_other_keys``): orders
-  (the events topic, keyed by sensor) and payments (a topic of their own, keyed by user) of one
-  user, at 200 events per second; the router is killed 5 times (the next one has the same
-  ``--instance-id``, so it fences the transaction of the killed one at once), then stands still for
-  60 s. The routed topic must hold each event exactly once, and the alerts must be those of
-  ``scripts/compare_alerts.py`` over the routed topic: none missing, none false, none twice.
+* **Routed rules through a failing router** (``test_routed_rules_through_a_failing_router``):
+  orders (the events topic, keyed by sensor) and payments (a topic of their own, keyed by user), at
+  200 events per second; a user pays 1 s after the order, every tenth user never. Three routed
+  rules: the join of an order and its payment, the absence of a payment within 5 s, and, over the
+  events topic alone, two orders of one account within 400 ms (a re-key of one source). The router
+  is killed 5 times (the next one has the same ``--instance-id``, so it fences the transaction of
+  the killed one at once), then stands still for 60 s. The routed topics must hold each event
+  exactly once, and the alerts must be those of the engine over the SOURCE topics, merged in the
+  order of their append times (topic, partition and offset after it), as if one partition held
+  them all: none missing, none false, none twice, none different. The oracle reads nothing of the
+  routed topics, so a copy run out of the order of the sources would show.
 * **Absence on a quiet routed partition** (``test_absence_on_a_quiet_routed_partition_fires``): one
-  order and nothing more; only the worker's time markers in the routed partition can make its
-  absence due.
+  order and nothing more; only the progress records of the router (its heartbeats) can make its
+  absence due, and it must not fire before its time.
 * **Latency** (``test_extra_latency_of_a_routed_rule``): from the delivery report of an event to the
   alert, for a rule on the events topic and for a routed one, at 200 events per second. Printed,
-  not judged: the target (50 ms more at p99) is for the boards (Task 43).
+  not judged: the target (50 ms more at p99) is for the boards (Task 43). Every join must come.
 """
 
 from __future__ import annotations
@@ -56,9 +61,14 @@ from processes import suspend
 from test_kafka_worker import STATE_TOPIC, _create_topics, _delete_topics, _worker
 
 from patternstudio.api.config_records import Meta, Route, encode_key, encode_value, routed_topic
+from patternstudio.engine.engine import Engine
 from patternstudio.ir.models import Rule
+from patternstudio.runtime.contracts import Record
+from patternstudio.runtime.decode import decode_record
 from patternstudio.runtime.event_dedup import EVENT_ID_HEADER
-from scripts.compare_alerts import Report, RuleChange, compare, dump_topic, replay
+from patternstudio.runtime.serialize import match_to_dict
+from patternstudio.runtime.streams import STREAM_HEADER
+from scripts.compare_alerts import DumpRecord, Report, compare, dump_topic
 
 REPO = Path(__file__).resolve().parents[2]
 PREFIX = os.environ.get("PATTERNSTUDIO_ROUTED_PREFIX", "ps3-t31")
@@ -69,6 +79,8 @@ DOWN_S = 2.0  # between a kill and the next router
 UP_S = 8.0  # that each router runs before it is killed
 PAUSE_S = 60.0
 PAY_AFTER = RATE // 2  # orders: a payment comes 1 s after its order
+NEVER_PAYS = 10  # every tenth user never pays
+ACCOUNTS = 37  # orders of one account come every 0.37 s
 WAIT_S = 300.0
 APPEND_TIME = {"message.timestamp.type": "LogAppendTime"}
 COMPACT = {"cleanup.policy": "compact"}
@@ -106,7 +118,9 @@ class _Routed:
         self.events, self.payments = f"{name}-events", f"{name}-payments"
         self.config, self.rules = f"{name}-config", f"{name}-rules"
         self.alerts, self.state = f"{name}-alerts", f"{name}-state"
+        self.acct = f"acct_{self.id}"
         self.routed = routed_topic([self.key])
+        self.routed_acct = routed_topic([self.acct])
         self.group, self.router_group = f"{name}-worker", f"{name}-router"
         self.made: list[str] = []
         self.procs: list[subprocess.Popen[bytes]] = []
@@ -117,6 +131,7 @@ class _Routed:
             (self.events, PARTITIONS, APPEND_TIME),
             (self.payments, PARTITIONS, APPEND_TIME),
             (self.routed, PARTITIONS, APPEND_TIME),  # as the API makes it
+            (self.routed_acct, PARTITIONS, APPEND_TIME),
             (self.config, 1, COMPACT),
             (self.rules, 1, COMPACT),
             (self.alerts, PARTITIONS, {}),
@@ -136,9 +151,10 @@ class _Routed:
     def meta(self) -> Meta:
         return Meta(2, ("sensor",), self.events, self.rules, "default", True, None, None, "k1")
 
-    def routed_rule(self, rule: Rule, *more: Rule) -> None:
+    def routed_rule(self, rule: Rule, *more: Rule, accounts: tuple[Rule, ...] = ()) -> None:
         """``rule`` (and ``more``) in the rules topic, ``["meta"]`` and their route in the config
-        topic, as the API writes them."""
+        topic, as the API writes them; ``accounts``: rules over the orders by account, with a route
+        of their own from the events topic alone."""
         rules = (rule, *more)
         route = Route(
             tuple(sorted((self.events, self.payments))),
@@ -148,7 +164,12 @@ class _Routed:
         )
         self._send(self.config, encode_key(("meta",)), encode_value(self.meta()))
         self._send(self.config, encode_key(("route", self.routed)), encode_value(route))
-        for r in rules:
+        if accounts:
+            by_acct = Route(
+                (self.events,), (self.acct,), self.routed_acct, tuple(r.id for r in accounts)
+            )
+            self._send(self.config, encode_key(("route", self.routed_acct)), encode_value(by_acct))
+        for r in (*rules, *accounts):
             self.rule(r)
 
     def rule(self, rule: Rule) -> None:
@@ -164,6 +185,10 @@ class _Routed:
     def absence(self, rule_id: str = "unpaid", within_ms: int = 5000) -> Rule:
         """An order without a payment of the same user within ``within_ms``."""
         return _rule(rule_id, _sequence(self.payments, within_ms, "not"), [self.key])
+
+    def twice(self, rule_id: str = "twice", within_ms: int = 400) -> Rule:
+        """Two orders of one account within ``within_ms``: the events topic alone, keyed anew."""
+        return _rule(rule_id, _sequence("default", within_ms), [self.acct])
 
     # -- processes
     def worker(self, n: int = 0, *extra: str) -> subprocess.Popen[bytes]:
@@ -195,6 +220,7 @@ class _Routed:
             "--group", self.router_group,
             "--instance-id", instance,
             "--transaction-timeout-ms", "10000",
+            "--consumer-config", "session.timeout.ms=10000",
             "--log-level", "INFO",
         ]  # fmt: skip
         path = [str(REPO), *filter(None, [os.environ.get("PYTHONPATH")])]
@@ -230,7 +256,12 @@ class _Routed:
         self.producer.poll(0)
 
     def order(self, n: int, user: str) -> None:
-        event = {"sensor": f"s{n % 50}", self.key: user, "n": f"o{n}"}
+        event = {
+            "sensor": f"s{n % 50}",
+            self.key: user,
+            self.acct: f"a{n % ACCOUNTS}",
+            "n": f"o{n}",
+        }
         self._send(self.events, event["sensor"].encode(), json.dumps(event).encode(), f"o{n}")
 
     def payment(self, n: int, user: str) -> None:
@@ -268,27 +299,76 @@ class _Routed:
         finally:
             consumer.close()
 
-    def copies(self) -> tuple[list[bytes], list[bytes]]:
-        """The events of the sources that the routed topic misses, and those it holds twice, by
-        the event id of each copy (``route:<topic>:<partition>:<offset>``)."""
-        sources = {
-            f"route:{r.topic}:{r.partition}:{r.offset}".encode()
+    def sources(self) -> list[DumpRecord]:
+        """The events of the source topics as they are stored: no time marker of the workers."""
+        return [
+            r
             for topic in (self.events, self.payments)
             for r in self.dump(topic, "read_uncommitted")
-            if r.value  # not a time marker of the worker, which is not copied
+            if r.value
+        ]
+
+    def copies(self, routed: str, *sources: str) -> tuple[list[bytes], list[bytes]]:
+        """The events of ``sources`` that ``routed`` misses, and those it holds twice, by the event
+        id of each copy (``route:<topic>:<partition>:<offset>``)."""
+        wanted = {
+            f"route:{r.topic}:{r.partition}:{r.offset}".encode()
+            for r in self.sources()
+            if r.topic in sources
         }
         copies: Counter[bytes] = Counter()
-        for record in self.dump(self.routed):
+        for record in self.dump(routed):
             ident = [v for k, v in record.headers if k == EVENT_ID_HEADER]
-            if record.value and ident:  # not a time marker
+            if record.value and ident:  # not a progress record
                 copies[ident[0]] += 1
-        print(f"{len(sources)} events, {sum(copies.values())} copies")
-        return sorted(sources - set(copies)), sorted(i for i, n in copies.items() if n > 1)
+        print(f"{routed}: {len(wanted)} events, {sum(copies.values())} copies")
+        return sorted(wanted - set(copies)), sorted(i for i, n in copies.items() if n > 1)
+
+    def stream(self, record: DumpRecord) -> str:
+        """The stream of a source record, as the router names it in the copy."""
+        if record.topic == self.payments:
+            return self.payments
+        named = [v for k, v in record.headers if k == STREAM_HEADER and v]
+        return named[0].decode() if named else "default"
 
     def report(self, *rules: Rule) -> tuple[int, Report]:
-        """Alerts expected from the routed topic as it is stored, and what the worker sent."""
-        expected = replay([RuleChange(r.id, r) for r in rules], self.dump(self.routed))
+        """The alerts that the worker sent against those of the ground truth (:func:`_truth`)."""
+        expected = _truth(rules, self.sources(), self.stream)
         return len(expected), compare(expected, self.found(), int(WAIT_S * 1000))
+
+
+def _truth(
+    rules: tuple[Rule, ...], sources: list[DumpRecord], stream: Callable[[DumpRecord], str]
+) -> dict[str, dict[str, Any]]:
+    """``match_id -> alert`` of one engine over the events of the source topics, merged by their
+    append time, then topic, partition and offset: the order in which Kafka took them, not the one
+    in which a router copied them. Each event has the id of its source record, as the worker gives
+    a copy, so the match ids are those of the worker. The time ends past every deadline: the test
+    reads the alerts long after the last event."""
+    engine = Engine()
+    for rule in rules:
+        engine.add_rule(rule)
+    out: dict[str, dict[str, Any]] = {}
+
+    def keep(matches: list[Any]) -> None:
+        for match in matches:
+            alert = match_to_dict(match)
+            out[str(alert["match_id"])] = alert
+
+    now = None
+    for r in sorted(sources, key=lambda r: (r.ts_ms, r.topic, r.partition, r.offset)):
+        assert r.append_time, f"{r.topic} has no append times"
+        now = r.ts_ms if now is None else max(now, r.ts_ms)
+        keep(engine.on_watermark(now - 1))
+        event, ts_ms = decode_record(Record(r.topic, r.partition, r.offset, None, r.value, r.ts_ms))
+        keep(
+            engine.on_event(
+                event, ts_ms, stream(r), event_id=f"{r.topic}:{r.partition}:{r.offset}", now_ms=now
+            )
+        )
+    if now is not None:
+        keep(engine.on_watermark(now + 600_000))
+    return out
 
 
 def _sequence(payments: str, within_ms: int, mode: str = "") -> dict[str, Any]:
@@ -315,10 +395,9 @@ def run(tmp_path: Path) -> Iterator[_Routed]:
 
 
 class _Load:
-    """The order of a new user, and the payment of the user of ``PAY_AFTER`` orders before, at
-    ``RATE`` events per second, in a thread, until :meth:`done`, which pays what is left. A router
-    keeps the order of each source, not that of two sources: an order and its payment written at
-    once may be copied the other way round, and then they are no match."""
+    """The order of a new user, and the payment of the user of ``PAY_AFTER`` orders before (every
+    ``NEVER_PAYS``-th user never pays), at ``RATE`` events per second, in a thread, until
+    :meth:`done`, which pays what is left."""
 
     def __init__(self, run: _Routed) -> None:
         self.run = run
@@ -334,12 +413,13 @@ class _Load:
             while (late := start + 2 * n / RATE - time.monotonic()) > 0:
                 self.run.producer.poll(min(late, 0.002))
             self.run.order(n, f"u{n}")
-            if n >= PAY_AFTER:
+            if n >= PAY_AFTER and (n - PAY_AFTER) % NEVER_PAYS:
                 self.run.payment(n - PAY_AFTER, f"u{n - PAY_AFTER}")
             n += 1
             self.pairs = n
         for m in range(max(0, n - PAY_AFTER), n):
-            self.run.payment(m, f"u{m}")
+            if m % NEVER_PAYS:
+                self.run.payment(m, f"u{m}")
 
     def done(self) -> None:
         self._stop.set()
@@ -348,9 +428,10 @@ class _Load:
         self.run.flush()
 
 
-def test_join_over_two_topics_with_other_keys(run: _Routed) -> None:
-    rule = run.join()
-    run.routed_rule(rule)
+def test_routed_rules_through_a_failing_router(run: _Routed) -> None:
+    rules = (run.join(), run.absence(within_ms=5000))
+    twice = run.twice()
+    run.routed_rule(*rules, accounts=(twice,))
     worker = run.worker()
     router = run.router(0)
     load = _Load(run)
@@ -364,36 +445,38 @@ def test_join_over_two_topics_with_other_keys(run: _Routed) -> None:
             time.sleep(DOWN_S)
             router = run.router(routers)
             routers += 1
-            print(f"kill {kill + 1}: {load.pairs} pairs written")
+            print(f"kill {kill + 1}: {load.pairs} orders written")
         time.sleep(UP_S)
         suspend(router)
         time.sleep(PAUSE_S)
         suspend(router, resume=True)
-        print(f"after the pause: {load.pairs} pairs written")
+        print(f"after the pause: {load.pairs} orders written")
         time.sleep(UP_S)
         load.done()
         _wait(lambda: run.router_lag() == 0, "the router to copy every event")
         assert router.poll() is None and worker.poll() is None
-        run.stop(router)
-        missing, doubled = run.copies()
-        assert (missing, doubled) == ([], [])
-        expected, r = run.report(rule)
-        assert expected >= load.pairs // 2, (expected, load.pairs)
+        assert run.copies(run.routed, run.events, run.payments) == ([], [])
+        assert run.copies(run.routed_acct, run.events) == ([], [])
+        r = Report()
 
         def all_there() -> bool:
             nonlocal r
-            _, r = run.report(rule)
+            _, r = run.report(*rules, twice)
             return not r.missing
 
         _wait(all_there, "the alerts of the worker")
-        time.sleep(5)  # nothing more comes
-        _, r = run.report(rule)
+        time.sleep(10)  # nothing more comes: no absence fires late
+        expected, r = run.report(*rules, twice)
+        run.stop(router)
     finally:
         load._stop.set()
+    by_rule = Counter(a["rule_id"] for a in run.found())
     print(
-        f"{load.pairs} pairs, {expected} expected alerts: missing {len(r.missing)}, false"
-        f" {len(r.false)}, repeated {r.repeated}, differs {len(r.differs)}"
+        f"{load.pairs} orders, {expected} expected alerts ({dict(by_rule)}): missing"
+        f" {len(r.missing)}, false {len(r.false)}, repeated {r.repeated}, differs {len(r.differs)}"
     )
+    assert set(by_rule) == {"join", "unpaid", "twice"}
+    assert by_rule["unpaid"] == len(range(0, load.pairs, NEVER_PAYS))
     assert (r.missing, r.false, r.repeated) == ([], [], 0)
     assert r.differs == []
     assert worker.poll() is None
@@ -408,9 +491,11 @@ def test_absence_on_a_quiet_routed_partition_fires(run: _Routed) -> None:
     run.flush()
     sent = time.monotonic()
     _wait(lambda: any(a["rule_id"] == rule.id for a in run.found()), "the absence", 60)
-    print(f"the absence alerted {time.monotonic() - sent:.1f} s after its order")
+    took = time.monotonic() - sent
+    print(f"the absence alerted {took:.1f} s after its order")
     [alert] = run.found()
     assert alert["partition_key"] == ["quiet"]
+    assert took >= 5.0, "the absence fired before its time"
 
 
 def _cut(values: list[float], q: int) -> float:
@@ -433,10 +518,6 @@ def test_extra_latency_of_a_routed_rule(run: _Routed) -> None:
     count = RATE * 60 // 2
     try:
         run.order(-1, "warm")
-        run.flush()
-        time.sleep(
-            5
-        )  # copied before its payment: a router starting up may copy a later payment first
         run.payment(-1, "warm")
         run.flush()
         seen: set[str] = set()
@@ -468,18 +549,11 @@ def test_extra_latency_of_a_routed_rule(run: _Routed) -> None:
         read(lambda: load.pairs >= count, 90)
         load.done()
         read(lambda: len(took["direct"]) >= count, 120)
-        # a payment copied before its order makes no match: wait until no alert comes for 5 s
-        quiet_from = [time.monotonic(), len(seen)]
-
-        def quiet() -> bool:
-            if len(seen) != quiet_from[1]:
-                quiet_from[:] = [time.monotonic(), len(seen)]
-            return time.monotonic() - quiet_from[0] > 5
-
-        read(quiet, 120)
+        paid = sum(1 for m in range(load.pairs) if m % NEVER_PAYS)
+        read(lambda: len(took["join"]) >= paid, 120)  # every join: the order is the sources'
     finally:
         reader.close()
-    assert len(took["join"]) >= count * 9 // 10, f"{len(took['join'])} of {count} joins"
+    assert len(took["join"]) == paid, f"{len(took['join'])} of {paid} joins"
     report = {name: (_cut(ms, 50), _cut(ms, 99), max(ms)) for name, ms in took.items()}
     extra = report["join"][1] - report["direct"][1]
     print(

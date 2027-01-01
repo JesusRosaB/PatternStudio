@@ -37,7 +37,10 @@ pauses either: the timers never sleep.
 **Snapshot.** ``{"v": 1, "topic", "partition", "next_offset", "engine": Engine.snapshot(),
 "rules_version": {rule_id: version}, "watermark": int | None, "saved_at_ms": int | None}``, and
 in broker time ``"broker_time": {"t": int, "newest": int | None}``: the partition time, and the
-largest append time read (``None`` before the first). 2.0 rejects that key and loses the
+largest append time read (``None`` before the first). A partition of a routed topic also has
+``"routed"``, the order of its copies
+(:meth:`~patternstudio.runtime.routed_order.RoutedOrder.snapshot`), and its ``next_offset`` is that
+of its oldest held copy. 2.0 rejects that key and loses the
 open runs, so it is only there once the partition has switched.
 ``saved_at_ms`` may be missing or ``None`` (an older release, or a caller without a clock): the
 downtime is then unknown and counts as none. ``watermark`` was added in
@@ -79,6 +82,7 @@ from patternstudio.ir.validate import RuleValidationError, refusal
 from patternstudio.runtime.broker_time import BrokerClock
 from patternstudio.runtime.contracts import RuleUpdate
 from patternstudio.runtime.event_dedup import DEFAULT_WINDOW_MS, MAX_KEYS, EventDedup
+from patternstudio.runtime.routed_order import RoutedOrder
 
 SNAPSHOT_VERSION = 1
 
@@ -93,10 +97,12 @@ _KEYS = frozenset(
         "watermark",
         "saved_at_ms",
         "broker_time",
+        "routed",
     }
 )
-# absent in older snapshots; ``broker_time`` also in those of a partition that is not in it
-_OPTIONAL_KEYS = frozenset({"watermark", "saved_at_ms", "broker_time"})
+# absent in older snapshots; ``broker_time`` also in those of a partition that is not in it, and
+# ``routed`` in those of a partition that is not one of a routed topic
+_OPTIONAL_KEYS = frozenset({"watermark", "saved_at_ms", "broker_time", "routed"})
 
 
 _MAX_INT64 = 2**63 - 1
@@ -199,6 +205,7 @@ class PartitionRuntime:
         self.stopped_ms: int | None = None  # asleep since (wall time); ``None``: timers running
         self.shift_ms = 0  # how far the runs were moved for pauses since the last save
         self.clock: BrokerClock | None = None  # ``None``: not in broker time
+        self.routed: RoutedOrder | None = None  # the order of the copies of a routed partition
         self._first_advance = False  # something may be due although time stands still
         self.engine = Engine(
             state_ttl_ms=state_ttl_ms, strict=strict, max_run_events_cap=max_run_events_cap
@@ -418,6 +425,8 @@ class PartitionRuntime:
             data["engine"]["event_seen"] = self.event_dedup.snapshot()
         if self.clock is not None:
             data["broker_time"] = {"t": self.clock.time_ms, "newest": self.clock.newest_ms}
+        if self.routed is not None:
+            data["routed"] = self.routed.snapshot()
         return data
 
     @classmethod
@@ -514,6 +523,12 @@ class PartitionRuntime:
         engine_snap = data["engine"]
         if not isinstance(engine_snap, dict):
             raise _invalid(f"engine must be an object, got {type(engine_snap).__name__}")
+        routed = None
+        if "routed" in data:
+            try:
+                routed = RoutedOrder.restore(data["routed"], next_offset)
+            except ValueError as exc:
+                raise _invalid(str(exc)) from None
 
         rt = cls(
             topic,
@@ -526,6 +541,7 @@ class PartitionRuntime:
             event_dedup_window_ms=event_dedup_window_ms,
             event_dedup_max_keys=event_dedup_max_keys,
         )
+        rt.routed = routed
         rt.skipped_rules = _refused_rules(engine_snap)
         if rt.skipped_rules:
             engine_snap = _without_rules(engine_snap, rt.skipped_rules)

@@ -314,6 +314,22 @@ def build_parser() -> argparse.ArgumentParser:
         "routes, into which the routers copy the events of the rules that need another key or "
         "several topics, and run those rules there and nowhere else (R28)",
     )
+    w.add_argument(
+        "--routed-max-wait-ms",
+        type=_positive,
+        default=300_000,
+        metavar="MS",
+        help="run a routed copy that waited this long for a source partition that says nothing, "
+        "out of the order of its sources (metric routed_forced; default %(default)s)",
+    )
+    w.add_argument(
+        "--routed-max-held",
+        type=_positive,
+        default=100_000,
+        metavar="N",
+        help="routed copies that one partition holds back at most, waiting for the other sources; "
+        "the oldest beyond that are run (metric routed_forced; default %(default)s)",
+    )
     state = w.add_mutually_exclusive_group(required=True)
     state.add_argument(
         "--state-topic",
@@ -523,6 +539,22 @@ def _route_parser(sub: Any) -> None:
         "(default: that of librdkafka, 60000)",
     )
     r.add_argument(
+        "--consumer-config",
+        action="append",
+        metavar="KEY=VALUE",
+        help="extra librdkafka property of the consumer of the sources, e.g. "
+        "session.timeout.ms=10000 for a faster takeover (repeatable)",
+    )
+    r.add_argument(
+        "--progress-margin-ms",
+        type=_non_negative,
+        default=1000,
+        metavar="MS",
+        help="how far the clocks of the routers and of the brokers may differ: a source that is "
+        "read to its end lets the routed rules go on up to the wall time less this (default "
+        "%(default)s)",
+    )
+    r.add_argument(
         "--rules-public-key",
         type=Path,
         action="append",
@@ -634,6 +666,8 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         max_future_skew_ms=args.max_future_skew_ms,
         event_dedup_window_ms=args.event_dedup_window_ms,
         event_dedup_max_keys=args.event_dedup_max_keys,
+        routed_max_wait_ms=args.routed_max_wait_ms,
+        routed_max_held=args.routed_max_held,
         snapshot_every_events=args.snapshot_every_events,
         snapshot_every_ms=args.snapshot_every_ms,
         poll_max=args.poll_max,
@@ -1116,6 +1150,7 @@ def run_router(
         }
         metrics_token, metrics_tls = metrics_access(args)
         public_keys = rules_public_keys(args.rules_public_key)
+        consumer_config = parse_key_values(args.consumer_config, "--consumer-config")
     except ImportError:
         print("error: --rules-public-key needs pip install patternstudio[kafka]", file=sys.stderr)
         return EXIT_NO_KAFKA
@@ -1145,6 +1180,8 @@ def run_router(
             dead_letter=dead_letter,
             beat=watchdog.beat,
             transaction_timeout_ms=args.transaction_timeout_ms,
+            consumer_config=consumer_config,
+            progress_margin_ms=args.progress_margin_ms,
         )
     except Exception as exc:
         if dead_letter is not None:  # its producer has threads of its own

@@ -329,6 +329,7 @@ services:
       - --group=patternstudio-router
       - --instance-id=node${PATTERNSTUDIO_NODE:?}  # its transactional id: patternstudio-router.node1
       - --transaction-timeout-ms=10000
+      - --consumer-config=session.timeout.ms=10000  # another router takes over after 10 s, as a worker does
       - --dead-letter-topic=patternstudio.dead-letter  # the events that cannot be copied
       - --metrics-port=9100
       - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
