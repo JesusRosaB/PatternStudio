@@ -13,7 +13,16 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 INTEGRATION = ROOT / "tests" / "integration"
 # the jobs that own the files of tests/integration: each file runs in one of them
-OWNERS = ("integration", "integration-tls", "renewal", "upgrade", "move", "ha-faults", "stack")
+OWNERS = (
+    "integration",
+    "integration-tls",
+    "renewal",
+    "upgrade",
+    "move",
+    "ha-faults",
+    "stack",
+    "faults",
+)
 # files that no job of CI runs, only the lab or a person; each with the reason
 MANUAL_ONLY: dict[str, str] = {
     "test_v3_facts.py": "spike of version 3.0; needs the 2.1.0 tag and the HA stack, run by hand",
@@ -100,6 +109,7 @@ def test_the_jobs_of_three_nodes_keep_their_logs_when_they_fail() -> None:
         "move",
         "ha-faults",
         "stack",
+        "faults",
     ):
         uploads = [
             s
@@ -161,7 +171,7 @@ def test_the_parity_tests_run_in_their_own_job_against_2_1_0() -> None:
 # ------------------------------------------------------------ R22 and R33 of 3.0
 WORKFLOWS = ROOT / ".github" / "workflows"
 # the jobs that never ran on GitHub in 2.1: they run at each push of the branch of 3.0, and at night
-ON_PUSH_OF_3_0 = ("move", "renewal", "upgrade")
+ON_PUSH_OF_3_0 = ("move", "renewal", "upgrade", "faults")
 # the flags with which test_certificate_files.py runs its container: a bind mount inside it (renewal job)
 MOUNT_FLAGS = '"--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined"'
 
@@ -240,6 +250,24 @@ def test_the_certificate_files_run_in_the_renewal_job_with_a_mount_inside_the_co
     assert (
         MOUNT_FLAGS in source
     )  # a runner of GitHub allows them: the job has no step of its own for that
+
+
+def test_the_fault_tests_of_3_0_run_in_a_job_of_their_own() -> None:
+    """test_v3_faults.py takes some 16 minutes: the job integration (and Kafka 4, which repeats it)
+    leaves it out, like test_v3_facts.py, and the job faults runs it alone on the three brokers."""
+    jobs = _jobs()
+    for name in ("integration", "integration-kafka4"):
+        files = _integration_files(jobs[name])
+        assert "test_v3_faults.py" not in files and "test_v3_facts.py" not in files, name
+    assert _integration_files(jobs["faults"]) == {"test_v3_faults.py"}
+    job = jobs["faults"]
+    assert job["env"]["PATTERNSTUDIO_CLUSTER"] == "1"  # the cut needs the listener PROXIED
+    assert job["env"]["PATTERNSTUDIO_KAFKA"] == jobs["integration"]["env"]["PATTERNSTUDIO_KAFKA"]
+    runs = _runs(job)
+    up = runs.index("docker compose -f tests/integration/docker-compose.three.yml up -d")
+    assert runs[up + 1] == "python tests/integration/cluster.py"
+    step = next(s for s in job["steps"] if "test_v3_faults.py" in s.get("run", ""))
+    assert step["timeout-minutes"] < job["timeout-minutes"]
 
 
 def test_the_jobs_of_the_unit_tests_have_the_tags() -> None:

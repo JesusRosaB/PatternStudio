@@ -252,13 +252,15 @@ jobs:
       # test_ha_stack.py starts brokers of its own: job integration-tls; the certificates too
       # (test_certificate_renewal.py, test_certificate_files.py): job renewal; the upgrade too: job upgrade; the move
       # to three brokers too: job move; test_ha_faults.py too: job ha-faults; the stacks as shipped
-      # (test_stack_ports.py, test_quick_start.py): job stack.
+      # (test_stack_ports.py, test_quick_start.py): job stack; the faults of 3.0 (test_v3_faults.py, some 16 min
+      # on one computer): job faults.
       # tests/unit/test_ci.py checks that each file of tests/integration runs in one of these jobs
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
           --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_certificate_files.py
           --ignore=tests/integration/test_ha_faults.py
           --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_upgrade_from_2_1.py --ignore=tests/integration/test_open_2_x_files.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
+          --ignore=tests/integration/test_v3_faults.py
           --ignore=tests/integration/test_stack_ports.py --ignore=tests/integration/test_quick_start.py
           --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
@@ -270,6 +272,41 @@ jobs:
         with:
           name: kafka-log
           path: kafka.log
+
+  # V11 of 3.0 (tests/integration/test_v3_faults.py): workers, a router, the replicated API and an SDK client under
+  # faults, judged at the consumers, on the three brokers of the job integration. It takes some 16 minutes on one
+  # computer, so it has a job of its own, which keeps the 75 minutes of the job integration for the other files
+  faults:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/v3.0')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      PATTERNSTUDIO_CLUSTER: "1"
+      PATTERNSTUDIO_KAFKA: 127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094
+      PATTERNSTUDIO_NO_SKIPS: "1"
+      PATTERNSTUDIO_V11_LOGS: faults-logs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev,kafka]"
+      - run: docker compose -f tests/integration/docker-compose.three.yml up -d
+      - run: python tests/integration/cluster.py
+      - run: python -m pytest -m integration tests/integration/test_v3_faults.py -s --durations=10
+        timeout-minutes: 65  # less than the job, so that the logs are still written
+      - name: Logs of the brokers
+        if: failure() || cancelled()
+        run: |
+          mkdir -p faults-logs
+          docker compose -f tests/integration/docker-compose.three.yml logs --timestamps > faults-logs/kafka.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() || cancelled()
+        with:
+          name: faults-logs
+          path: faults-logs
 
   # Three nodes of docker-compose.ha.yml, with TLS, passwords and permissions
   integration-tls:
@@ -425,13 +462,15 @@ jobs:
       # test_ha_stack.py starts brokers of its own: job integration-tls; the certificates too
       # (test_certificate_renewal.py, test_certificate_files.py): job renewal; the upgrade too: job upgrade; the move
       # to three brokers too: job move; test_ha_faults.py too: job ha-faults; the stacks as shipped
-      # (test_stack_ports.py, test_quick_start.py): job stack.
+      # (test_stack_ports.py, test_quick_start.py): job stack; the faults of 3.0 (test_v3_faults.py, some 16 min
+      # on one computer): job faults.
       # tests/unit/test_ci.py checks that each file of tests/integration runs in one of these jobs
       - run: >-
           python -m pytest -m integration tests/integration --ignore=tests/integration/test_ha_stack.py
           --ignore=tests/integration/test_certificate_renewal.py --ignore=tests/integration/test_certificate_files.py
           --ignore=tests/integration/test_ha_faults.py
           --ignore=tests/integration/test_upgrade_from_2_0.py --ignore=tests/integration/test_upgrade_from_2_1.py --ignore=tests/integration/test_open_2_x_files.py --ignore=tests/integration/test_move_to_three_brokers.py --ignore=tests/integration/test_v3_facts.py --ignore=tests/integration/test_router_transactions.py
+          --ignore=tests/integration/test_v3_faults.py
           --ignore=tests/integration/test_stack_ports.py --ignore=tests/integration/test_quick_start.py
           --durations=20
         timeout-minutes: 75  # less than the job, so that the logs are still written
