@@ -26,7 +26,7 @@ HA = "docker-compose.ha.yml"
 # the services that connect to Kafka, by file; the workers of one file share one user
 CLIENT_SERVICES = {
     RUNTIME: {"worker-1": "worker", "worker-2": "worker", "api": "api"},
-    HA: {"worker": "worker", "worker-extra": "worker-extra", "api": "api"},
+    HA: {"worker": "worker", "worker-extra": "worker-extra", "router": "router", "api": "api"},
 }
 
 

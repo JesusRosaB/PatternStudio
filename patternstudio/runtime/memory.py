@@ -163,6 +163,16 @@ class MemoryBroker:
         self._revoke_all(g)
         self._assign_all(g)
 
+    def resubscribe(self, group: str, member: str, topics: Iterable[str]) -> None:
+        """Subscribe ``member`` to ``topics`` instead, and rebalance the group. As with Kafka, a
+        topic that does not exist yet gets its partitions at a rebalance after it is made."""
+        g = self._groups.get(group)
+        if g is None or member not in g.members:
+            raise ValueError(f"member {member!r} is not in group {group!r}")
+        self._revoke_all(g)
+        g.members[member]._subscription = frozenset(topics)
+        self._assign_all(g)
+
     def members(self, group: str) -> list[str]:
         g = self._groups.get(group)
         return sorted(g.members) if g else []
@@ -340,6 +350,10 @@ class MemorySource:
 
     def committed(self, topic: str, partition: int) -> int | None:
         return self._broker.committed(self.group, topic, partition)
+
+    def subscribe(self, topics: Iterable[str]) -> None:
+        """Read ``topics`` from now on (optional ``Source`` method): a rebalance of the group."""
+        self._broker.resubscribe(self.group, self.member, topics)
 
     def close(self) -> None:
         """Leave the group gracefully (fires ``revoked``)."""

@@ -350,6 +350,18 @@ class PartitionRuntime:
             self._applied[rule_id] = dumped
         self._versions[rule_id] = version
 
+    def forget_rule(self, rule_id: str) -> bool:
+        """Remove a rule with its state and forget its version, as if this partition had never
+        heard of it: a later upsert of any version applies. For a rule that runs on other
+        partitions only (a routed rule, :mod:`patternstudio.runtime.topics`). Whether it was
+        known."""
+        known = rule_id in self._versions
+        if rule_id in self._applied:
+            self.engine.remove_rule(rule_id)
+            del self._applied[rule_id]
+        self._versions.pop(rule_id, None)
+        return known
+
     def _apply_rule_set(
         self, rules: Mapping[str, Rule], versions: Mapping[str, int] | None
     ) -> None:

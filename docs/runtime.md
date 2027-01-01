@@ -1165,7 +1165,8 @@ python -m patternstudio.runtime route --bootstrap kafka:9092 --config-topic patt
 ```
 
 Required: `--bootstrap` and `--config-topic` (that of the API). Options: `--group` (default `patternstudio-router`),
-`--instance-id` (see below), `--rules-public-key FILE` (at most twice), `--dead-letter-topic`, `--kafka-config-file` and the
+`--instance-id` (see below), `--transaction-timeout-ms` (see below; default that of librdkafka, 60000),
+`--rules-public-key FILE` (at most twice), `--dead-letter-topic`, `--kafka-config-file` and the
 `PATTERNSTUDIO_KAFKA_*` variables ([Connecting with TLS and SASL](#connecting-with-tls-and-sasl)), `--metrics-port`,
 `--metrics-host`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`, `--metrics-insecure` (as for a worker,
 [Metrics](#metrics)), `--watchdog-s` (120; exit code 6, [The watchdog](#the-watchdog)) and `--log-level`. Exit codes: 0 after
@@ -1180,7 +1181,29 @@ the group. So a reader `read_committed` of a routed topic, as the workers are, s
 default the host name and the process id; give each router of a group its own `--instance-id` if they share a host name. A
 router that stops after SIGINT or SIGTERM finishes the transaction under way and leaves its group. While the coordinator of
 the group or of the transactions is away (a broker restarts), the copies stop for up to a minute: that shows as
-`router_lag`.
+`router_lag`. A router that is killed and started again with the same `--instance-id` settles the transaction that it left
+open at once. One that stands still (a paused container, a host that sleeps) keeps it open until the broker aborts it after
+`--transaction-timeout-ms`: until then no `read_committed` reader of the routed partitions that it wrote to reads past it, so
+the routed rules there wait, and its partitions go to another router of the group after the session timeout of its consumer
+(45 s). The HA file gives each router its own id and 10 s.
+
+**The workers of routed rules.** A worker started with `--routed-events CONFIG_TOPIC` (the config topic of the API) follows
+its routes and `["meta"]`, and reads the routed topics of the routes besides its events topics, as shared topics. A routed
+topic is joined when a route names it, and left when its route is removed, without a restart; each is a rebalance of the
+group. Whether a rule needs a route, and which, the worker decides from the rule and `["meta"]`, as the API did, not from the
+route records: the rules topic may be read ahead of the config topic. A routed rule runs on the partitions of its routed
+topic and on no other, every other rule on those of the events topics only, so no event counts twice, once in its source and
+once as a copy. Time markers go into a quiet routed partition as into an events topic, so an absence of a routed rule alerts
+on time. The worker needs Read and DescribeConfigs on the config topic, Describe on the groups with the prefix
+`patternstudio-config-`, and Read and Write (the markers) on the topics with the prefix `patternstudio.routed.`. With
+`--rules-public-key` only signed route records count; `["meta"]` is not signed (below). Every worker of a group needs the
+option: one without it runs a routed rule on the events topic, where the events of one key of the rule are spread over the
+partitions. A routed rule runs on the copies only, which start with its route (no backfill, below), and it is one hop later
+than a rule on the events topic; the extra latency is measured in `tests/integration/test_routed_rules.py` (on the
+development PC at 200 events per second, p99 157 ms against 78 ms for a rule on the events topic). The order of the copies
+is that of each source partition, not that between sources: a router that starts or catches up can copy an event of one
+topic before an earlier one of another, and a sequence over the two then does not match. A source topic other than the
+events topic (a stream of another topic) needs Read for the routers too.
 
 **No backfill.** A route copies only the events that arrive after it: for each source of a route the router keeps the time of
 the route record that first named that source (its timestamp in the config topic), and does not copy a record of the source
@@ -1280,7 +1303,8 @@ same options. Common options:
 ([Resent events](#resent-events)), `--snapshot-every-events` (1000), `--snapshot-every-ms` (5000), `--poll-max` (500),
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
 `--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
-[Signed rules](high-availability.md#signed-rules)), `--rules-catchup-timeout-s`
+[Signed rules](high-availability.md#signed-rules)), `--routed-events CONFIG_TOPIC` (the routed rules,
+[The router](#the-router)), `--rules-catchup-timeout-s`
 (0 = wait forever), `--watchdog-s` (120), `--dead-letter-topic`, `--kafka-config-file`,
 `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra
 librdkafka properties of one client), `--log-level`. `--lateness-ms` is a deprecated alias of

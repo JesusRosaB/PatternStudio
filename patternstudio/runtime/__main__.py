@@ -50,6 +50,17 @@ refused in a shared topic, unless it is the default stream there
 (:mod:`patternstudio.runtime.worker`, Shared topics). Every worker of the group must have the same
 options.
 
+**Routed events** (R28). ``--routed-events CONFIG_TOPIC`` follows the routes and ``["meta"]`` of
+the config topic of the API (Read and DescribeConfigs on it) and reads the routed topics of the
+routes too, as shared topics: the routers copy into them the events of the rules that need another
+key or several topics (``python -m patternstudio.runtime route``). Such a rule runs there and on no
+other partition, every other rule on the events topics only (:mod:`patternstudio.runtime.topics`).
+The worker joins its group once the config topic is read; a routed topic is joined and left while
+it runs, as routes come and go (a rebalance each time). It writes time markers into quiet routed
+partitions too, so it needs Write on them. With ``--rules-public-key`` only signed route records
+count; ``["meta"]``, which says where a rule runs, is not signed. Every worker of a group needs the
+same options: one without it runs the routed rules on the events topics, with the wrong key.
+
 **Startup.** With ``--metrics-port`` the endpoint starts first: ``/healthz`` answers ``503``
 with the status ``starting`` until the worker exists, then ``200`` (:mod:`.metrics_http`). The
 rule feed is then caught up **before** the event consumer is created, so the consumer joins its
@@ -170,6 +181,7 @@ from patternstudio.runtime.metrics_http import (
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
 from patternstudio.runtime.streams import SharedTopic
+from patternstudio.runtime.topics import RoutedTopics
 from patternstudio.runtime.watchdog import DEFAULT_LIMIT_S, EXIT_STUCK, Watchdog
 from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 from patternstudio.runtime.worker import Worker, WorkerConfig
@@ -293,6 +305,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="top-level field that names the stream of an event of the shared topics if its "
         "record has no header, for producers that cannot set one",
+    )
+    w.add_argument(
+        "--routed-events",
+        default=None,
+        metavar="CONFIG_TOPIC",
+        help="the config topic of the API (its --config-topic): also read the routed topics of its "
+        "routes, into which the routers copy the events of the rules that need another key or "
+        "several topics, and run those rules there and nowhere else (R28)",
     )
     state = w.add_mutually_exclusive_group(required=True)
     state.add_argument(
@@ -494,6 +514,15 @@ def _route_parser(sub: Any) -> None:
         "name and process id); two routers must not share one",
     )
     r.add_argument(
+        "--transaction-timeout-ms",
+        type=_positive,
+        default=None,
+        metavar="MS",
+        help="the broker aborts a transaction of this router that is open for longer, so that a "
+        "router that stands still does not hold back the readers of the routed topics for long "
+        "(default: that of librdkafka, 60000)",
+    )
+    r.add_argument(
         "--rules-public-key",
         type=Path,
         action="append",
@@ -624,6 +653,17 @@ def _dead_letter_topic(args: argparse.Namespace, config: WorkerConfig) -> str | 
     return str(topic)
 
 
+def _check_routed_events(args: argparse.Namespace, config: WorkerConfig) -> None:
+    topic = args.routed_events
+    if topic is None:
+        return
+    if not topic.strip():
+        raise ValueError("--routed-events must name the config topic")
+    others = {*config.events_topics, args.rules_topic, args.alerts_topic, args.state_topic}
+    if topic in others or topic == args.dead_letter_topic:
+        raise ValueError("--routed-events names the config topic of the API, a topic of its own")
+
+
 def _check_state_topic(args: argparse.Namespace, config: WorkerConfig) -> None:
     topic = args.state_topic
     if topic is None:
@@ -732,6 +772,7 @@ def run(
         config = build_config(args)
         dead_letter_topic = _dead_letter_topic(args, config)
         _check_state_topic(args, config)
+        _check_routed_events(args, config)
         shared = connection_config(args.kafka_config_file)
         consumer_config, rules_config, producer_config = (
             {**shared, **parse_key_values(values, option)}
@@ -830,6 +871,19 @@ def run(
                 args.bootstrap, producer_config, producer_factory=producer_factory
             )
         )
+        route_table = None
+        follower = None
+        if args.routed_events is not None:
+            from patternstudio.runtime.router import RouteFollower, RouteTable
+
+            route_table = RouteTable(args.routed_events, public_keys)
+            if consumer_factory is None:  # with fakes: no routes
+                follower = RouteFollower(
+                    args.bootstrap,
+                    args.routed_events,
+                    route_table,
+                    config=connection_options(rules_config),
+                )
     except KafkaUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NO_KAFKA
@@ -920,6 +974,21 @@ def run(
                 )
                 return EXIT_RULES_TIMEOUT
             sleep(0.05)
+        routed = None
+        if route_table is not None:
+            if follower is not None:
+                follower.start()
+                while not follower.wait_loaded(0.5):  # /healthz names the problem meanwhile
+                    watchdog.beat()
+                    if stop():
+                        return EXIT_OK
+            routed = RoutedTopics(route_table)
+            routed.refresh()
+            logger.info(
+                "routed rules run on the routed topics of %r: %s",
+                args.routed_events,
+                ", ".join(sorted(routed.topics)) or "none yet",
+            )
         logger.info(
             "rule feed caught up (%d updates); joining group %r", len(prefetched), args.group
         )
@@ -953,10 +1022,12 @@ def run(
             if stop():
                 return EXIT_OK
         try:
+            own = config.events_topics
+            routed_topics = () if routed is None else sorted(routed.topics - set(own))
             source = KafkaSource(
                 args.bootstrap,
                 args.group,
-                list(config.events_topics),
+                [*own, *routed_topics],
                 config=consumer_config,
                 consumer_factory=consumer_factory,
             )
@@ -979,13 +1050,16 @@ def run(
             dead_letter,
             beat=watchdog.beat,
             marker_writer=marker_writer,
+            routed=routed,
         )
         worker.topics_not_durable = not_durable
         monitor.worker = worker
         if server is not None:
             worker.publish_metrics()
             endpoint["text"] = lambda: worker.metrics_text
-            endpoint["health"] = lambda: monitor.why() or "ok"
+            endpoint["health"] = lambda: (
+                monitor.why() or (None if follower is None else follower.problem()) or "ok"
+            )
             endpoint["warnings"] = worker.warnings
         worker.run(stop, idle_sleep=idle_sleep)  # checkpoints every partition at the end
     except FatalSinkError:
@@ -1013,6 +1087,7 @@ def run(
             getattr(marker_writer, "close", None),
             feed.close,
             getattr(state, "close", None),
+            getattr(follower, "stop", None),
         ):
             if close is None:
                 continue
@@ -1069,6 +1144,7 @@ def run_router(
             public_keys=public_keys,
             dead_letter=dead_letter,
             beat=watchdog.beat,
+            transaction_timeout_ms=args.transaction_timeout_ms,
         )
     except Exception as exc:
         if dead_letter is not None:  # its producer has threads of its own

@@ -873,7 +873,15 @@ def test_consumer_settings_and_transactional_id() -> None:
     assert conf["isolation.level"] == "read_committed"
     assert conf["enable.auto.commit"] is False
     assert cluster.producers[0].conf["transactional.id"] == "patternstudio-router.i1"
+    assert "transaction.timeout.ms" not in cluster.producers[0].conf  # that of librdkafka
     assert router.follower.started  # type: ignore[attr-defined]
+
+
+def test_a_shorter_transaction_timeout() -> None:
+    """A router that stands still holds back the readers of the routed partitions only that long."""
+    cluster = Cluster()
+    _opened(cluster, transaction_timeout_ms=10_000)
+    assert cluster.producers[0].conf["transaction.timeout.ms"] == 10_000
 
 
 # -- metrics and health -----------------------------------------------------------------------
@@ -1173,10 +1181,12 @@ def test_route_command_builds_the_router(tmp_path: Path) -> None:
 
     argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c", "--group", "g"]
     argv += ["--rules-public-key", str(_public_key(tmp_path, 0)), "--watchdog-s", "0"]
+    argv += ["--instance-id", "node1", "--transaction-timeout-ms", "10000"]
     assert run_router(build_parser().parse_args(argv), router_factory=factory) == 0
     assert made["ran"] and (made["topic"], made["group"]) == ("c", "g")
     assert made["client_config"]["bootstrap.servers"] == "b:9092"
     assert len(made["public_keys"]) == 1
+    assert (made["instance"], made["transaction_timeout_ms"]) == ("node1", 10_000)
 
 
 def _no_router(*args: Any, **kw: Any) -> Any:

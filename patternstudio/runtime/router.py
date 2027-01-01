@@ -49,6 +49,14 @@ record of that source with an older timestamp is consumed without a copy for tha
 (``router_older_than_route``). See :class:`RouteTable` and ``docs/runtime.md`` for the limits
 (clocks, a compacted config topic).
 
+**A router that stands still** (a paused container, a host that sleeps) keeps its transaction open:
+until the broker aborts it after ``transaction.timeout.ms`` (``transaction_timeout_ms``,
+``--transaction-timeout-ms``; 60 s by default in librdkafka), a ``read_committed`` reader of the
+routed partitions it wrote to reads nothing past it, the workers included. Its partitions go to
+another router of the group after the session timeout of its consumer (45 s). One that is killed and
+started again with the same ``--instance-id`` settles its open transaction at once
+(``init_transactions``): the HA compose file gives each machine's router a fixed one.
+
 **Routes change while it runs.** Before each batch the router takes the routes and subscribes to
 the union of their sources, so a route added or removed is followed without a restart. Nothing is
 copied before ``["meta"]`` is read: the streams depend on it.
@@ -336,6 +344,7 @@ class Router:
         monotonic: Callable[[], float] = time.monotonic,
         batch: int = BATCH,
         call_s: float = CALL_S,
+        transaction_timeout_ms: int | None = None,
     ) -> None:
         bootstrap = client_config.get("bootstrap.servers")
         if not bootstrap:
@@ -355,6 +364,7 @@ class Router:
         self._monotonic = monotonic
         self._batch = batch
         self._call_s = call_s
+        self._transaction_timeout_ms = transaction_timeout_ms
         self._stopping = threading.Event()
         self._done = threading.Event()
         self._opened = False
@@ -659,6 +669,11 @@ class Router:
                 "linger.ms": 5,
                 # CRC32 of the key, as the API writes the events topic
                 "partitioner": "consistent",
+                **(
+                    {}
+                    if self._transaction_timeout_ms is None
+                    else {"transaction.timeout.ms": self._transaction_timeout_ms}
+                ),
             }
         )
         while True:

@@ -33,6 +33,12 @@ ACL_CASES = [
     ("worker-extra", "dead-letter", True),
     ("worker-extra", "rules", False),
     ("worker-extra", "config", False),
+    # the routers copy events to the routed topics and write nothing else of the cluster
+    ("router", "events", False),
+    ("router", "rules", False),
+    ("router", "config", False),
+    ("router", "alerts", False),
+    ("router", "dead-letter", True),
     ("api", "events", True),
     ("api", "webhooks", True),
     ("api", "alerts", False),
@@ -83,8 +89,14 @@ def test_a_node_starts_and_an_alert_arrives(ha_stack: HaStack) -> None:
     _alerts_arrive(ha_stack, 1, 2, "first")
     for node in NODES:
         assert ha_stack.container(node, "kafka")["State"]["Health"]["Status"] == "healthy"
-        for service in ("kafka", "worker", "api"):
+        for service in ("kafka", "worker", "router", "api"):
             assert ha_stack.container(node, service)["RestartCount"] == 0, (node, service)
+
+    def routers_healthy() -> bool:
+        health = [ha_stack.container(n, "router")["State"]["Health"]["Status"] for n in NODES]
+        return health == ["healthy"] * 3
+
+    wait(routers_healthy, "one healthy router on each machine", 120)
 
 
 def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) -> None:
@@ -101,7 +113,7 @@ def test_every_worker_gets_partitions_and_nothing_is_refused(ha_stack: HaStack) 
     wait(lambda: [owned(node) for node in NODES] == [1, 1, 1], "each worker has one partition")
     refused = [
         line
-        for line in ha_stack.logs("worker", "api").splitlines()
+        for line in ha_stack.logs("worker", "router", "api").splitlines()
         if re.search("AUTHORI[SZ]ATION|not authori[sz]ed|no permission", line, re.IGNORECASE)
     ]
     assert refused == []

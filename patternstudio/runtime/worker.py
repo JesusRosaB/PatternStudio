@@ -159,6 +159,22 @@ The default stream of a shared topic may be a stream of ``WorkerConfig.topics`` 
 then accepted from both, with or without the name, and rules that keep state on it are rejected
 (:mod:`patternstudio.runtime.topics`), so nothing is split.
 
+**Routed topics** (R28). With ``routed`` (:class:`~patternstudio.runtime.topics.RoutedTopics`, the
+option ``--routed-events``) the worker also reads the routed topics of the routes of the config
+topic, as shared topics, into which the routers copy the events of the rules that need another key
+or several topics. Each step first takes the routes and ``["meta"]`` of now: a routed topic that a
+route names is joined, one whose route was removed is left (the source's optional
+``subscribe(topics)``, which rebalances the group: the partitions of a topic that is left are
+checkpointed on revoke, as always, and dropped). A rule that needs a route runs on the partitions of
+its routed topic only, and every other rule on the partitions of the events topics only, so no event
+counts twice, once in its source and once as a copy; a partition forgets a rule that runs
+elsewhere, with its state (:meth:`PartitionRuntime.forget_rule`), also one of its snapshot. The
+records of a routed topic name their stream, which may be one that ``WorkerConfig.topics`` feeds.
+Time markers are written to a quiet routed partition as to any other, so that an absence of a
+routed rule alerts in time. When
+``["meta"]`` changes, every rule is placed again; a rule that no partition here can run then is
+refused, and taken again if a later ``["meta"]`` allows it.
+
 **Resent events** (R25). A record with the header ``patternstudio-event-id`` (the API writes
 ``<key>/<position>`` with an ``Idempotency-Key``, a producer may write any text unique per event) is
 dropped before the engine when its id was seen in the same partition at most
@@ -418,7 +434,7 @@ from patternstudio.runtime.streams import (
     SharedTopic,
     record_stream,
 )
-from patternstudio.runtime.topics import split_reason
+from patternstudio.runtime.topics import RoutedTopics, split_reason
 from patternstudio.runtime.watermark import ProcessingTimeWatermark, WatermarkPolicy
 
 logger = logging.getLogger(__name__)
@@ -710,6 +726,7 @@ class Worker:
         *,
         beat: Callable[[], None] | None = None,
         marker_writer: MarkerWriter | None = None,
+        routed: RoutedTopics | None = None,
     ) -> None:
         self.source = source
         self.rule_feed = rule_feed
@@ -721,8 +738,19 @@ class Worker:
         self.metrics: dict[str, int] = dict.fromkeys(METRIC_NAMES, 0)
         # for the metrics only: what the start check found, None if it is not known
         self.topics_not_durable: int | None = None
-        self._events_topics = frozenset(config.events_topics)
+        # every topic that the worker reads or has read: the routed topics join them
+        self._events_topics = set(config.events_topics)
+        self._shared_topics = dict(config.shared_topics)
         self._topic_of = {stream: topic for topic, stream in config.topics.items()}
+        # routed rules (module doc, Routed topics)
+        self._routed = routed
+        self._routed_topics: set[str] = set()  # ever joined
+        self._joined: frozenset[str] = frozenset()  # read now
+        self._homes: dict[str, str] = {}  # rule id -> routed topic, of the routed rules
+        self._held: dict[str, RuleUpdate] = {}  # refused for their topics, until meta changes
+        if routed is not None:
+            routed.refresh()
+            self._join(routed.topics)  # the caller subscribed the source to them already
         self._stream_events: dict[str, int] = {}  # at most MAX_STREAM_SERIES names
         self._run_overflows: dict[str, int] = {}  # by rule id, at most _MAX_OVERFLOW_SERIES
         self._clamps_logged: dict[tuple[str, int], None] = {}  # (rule id, bound), ordered set
@@ -1023,11 +1051,12 @@ class Worker:
             self._corrupt(tp, "snapshot of another partition")
             return self._fresh_runtime(tp)
         try:
+            rules, versions = self._rules_at(topic)
             rt = PartitionRuntime.restore(
                 data,
-                self._rules,
+                rules,
                 self.config.state_ttl_ms,
-                versions=self._versions,
+                versions=versions,
                 strict=self.config.strict,
                 max_run_events_cap=self.config.max_run_events_cap,
                 event_dedup_window_ms=self.config.event_dedup_window_ms,
@@ -1072,6 +1101,7 @@ class Worker:
         if self._rules_ready:
             self._check_rules_read(rt)
             self._reconcile(rt)
+        self._place(rt)  # a rule of the snapshot may run elsewhere now
         return rt
 
     def _check_rules_read(self, rt: PartitionRuntime) -> None:
@@ -1104,12 +1134,13 @@ class Worker:
     def _fresh_runtime(self, tp: TopicPartition) -> PartitionRuntime:
         topic, partition = tp
         committed = self.source.committed(topic, partition)
+        rules, versions = self._rules_at(topic)
         return PartitionRuntime(
             topic,
             partition,
-            self._rules,
+            rules,
             self.config.state_ttl_ms,
-            versions=self._versions,
+            versions=versions,
             next_offset=0 if committed is None else committed,
             strict=self.config.strict,
             max_run_events_cap=self.config.max_run_events_cap,
@@ -1593,26 +1624,153 @@ class Worker:
             version < known or (version == known and (rule is None or rule_id not in self._rules))
         ):
             return  # stale, replayed, or same-version tombstone semantics
+        self._held.pop(rule_id, None)
         if rule is not None:
             try:
                 Engine().add_rule(rule)  # compile check before touching any runtime
             except (ValueError, TypeError, NotImplementedError) as exc:
                 self._reject(rule_id, f"{type(exc).__name__}: {exc}")
                 return
-            split = split_reason(rule, self.config.topics, self.config.shared_topics)
+            home = None if self._routed is None else self._routed.home(rule)
+            split = self._split(rule, home)
             if split is not None:
+                if self._routed is not None:  # another ["meta"] may route it
+                    self._held[rule_id] = update
                 self._reject(rule_id, split)
                 return
             self._rules[rule_id] = rule
+            self._set_home(rule_id, home)
             self._check_semantics(rule)
             self._check_bound(rule)
         else:
             self._rules.pop(rule_id, None)
+            self._homes.pop(rule_id, None)
         self._versions[rule_id] = version
         self._rejected.pop(rule_id, None)
         for rt in self._runtimes.values():
-            rt.apply_rule(update)
+            if rule is None or self._placed(rule_id, rt.topic):
+                rt.apply_rule(update)
+            else:
+                rt.forget_rule(rule_id)
         self.metrics["rule_updates"] += 1
+
+    # -- routed rules -----------------------------------------------------------------------
+
+    def _split(self, rule: Rule, home: str | None) -> str | None:
+        """Why no partition here has all the events that ``rule`` needs together, or ``None``
+        (:func:`~patternstudio.runtime.topics.split_reason`). A routed rule has them all in its
+        routed topic."""
+        if home is not None:
+            return split_reason(rule, {}, {home: SharedTopic()})
+        return split_reason(rule, self.config.topics, self.config.shared_topics)
+
+    def _set_home(self, rule_id: str, home: str | None) -> None:
+        if home is None:
+            self._homes.pop(rule_id, None)
+        else:
+            self._homes[rule_id] = home
+
+    def _placed(self, rule_id: str, topic: str) -> bool:
+        """Whether rule ``rule_id`` runs on the partitions of ``topic``: a routed rule on those of
+        its routed topic only, any other rule on those of the events topics only."""
+        if self._routed is None:
+            return True
+        home = self._homes.get(rule_id)
+        if topic in self._routed_topics:
+            return home == topic
+        return home is None
+
+    def _rules_at(self, topic: str) -> tuple[dict[str, Rule], dict[str, int]]:
+        """The rules of the partitions of ``topic``, and the versions to give them: those of
+        tombstones too, but none of a rule that runs elsewhere."""
+        if self._routed is None:
+            return self._rules, self._versions
+        rules = {i: r for i, r in self._rules.items() if self._placed(i, topic)}
+        versions = {i: v for i, v in self._versions.items() if i not in self._rules or i in rules}
+        return rules, versions
+
+    def _place(self, rt: PartitionRuntime) -> None:
+        """Bring the rules of ``rt`` in line with where each rule runs: forget those that run
+        elsewhere, with their state, and add those that run here."""
+        if self._routed is None:
+            return
+        for rule_id in rt.rules_version:
+            if rule_id in self._rules and not self._placed(rule_id, rt.topic):
+                rt.forget_rule(rule_id)
+        for rule_id, rule in self._rules.items():
+            if self._placed(rule_id, rt.topic):
+                rt.apply_rule(RuleUpdate(rule_id, rule, self._versions[rule_id]))
+
+    def _join(self, topics: frozenset[str]) -> None:
+        """Note the routed topics that the source reads."""
+        own = set(self.config.events_topics)
+        for topic in sorted(topics - self._routed_topics):
+            if topic in own:
+                logger.error(
+                    "routed topic %r is also an events topic of this worker: it is read as such, "
+                    "and no routed rule runs on it",
+                    topic,
+                )
+                continue
+            self._routed_topics.add(topic)
+            self._events_topics.add(topic)
+            self._shared_topics[topic] = SharedTopic()  # the router names the stream of each copy
+        self._joined = topics
+
+    def _follow_routes(self) -> None:
+        """Read the routed topics of the routes of now, and run each rule where ``["meta"]`` says
+        (module doc, Routed topics)."""
+        routed = self._routed
+        if routed is None:
+            return
+        topics_changed, meta_changed = routed.refresh()
+        if meta_changed:
+            self._rehome()
+        if not topics_changed or routed.topics == self._joined:
+            return
+        subscribe = getattr(self.source, "subscribe", None)
+        if not callable(subscribe):
+            logger.error("the source cannot change its topics: the routed topics are not read")
+            self._joined = routed.topics
+            return
+        joined, left = sorted(routed.topics - self._joined), sorted(self._joined - routed.topics)
+        own = self.config.events_topics
+        subscribe([*own, *sorted(routed.topics - set(own))])
+        self._join(routed.topics)
+        logger.info(
+            "routed topics: reading %s%s%s",
+            ", ".join(sorted(routed.topics)) or "none",
+            f"; joined {', '.join(joined)}" if joined else "",
+            f"; left {', '.join(left)}" if left else "",
+        )
+
+    def _rehome(self) -> None:
+        """``["meta"]`` changed: a rule may run elsewhere now, or nowhere, or again."""
+        assert self._routed is not None
+        moved = []
+        for rule_id, rule in list(self._rules.items()):
+            home = self._routed.home(rule)
+            if home == self._homes.get(rule_id):
+                continue
+            split = self._split(rule, home)
+            if split is not None:  # as if its update came now
+                self._held[rule_id] = RuleUpdate(rule_id, rule, self._versions.pop(rule_id))
+                del self._rules[rule_id]
+                self._homes.pop(rule_id, None)
+                for rt in self._runtimes.values():
+                    rt.forget_rule(rule_id)
+                self._reject(rule_id, split)
+                continue
+            self._set_home(rule_id, home)
+            moved.append(rule_id)
+        for rt in self._runtimes.values():
+            self._place(rt)
+        for update in list(self._held.values()):
+            assert update.rule is not None
+            if self._split(update.rule, self._routed.home(update.rule)) is None:
+                self._apply_rule_update(update)
+        if moved:
+            logger.info("rules that run elsewhere after a change of the config: %s", moved)
 
     def _check_bound(self, rule: Rule) -> None:
         """Log, once per rule and bound, that the cap of this worker clamps the bound of a rule."""
@@ -1726,9 +1884,11 @@ class Worker:
                 "partition %s: rule feed not authoritative; restored rules kept",
                 (rt.topic, rt.partition),
             )
-            rt.reconcile(self._rules, self._versions, authoritative=False)
+            rt.reconcile(*self._rules_at(rt.topic), authoritative=False)
+            self._place(rt)
             return
-        removed = rt.reconcile(self._rules, self._versions, authoritative=True)
+        # a rule that runs elsewhere is unknown here: it goes, with its state
+        removed = rt.reconcile(*self._rules_at(rt.topic), authoritative=True)
         if removed:
             self.metrics["rules_reconciled"] += len(removed)
             logger.warning(
@@ -1796,6 +1956,7 @@ class Worker:
         partitions delivered records: :meth:`run` then sleeps)."""
         self._beat()
         self._tick()
+        self._follow_routes()  # before the rules: where they run depends on ["meta"]
         if not self._poll_rules():
             self._maybe_publish_metrics()
             return 0
@@ -2059,7 +2220,7 @@ class Worker:
         """Process one polled batch; returns the number of records discarded because their
         partition is backing off."""
         topics = self.config.topics
-        shared_topics = self.config.shared_topics
+        shared_topics = self._shared_topics
         runtimes = self._runtimes
         emit = self.sink.emit
         every = self.config.snapshot_every_events
@@ -2281,8 +2442,9 @@ class Worker:
         :class:`DecodeError` if there is none, or if it belongs to a topic of its own."""
         stream = record_stream(rec.headers, event, shared, unreadable=rec.headers_unreadable)
         topic = self._topic_of.get(stream)
-        # (rules with state on the default stream are refused if another topic feeds it too)
-        if topic is not None and stream != shared.default:
+        # (rules with state on the default stream are refused if another topic feeds it too). A
+        # routed topic holds copies of the events of any topic, and only routed rules run there
+        if topic is not None and stream != shared.default and rec.topic not in self._routed_topics:
             raise DecodeError(
                 f"the record names stream {stream!r}, but this worker takes that stream from "
                 f"topic {topic!r}"

@@ -655,6 +655,21 @@ class KafkaSource:
         )
         return consumer
 
+    def subscribe(self, topics: Iterable[str]) -> None:
+        """Read ``topics`` from now on (optional ``Source`` method; the routed topics of
+        ``--routed-events``). The group rebalances: every partition is revoked in the next poll,
+        then the new ones are assigned. A topic that does not exist yet is a tolerated error until
+        it is made. Only for the thread that polls."""
+        names = list(dict.fromkeys(topics))
+        if not names or not all(isinstance(t, str) and t for t in names):
+            raise ValueError(f"topics must be non-empty names, got {names!r}")
+        if names == self.topics:
+            return
+        self._consumer.subscribe(
+            names, on_assign=self._on_assign, on_revoke=self._on_revoke, on_lost=self._on_lost
+        )
+        self.topics = names  # a new consumer (resubscribe, reconnect) subscribes to them too
+
     def resubscribe(self) -> None:
         """Join the group again with a new consumer, if this one still owns no partition. Any
         thread may call it; the thread that polls does it."""

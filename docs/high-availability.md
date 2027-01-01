@@ -1,7 +1,7 @@
 # Three machines: PatternStudio without a single point of failure
 
 With `docker-compose.ha.yml` each of three machines runs a Kafka broker that is also a controller, one or more workers,
-and one API. Any one of them can fail: the others go on, and nothing that was confirmed is lost. When a second one fails, everything
+one router and one API. Any one of them can fail: the others go on, and nothing that was confirmed is lost. When a second one fails, everything
 stops until one of the two is back.
 
 For one machine, use `docker-compose.runtime.yml` ([Docker compose](runtime.md#docker-compose)). A cluster of one broker cannot be turned into
@@ -20,6 +20,7 @@ one of three: [From one broker to three](#from-one-broker-to-three) moves to a n
 - [Secret key](#secret-key)
 - [Signed rules](#signed-rules)
 - [Adding workers](#adding-workers)
+- [Routers](#routers)
 - [Producers that write to Kafka](#producers-that-write-to-kafka)
 - [Kafka that you have already](#kafka-that-you-have-already)
 - [Topics and permissions that differ](#topics-and-permissions-that-differ)
@@ -48,9 +49,10 @@ nodes in containers that run Docker.
 ## What you need
 
 - **Three machines** in one private network, each with a fixed IPv4 address or a name that the others can resolve, at least 4 GB of memory, and a
-  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The three services have memory limits of 2 GB in all,
-  and limits of processes, threads included (`pids_limit`: Kafka 1024, a worker 1024, the API 2048). These are estimates of a few
-  times the peak (about 500 threads for the API during a change of leader), not yet measured on real machines.
+  64-bit Linux with Docker 28 or newer and the Compose plugin 2.24 or newer. The four services have memory limits of 2.2 GB in all
+  (the router 192 MB), and limits of processes, threads included (`pids_limit`: Kafka 1024, a worker 1024, the router 512, the API
+  2048). These are estimates of a few times the peak (about 500 threads for the API during a change of leader), not yet measured on
+  real machines.
 - **An SSD, NVMe or eMMC for Kafka**, not an SD card: those are slow, and Kafka writes all the time, which wears them out. Kafka logs a warning
   if its data is on one.
 - **A clock that NTP keeps right** on every machine ([Clocks](#clocks)).
@@ -889,6 +891,38 @@ above, with that password.
 More workers than partitions of the events topic leave some idle. [Workers on several machines](runtime.md#workers-on-several-machines) has a table of what the log says
 when a worker cannot connect.
 
+## Routers
+
+A rule that joins streams of several topics, or whose `partition_by` does not hold the key fields of the events
+(`PATTERNSTUDIO_API_EVENT_KEY_FIELDS`), gets a route ([Routes](api.md#routes-rules-over-several-topics-and-any-key)): the
+routers copy its events into a routed topic `patternstudio.routed.<fields>`, keyed by its `partition_by`, which the API makes,
+and the workers run it there (`--routed-events=patternstudio.config`). The answer to such a change says `"routed": true`.
+
+- **One router on each machine**, the service `router`, of one group `patternstudio-router`: the three share the partitions of the
+  events topic, and copy in Kafka transactions, so each event is in the routed topic once ([The router](runtime.md#the-router)).
+  They log in as the user `router`, which may read the events topic and the config topic, and write only the routed topics and
+  the dead letters.
+- **When a router fails** the two others take its partitions after 45 s, the session timeout of its consumer; until then the
+  routed rules of those partitions wait, they do not miss events. A router that is killed, or whose machine starts again, has
+  the same id (`--instance-id=node1` to `node3`), so it settles the transaction that it left open at once. One that stands still
+  holds its transaction open until the brokers abort it, after 10 s (`--transaction-timeout-ms=10000`): the workers read nothing
+  of its routed partitions past it meanwhile. With a machine lost, the two other routers copy.
+- **Its health:** `ha ps` shows `unhealthy` for a router that cannot follow the config topic, whose transactions fail for a
+  minute, or that copies nothing for a minute while events wait; Docker does not restart it for that. One whose call to Kafka
+  hangs for two minutes ends by itself and is restarted. Its metrics are on `127.0.0.1:9131` with the token of the workers:
+  `curl -H "Authorization: Bearer $(sudo cat /etc/patternstudio/certs/metrics.token)" http://127.0.0.1:9131/metrics`; alert on a
+  growing `patternstudio_router_lag` ([The router](runtime.md#the-router), Metrics).
+- **Known limits.** A route copies only what arrives after it: no event from before the rule change. Once the config topic is
+  compacted (after 7 days by default), a router started long after a route may take the time of a newer record of it and skip
+  what came between. `["meta"]` of the config topic, which says where a rule runs, is not signed. A routed rule is one hop
+  later than a rule on the events topic. A router keeps the order of each partition of a source, not the order between two
+  sources: when it starts or catches up (after a failover or a pause), a payment can be copied before an order that was
+  written a little earlier, and a sequence of the two then does not match. A source topic other than `patternstudio.events` (with `--events-topic`, a stream of
+  its own topic) needs `Read` for `router` by hand.
+- **A cluster made before routers** has no user `router`: add a line `PATTERNSTUDIO_ROUTER_PASSWORD=` with a new password
+  (`openssl rand -hex 24`) to the env file of each of the three machines, run `ha up -d kafka` on them one after the other and
+  `ha --profile init run --rm init` for the permissions, then `ha up -d` on each.
+
 ## Clients of the API
 
 The Python SDK takes the addresses of the three APIs, stays on one and goes on at another when it fails, without a load
@@ -945,6 +979,9 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `worker`, `worker-extra` | groups with the prefix `patternstudio-rules-` | Describe |
 | `worker`, `worker-extra` | groups with the prefix `patternstudio-worker-state-reader-` | Describe |
 | `worker`, `worker-extra` | transactional ids with the prefix `patternstudio-worker-state-` | Write |
+| `worker`, `worker-extra` | topic `patternstudio.config` (the routes) | Read, DescribeConfigs |
+| `worker`, `worker-extra` | groups with the prefix `patternstudio-config-` | Describe |
+| `worker`, `worker-extra` | topics with the prefix `patternstudio.routed.` (the routed rules, and their time markers) | Read, Write |
 | `api` | topics `patternstudio.rules`, `patternstudio.config`, `patternstudio.webhooks` | Read, Write, DescribeConfigs |
 | `api` | topic `patternstudio.events` | Write, DescribeConfigs |
 | `api` | topic `patternstudio.alerts` | Read, DescribeConfigs |
@@ -955,6 +992,13 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `api` | transactional id `patternstudio.config-writer` | Write |
 | `api` | topics with the prefix `patternstudio.routed.` (the routed topics, which it makes) | Create, Describe |
 | `producer` | topic `patternstudio.events` | Write |
+| `router` | topic `patternstudio.config` | Read, DescribeConfigs |
+| `router` | groups with the prefix `patternstudio-config-` | Describe |
+| `router` | topic `patternstudio.events` | Read |
+| `router` | group `patternstudio-router` | Read |
+| `router` | topics with the prefix `patternstudio.routed.` | Write |
+| `router` | transactional ids with the prefix `patternstudio-router.` | Write |
+| `router` | topic `patternstudio.dead-letter` | Write |
 
 Give workers and API the address and the login with the variables of [Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl), and the options that
 `docker-compose.ha.yml` has under `command`. Wait some seconds between making the topics and starting the workers.
@@ -973,7 +1017,7 @@ patternstudio.events: partitions: 3, expected 6
 - **`message.timestamp.type` of the events topic:** read [The time setting of the events topic](runtime.md#the-time-setting-of-the-events-topic) first.
 - **Replicas** below 3: use `kafka-reassign-partitions.sh`, as the documentation of Kafka explains.
 
-`permission that this script does not give: ...` names something that `worker`, `api` or `producer` may do and that is not in the table above, from an older version or
+`permission that this script does not give: ...` names something that `worker`, `api`, `producer` or `router` may do and that is not in the table above, from an older version or
 added by hand. `init` does not remove it. If nobody needs it, do that yourself, for example:
 
 ```bash

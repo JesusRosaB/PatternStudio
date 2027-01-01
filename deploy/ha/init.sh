@@ -153,6 +153,10 @@ allow worker,worker-extra Read --group patternstudio-worker
 allow worker,worker-extra Describe --group patternstudio-rules- --resource-pattern-type prefixed
 allow worker,worker-extra Describe --group patternstudio-worker-state-reader- --resource-pattern-type prefixed
 allow worker,worker-extra Write --transactional-id patternstudio-worker-state- --resource-pattern-type prefixed
+# --routed-events: the routes and ["meta"] of the config topic, and the routed topics, with their time markers (R28)
+allow worker,worker-extra Read,DescribeConfigs --topic $topic.config
+allow worker,worker-extra Describe --group patternstudio-config- --resource-pattern-type prefixed
+allow worker,worker-extra Read,Write --topic $topic.routed. --resource-pattern-type prefixed
 allow api Read,Write,DescribeConfigs --topic $topic.rules --topic $topic.config --topic $topic.webhooks
 allow api Write,DescribeConfigs --topic $topic.events
 allow api Read,DescribeConfigs --topic $topic.alerts
@@ -163,6 +167,15 @@ allow api Describe --group patternstudio-rules- --resource-pattern-type prefixed
 allow api Write --transactional-id $topic.config-writer
 allow api Create,Describe --topic $topic.routed. --resource-pattern-type prefixed  # the routed topics (R28)
 allow producer Write --topic $topic.events
+# the routers: they read the routes and the events topic, and write only the routed topics, in transactions, and
+# the dead letters. A source topic other than the events topic needs Read for "router" too (docs/runtime.md)
+allow router Read,DescribeConfigs --topic $topic.config
+allow router Describe --group patternstudio-config- --resource-pattern-type prefixed
+allow router Read --topic $topic.events
+allow router Read --group patternstudio-router
+allow router Write --topic $topic.routed. --resource-pattern-type prefixed
+allow router Write --transactional-id patternstudio-router. --resource-pattern-type prefixed
+allow router Write --topic $topic.dead-letter
 permissions > "$work/after"
 if cmp -s "$work/before" "$work/after"; then echo "permissions: exist"; else echo "permissions: added"; fi
 # what these users may do besides, from an older version or by hand. DescribeConfigs is DESCRIBE_CONFIGS in the list
@@ -170,7 +183,7 @@ sed -E 's/ DescribeConfigs / DESCRIBE_CONFIGS /' "$work/given" | awk '{ $3 = tou
 while read -r line; do
   echo "permission that this script does not give: $line"
   differences=$((differences + 1))
-done < <(comm -13 "$work/wanted" "$work/after" | { grep -E '^User:(worker|worker-extra|api|producer|\*) ' || true; })
+done < <(comm -13 "$work/wanted" "$work/after" | { grep -E '^User:(worker|worker-extra|api|producer|router|\*) ' || true; })
 
 # ------------------------------------------------------------ until every broker knows the topics
 # They hear of a new topic one after the other, and a worker that joins its group in between can stay without

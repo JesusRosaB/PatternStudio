@@ -186,17 +186,21 @@ def test_kafka_is_advertised_with_the_address_it_is_published_on(path: Path) -> 
 
 def test_every_worker_of_the_compose_files_has_the_same_options() -> None:
     """The same options in both stacks: idle keys are forgotten after a day, and every worker needs a token for
-    its metrics and runs only the rules that the API signed (R19, R20). Only the paths of the files differ, and
-    the certificate of the broker of the same machine, which only the three machines have."""
+    its metrics and runs only the rules that the API signed (R19, R20). Only the paths of the files differ, the
+    certificate of the broker of the same machine, which only the three machines have, and ``--routed-events``: the
+    API of one machine has no config topic, so no routes, and the stack no router (R28)."""
     options = []
     for name in ("docker-compose.runtime.yml", "docker-compose.ha.yml"):
         text = (ROOT / name).read_text(encoding="utf-8")
         for command in re.findall(r"^      - worker\n((?:      - --.*\n)+)", text, re.MULTILINE):
             lines = [line.partition(" #")[0].strip(" -") for line in command.splitlines()]
             lines = [re.sub(r"=/(secrets|certs)/", "=/", line) for line in lines]
-            skip = ("bootstrap=", "certificate=")
+            skip = ("bootstrap=", "certificate=", "routed-events=")
             options.append([line for line in lines if not line.startswith(skip)])
     assert len(options) == 4 and all(o == options[0] for o in options)
+    ha = (ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8")
+    routed = ha.count("      - --routed-events=patternstudio.config")
+    assert routed == 2  # both workers of the HA file
     assert {"state-ttl-ms=86400000", "state-topic=patternstudio.state"} <= set(options[0])
     assert {"metrics-token-file=/metrics.token", "rules-public-key=/rules-signing.pub"} <= set(
         options[0]
@@ -269,7 +273,10 @@ def test_the_logs_of_the_services_that_stay_up_have_a_size_limit() -> None:
     stay = {(f, k): v for f in STACKS for k, v in _services(f).items() if 'restart: "no"' not in v}
     assert set(stay) == {
         *(("docker-compose.runtime.yml", k) for k in ("kafka", "worker-1", "worker-2", "api")),
-        *(("docker-compose.ha.yml", k) for k in ("kafka", "worker", "worker-extra", "api")),
+        *(
+            ("docker-compose.ha.yml", k)
+            for k in ("kafka", "worker", "worker-extra", "router", "api")
+        ),
     }
     assert all("logging: *logging" in v for v in stay.values())
 

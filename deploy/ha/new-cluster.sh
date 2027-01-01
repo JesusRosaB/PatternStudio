@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The secrets of a new cluster (docker-compose.ha.yml):
 #
-#   new-cluster.sh                      prints a cluster id, the passwords of the five users, and a token of the API
+#   new-cluster.sh                      prints a cluster id, the passwords of the six users, and a token of the API
 #   new-cluster.sh DIR HOST1,HOST2,HOST3   writes them, with the addresses of the three machines, to
 #                                       DIR/node1.env, node2.env and node3.env, and to DIR/worker.env for
 #                                       machines with workers only (profile "worker" of docker-compose.ha.yml), and
@@ -33,9 +33,9 @@ cluster_id() {
 }
 
 secrets() {
-  local id broker worker extra api producer token
+  local id broker worker extra api producer router token
   id=$(cluster_id); broker=$(password); worker=$(password); extra=$(password); api=$(password); producer=$(password)
-  token=$(password)
+  router=$(password); token=$(password)
   cat <<VALUES
 PATTERNSTUDIO_CLUSTER_ID=$id
 PATTERNSTUDIO_BROKER_PASSWORD=$broker
@@ -43,6 +43,7 @@ PATTERNSTUDIO_WORKER_PASSWORD=$worker
 PATTERNSTUDIO_WORKER_EXTRA_PASSWORD=$extra
 PATTERNSTUDIO_API_PASSWORD=$api
 PATTERNSTUDIO_PRODUCER_PASSWORD=$producer
+PATTERNSTUDIO_ROUTER_PASSWORD=$router
 PATTERNSTUDIO_API_TOKENS=$token
 VALUES
 }
@@ -150,6 +151,7 @@ PATTERNSTUDIO_BROKER_PASSWORD=none
 PATTERNSTUDIO_WORKER_PASSWORD=none
 PATTERNSTUDIO_API_PASSWORD=none
 PATTERNSTUDIO_PRODUCER_PASSWORD=none
+PATTERNSTUDIO_ROUTER_PASSWORD=none
 PATTERNSTUDIO_API_TOKENS=none:none:none
 ENV
 chmod 600 "$dir/worker.env"

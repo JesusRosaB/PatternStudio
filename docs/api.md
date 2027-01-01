@@ -720,8 +720,8 @@ stream of the shared topic, they go to the dead letter. More in
 With `--config-topic` the two refusals above, `partition_key_mismatch` and `streams_not_joinable`, do not
 happen. Such a rule gets a **route** instead: the config topic records, in the transaction of the rule change, the source
 topics and the key fields of the rule, and routers copy the events of those topics into an internal topic keyed by
-the rule's `partition_by`, where workers started with `--routed-events` run it. **The router and that option of the
-workers are not in this build yet**: until they are, a routed rule is recorded but runs nowhere. The answer to the change says `"routed": true`; every other answer to a rule
+the rule's `partition_by`, where workers started with `--routed-events` run it ([The router](runtime.md#the-router)); without
+routers and such workers a routed rule is recorded but runs nowhere. The answer to the change says `"routed": true`; every other answer to a rule
 change says `"routed": false`, also without `--config-topic`, where the refusals stay. A rule needs a route when a part
 of it joins streams of several topics, or when its `partition_by` does not hold every event key field (or there are no
 key fields and it is not empty). A disabled rule needs none.

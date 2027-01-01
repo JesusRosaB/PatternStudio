@@ -52,6 +52,10 @@ services:
     image: {images}-runtime
     ports: !reset []
     volumes: !override ["certs:/certs:ro"]
+  router:
+    image: {images}-runtime
+    ports: !reset []
+    volumes: !override ["certs:/certs:ro"]
   api:
     image: {images}-api
     ports: !override ["127.0.0.1:{api_port}:8000"]
@@ -167,7 +171,7 @@ class HaStack:
         self.env: dict[str, str] = {}
 
     # ------------------------------------------------------------ life
-    def start(self, rest: tuple[str, ...] = ("worker", "api")) -> None:
+    def start(self, rest: tuple[str, ...] = ("worker", "router", "api")) -> None:
         """In the order of the guide: Kafka everywhere, topics and permissions, then ``rest``."""
         for name, file in (("runtime", "Dockerfile.runtime"), ("api", "Dockerfile.api")):
             image = f"{self.images}-{name}"

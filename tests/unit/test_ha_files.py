@@ -72,6 +72,7 @@ def test_only_the_broker_logs_in_at_the_controllers() -> None:
         "worker-extra",
         "api",
         "producer",
+        "router",
     ]
 
 
@@ -95,8 +96,9 @@ def test_what_no_permission_allows_is_refused() -> None:
     assert KAFKA["KAFKA_SUPER_USERS"] == "User:broker"
 
 
-def test_a_node_fits_in_two_gigabytes() -> None:
-    assert _limit("kafka") + _limit("worker") + _limit("api") <= 2048
+def test_a_node_fits_in_its_memory() -> None:
+    """The four services of a machine take 2.25 GB at most, of the 4 GB that it needs."""
+    assert _limit("kafka") + _limit("worker") + _limit("api") + _limit("router") <= 2304
     heap = re.fullmatch(r"-Xms(\d+)m -Xmx(\d+)m", KAFKA["KAFKA_HEAP_OPTS"])
     assert heap and int(heap[2]) <= _limit("kafka") * 0.6  # Java needs more than its heap
 
@@ -105,7 +107,7 @@ def test_the_image_is_pinned() -> None:
     assert f"x-kafka-image: &kafka-image {IMAGE}\n" in COMPOSE
     assert re.findall(r"^    image: (.*)$", COMPOSE, re.MULTILINE) == [
         "*kafka-image", "*kafka-image", "patternstudio-runtime:dev", "patternstudio-runtime:dev",
-        "patternstudio-api:dev",
+        "patternstudio-runtime:dev", "patternstudio-api:dev",
     ]  # fmt: skip
 
 
@@ -117,6 +119,7 @@ def test_only_kafka_and_the_api_with_tls_are_published_on_the_network() -> None:
     assert [p for p in ports if bind not in p] == [
         "127.0.0.1:9111-9120:9100",
         "127.0.0.1:9121-9130:9100",
+        "127.0.0.1:9131:9100",
     ]
     # the address of the machine unless another is given
     assert "${PATTERNSTUDIO_API_BIND_ADDRESS:-${PATTERNSTUDIO_BIND_ADDRESS:?}}:8000:8000" in ports
@@ -220,14 +223,13 @@ def test_ha_files() -> None:
     the files of each service in a directory of its own (tests/unit/test_compose_files.py)."""
     private = [(f, s) for f, s, m in mounts(ALL_COMPOSE) if m.name == "rules-signing.key"]
     assert sorted(set(private)) == [("docker-compose.ha.yml", "api")]
-    workers = _service("worker") + _service("worker-extra")
+    workers = _service("worker") + _service("worker-extra") + _service("router")
     assert "rules-signing.key" not in workers + _service("kafka")
-    assert "rules-signing.pub" in mounted("docker-compose.ha.yml", "worker")
-    assert "rules-signing.pub" in mounted("docker-compose.ha.yml", "worker-extra")
-    assert "rules-signing.pub" not in _service("api")
     option = r"^      - --rules-public-key=/certs/rules-signing.pub(  #.*)?$"
-    assert re.search(option, _service("worker"), re.MULTILINE)
-    assert re.search(option, _service("worker-extra"), re.MULTILINE)
+    for name in ("worker", "worker-extra", "router"):  # the routers copy only for signed routes
+        assert "rules-signing.pub" in mounted("docker-compose.ha.yml", name)
+        assert re.search(option, _service(name), re.MULTILINE), name
+    assert "rules-signing.pub" not in _service("api")
     assert (
         _settings("api")["PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"] == "/certs/rules-signing.key"
     )
@@ -235,7 +237,7 @@ def test_ha_files() -> None:
     assert mount in _service("api")
 
 
-@pytest.mark.parametrize("name", ["worker", "worker-extra"])
+@pytest.mark.parametrize("name", ["worker", "worker-extra", "router"])
 def test_the_metrics_of_the_workers_need_a_token(name: str) -> None:
     """Inside the container they listen on 0.0.0.0, which the worker refuses without a token (R20). The
     health check needs no token: the status code is the same."""
@@ -249,7 +251,7 @@ def test_the_metrics_of_the_workers_need_a_token(name: str) -> None:
 
 
 def test_every_client_knows_the_three_machines() -> None:
-    assert COMPOSE.count(f"--bootstrap={THREE}\n") == 3
+    assert COMPOSE.count(f"--bootstrap={THREE}\n") == 4
     assert f"x-bootstrap: &bootstrap {THREE}\n" in COMPOSE
     assert _settings("init")["BOOTSTRAP"] == "*bootstrap"
     voters = ",".join(f"{n}@${{PATTERNSTUDIO_HOST_{n}:?}}:9093" for n in (1, 2, 3))
@@ -279,8 +281,10 @@ def test_workers_and_apis_share_one_events_topic() -> None:
     times, and the workers may write their time markers into it."""
     options = re.findall(r"^      - (--[\w-]*events[\w-]*=.*?)(?:  #.*)?$", COMPOSE, re.MULTILINE)
     events = "patternstudio.events=default"
+    routed = "--routed-events=patternstudio.config"
     assert options == [
-        f"--shared-events={events}", f"--shared-events={events}", f"--shared-events-topic={events}",
+        f"--shared-events={events}", routed, f"--shared-events={events}", routed,
+        f"--shared-events-topic={events}",
     ]  # fmt: skip
     for service, option in (
         ("worker", "--shared-events"), ("worker-extra", "--shared-events"), ("api", "--shared-events-topic"),
@@ -337,7 +341,7 @@ def test_kafka_writes_no_log_files() -> None:
     ]
 
 
-@pytest.mark.parametrize("name", ["kafka", "worker", "worker-extra", "api"])
+@pytest.mark.parametrize("name", ["kafka", "worker", "worker-extra", "router", "api"])
 def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
     service = _service(name)
     assert "restart: unless-stopped" in service and "logging: *logging" in service
@@ -346,7 +350,14 @@ def test_a_service_starts_again_and_its_log_has_a_limit(name: str) -> None:
 
 @pytest.mark.parametrize(
     ("name", "limit"),
-    [("kafka", 1024), ("init", 1024), ("worker", 1024), ("worker-extra", 1024), ("api", 2048)],
+    [
+        ("kafka", 1024),
+        ("init", 1024),
+        ("worker", 1024),
+        ("worker-extra", 1024),
+        ("router", 512),
+        ("api", 2048),
+    ],
 )
 def test_a_service_has_a_limit_of_processes(name: str, limit: int) -> None:
     """A fork bomb, for instance in a dry-run child of the API, ends at the limit instead of filling memory.
@@ -405,17 +416,84 @@ def test_the_rows_of_the_guide_are_what_init_allows() -> None:
                 allowed.add((user, kinds[kind] + prefix, name, operations.replace(",", ", ")))
     said = set()
     for users, resource, operations in re.findall(
-        r"^\| ((?:`(?:worker|worker-extra|api|producer)`(?:, )?)+) \| ((?:topic|group|transactional).*?) \| (.*?) \|$",
+        r"^\| ((?:`(?:worker|worker-extra|api|producer|router)`(?:, )?)+) \| ((?:topic|group|transactional).*?) \| (.*?) \|$",
         guide,
         re.MULTILINE,
     ):
         kind = re.sub(r"^(topic|group|transactional id)s", r"\1", resource.partition(" `")[0])
         for user in re.findall(r"`(.+?)`", users):
             said |= {(user, kind, name, operations) for name in re.findall(r"`(.+?)`", resource)}
-    assert said == allowed and len(allowed) == 30
+    assert said == allowed and len(allowed) == 43
     # the workers of the machines without a broker may do what those of the three machines may do
     worker = {rest for user, *rest in allowed if user == "worker" for rest in [tuple(rest)]}
     assert worker == {tuple(rest) for user, *rest in allowed if user == "worker-extra"}
+
+
+def _allowed(user: str) -> set[tuple[str, str, str]]:
+    """What init.sh allows ``user``: (operation, kind with " prefix" for a prefix, name)."""
+    found = set()
+    for users, operations, resource in re.findall(
+        r"^allow ([\w,-]+) (\S+) (--.*?)(?:  #.*)?$",
+        INIT.replace("$topic", "patternstudio"),
+        re.MULTILINE,
+    ):
+        if user not in users.split(","):
+            continue
+        prefix = " prefix" if resource.endswith("-type prefixed") else ""
+        for kind, name in re.findall(r"--(topic|group|transactional-id) (\S+)", resource):
+            found |= {(operation, kind + prefix, name) for operation in operations.split(",")}
+    return found
+
+
+def test_one_router_on_each_machine() -> None:
+    """R28: the three machines run this file, so three routers of one group, each with an id of its own: one that
+    starts again settles its open transaction at once, and the brokers abort one that a paused router holds after
+    10 s. The router reads the events and the routes (the config topic), and writes the routed topics, the
+    prefix only, and its dead letters."""
+    router = _service("router")
+    command = re.findall(r"^      - (\S+)", router, re.MULTILINE)
+    assert command[0] == "route" and f"--bootstrap={THREE}" in command
+    assert "--config-topic=patternstudio.config" in command
+    assert "--group=patternstudio-router" in command
+    assert "--instance-id=node${PATTERNSTUDIO_NODE:?}" in command
+    assert "--transaction-timeout-ms=10000" in command
+    assert "--dead-letter-topic=patternstudio.dead-letter" in command
+    assert "replicas:" not in router and "--scale" not in router  # one per machine
+    assert ":9100/healthz" in router and "    restart: unless-stopped\n" in router
+    assert _settings("router")["PATTERNSTUDIO_KAFKA_SASL_USERNAME"] == "router"
+    assert (
+        _settings("router")["PATTERNSTUDIO_KAFKA_SASL_PASSWORD"]
+        == "${PATTERNSTUDIO_ROUTER_PASSWORD:?}"
+    )
+    assert "node.crt" not in router and "api-secret.key" not in router
+    allowed = _allowed("router")
+    topics = {(op, kind, name) for op, kind, name in allowed if kind.startswith("topic")}
+    assert {name for op, _, name in topics if op == "Read"} == {
+        "patternstudio.events", "patternstudio.config",
+    }  # fmt: skip
+    assert {(kind, name) for op, kind, name in topics if op == "Write"} == {
+        ("topic prefix", "patternstudio.routed."), ("topic", "patternstudio.dead-letter"),
+    }  # fmt: skip
+    assert ("Write", "transactional-id prefix", "patternstudio-router.") in allowed
+    assert ("Read", "group", "patternstudio-router") in allowed
+    assert not {op for op, _, _ in allowed} & {"Create", "Delete", "Alter", "All"}
+
+
+def test_the_workers_read_the_routed_topics() -> None:
+    """``--routed-events``: the routes of the config topic, and the routed topics, where the workers also write
+    their time markers. Only the API makes them."""
+    for user in ("worker", "worker-extra"):
+        allowed = _allowed(user)
+        assert {("Read", "topic prefix", "patternstudio.routed."),
+                ("Write", "topic prefix", "patternstudio.routed."),
+                ("Read", "topic", "patternstudio.config")} <= allowed  # fmt: skip
+        assert ("Write", "topic", "patternstudio.config") not in allowed
+    creators = [
+        line for line in INIT.splitlines() if "Create" in line and line.startswith("allow ")
+    ]
+    assert creators == [
+        "allow api Create,Describe --topic $topic.routed. --resource-pattern-type prefixed  # the routed topics (R28)"
+    ]
 
 
 # ------------------------------------------------------------ the scripts
@@ -529,13 +607,13 @@ def _env(text: str) -> dict[str, str]:
 
 
 @needs_bash
-def test_a_new_cluster_has_an_id_and_five_passwords() -> None:
+def test_a_new_cluster_has_an_id_and_six_passwords() -> None:
     values = _env(_run("new-cluster.sh").stdout)
     assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{21}", values["PATTERNSTUDIO_CLUSTER_ID"])
     users = {n for n in values if n.endswith("_PASSWORD")}
-    names = ("BROKER", "WORKER", "WORKER_EXTRA", "API", "PRODUCER")
+    names = ("BROKER", "WORKER", "WORKER_EXTRA", "API", "PRODUCER", "ROUTER")
     assert users == {f"PATTERNSTUDIO_{u}_PASSWORD" for u in names}
-    assert len({values[n] for n in users}) == 5
+    assert len({values[n] for n in users}) == 6
     assert all(re.fullmatch(r"[0-9a-f]{48}", values[n]) for n in users)
     assert _env(_run("new-cluster.sh").stdout) != values
 

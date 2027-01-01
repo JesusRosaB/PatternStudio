@@ -1,5 +1,5 @@
 # PatternStudio v2 on three machines that survive the loss of any one of them. Every machine runs this same
-# file with an env file of its own: one Kafka broker that is also a controller, workers, and one API.
+# file with an env file of its own: one Kafka broker that is also a controller, workers, one router and one API.
 # The steps are in docs/high-availability.md. In short, with the files of deploy/ha/new-cluster.sh and
 # deploy/ha/make-certs.sh in place on every machine:
 #
@@ -18,6 +18,8 @@
 # holds the key of a broker. The metrics of the workers are on 127.0.0.1 only, and need the token in metrics.token.
 # The APIs sign every rule with the private key rules-signing.key, and the workers run only signed rules: they hold
 # only the public key, rules-signing.pub (docs/high-availability.md, "Signed rules").
+# The router of each machine copies the events of the rules that need another key or several topics into the routed
+# topics, where the workers run those rules (docs/high-availability.md, "Routers"). Its metrics are on 127.0.0.1:9131.
 #
 # More workers on machines without a broker: the profile "worker", with the worker.env of deploy/ha/new-cluster.sh,
 # which logs in as a user of its own, worker-extra (docs/high-availability.md, "Adding workers"):
@@ -104,7 +106,8 @@ services:
         user_worker="${PATTERNSTUDIO_WORKER_PASSWORD:?}"
         user_worker-extra="${PATTERNSTUDIO_WORKER_EXTRA_PASSWORD:?}"
         user_api="${PATTERNSTUDIO_API_PASSWORD:?}"
-        user_producer="${PATTERNSTUDIO_PRODUCER_PASSWORD:?}";
+        user_producer="${PATTERNSTUDIO_PRODUCER_PASSWORD:?}"
+        user_router="${PATTERNSTUDIO_ROUTER_PASSWORD:?}";
       KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: >-
         org.apache.kafka.common.security.plain.PlainLoginModule required
         username="broker" password="${PATTERNSTUDIO_BROKER_PASSWORD:?}"
@@ -205,6 +208,7 @@ services:
       - worker
       - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
       - --shared-events=patternstudio.events=default
+      - --routed-events=patternstudio.config  # the routed rules, on the routed topics of the routes of the APIs
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
@@ -265,6 +269,7 @@ services:
       - worker
       - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
       - --shared-events=patternstudio.events=default
+      - --routed-events=patternstudio.config  # the routed rules, on the routed topics of the routes of the APIs
       - --state-topic=patternstudio.state
       - --group=patternstudio-worker
       - --dead-letter-topic=patternstudio.dead-letter
@@ -286,6 +291,61 @@ services:
         read_only: true
     ports:
       - "127.0.0.1:9121-9130:9100"  # one port for each worker, so ten at most: http://127.0.0.1:9121/metrics
+
+  # one on each machine: copies the events of the routed rules into the routed topics, in Kafka transactions
+  # (docs/high-availability.md, "Routers"). Each has an id of its own, so that one that starts again settles the
+  # transaction that it left open at once, and the brokers abort one that stays open for 10 s (a paused router)
+  router:
+    build:
+      context: .
+      dockerfile: Dockerfile.runtime
+    image: patternstudio-runtime:dev
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true  # only /tmp can be written
+    tmpfs: [/tmp]
+    pids_limit: 512  # threads count too: about 9 for each of its four Kafka clients
+    mem_limit: 192m  # no state: what its clients buffer
+    logging: *logging
+    # as for the workers: "docker compose ps" names a router that copies nothing while events wait. A router whose
+    # call to Kafka hangs for two minutes ends by itself (--watchdog-s), and is then restarted
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9100/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
+    environment:
+      <<: *client
+      PATTERNSTUDIO_KAFKA_SASL_USERNAME: router
+      PATTERNSTUDIO_KAFKA_SASL_PASSWORD: ${PATTERNSTUDIO_ROUTER_PASSWORD:?}
+    command:
+      - route
+      - --bootstrap=${PATTERNSTUDIO_HOST_1:?}:9094,${PATTERNSTUDIO_HOST_2:?}:9094,${PATTERNSTUDIO_HOST_3:?}:9094
+      - --config-topic=patternstudio.config
+      - --group=patternstudio-router
+      - --instance-id=node${PATTERNSTUDIO_NODE:?}  # its transactional id: patternstudio-router.node1
+      - --transaction-timeout-ms=10000
+      - --dead-letter-topic=patternstudio.dead-letter  # the events that cannot be copied
+      - --metrics-port=9100
+      - --metrics-host=0.0.0.0  # inside the container; published on 127.0.0.1 only
+      - --metrics-token-file=/certs/metrics.token  # as for the workers
+      - --rules-public-key=/certs/rules-signing.pub  # copies only for the routes that the APIs signed
+    volumes:
+      - *ca
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/metrics.token
+        target: /certs/metrics.token
+        read_only: true
+      - type: bind
+        source: ${PATTERNSTUDIO_CERTS:-/etc/patternstudio/certs}/rules-signing.pub
+        target: /certs/rules-signing.pub
+        read_only: true
+    ports:
+      - "127.0.0.1:9131:9100"  # one router on each machine: http://127.0.0.1:9131/metrics
 
   api:
     build:
