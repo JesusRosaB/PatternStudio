@@ -135,17 +135,13 @@ def test_huge_timestamp_reason_is_truncated(c: TestClient) -> None:
     assert len(rej["reason"]) <= 200
 
 
-def test_regex_field_cap_applies_to_ingest(c: TestClient) -> None:
-    event = {"m": ["x" * 120] * 4}
-    assert send(c, event)["accepted"] == 1  # no regex rule yet
+def test_a_regex_rule_adds_no_limit_to_ingest(c: TestClient) -> None:
+    """A regex reads only texts, and each text is within ``MAX_EVENT_STRING_LEN`` (R29)."""
     doc = threshold("rx")
     doc["pattern"]["where"] = cmp("m", "regex", "xy")
     put(c, doc)
-    out = send(c, {"m": "xy"}, event)
-    assert out["accepted"] == 1
-    assert out["rejected"] == [{"index": 1, "reason": "regex field value too long"}]
-    assert c.post("/v2/rules/rx/disable").status_code == 200
-    assert send(c, event)["accepted"] == 1
+    out = send(c, {"m": "xy"}, {"m": ["x" * 120] * 4})
+    assert (out["accepted"], out["rejected"]) == (2, [])
 
 
 def _nested(depth: int) -> Any:
@@ -585,7 +581,7 @@ def test_a_resent_batch_after_a_restart_of_one_server_counts_once(tmp_path: Path
 
 def test_a_refused_event_is_not_seen(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only an event that passed every check counts as seen: a resend of one that the server
-    refused (too far ahead of its clock, a regex field too long) runs when it fits."""
+    refused (too far ahead of its clock) runs when it fits."""
     clock = ManualClock(1_000_000)
     backend = EmbeddedBackend(clock=clock)
     recorder = Recorder(backend, monkeypatch)
@@ -596,23 +592,7 @@ def test_a_refused_event_is_not_seen(monkeypatch: pytest.MonkeyPatch) -> None:
         clock.advance(120_000)  # now 58 minutes ahead, and the key is still in the window
         assert keyed(c, "f", ahead).json()["accepted"] == 1
     assert recorder.saw == [0]
-    # the regex cap, checked again under the engine lock: the backend is called directly
-    backend.apply_rule(live_rule_regex())
-    long = {"n": 1, "m": "x" * 300}
-    out = backend.ingest("default", [long], event_ids=[("g", 0)])
-    assert out.rejected == [{"index": 0, "reason": "regex field value too long"}]
-    backend.remove_rule("rx")
-    assert backend.ingest("default", [long], event_ids=[("g", 0)]).accepted == 1
-    assert recorder.saw == [0, 1]
     assert backend.info()["event_repeats_dropped"] == 0
-
-
-def live_rule_regex() -> Any:
-    from patternstudio.ir.models import Rule
-
-    doc = threshold("rx")
-    doc["pattern"]["where"] = cmp("m", "regex", "xy")
-    return Rule.model_validate(doc)
 
 
 def test_an_event_the_engine_failed_on_is_not_seen(monkeypatch: pytest.MonkeyPatch) -> None:

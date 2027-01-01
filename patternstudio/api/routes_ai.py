@@ -2,8 +2,8 @@
 
 With ``rule`` in the body the text says what to change in that rule.
 
-The model output is untrusted: it goes through the same ``parse_rule_body`` +
-``ensure_safe_regex`` pipeline as user-submitted rules. Prompts, rules, model output, feedback and
+The model output is untrusted: it goes through the same ``parse_rule_body`` pipeline as
+user-submitted rules. Prompts, rules, model output, feedback and
 provider exception messages are never logged (only token id, attempts, validity, duration and
 the error class and the provider's HTTP status, a number).
 """
@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
 
 from patternstudio.api.auth import require_token
-from patternstudio.api.context import ApiContext, ensure_safe_regex, log
+from patternstudio.api.context import ApiContext, log
 from patternstudio.api.errors import ApiError
 from patternstudio.api.messages import lang_of, translate_line
 from patternstudio.api.ratelimit import TokenBucket
@@ -99,7 +99,6 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
 
     def current_rule(payload: dict[str, Any]) -> Rule:
         rule, _ = parse_rule_body(payload, s)
-        ensure_safe_regex(rule, s)
         # the reply is the whole rule: a longer one is cut every time, and every attempt is paid
         if len(current_rule_json(rule)) > MAX_CURRENT_CHARS:
             raise ApiError(
@@ -110,10 +109,9 @@ def build_ai_router(ctx: ApiContext) -> APIRouter:
         return rule
 
     def validator(payload: dict[str, Any]) -> Rule:
-        """The user-rule pipeline (shape guards, size limit, format, regex safety)."""
+        """The user-rule pipeline (shape guards, size limit, format, the checks of the rule)."""
         try:
             rule, _ = parse_rule_body(payload, s)
-            ensure_safe_regex(rule, s)
         except ApiError as exc:
             raise RuleRejected(_rejected_messages(exc)) from None
         return rule

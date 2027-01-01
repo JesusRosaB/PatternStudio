@@ -22,8 +22,7 @@ from patternstudio.api.backend import (
 )
 from patternstudio.api.errors import ApiError
 from patternstudio.api.metrics import Metrics
-from patternstudio.api.safety import check_regex_safety
-from patternstudio.api.schemas import cap_details, trunc
+from patternstudio.api.schemas import trunc
 from patternstudio.api.settings import Settings
 from patternstudio.api.sse import AlertStreams
 from patternstudio.api.store import (
@@ -98,14 +97,6 @@ def store_errors() -> Iterator[None]:
             ) from None
         log.error("rule store error: %s: %s", type(exc).__name__, exc)
         raise ApiError(500, "store_corrupt", "stored rule data could not be read") from None
-
-
-def ensure_safe_regex(rule: Rule, settings: Settings) -> None:
-    problems = check_regex_safety(rule, settings.max_event_string_len)
-    if problems:
-        raise ApiError(
-            422, "unsafe_regex", "rule contains an unsafe regex", problem_details(problems)
-        )
 
 
 def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
@@ -196,14 +187,6 @@ def alerts_not_read() -> ApiError:
         "the server has not read the alerts in Kafka yet",
         headers={"Retry-After": "5"},
     )
-
-
-def problem_details(problems: list[str]) -> list[dict[str, str]]:
-    out = []
-    for p in problems:
-        path, _, message = p.partition(": ")
-        out.append({"path": path, "message": message})
-    return cap_details(out)
 
 
 def position_headers(done: Done[Any]) -> dict[str, str]:

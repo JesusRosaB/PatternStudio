@@ -106,6 +106,20 @@ def test_every_message_of_the_api_has_a_translation() -> None:
         ("Input should be less than or equal to 1000", "Debe ser menor o igual que 1000."),
         ("Input should be greater than 0", "Debe ser mayor que 0."),
         ("Input should be less than 5", "Debe ser menor que 5."),
+        (
+            "regex in a sequence step is not supported: a lookahead at position 1",
+            (
+                "Esta expresión regular no se admite, en un paso de la secuencia: una comprobación "
+                "hacia delante en la posición 1."
+            ),
+        ),
+        (
+            "regex in a window is not supported: invalid regex: missing ): (",
+            (
+                "Esta expresión regular no se admite, en una ventana: la expresión no es válida: "
+                "missing ): (."
+            ),
+        ),
         ("Input should be 'a', 'b' or 'c'", "Debe ser 'a', 'b' o 'c'."),
         ("something new", "something new"),
     ],

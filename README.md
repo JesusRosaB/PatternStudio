@@ -573,7 +573,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
   streams, put them in one shared events topic. The API refuses rules that cannot work.
 - **Sequences.** One with a step that repeats without a maximum holds up to 200 events (a setting). A longer one is
   lost, and the log says so.
-- **Regular expressions** that could take too long are refused, and at times a harmless one with them.
+- **Regular expressions** run on RE2: backreferences, lookarounds, possessive repeats and atomic groups are refused, and
+  `\d`, `\w`, `\s` and `\b` match ASCII only.
 - **State.** A worker holds what is open at the same time: about 1 KB for each key in a small window, 2.5 KB for each open
   sequence. [Capacity](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#capacity) tells how much fits.
 - **Speed.** On one Windows machine, which also made the load, each server mode accepted about 20 000 events per

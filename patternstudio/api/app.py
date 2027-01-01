@@ -476,7 +476,6 @@ def create_app(
             backend = EmbeddedBackend(
                 alert_buffer=settings.alert_buffer,
                 alert_buffer_bytes=settings.alert_buffer_bytes,
-                max_regex_field_len=settings.max_event_string_len,
                 ingest_budget_s=settings.ingest_batch_budget_s,
                 state_ttl_ms=settings.state_ttl_ms,
                 max_future_skew_ms=settings.max_future_skew_ms,

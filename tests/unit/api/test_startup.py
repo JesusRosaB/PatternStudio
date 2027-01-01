@@ -367,25 +367,21 @@ def test_the_first_instance_writes_the_settings(cluster: Instances) -> None:
     assert metas == [encode_value(META)]
 
 
-def test_a_regex_limits_the_events_on_every_instance(cluster: Instances) -> None:
+def test_every_instance_counts_the_rules(cluster: Instances) -> None:
     one, two = cluster.start(), cluster.start()
     doc = threshold("rx", **KEYED) | {
         "pattern": {"kind": "event", "where": cmp("s", "regex", "a+")}
     }
-    too_long = {"k": 1, "s": "a" * 257, "t": 1}
     assert one.post("/v2/rules", json=doc).status_code == 201
 
-    def fields(client: TestClient) -> list[str]:
-        found: list[str] = client.app.state.backend.info()["regex_fields"]  # type: ignore[attr-defined]
+    def loaded(client: TestClient) -> int:
+        found: int = client.app.state.backend.info()["rules_loaded"]  # type: ignore[attr-defined]
         return found
 
-    eventually(lambda: fields(two) == ["s"])
-    assert two.app.state.backend.info()["rules_loaded"] == 1  # type: ignore[attr-defined]
-    result = two.app.state.backend.ingest("default", [too_long])  # type: ignore[attr-defined]
-    assert [r["reason"] for r in result.rejected] == ["regex field value too long"]
+    eventually(lambda: loaded(two) == 1)
     assert two.post("/v2/rules/rx/disable").status_code == 200
-    eventually(lambda: fields(one) == [])
-    assert two.app.state.backend.info()["rules_loaded"] == 0  # type: ignore[attr-defined]
+    eventually(lambda: loaded(one) == 0)
+    assert loaded(two) == 0
 
 
 def test_the_backend_writes_no_rules(cluster: Instances) -> None:

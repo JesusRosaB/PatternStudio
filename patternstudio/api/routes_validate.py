@@ -6,11 +6,10 @@ from typing import Annotated, Any, NotRequired, TypedDict
 
 from fastapi import APIRouter, Body, Request
 
-from patternstudio.api.context import ApiContext, problem_details
+from patternstudio.api.context import ApiContext
 from patternstudio.api.errors import ApiError
 from patternstudio.api.lint import rule_warnings
 from patternstudio.api.messages import lang_of, translate, translate_details
-from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.schemas import parse_rule_body, with_upgrade
 from patternstudio.api.templates import build_templates
 from patternstudio.explain import memory_estimate_bytes
@@ -56,9 +55,6 @@ def build_validate_router(ctx: ApiContext) -> APIRouter:
             rule, upgraded = parse_rule_body(payload, ctx.settings)
         except ApiError as exc:
             return refused(_errors_of(exc))
-        unsafe = check_regex_safety(rule, ctx.settings.max_event_string_len)
-        if unsafe:
-            return refused(problem_details(unsafe))
         out: ValidateOut = {
             "valid": True,
             "rule": rule.model_dump(mode="json"),

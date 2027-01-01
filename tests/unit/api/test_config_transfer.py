@@ -264,41 +264,33 @@ def test_a_refused_rule_is_kept(
     assert "bad" in line
 
 
-def test_a_rule_with_an_unsafe_regex_is_imported_switched_off_and_not_published(
+def test_regexes_of_2_0_are_imported_as_re2_reads_them(
     cluster: Cluster, one: Instance, db: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A database of 2.0 that was edited by hand, or stored under other limits: the regex would stall
-    every worker that reads it, and the workers have no guard of their own."""
-    unsafe = threshold("rx") | {
-        "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "m", "op": "regex",
-                                               "value": "(a+)+$"}}
-    }  # fmt: skip
-    off = unsafe | {"id": "rx-off", "name": "off"}
+    """A pattern that backtracks in ``re`` runs on RE2 (R29): imported and published as it is. One
+    with a lookahead is a rule that this release refuses, kept as it is and listed."""
+
+    def regex(rule_id: str, pattern: str) -> dict[str, Any]:
+        where = {"kind": "cmp", "field": "m", "op": "regex", "value": pattern}
+        return threshold(rule_id) | {"pattern": {"kind": "event", "where": where}}
+
+    slow_in_re, lookahead = regex("rx", "(a+)+$"), regex("look", "a(?=b)")
     with sqlite3.connect(db) as conn:
-        text = json.dumps(unsafe, separators=(",", ":"))
-        conn.execute(
-            "INSERT INTO rules VALUES (?, ?, ?, 1, '[]', 1, 5, 6, 'deployed', NULL, 2)",
-            ("rx", unsafe["name"], text),
-        )
-        conn.execute(  # switched off already: nothing to say about it
-            "INSERT INTO rules VALUES (?, ?, ?, 0, '[]', 1, 5, 6, 'deployed', NULL, 2)",
-            ("rx-off", "off", json.dumps(off, separators=(",", ":"))),
-        )
+        for doc in (slow_in_re, lookahead):
+            conn.execute(
+                "INSERT INTO rules VALUES (?, ?, ?, 1, '[]', 1, 5, 6, 'deployed', NULL, 2)",
+                (doc["id"], doc["name"], json.dumps(doc, separators=(",", ":"))),
+            )
     conn.close()
-    cluster.log.append(RULES, b"rx", text.encode())  # 2.0 had published it
     caplog.set_level(logging.INFO)
-    content = config_transfer._read(db).content
-    report = imported(db, one, max_text_len=4096)
-    assert "rx" in report.refused and report.content == content
+    report = imported(db, one)
+    assert report.refused == ["bad", "look"]
     head = one.state.rule("rx")
-    assert head is not None and not head.enabled and head.document == unsafe
-    assert newest(cluster.log, RULES)[b"rx"] is None  # taken away from the workers
-    [line] = [m for m in caplog.messages if "unsafe regex" in m]
-    assert "rx" in line and "switched off" in line and "rx-off" not in line
-    assert "rx-off" not in report.refused
-    head_off = one.state.rule("rx-off")
-    assert head_off is not None and not head_off.enabled
-    assert one.state.rule("a") is not None and one.state.rule("a").enabled  # type: ignore[union-attr]
+    assert head is not None and head.enabled and head.document == slow_in_re
+    assert newest(cluster.log, RULES)[b"rx"] is not None
+    listed = stored_rule(one.state.rule("look"))  # type: ignore[arg-type]
+    assert isinstance(listed, InvalidRule) and listed.code == "regex_unsupported"
+    assert not [m for m in caplog.messages if "unsafe" in m]
 
 
 def test_a_schema_1_file_is_imported(cluster: Cluster, one: Instance, tmp_path: Path) -> None:

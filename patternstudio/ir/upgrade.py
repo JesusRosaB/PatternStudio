@@ -12,6 +12,9 @@ What changes from 2 to 3:
   2.1 held 200.
 * Literals are checked (R10): a 2 rule that compares text, a boolean or nothing with ``>``,
   ``>=``, ``<``, ``<=`` or ``between`` is refused as ``invalid_literal``. In 2.1 it never matched.
+* Regexes run on RE2 (R29, :data:`patternstudio.ir.validate.REGEX_CHECK`): a 2 rule with a
+  backreference, a lookaround, a possessive repeat, an atomic group or another pattern that RE2
+  refuses is refused as ``regex_unsupported``, naming the construct and its position.
 
 Stored documents are never rewritten: readers call :func:`upgrade` each time they read one.
 """

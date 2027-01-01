@@ -8,6 +8,7 @@ from typing import Any, get_args
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from patternstudio.engine import Engine
 from patternstudio.engine.predicates import compile_predicate, evaluate
@@ -121,7 +122,7 @@ def test_compiled_equals_evaluate_edge_cases(event: dict[str, Any]) -> None:
             assert compile_predicate(pred)(event, binds) is evaluate(pred, event, binds), pred
 
 
-@pytest.mark.parametrize("pattern", ["(", "a{99999999999}", "(" * 5000, 5.0])
+@pytest.mark.parametrize("pattern", ["(", "a{1001}", "(" * 5000, 5.0])
 def test_an_invalid_regex_does_not_compile(pattern: Any) -> None:
     """As a false condition it would hold for every event under ``not``."""
     pred = Cmp(field="t", op="regex", value=pattern)
@@ -134,7 +135,10 @@ def test_an_invalid_regex_does_not_compile(pattern: Any) -> None:
 
 
 @pytest.mark.parametrize("where", ["event", "step", "until", "window", "nested"])
-def test_the_engine_refuses_a_rule_with_an_invalid_regex(where: str) -> None:
+def test_the_engine_refuses_a_rule_with_an_invalid_regex(
+    where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validation refuses it first (``regex_unsupported``); the engine does too without it."""
     bad = {"kind": "not", "item": {"kind": "cmp", "field": "t", "op": "regex", "value": "("}}
     event: dict[str, Any] = {"kind": "event"}
     window = {
@@ -155,9 +159,16 @@ def test_the_engine_refuses_a_rule_with_an_invalid_regex(where: str) -> None:
         "window": window | {"where": bad},
         "nested": {"kind": "any_of", "items": [event, event | {"where": bad}]},
     }[where]
+    document = {"id": "r", "name": "r", "pattern": pattern}
+    with pytest.raises(ValidationError, match="invalid regex"):
+        Rule.model_validate(document)
+    monkeypatch.setattr("patternstudio.ir.validate.REGEX_CHECK", lambda pattern: None)
+    rule = Rule.model_validate(document)
+    monkeypatch.undo()
     engine = Engine()
-    with pytest.raises(RuleValidationError, match="invalid regex"):
-        engine.add_rule(Rule.model_validate({"id": "r", "name": "r", "pattern": pattern}))
+    with pytest.raises(RuleValidationError, match="invalid regex") as info:
+        engine.add_rule(rule)
+    assert info.value.code == "regex_unsupported"
     assert engine.on_event({"t": "x"}, 1) == []
 
 

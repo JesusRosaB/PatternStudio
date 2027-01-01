@@ -170,8 +170,7 @@ def test_nan_in_output_rejected() -> None:
     assert generate_rule(Scripted(out2), "x", max_attempts=1).rule is None
 
 
-def test_unsafe_regex_rejected_through_injected_validator() -> None:
-    from patternstudio.api.context import ensure_safe_regex
+def test_unsupported_regex_rejected_through_injected_validator() -> None:
     from patternstudio.api.errors import ApiError
     from patternstudio.api.schemas import parse_rule_body
     from patternstudio.api.settings import Settings
@@ -182,7 +181,6 @@ def test_unsafe_regex_rejected_through_injected_validator() -> None:
     def validator(payload: dict[str, Any]) -> Rule:
         try:
             rule, _ = parse_rule_body(payload, settings)
-            ensure_safe_regex(rule, settings)
         except ApiError as exc:
             raise RuleRejected([exc.message]) from None
         return rule
@@ -190,18 +188,17 @@ def test_unsafe_regex_rejected_through_injected_validator() -> None:
     evil = rule_dict(
         pattern={
             "kind": "event",
-            "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"},
+            "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "a(?!b)"},
         }
     )
     res = generate_rule(Scripted(json.dumps(evil)), "x", max_attempts=2, validator=validator)
     assert res.rule is None and res.attempts == 2
-    assert any("unsafe" in e for e in res.errors)
+    assert any("invalid" in e for e in res.errors)
     # and the good rule still passes through the same validator
     assert generate_rule(Scripted(GOOD), "x", validator=validator).rule is not None
 
 
 def test_deeply_nested_output_rejected_fast() -> None:
-    from patternstudio.api.context import ensure_safe_regex
     from patternstudio.api.errors import ApiError
     from patternstudio.api.schemas import parse_rule_body
     from patternstudio.api.settings import Settings
@@ -212,7 +209,6 @@ def test_deeply_nested_output_rejected_fast() -> None:
     def validator(payload: dict[str, Any]) -> Rule:
         try:
             rule, _ = parse_rule_body(payload, settings)
-            ensure_safe_regex(rule, settings)
         except ApiError as exc:
             raise RuleRejected([exc.message]) from None
         return rule

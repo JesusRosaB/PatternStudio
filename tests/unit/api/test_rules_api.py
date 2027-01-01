@@ -102,32 +102,32 @@ def test_semantic_error_surfaces_as_422_with_path(c: TestClient) -> None:
     assert r.status_code == 422 and "LEAKY" not in r.text
 
 
-def test_unsafe_regex_422_on_create_replace_and_validate(c: TestClient) -> None:
+def test_unsupported_regex_422_on_create_replace_and_validate(c: TestClient) -> None:
     bad = v2("re1")
-    bad["pattern"]["where"] = {"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"}
+    bad["pattern"]["where"] = {"kind": "cmp", "field": "m", "op": "regex", "value": "(?<=a)b"}
     r = c.post("/v2/rules", json=bad)
-    assert r.status_code == 422 and _code(r) == "unsafe_regex"
+    assert r.status_code == 422 and _code(r) == "regex_unsupported"
     assert c.get("/v2/rules/re1").status_code == 404
     c.post("/v2/rules", json=v2("re1"))
     r = c.put("/v2/rules/re1", json=bad)
-    assert r.status_code == 422 and _code(r) == "unsafe_regex"
+    assert r.status_code == 422 and _code(r) == "regex_unsupported"
     assert c.get("/v2/rules/re1").json()["version"] == 1
     r = c.post("/v2/rules/validate", json=bad)
     assert r.status_code == 200 and r.json()["valid"] is False
-    assert any("regex" in e["message"] for e in r.json()["errors"])
+    assert any("a lookbehind at position 0" in e["message"] for e in r.json()["errors"])
 
 
-def test_unsafe_regex_details_are_capped(c: TestClient) -> None:
-    items = [{"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"} for _ in range(20)]
+def test_the_first_unsupported_regex_is_named(c: TestClient) -> None:
+    items = [{"kind": "cmp", "field": "m", "op": "regex", "value": "(a)\\1"} for _ in range(30)]
     bad = v2("many")
     bad["pattern"]["where"] = {"kind": "and", "items": items}
     r = c.post("/v2/rules", json=bad)
-    assert r.status_code == 422 and _code(r) == "unsafe_regex"
-    details = r.json()["error"]["details"]
-    assert len(details) == 20
-    assert all(len(d["message"]) <= 160 and len(d["path"]) <= 160 for d in details)
+    assert r.status_code == 422 and _code(r) == "regex_unsupported"
+    [detail] = r.json()["error"]["details"]
+    assert detail["path"] == "pattern.where.items.0.value"
+    assert detail["message"].endswith("a backreference at position 3")
     v = c.post("/v2/rules/validate", json=bad).json()
-    assert len(v["errors"]) == 20
+    assert v["errors"] == [detail]
 
 
 def test_stream_warnings_are_capped_and_deduped(c: TestClient) -> None:

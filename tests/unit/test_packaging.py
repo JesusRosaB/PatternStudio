@@ -34,6 +34,7 @@ def test_every_dependency_has_a_lower_bound_that_ci_installs() -> None:
             "cryptography",
             "fastapi",
             "google-genai",
+            "google-re2",
             "httpx",
             "pydantic",
             "uvicorn",

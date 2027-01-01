@@ -212,10 +212,10 @@ class Backend(Protocol):
     def alerts(self) -> AlertFeed: ...
 
     def info(self) -> dict[str, Any]:
-        """JSON-ready state: ``mode``, ``rules_loaded``, ``regex_fields`` (sorted union over
-        the applied rules) and the counters ``accepted``, ``rejected``, ``alerts`` and
-        ``ingest_errors``. A backend that drops late events also reports ``late_dropped``, and one
-        whose events of all streams go to one topic ``shared_events``."""
+        """JSON-ready state: ``mode``, ``rules_loaded`` and the counters ``accepted``,
+        ``rejected``, ``alerts`` and ``ingest_errors``. A backend that drops late events also
+        reports ``late_dropped``, and one whose events of all streams go to one topic
+        ``shared_events``."""
         ...
 
 

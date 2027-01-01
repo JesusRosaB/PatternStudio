@@ -18,7 +18,7 @@ from patternstudio.runtime.decode import MAX_DEPTH, DecodeError, event_timestamp
 MAX_REASON = 200
 
 
-def check_event(event: object, settings: Settings, regex_fields: frozenset[str]) -> str | None:
+def check_event(event: object, settings: Settings) -> str | None:
     """Why ``event`` cannot be ingested, or ``None``."""
     if not isinstance(event, dict):
         return "event must be a JSON object"
@@ -28,7 +28,6 @@ def check_event(event: object, settings: Settings, regex_fields: frozenset[str])
         event,
         max_event_bytes=settings.max_event_bytes,
         max_string_len=settings.max_event_string_len,
-        regex_fields=regex_fields,
     )
     if reason is not None:
         return reason
@@ -53,12 +52,11 @@ def ingest_events(
     ``backend.ingest`` is called as in 2.1, without ``event_ids``.
 
     Raises the ``BackendError`` of ``backend.ingest``, with ``failed`` in request indexes."""
-    regex_fields = frozenset(backend.info()["regex_fields"])
     good: list[dict[str, Any]] = []
     positions: list[int] = []  # request index of each good event
     rejected: list[Rejection] = []
     for index, event in enumerate(events):
-        reason = check_event(event, settings, regex_fields)
+        reason = check_event(event, settings)
         if reason is None:
             good.append(event)
             positions.append(index)

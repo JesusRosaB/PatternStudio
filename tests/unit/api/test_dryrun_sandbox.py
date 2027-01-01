@@ -43,16 +43,18 @@ def _children() -> list[int]:
 
 
 @pytest.mark.usefixtures("no_new_child")
-def test_pathological_regex_times_out_and_api_survives() -> None:
+def test_a_regex_that_backtracked_in_re_ends_in_time_on_re2() -> None:
+    """2.1 took about 15 ms per event here (1000 events: a timeout); RE2 takes microseconds (R29).
+    The timeout itself: ``test_timeout_via_hook_kills_child``."""
     cl = _client(dryrun_timeout_s=1.5)
     rule = v2()
     rule["pattern"]["where"] = {"kind": "cmp", "field": "s", "op": "regex", "value": "a*a*$b"}
-    # different texts, about 15 ms each: the engine remembers the result for the last one
+    # different texts: the engine remembers the result for the last one
     events = [{"s": "a" * (250 + i % 7)} for i in range(1000)]
     t0 = time.monotonic()
     r = cl.post("/v2/dry-run", json={"rule": rule, "events": events})
-    assert r.status_code == 422 and r.json()["error"]["code"] == "dryrun_timeout"
-    assert "1.5 seconds" in r.json()["error"]["message"]
+    assert r.status_code == 200, r.text
+    assert r.json()["matches"] == []
     assert within(time.monotonic() - t0, 1.5 + 3)
     assert cl.get("/v2/health").status_code == 200
 

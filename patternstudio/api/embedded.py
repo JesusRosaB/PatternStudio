@@ -98,12 +98,11 @@ as one of 2.1, restores an empty one), so a restart does not count a resent batc
 because of ``event_dedup_max_keys`` count in ``info()["event_dedup_keys_shed"]``, and the first one
 is logged as a warning.
 
-**Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
-cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
-cap on every field a regex reads (:mod:`patternstudio.api.limits`) bound the time of one rule for
-one event to about a second, but not the sum over rules: a running regex holds the engine lock (and
-the GIL), so many slow rules can still block ingestion, rule changes and the whole API.
-Operators who need isolation should use the Kafka backend, whose separate workers do the matching.
+**Residual risk.** Rules run inside the API process, and a running rule cannot be interrupted.
+Regexes run on RE2 (design R29) and every text is capped (:mod:`patternstudio.api.limits`), which
+bounds one search, but not the sum over rules: a running rule holds the engine lock (and the GIL),
+so many large rules can still slow ingestion, rule changes and the whole API. Operators who need
+isolation should use the Kafka backend, whose separate workers do the matching.
 """
 
 from __future__ import annotations
@@ -124,7 +123,6 @@ from typing import TYPE_CHECKING, Any
 from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import BackendError, IngestResult, Rejection
 from patternstudio.api.fairlock import FairLock
-from patternstudio.api.limits import MAX_STRING_LEN, regex_field_too_long, regex_fields_of
 from patternstudio.api.store import EngineSnapshot
 from patternstudio.engine.engine import Engine, Overflow
 from patternstudio.engine.match import Match
@@ -344,8 +342,8 @@ class AlertWriter:
 class EmbeddedBackend:
     """Implements ``Backend``.
 
-    ``max_regex_field_len`` caps ``str(value)`` of regex fields. ``boot`` (the event id prefix)
-    and ``monotonic`` (the clock of the batch budget) are injectable for tests.
+    ``boot`` (the event id prefix) and ``monotonic`` (the clock of the batch budget) are
+    injectable for tests.
     ``event_dedup_window_ms`` and ``event_dedup_max_keys``: see "Resent events" in the module doc.
     ``event_time``: the watermark policy of event time (module doc, Event time), copied; ``None``
     (the default) is processing time.
@@ -358,7 +356,6 @@ class EmbeddedBackend:
         alert_buffer: int = 10_000,
         alert_buffer_bytes: int = MAX_BYTES,
         watermark_interval_ms: int = 1000,
-        max_regex_field_len: int = MAX_STRING_LEN,
         ingest_budget_s: float = 5.0,
         state_ttl_ms: int | None = None,
         max_future_skew_ms: int | None = DEFAULT_MAX_FUTURE_SKEW_MS,
@@ -374,8 +371,6 @@ class EmbeddedBackend:
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
-        if max_regex_field_len < 1:
-            raise ValueError("max_regex_field_len must be >= 1")
         if not math.isfinite(ingest_budget_s) or ingest_budget_s <= 0:
             raise ValueError("ingest_budget_s must be a finite number > 0")
         if state_ttl_ms is not None and state_ttl_ms < 1:
@@ -386,7 +381,6 @@ class EmbeddedBackend:
             raise ValueError("snapshot_interval_s must be a finite number > 0")
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._interval_s = watermark_interval_ms / 1000
-        self._max_regex_field_len = max_regex_field_len
         self._budget_s = ingest_budget_s
         self._max_future_skew_ms = max_future_skew_ms
         self._monotonic = monotonic
@@ -405,8 +399,7 @@ class EmbeddedBackend:
         self._event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)  # by ``_lock``
         self._applied: dict[str, str] = {}  # the rules the engine runs, as JSON; by ``_lock``
         self._rules_lock = threading.Lock()
-        self._rule_regex_fields: dict[str, frozenset[str]] = {}  # one entry per loaded rule
-        self._regex_fields: frozenset[str] = frozenset()  # their union
+        self._loaded: set[str] = set()  # the ids of the rules the engine runs; by ``_rules_lock``
         self._counters_lock = threading.Lock()
         self._counters = dict.fromkeys(
             (
@@ -719,7 +712,6 @@ class EmbeddedBackend:
             if self._applied.get(rule.id) == text:
                 return
             try:
-                fields = regex_fields_of(rule)
                 self._engine.add_rule(rule)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not applied ({type(exc).__name__})") from None
@@ -727,7 +719,7 @@ class EmbeddedBackend:
             # the state of the rule went: a snapshot must not bring it back (before the first
             # start the snapshot is still to be restored, and a rule change there is no change)
             self._changed = self._changed or self._restored
-            self._set_regex_fields(rule.id, fields)
+            self._set_loaded(rule.id, True)
         self._save_after_rule_change()
         if rule.time_semantics == "event" and self._event_time is None:
             self._count("semantics_mismatch")
@@ -746,7 +738,7 @@ class EmbeddedBackend:
             removed = self._applied.pop(rule_id, None) is not None
             if removed:
                 self._changed = self._changed or self._restored
-            self._set_regex_fields(rule_id, None)
+            self._set_loaded(rule_id, False)
         if removed:
             self._save_after_rule_change()
 
@@ -756,14 +748,13 @@ class EmbeddedBackend:
         if self._restored:
             self.save_snapshot()
 
-    def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:
-        """Record the regex fields of a loaded rule (``None``: no longer loaded)."""
+    def _set_loaded(self, rule_id: str, loaded: bool) -> None:
+        """Record whether the engine runs a rule, for :meth:`info`."""
         with self._rules_lock:
-            if fields is None:
-                self._rule_regex_fields.pop(rule_id, None)
+            if loaded:
+                self._loaded.add(rule_id)
             else:
-                self._rule_regex_fields[rule_id] = fields
-            self._regex_fields = frozenset().union(*self._rule_regex_fields.values())
+                self._loaded.discard(rule_id)
 
     # ----------------------------------------------------------------- events
     def ingest(
@@ -818,10 +809,6 @@ class EmbeddedBackend:
     def _offer(self, stream: str, event: dict[str, Any], seen_id: EventId | None) -> str | None:
         """Run one event through the engine; the rejection reason, or ``None``. A repeat of an
         event seen before (by ``seen_id``) is not run, and is no rejection."""
-        # checked again under the engine lock, which every rule change holds: a regex rule may
-        # have been applied since the caller validated the event against ``info()["regex_fields"]``
-        if regex_field_too_long(event, self._regex_fields, self._max_regex_field_len):
-            return "regex field value too long"
         now_ms = self._clock.now_ms()  # per event: the time of processing-time rules
         try:
             ts_ms = event_timestamp(event, now_ms)
@@ -897,7 +884,7 @@ class EmbeddedBackend:
 
     def info(self) -> dict[str, Any]:
         with self._rules_lock:
-            rules_loaded, regex_fields = len(self._rule_regex_fields), self._regex_fields
+            rules_loaded = len(self._loaded)
         with self._counters_lock:
             counters, engine_stats = dict(self._counters), dict(self._engine_stats)
             snapshot_counters = {
@@ -916,7 +903,6 @@ class EmbeddedBackend:
         return {
             "mode": "embedded",
             "rules_loaded": rules_loaded,
-            "regex_fields": sorted(regex_fields),
             **counters,
             "late_dropped": engine_stats["late_dropped"],
             "runs_capped_by_rule": runs_capped,

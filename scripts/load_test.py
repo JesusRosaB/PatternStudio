@@ -101,7 +101,7 @@ def build_rules() -> dict[str, dict[str, Any]]:
             "kind": "and", "items": [_cmp("type", "==", "transfer"), _cmp("amount", ">", 980)]})),
         "watch-logout": base("watch-logout", "info", _event(None, {
             "kind": "and", "items": [_cmp("type", "==", "logout"), _cmp("region", "==", "r7")]})),
-        # a regex the safety check accepts (2 variable elements, no repeated group)
+        # a regex condition, searched with RE2
         "bot-agent": base("bot-agent", "info", _event(None, {
             "kind": "and", "items": [_cmp("type", "==", "view"), _cmp("ua", "regex", BOT_RE)]})),
     }  # fmt: skip

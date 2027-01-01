@@ -58,13 +58,13 @@ def test_llm_output_goes_through_user_rule_defences() -> None:
         **GOOD_RULE,
         "pattern": {
             "kind": "event",
-            "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"},
+            "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "(a)\\1"},
         },
     }
     c, _ = mk_ai(nl=Fake(json.dumps(evil)), ai_max_attempts=1)
     body = gen(c).json()
     assert body["valid"] is False and body["rule"] is None
-    assert any("unsafe" in e.lower() or "regex" in e.lower() for e in body["errors"])
+    assert any("a backreference at position 3" in e for e in body["errors"])
 
 
 def test_llm_output_size_and_depth_limits_apply() -> None:
@@ -360,10 +360,10 @@ def test_refine_keeps_large_integers() -> None:
                 **GOOD_RULE,
                 "pattern": {
                     "kind": "event",
-                    "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "(a+)+$"},
+                    "where": {"kind": "cmp", "field": "m", "op": "regex", "value": "a(?=b)"},
                 },
             },
-            "unsafe_regex",
+            "regex_unsupported",
         ),
         ([], "validation_error"),
     ],

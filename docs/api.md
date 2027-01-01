@@ -376,8 +376,8 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Idle time between two requests (`serve`) | 5 s | `KEEP_ALIVE_S` (whole seconds) | connection closed |
 
 The limit on text length applies to **every** text value of an event, not only to those a regex
-reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`, at the price described under
-[Regex safety](#regex-safety).
+reads. Long free text needs a higher `MAX_EVENT_STRING_LEN`: the time of a regex search grows with the
+length of the text, see [Regular expressions](#regular-expressions).
 
 Two more limits are in the engine. The quantifiers of a sequence may add up to at most 1000 events
 (`max`, or `min` for a step without `max`); a rule that asks for more is refused. And each rule states
@@ -430,13 +430,13 @@ itself.
 | 405 | `method_not_allowed` |
 | 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
-| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_idempotency_key` (see [Sending a batch again](#sending-a-batch-again-idempotency-key)), `invalid_rule`, `invalid_literal`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `webhook_http_refused`, `dryrun_timeout` |
+| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_idempotency_key` (see [Sending a batch again](#sending-a-batch-again-idempotency-key)), `invalid_rule`, `invalid_literal`, `regex_unsupported` (see [Regular expressions](#regular-expressions)), `unknown_rule_format`, `id_mismatch`, `invalid_webhook`, `webhook_http_refused`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
 | 503 | `backend_unavailable`, `ingest_busy` (with `Retry-After`), `alerts_unavailable` (no permission in Kafka to read them), `rules_busy`, `outcome_unknown` (the change may have been made or not, see [Several instances](#several-instances)), `route_topic_missing` (see [Routes](#routes-rules-over-several-topics-and-any-key)), `ai_not_configured`, `too_many_subscribers`, `shutting_down` |
 
-For `invalid_rule`, `invalid_literal` and `unsafe_regex`, `details` is a list of `{"path", "message"}` with at
+For `invalid_rule`, `invalid_literal` and `regex_unsupported`, `details` is a list of `{"path", "message"}` with at
 most 20 entries; `path` names the place in the rule, such as `pattern.where.value`. A `validation_error` about the body or a parameter lists at most 20 `{"loc", "msg", "type"}`.
 
 ## Rules
@@ -633,7 +633,7 @@ The header `Idempotency-Key` makes a resend safe:
   leave it unset for backfills.
 - A batch is not atomic: rule changes and other batches can run in between.
 - Rules run in the API process, so slow rules slow the whole API. The time budget is checked between
-  events, not within one: an event that many slow regex rules look at can exceed it by far.
+  events, not within one: an event that many rules with large regular expressions look at can exceed it.
 
 ### Event time on one server
 
@@ -1019,83 +1019,59 @@ With `--config-topic` webhooks survive a restart, and every alert is sent **at l
   begins every webhook again at its creation, so alerts are sent again; the records of the old name stay, and the error about another config topic
   comes back at each change of the owner. Records of early test builds of 2.1 have no name in their key; they are ignored the same way, and the error names config topic `''`.
 
-## Regex safety
+## Regular expressions
 
-Python cannot interrupt a running regular expression, so a bad pattern could block a process. Rules
-are therefore checked before they are stored or run (422 `unsafe_regex`).
+The `regex` conditions of rules run on [RE2](https://github.com/google/re2) (the `google-re2` package), which
+never backtracks: the time of a search grows with the length of the text times the size of the pattern, and never
+explodes. `(a+)+$`, `(x|xx)*y` and `a*a*a*$b`, which can take seconds or hours in Python `re`, take microseconds.
 
-**The guarantee.** The regex conditions of one accepted rule take at most about **1 second together
-for one event**, on a machine like the one measured below, for texts up to `MAX_EVENT_STRING_LEN`.
-The check computes an upper bound of the work from the pattern and the length limit, and refuses the
-rule when that estimate is above 1 s. The message gives the estimate:
+**What is refused.** Every pattern that RE2 supports is accepted. These constructs are not, and the rule is
+refused with 422 `regex_unsupported` (a stored rule of 2.1 that has one becomes a broken version, as with
+`invalid_literal`). The message names the construct and its position in the pattern, counted from 0:
+
+| Construct | Example | Message |
+|---|---|---|
+| Backreference | `(a)\1`, `(?P<x>a)(?P=x)` | `a backreference at position 3` |
+| Lookahead | `a(?=b)`, `a(?!b)` | `a lookahead at position 1` |
+| Lookbehind | `(?<=a)b`, `(?<!a)b` | `a lookbehind at position 0` |
+| Possessive repeat | `a*+`, `a{2}+` | `a possessive repeat at position 1` |
+| Atomic group | `(?>a)` | `an atomic group at position 0` |
+| A pattern that needs more than 8 MiB in RE2 | `\pL{1000}` | `pattern too large: RE2 needs more than 8 MiB for it` |
 
 ```
-regex too slow: worst case estimated at 2.5 s per event, limit 1 s
+regex in an event pattern outside a sequence is not supported: a lookahead at position 1
 ```
 
-- The limit is on the sum over all conditions of the rule (`where`, `until`, window comparisons).
-- It follows `MAX_EVENT_STRING_LEN` (256 by default): with a higher limit, fewer patterns are
-  accepted. `a*a*$b` passes at 256 characters and is refused at 1 024.
-- A condition on the field of an earlier step (`a.msg`) can read a different text for each open
-  sequence, so it counts 1 001 times. Simple patterns such as `^\w+@\w+$` still pass.
+Anything else that RE2 cannot read gets the same code with its reason: `invalid regex: missing ): (`.
 
-The bound holds only for patterns with a simple structure, so these are refused as well:
+**Differences from Python `re`.** A pattern that both accept can match differently:
 
-- more than 200 characters, or a reference to another event instead of a literal text;
-- anything variable inside a repeated group: `(a+)+` and `(foo|bar)+`;
-- more than 3 variable elements, counting each `*`, `+`, `?`, `{m,n}` and each alternation;
-- a lookahead or lookbehind inside a repeated group: `(?:(?=ab)a)*c`, but not `^(?!test)\w+$`;
-- nested repeat counts whose product is above 1 000: `(a{10}){200}`;
-- more than 20 regex conditions in one rule;
-- character ranges in `[...]` that together cover more than 500 000 characters in one rule, counting only
-  those below U+10000: they are slow to compile. Eight times `[\u0100-\uffff]` is too much.
+- `\d`, `\w`, `\s` and `\b` are ASCII only: `^\d$` does not match the Arabic-Indic digit `٣`, and `\w` does not
+  match `é`. Write `\pN` for any digit, `\pL` for any letter, or a class such as `[\w\pL]`. `(?i)` folds case
+  beyond ASCII in both (`(?i)é` matches `É`).
+- `$` without `(?m)` matches only at the end of the text; in `re` also before a final line break.
+- `\Z`, verbose mode `(?x)` and comments `(?#...)` do not exist: such a pattern is refused. Write `\z` for the end.
 
-**When a pattern is refused as too slow**, several wildcards usually overlap. In `.*a.*b.*c` each `.*`
-can take what the next one wants. Drop the leading `.*`, which changes nothing in a search, start
-with `^`, or separate the parts by a character that they cannot contain: `\d+\.\d+\.\d+` costs 2 ms.
+**Time.** The engine searches a condition once per event. Texts are limited by `MAX_EVENT_STRING_LEN` (256 by
+default) on ingestion and in dry-runs. Measured on 2027-01-01 on an Intel i7-13620H under Windows, Python 3.12,
+`google-re2` 1.1.20261208:
 
-The check refuses harmless patterns too. The usual IPv4 pattern
-`^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$` has four variable elements. Split such a condition into several
-predicates, or loosen it: `^[\d.]{7,15}$`.
+| | |
+|---|---|
+| Slowest search of the corpus (`tests/unit/engine/data/regex_corpus.json`, 209 searches, median of 7) | 0.005 ms |
+| Largest pattern accepted (`.{1000}` 55 times), text of 256 characters | 0.4 ms |
+| The same, 1 024 characters | 5.6 ms |
+| The same, 4 096 characters | 82 ms |
+| Refusing a pattern as too large | 33 ms |
+
+`tests/unit/engine/test_re2.py` checks that every search of the corpus takes less than 10 ms.
 
 **What is not bounded:**
 
-- **The sum over rules.** An event can cost (enabled rules that look at it) x 1 s, so in theory 1 000 s
-  with the 1 000 rules of `MAX_RULES`. In embedded mode this also holds up the other requests of the
-  process, `/v2/health` included. Use Kafka mode when people you do not trust can write rules.
-- **Rules that are already running.** Enabling a stored rule checks it again. The start of the server
-  does not: an enabled rule that was stored under older or looser limits, a lower
-  `MAX_EVENT_STRING_LEN` included, keeps running until it is replaced, disabled or deleted.
-- **Events that do not come through this API.** The API refuses events with longer texts, on ingestion
-  and in dry-runs. The Kafka workers have no such limit and do not check rules: another producer on
-  the events topic can send a longer text, and the time grows up to the fourth power of its length.
-  The engine does not skip long texts, because a condition that is silently false becomes true under
-  a `not` and would raise false alerts.
-- **A slower machine.** The amount of work is bounded, the seconds are those of the machine below.
-
-**How it was measured** (2026-12-25, Intel i7-13620H, `python:3.12-slim` in Docker Desktop, Python 3.12.16,
-texts of 256 characters, other containers running). `python scripts/regex_worst_case.py` generates patterns from
-the whole regex syntax, mutates them towards the highest measured time relative to the estimate, and sends
-one event through the engine with rules filled up to the limit. This Python build is slower than that of
-Windows for patterns with many groups, so the estimate has a margin over it.
-
-| Two runs with `--seconds 420 --rules 150`, seeds 21 and 22 | |
-|---|---|
-| Patterns tried, accepted and timed | 23 684, 8 237 (958 of them with more than 12 groups) |
-| Accepted searches above their estimate | none; the closest took 0.76 of it |
-| Slowest single search | 0.41 s |
-| **Slowest full rule, one event** | **0.65 s** |
-| Rules with large character classes tried, accepted | 2 044, 557 |
-| Slowest check of such a rule, compilation included | 0.055 s |
-
-Times vary with the load and the temperature of the machine: the same rule was seen to take 30 % longer
-in one run than in another.
-
-Before this check, `a*a*a*(?:aa){30}$b` was accepted and took 22.8 s for one search. A short version of
-the search runs in the test suite. It is a search, not a proof: a shape that nobody has tried could
-exceed its estimate. An earlier version of the estimate was too low for nested groups, where searches
-took up to 0.93 of it; the weights were raised after that. They were raised again when the Python of the
-Linux image took 1.03 times the estimate for one pattern, and 1.05 s for a full rule.
+- **The sum over rules.** An event costs the sum of the conditions that look at it, so a rule with many large
+  patterns, or many such rules, add up. In embedded mode this also holds up the other requests of the process.
+- **Events that do not come through this API.** The Kafka workers do not limit the length of texts: another
+  producer on the events topic can send a longer one, and the time grows with its length, as above.
 
 ## AI generation
 

@@ -31,7 +31,6 @@ pytest tests/unit
 
 - After changing a route of the API, run `python scripts/export_openapi.py` and commit the result. A test
   fails while the committed file differs.
-- After changing the regular expression check, also run `python scripts/regex_worst_case.py`.
 - The tests use the same random inputs on every run. `HYPOTHESIS_PROFILE=random` tries new ones.
 - The Kafka tests need Docker:
 

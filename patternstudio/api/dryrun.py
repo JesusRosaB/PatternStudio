@@ -1,13 +1,12 @@
 """Dry-run / replay: run events through a FRESH engine, never touching live state.
 
 ``run_dry`` is a pure function; the route executes it in a sandboxed child process
-(:mod:`patternstudio.api.sandbox`) because regex backtracking and unbounded loops cannot be
-interrupted in-process.
+(:mod:`patternstudio.api.sandbox`) because a long computation cannot be interrupted in-process.
 
 Events are wrapped into runtime ``Record`` objects and decoded with ``decode_record``, so the
 timestamp rules (``timestamp`` field, else the event index in ms) and validation match the
-worker. Regex time is bounded by the caller (see :mod:`patternstudio.api.safety`), who must run
-``ensure_safe_regex`` first, and :mod:`patternstudio.api.limits` bounds the strings regexes see.
+worker. Regexes run on RE2 (design R29), and :mod:`patternstudio.api.limits` bounds the strings
+they see.
 
 Time is explicit (event timestamps and ``final_watermark_ms``), so a dry-run is deterministic
 for processing- and event-time rules. The watermark advances ONCE, after the last event, never
@@ -45,7 +44,6 @@ from patternstudio.api.limits import (
     MAX_EVENT_BYTES,
     MAX_STRING_LEN,
     check_event_limits,
-    regex_fields_of,
 )
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP
@@ -225,7 +223,6 @@ def run_dry(
     started = perf_counter()
     engine = Engine(max_run_events_cap=max_run_events_cap)
     engine.add_rule(rule.model_copy(update={"enabled": True}))  # a disabled rule is dry-runnable
-    regex_fields = regex_fields_of(rule)
     mismatches = _Mismatches(rule)
     result = DryResult()
     processed = 0
@@ -270,7 +267,6 @@ def run_dry(
             item,
             max_event_bytes=max_event_bytes,
             max_string_len=max_string_len,
-            regex_fields=regex_fields,
         )
         if reason is not None:
             reject(index, reason)

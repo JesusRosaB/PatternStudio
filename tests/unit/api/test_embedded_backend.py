@@ -193,15 +193,15 @@ def test_embedded_backend_stop_joins_thread() -> None:
     assert _ticker_threads() == []
 
 
-def test_info_tracks_rules_regex_fields_and_counters() -> None:
+def test_info_tracks_rules_and_counters() -> None:
     b, _ = mk()
     b.apply_rule(rule(threshold("a")))
     b.apply_rule(rule(threshold("b", "x+", "regex")))
     info = b.info()
     assert info["mode"] == "embedded" and info["rules_loaded"] == 2
-    assert info["regex_fields"] == ["t"]
-    b.apply_rule(rule(threshold("b")))  # replaced: no regex any more
-    assert b.info()["regex_fields"] == []
+    assert "regex_fields" not in info
+    b.apply_rule(rule(threshold("b")))  # replaced
+    assert b.info()["rules_loaded"] == 2
     b.apply_rule(rule(threshold("a", enabled=False)))  # a disabled rule is not loaded
     b.ingest("default", [{"t": 40}, {"t": 40, "timestamp": "x"}])
     b.note_rejected(2)
@@ -212,15 +212,6 @@ def test_info_tracks_rules_regex_fields_and_counters() -> None:
     b.remove_rule("b")
     b.remove_rule("b")  # unknown: no-op
     assert b.info()["rules_loaded"] == 0
-
-
-def test_regex_cap_rechecked_under_the_lock() -> None:
-    """A regex rule applied after the route validated the event still cannot see a long value."""
-    b, _ = mk(max_regex_field_len=10)
-    b.apply_rule(rule(threshold("r", "x", "regex")))
-    res = b.ingest("default", [{"t": ["x" * 6, "x" * 6]}, {"t": "x"}])
-    assert res.accepted == 1
-    assert res.rejected == [{"index": 0, "reason": "regex field value too long"}]
 
 
 def test_engine_failure_is_counted_and_reported_by_index(
@@ -282,7 +273,6 @@ def test_deployer_removes_a_disabled_rule() -> None:
     [
         {"watermark_interval_ms": 0},
         {"alert_buffer": 0},
-        {"max_regex_field_len": 0},
         {"state_ttl_ms": 0},
     ],
 )

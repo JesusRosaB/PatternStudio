@@ -843,35 +843,16 @@ def test_failed_lists_only_what_the_broker_did_not_confirm(cluster: Cluster) -> 
         assert error["details"] == {"failed": [0, 2]}
 
 
-def test_ingest_rechecks_regex_fields_and_refuses_other_streams(cluster: Cluster) -> None:
-    b = mk(cluster, max_regex_field_len=5)
-    b.apply_rule(rule(threshold("rx", "a+", "regex")))
-    assert b.info()["regex_fields"] == ["t"]
-    res = b.ingest("default", [{"t": "aaaaaa"}, {"t": "aa"}])
-    assert res.accepted == 1
-    assert res.rejected == [{"index": 0, "reason": "regex field value too long"}]
-    assert res.failed == []  # never offered to the broker
-    res = b.ingest("alarms", [{"t": 1}])
-    assert res.accepted == 0 and "stream" in res.rejected[0]["reason"]
-    assert len(cluster.topic("ev")) == 1
-
-
-def test_regex_fields_of_an_unconfirmed_replace_cover_both_versions(cluster: Cluster) -> None:
+def test_ingest_refuses_other_streams(cluster: Cluster) -> None:
     b = mk(cluster)
     b.apply_rule(rule(threshold("rx", "a+", "regex")))
-    doc = threshold("rx", "a+", "regex")
-    doc["pattern"]["where"]["field"] = "u"
-    cluster.fail_all = MSG_TIMED_OUT
-    with pytest.raises(BackendError):
-        b.apply_rule(rule(doc))
-    assert b.info()["regex_fields"] == ["t", "u"]
-    cluster.fail_all = None
-    b.apply_rule(rule(doc))
-    assert b.info()["regex_fields"] == ["u"]
-    cluster.fail_all = MSG_TIMED_OUT
-    with pytest.raises(BackendError):
-        b.remove_rule("rx")
-    assert b.info()["regex_fields"] == ["u"]  # it may still run
+    assert "regex_fields" not in b.info()
+    res = b.ingest("default", [{"t": "a" * 256}, {"t": "aa"}])
+    assert (res.accepted, res.rejected, res.failed) == (2, [], [])
+    res = b.ingest("alarms", [{"t": 1}])
+    assert res.accepted == 0 and "stream" in res.rejected[0]["reason"]
+    assert res.failed == []  # never offered to the broker
+    assert len(cluster.topic("ev")) == 2
 
 
 def test_concurrent_batches_wait_for_their_own_events_only(cluster: Cluster) -> None:

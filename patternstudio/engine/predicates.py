@@ -11,12 +11,15 @@ No operator converts a type (R9 of 3.0):
 - ``contains``, ``starts_with``, ``ends_with``, ``regex`` and ``in`` with a text read only
   texts: a number is not searched as its digits.
 - ``in`` with a list holds when the value ``==`` a member.
+
+``regex`` searches with RE2 (:mod:`patternstudio.ir.regex`, design R29): linear time, ASCII ``\\d``,
+``\\w``, ``\\s`` and ``\\b``; backreferences, lookarounds, possessive repeats and atomic groups are
+refused with :class:`RegexUnsupported`. Nothing falls back to ``re``.
 """
 
 from __future__ import annotations
 
 import itertools
-import re
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
@@ -24,6 +27,11 @@ from typing import Any
 from pydantic import BaseModel
 
 from patternstudio.ir.models import And, Cmp, Not, Or, Predicate, Ref
+from patternstudio.ir.regex import (  # the first two are names of the engine too
+    RegexUnsupported,  # noqa: F401
+    compile_pattern,  # noqa: F401
+    searcher,
+)
 from patternstudio.ir.validate import RuleValidationError
 
 _EPS = 1e-9
@@ -31,8 +39,9 @@ _MAX_SHOWN = 80  # characters of a refused pattern in the error
 
 
 @lru_cache(maxsize=512)
-def _regex(pattern: str) -> re.Pattern[str]:
-    return re.compile(pattern)
+def _searcher(pattern: str) -> Callable[[str], bool]:
+    """Whether a text holds ``pattern``; raises ``ValueError`` when RE2 refuses it."""
+    return searcher(pattern)
 
 
 def json_type(x: Any) -> str:
@@ -104,7 +113,7 @@ def compare(value: Any, op: str, target: Any) -> bool:
     """Compare ``value`` with ``target`` using ``op``. Never raises."""
     try:
         return _compare(value, op, target)
-    except (ValueError, TypeError, OverflowError, re.error):
+    except (ValueError, TypeError, OverflowError):  # a refused regex is a ValueError
         return False
 
 
@@ -124,7 +133,7 @@ def _compare(value: Any, op: str, target: Any) -> bool:
     if not (isinstance(value, str) and isinstance(target, str)):
         return False
     if op == "regex":
-        return _regex(target).search(value) is not None
+        return _searcher(target)(value)
     if op == "in":
         return value in target
     if op == "contains":
@@ -356,18 +365,21 @@ def _compile_cmp(pred: Cmp) -> Compiled:
     return cmp
 
 
-def check_regex(pattern: str) -> re.Pattern[str]:
-    """``pattern`` compiled; :class:`RuleValidationError` if it is not a valid regex.
+def check_regex(pattern: str) -> Callable[[str], bool]:
+    """The search of ``pattern`` (:func:`_searcher`); :class:`RuleValidationError` with the code
+    ``regex_unsupported`` if RE2 refuses it.
 
-    An invalid one is refused when the rule is added: as a condition that is always false it
-    would hold for every event under ``not``. (A pattern that a ``ref`` takes from an event is
-    only known later; :func:`compare` treats an invalid one as no match.)
+    Rule validation refuses such a pattern first (``REGEX_CHECK``); this holds for predicates built
+    without it. As a condition that is always false it would hold for every event under ``not``.
+    (A pattern that a ``ref`` takes from an event is only known later; :func:`compare` treats a
+    refused one as no match.)
     """
     try:
-        return _regex(pattern)
-    except (re.error, OverflowError, RecursionError) as exc:
-        reason = str(exc) if isinstance(exc, re.error) else "too large"
-        raise RuleValidationError(f"invalid regex {pattern[:_MAX_SHOWN]!r}: {reason}") from None
+        return _searcher(pattern)
+    except ValueError as exc:
+        raise RuleValidationError(
+            f"invalid regex {pattern[:_MAX_SHOWN]!r}: {exc}", "regex_unsupported"
+        ) from None
 
 
 def _generic(op: str, target: Any) -> Test:
@@ -401,7 +413,7 @@ def _compile_test(op: str, target: Any) -> Test:
     if not isinstance(target, str):
         return _never  # text operators read only texts
     if op == "regex":
-        search = check_regex(target).search
+        search = check_regex(target)
 
         # A sequence evaluates a step once per open run, with the same event each time: the last
         # result is remembered, so that a slow search runs once per event and not once per run.
@@ -415,7 +427,7 @@ def _compile_test(op: str, target: Any) -> Test:
             known = last
             if known is not None and known[0] == value:
                 return known[1]
-            found = search(value) is not None
+            found = search(value)
             last = (value, found)
             return found
 

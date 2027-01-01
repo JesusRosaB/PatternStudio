@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 from patternstudio.api.app import create_app
 from patternstudio.api.settings import Settings
 from patternstudio.api.store import MemoryRuleStore
-from patternstudio.ir.models import Rule
 
 from ..timing import within
 from .conftest import TOKEN
@@ -252,66 +251,55 @@ def test_details_capped_truncated_and_without_input_or_ctx() -> None:
     assert '"input"' not in r.text and '"ctx"' not in r.text and "BADBAD" not in r.text
 
 
-def test_every_rule_route_refuses_too_many_regex_conditions() -> None:
-    cmp = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*a*$b"}
-    bad = rule({"kind": "event", "where": {"kind": "or", "items": [cmp] * 21}})
-    store = MemoryRuleStore()
-    store.create(Rule.model_validate(bad))  # as an older version of the API may have stored it
-    store.replace(Rule.model_validate(rule({"kind": "event"})))
-    store.create(Rule.model_validate({**bad, "id": "r2", "name": "r2"}))
-    c = client(store)
-    message = "more than 20 regex conditions in one rule"
+def test_every_rule_route_refuses_an_unsupported_regex() -> None:
+    cmp = {"kind": "cmp", "field": "f", "op": "regex", "value": "a(?=b)"}
+    bad = rule({"kind": "event", "where": {"kind": "or", "items": [cmp]}})
+    c = client(MemoryRuleStore())
+    assert c.post("/v2/rules", json=rule({"kind": "event"})).status_code == 201
+    message = (
+        "regex in an event pattern outside a sequence is not supported: a lookahead at position 1"
+    )
     refused = [
         c.post("/v2/rules", json={**bad, "id": "new", "name": "new"}),
         c.put("/v2/rules/r1", json=bad),
-        c.post("/v2/rules/r1/versions/1/restore"),
         c.post("/v2/explain", json={"rule": bad}),
         c.post("/v2/dry-run", json={"rule": bad, "events": []}),
-        c.post("/v2/dry-run", json={"rule_id": "r2", "events": []}),
     ]
     for r in refused:
         error = r.json()["error"]
-        assert (r.status_code, error["code"]) == (422, "unsafe_regex"), r.text
-        assert error["details"] == [{"path": "pattern", "message": message}]
+        assert (r.status_code, error["code"]) == (422, "regex_unsupported"), r.text
+        assert error["details"] == [{"path": "pattern.where.items.0.value", "message": message}]
     r = c.post("/v2/rules/validate", json=bad)
     assert r.json()["valid"] is False
-    assert r.json()["errors"] == [{"path": "pattern", "message": message}]
+    assert r.json()["errors"] == [{"path": "pattern.where.items.0.value", "message": message}]
     ai = TestClient(create_app(Settings(tokens=(TOKEN,)), nl=Fake(json.dumps(bad))), headers=H)
     body = ai.post("/v2/ai-generate", json={"text": "x"}).json()
     assert body["valid"] is False and any(message in e for e in body["errors"])
 
 
-def test_a_stored_rule_over_the_regex_caps_cannot_be_enabled() -> None:
-    fast = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*$b"}
-    slow = {**fast, "value": "a*a*a*$b"}
-    store = MemoryRuleStore()  # filled directly, as before the caps existed
-    for rid, items in (("total", [fast] * 21), ("slow", [fast, slow]), ("fine", [fast] * 2)):
-        where = {"kind": "or", "items": items}
-        old = {**rule({"kind": "event", "where": where}, rid), "enabled": False}
-        store.create(Rule.model_validate(old))
-    c = client(store)
-    for rid in ("total", "slow"):
-        r = c.post(f"/v2/rules/{rid}/enable")
-        error = r.json()["error"]
-        assert (r.status_code, error["code"]) == (422, "unsafe_regex")
-        assert error["details"][0]["path"].startswith("pattern")
-        assert store.get(rid).rule.enabled is False
-        assert c.post(f"/v2/rules/{rid}/disable").status_code == 200  # always possible
-    assert c.post("/v2/rules/fine/enable").status_code == 200
+def test_many_regex_conditions_run_on_re2() -> None:
+    """2.1 refused more than 20, or slow ones such as ``a*a*a*$b``: RE2 runs them all."""
+    slow_in_re = {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*a*$b"}
+    many = rule({"kind": "event", "where": {"kind": "or", "items": [slow_in_re] * 50}})
+    c = client(MemoryRuleStore())
+    r = c.post("/v2/rules", json=many)
+    assert r.status_code == 201, r.text
+    r = c.post("/v2/dry-run", json={"rule_id": "r1", "events": [{"f": "a" * 255}]})
+    assert r.status_code == 200 and r.json()["matches"] == []
 
 
-def test_a_longer_text_limit_makes_the_regex_check_stricter() -> None:
+def test_the_text_limit_does_not_change_which_regexes_are_accepted() -> None:
+    """2.1 refused ``a*a*$b`` with a limit of 1 024 characters: its guard depended on it."""
     doc = rule(
         {"kind": "event", "where": {"kind": "cmp", "field": "f", "op": "regex", "value": "a*a*$b"}}
     )
-    for limit, status in ((256, 201), (1024, 422)):
+    for limit in (256, 1024):
         app = create_app(Settings(tokens=(TOKEN,), max_event_string_len=limit))
         c = TestClient(app, headers=H)
-        assert c.post("/v2/rules", json=doc).status_code == status
-        assert c.post("/v2/rules/validate", json=doc).json()["valid"] is (status == 201)
-        assert (c.post("/v2/dry-run", json={"rule": doc, "events": []}).status_code == 200) is (
-            status == 201
-        )
+        assert c.post("/v2/rules", json=doc).status_code == 201
+        assert c.post("/v2/rules/validate", json=doc).json()["valid"] is True
+        events = [{"f": "a" * limit}]
+        assert c.post("/v2/dry-run", json={"rule": doc, "events": events}).status_code == 200
 
 
 def test_the_position_headers_pass_cors() -> None:

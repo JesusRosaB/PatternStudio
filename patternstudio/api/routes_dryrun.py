@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from patternstudio.api.context import ApiContext, ensure_safe_regex, store_errors
+from patternstudio.api.context import ApiContext, store_errors
 from patternstudio.api.errors import ApiError
 from patternstudio.api.lint import sample_lint
 from patternstudio.api.messages import lang_of, translate, translate_details
@@ -65,7 +65,6 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
                 rule = ctx.store.get(body.rule_id).rule
         else:
             rule, upgraded = parse_rule_body(body.rule, ctx.settings)
-        ensure_safe_regex(rule, ctx.settings)
         out = sandbox.run(
             rule=rule.model_dump(mode="json"),
             events=body.events,

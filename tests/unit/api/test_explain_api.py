@@ -46,15 +46,15 @@ def test_unknown_lang_422(c: TestClient) -> None:
     assert r.status_code == 422
 
 
-def test_explain_rejects_invalid_and_unsafe_rules(c: TestClient) -> None:
+def test_explain_rejects_invalid_rules_and_unsupported_regexes(c: TestClient) -> None:
     assert c.post("/v2/explain", json={"rule": "x"}).status_code == 422
     assert c.post("/v2/explain", json={"rule": {"foo": 1}}).status_code == 422
     assert c.post("/v2/explain", json={"lang": "en"}).status_code == 422
     unsafe = v2()
-    unsafe["pattern"]["where"] = {"kind": "cmp", "field": "t", "op": "regex", "value": "(a+)+$"}
+    unsafe["pattern"]["where"] = {"kind": "cmp", "field": "t", "op": "regex", "value": "(a)\\1"}
     r = c.post("/v2/explain", json={"rule": unsafe})
     assert r.status_code == 422
-    assert r.json()["error"]["code"] == "unsafe_regex"
+    assert r.json()["error"]["code"] == "regex_unsupported"
 
 
 def test_explain_rejects_oversize_rule() -> None:

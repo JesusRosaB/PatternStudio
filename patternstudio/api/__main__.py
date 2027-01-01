@@ -562,7 +562,6 @@ def build_replica(
         client_config=connection_config(args.kafka_config_file),
         import_from=args.import_db,
         import_allow_removals=args.import_allow_removals,
-        max_text_len=settings.max_event_string_len,
         box=box,
         signer=signer,
     )
@@ -651,7 +650,6 @@ def build_backend(
         event_key_fields=settings.event_key_fields,
         alert_buffer=settings.alert_buffer,
         alert_buffer_bytes=settings.alert_buffer_bytes,
-        max_regex_field_len=settings.max_event_string_len,
         ingest_timeout_s=settings.ingest_timeout_s,
         max_late_requests=max(1, settings.ingest_places // 2),
         max_ingest_bytes=settings.max_ingest_bytes,

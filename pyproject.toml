@@ -23,7 +23,9 @@ classifiers = [
     "Topic :: System :: Monitoring",
     "Typing :: Typed",
 ]
-dependencies = ["pydantic>=2.8"]
+# google-re2: the regular expressions of rules (design R29); the floor is the lowest release with
+# every wheel of spike V1 (scripts/check_native.py in CI)
+dependencies = ["pydantic>=2.8", "google-re2>=1.1.20251105,<2"]
 
 [project.optional-dependencies]
 # google-genai: for the test that checks our calls against the types of the real SDK.
@@ -123,6 +125,11 @@ module = [
     "patternstudio.explain", "patternstudio.nl", "patternstudio.nl.*",
 ]
 strict = true
+
+[[tool.mypy.overrides]]
+# google-re2 has no types
+module = ["re2", "re2.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 # optional extras: the check must pass without them

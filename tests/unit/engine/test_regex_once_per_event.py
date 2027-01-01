@@ -13,24 +13,24 @@ from patternstudio.ir.models import Cmp, Rule
 
 
 class _Counting:
-    def __init__(self, pattern: Any) -> None:
-        self.pattern = pattern
+    def __init__(self, found: Any) -> None:
+        self.found = found
         self.texts: list[str] = []
 
-    def search(self, text: str) -> Any:
+    def __call__(self, text: str) -> bool:
         self.texts.append(text)
-        return self.pattern.search(text)
+        return bool(self.found(text))
 
 
 @pytest.fixture
 def searched(monkeypatch: pytest.MonkeyPatch) -> dict[str, _Counting]:
     made: dict[str, _Counting] = {}
-    real = predicates._regex.__wrapped__
+    real = predicates._searcher.__wrapped__
 
-    def regex(pattern: str) -> Any:
+    def searcher(pattern: str) -> Any:
         return made.setdefault(pattern, _Counting(real(pattern)))
 
-    monkeypatch.setattr(predicates, "_regex", regex)
+    monkeypatch.setattr(predicates, "_searcher", searcher)
     return made
 
 

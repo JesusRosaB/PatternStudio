@@ -9,9 +9,8 @@ transaction, as the workers read it from 2.0, so a rule that did not change is p
 content and the workers keep its open runs. A rule that this release refuses is imported as it is
 and listed as ``invalid``. A row in a format that this release does not know (a rule of 1.x,
 which no API of 2.x stored) is not imported: :attr:`ImportReport.invalid` names it with
-``unknown_rule_format``. A rule with an unsafe regex (:func:`check_regex_safety`, as the API
-checks every rule it takes) is imported switched off, is not published, and is listed too:
-enabling it answers ``unsafe_regex`` until it is changed. Webhooks were in the memory of 2.0 only.
+``unknown_rule_format``. A rule with a regex that RE2 refuses (design R29) is one that this release
+refuses (``regex_unsupported``). Webhooks were in the memory of 2.0 only.
 Versions above ``max_rule_versions`` are kept as they are, until the next change of the rule.
 
 **The file** is opened read-only and copied into memory at once (one snapshot), so going back means
@@ -74,7 +73,6 @@ from patternstudio.api.config_records import (
     VersionRecord,
     encode_key,
     encode_value,
-    readable_rule,
     rebuilt_routes,
 )
 from patternstudio.api.config_repair import (
@@ -87,13 +85,10 @@ from patternstudio.api.config_repair import (
 )
 from patternstudio.api.config_store import KafkaChanges
 from patternstudio.api.config_writer import ConfigWriter, Draft
-from patternstudio.api.limits import MAX_STRING_LEN
-from patternstudio.api.safety import check_regex_safety
 from patternstudio.api.store import (
     RULES_SCHEMA_VERSION,
     SCHEMA_VERSION,
     SqliteRuleStore,
-    UnreadableRule,
 )
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
 from patternstudio.ir.models import is_current_ir
@@ -134,11 +129,11 @@ class ExportRefused(Exception):
 @dataclass(frozen=True)
 class ImportReport:
     """Counts of what was written. ``refused``: ids of rules that this release refuses (imported
-    as they are), that have an unsafe regex (imported switched off) or that are no rule at all
-    (not imported). ``invalid``: ``(rule id, reason)`` of the rows that are not imported because of
-    their format (``unknown_rule_format``). ``done_before``: the mark of a complete
-    import was there, and nothing was written. ``removals`` counts the deleted rules of the file and
-    the live rules that ``allow_removals`` takes away. ``content``: the content hash of the file."""
+    as they are) or that are no rule at all (not imported). ``invalid``: ``(rule id, reason)`` of
+    the rows that are not imported because of their format (``unknown_rule_format``).
+    ``done_before``: the mark of a complete import was there, and nothing was written.
+    ``removals`` counts the deleted rules of the file and the live rules that ``allow_removals``
+    takes away. ``content``: the content hash of the file."""
 
     rules: int
     versions: int
@@ -211,7 +206,6 @@ class _File:
     refused: list[str]  # by this release, imported as they are
     skipped: list[str]  # rows that are no rule, not imported
     skipped_versions: list[str]
-    unsafe: list[str] = dataclasses.field(default_factory=list)  # imported switched off
     invalid: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (id, reason)
 
     @property
@@ -223,10 +217,8 @@ class _File:
         return {u.rule_id for u in self.units if isinstance(u, _Removal)}
 
 
-def _read(path: Path, max_text_len: int = MAX_STRING_LEN) -> _File:
-    """All that the file holds, from one snapshot. Raises :class:`ImportRefused`. Rules with an
-    unsafe regex for texts of ``max_text_len`` are switched off after the content hash, which
-    depends on the file only."""
+def _read(path: Path) -> _File:
+    """All that the file holds, from one snapshot. Raises :class:`ImportRefused`."""
     snapshot = _snapshot(path)
     try:
         skipped: tuple[list[str], list[str]] = ([], [])
@@ -240,26 +232,8 @@ def _read(path: Path, max_text_len: int = MAX_STRING_LEN) -> _File:
     for unit in units:
         digest.update(_canonical(unit))
     refused = sorted(u.head.rule_id for u in units if isinstance(u, _Head) and u.refused)
-    unsafe: list[str] = []
-    units = [_safe(unit, max_text_len, unsafe) for unit in units]
     content = f"sha256:{digest.hexdigest()[:16]}"
-    return _File(units, content, refused, *skipped, unsafe=sorted(unsafe), invalid=sorted(invalid))
-
-
-def _safe(unit: _Unit, max_text_len: int, unsafe: list[str]) -> _Unit:
-    """``unit``, or a rule with an unsafe regex switched off, so that nothing publishes it."""
-    if not isinstance(unit, _Head) or unit.refused or not unit.head.enabled:
-        return unit  # refused: unreadable here and by the workers. Off: it stays so, unpublished
-    try:
-        rule = readable_rule(unit.head).rule
-    except UnreadableRule:
-        return unit
-    if not check_regex_safety(rule, max_text_len):
-        return unit
-    unsafe.append(unit.head.rule_id)
-    head = dataclasses.replace(unit.head, enabled=False)
-    value, refused = _record_of(head)
-    return _Head(head, value, refused)
+    return _File(units, content, refused, *skipped, invalid=sorted(invalid))
 
 
 def _canonical(unit: _Unit) -> bytes:
@@ -462,12 +436,11 @@ def import_db(
     live_rules: Collection[str] = (),
     allow_removals: bool = False,
     timeout_s: float = TRANSACTION_S,
-    max_text_len: int = MAX_STRING_LEN,
 ) -> ImportReport:
     """Import ``path`` into the config topic of ``changes``, whose reader has loaded it.
     ``expected`` are the settings of this instance, written into an empty topic. ``live_rules``:
     the ids of the rules that the rules topic holds, newly confirmed; see "Live rules" in the
-    module doc. ``max_text_len``: the longest text that a regex reads (``MAX_EVENT_STRING_LEN``).
+    module doc.
 
     Raises :class:`ImportRefused`, and what :meth:`ConfigWriter.run` raises if a transaction does
     not succeed for ``timeout_s``."""
@@ -476,7 +449,7 @@ def import_db(
     meta = reader.state.meta
     if meta is not None and meta.imported is not None:
         return _done_before(path, topic, meta.imported)
-    found = _read(path, max_text_len)
+    found = _read(path)
     _check_sizes(found.units, _limits(writer, reader), path)
     units = found.units + _taken_away(found, topic, writer.rules_topic, live_rules, allow_removals)
     _log_file(found, path)
@@ -508,7 +481,7 @@ def _report(units: Iterable[_Unit], found: _File, *, done_before: bool) -> Impor
         counts[type(unit)] += 1
     return ImportReport(
         *(counts[_Head], counts[_Version], counts[_Stream], counts[_Removal]),
-        refused=sorted(found.refused + found.skipped + found.unsafe),
+        refused=sorted(found.refused + found.skipped),
         done_before=done_before,
         content=found.content,
         invalid=found.invalid,
@@ -579,12 +552,6 @@ def _log_file(found: _File, path: Path) -> None:
             "rules of %s that this release refuses are imported as they are, listed as invalid; "
             "each worker decides whether it can run them (%d): %s",
             *(path.name, len(found.refused), _some(found.refused)),
-        )
-    if found.unsafe:
-        log.warning(
-            "rules of %s with an unsafe regex are imported switched off and not published; change "
-            "them before you enable them (%d): %s",
-            *(path.name, len(found.unsafe), _some(found.unsafe)),
         )
     if found.invalid:
         log.error(

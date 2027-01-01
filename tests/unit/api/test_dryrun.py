@@ -197,12 +197,19 @@ def test_dry_run_does_not_touch_live_state() -> None:
     assert cl.get("/v2/rules/other").status_code == 404
 
 
-@pytest.mark.parametrize("pat", ["(a+)+$", "(a|aa)+", "(.*)*"])
-def test_regex_nested_quantifier_rejected_422(c: TestClient, pat: str) -> None:
+@pytest.mark.parametrize("pat", ["(a+)+$", "(a|aa)+b", "(.*)*!"])
+def test_regex_nested_quantifier_runs_on_re2(c: TestClient, pat: str) -> None:
     rule = v2()
     rule["pattern"]["where"] = _cmp("t", "regex", pat)
+    r = c.post("/v2/dry-run", json={"rule": rule, "events": [{"t": "a" * 200 + "?"}]})
+    assert r.status_code == 200, r.text
+
+
+def test_regex_lookahead_rejected_422(c: TestClient) -> None:
+    rule = v2()
+    rule["pattern"]["where"] = _cmp("t", "regex", "a(?=b)")
     r = c.post("/v2/dry-run", json={"rule": rule, "events": []})
-    assert r.status_code == 422 and r.json()["error"]["code"] == "unsafe_regex"
+    assert r.status_code == 422 and r.json()["error"]["code"] == "regex_unsupported"
 
 
 def test_safe_regex_allowed(c: TestClient) -> None:
@@ -248,54 +255,13 @@ def test_requires_auth(settings: Settings) -> None:
 
 
 # ---- review fixes: limits helper, work bounds -------------------------------------------
-def test_limits_regex_fields_bypasses() -> None:
-    rf = frozenset({"msg"})
-    assert check_event_limits({"msg": ["x" * 120] * 4}, regex_fields=rf) is not None
-    assert check_event_limits(
-        {"msg": {"a": "x" * 100, "b": "y" * 100, "c": "z" * 100}}, regex_fields=rf
-    )
-    assert check_event_limits({"msg": 10**400}, regex_fields=rf) is not None
-    # same event, field not used by a regex: accepted
-    assert check_event_limits({"msg": ["x" * 120] * 4}) is None
-    assert check_event_limits({"other": 1}, regex_fields=rf) is None  # missing field
-
-
 def test_limits_long_key_and_surrogates() -> None:
     assert check_event_limits({"k" * 480: 1}) is not None
     assert isinstance(check_event_limits({"a": "\ud800"}), str)
     assert isinstance(check_event_limits({"\ud800": 1}), str)
 
 
-def test_regex_fields_of_rule_and_lookup_parity_with_engine() -> None:
-    from patternstudio.api.limits import regex_fields_of
-
-    rule = Rule.model_validate(
-        {
-            "id": "r",
-            "name": "r",
-            "pattern": {
-                "kind": "sequence",
-                "steps": [
-                    {
-                        "event": {
-                            "kind": "event",
-                            "alias": "a",
-                            "where": {
-                                "kind": "and",
-                                "items": [
-                                    _cmp("m", "regex", "x"),
-                                    {"kind": "not", "item": _cmp("n.p", "regex", "y")},
-                                    _cmp("z", "==", 1),
-                                ],
-                            },
-                        },
-                        "quantifier": {"min": 1, "max": None, "until": _cmp("u", "regex", "q")},
-                    }
-                ],
-            },
-        }
-    )
-    assert regex_fields_of(rule) == frozenset({"m", "n.p", "u"})
+def test_the_engine_reads_a_dotted_field_as_a_flat_key() -> None:
     # engine resolves "n.p" as the flat key "n.p" (no alias n bound): nested paths are not read
     eng = Engine()
     eng.add_rule(
@@ -309,10 +275,7 @@ def test_regex_fields_of_rule_and_lookup_parity_with_engine() -> None:
     )
     assert eng.on_event({"n": {"p": "y"}}, 0) == []
     assert len(eng.on_event({"n.p": "y"}, 1)) == 1
-    nested = {"n": {"p": "y" * 200, "q": "y" * 200}}  # each string ok, container str() is long
-    assert check_event_limits(nested, regex_fields=frozenset({"n.p"})) is None
-    assert check_event_limits({"n": nested["n"]}, regex_fields=frozenset({"n"})) is not None
-    assert check_event_limits({"n.p": "y" * 300}, regex_fields=frozenset({"n.p"})) is not None
+    assert eng.on_event({"n.p": {"p": "y"}}, 2) == []  # a regex reads only texts (R9)
 
 
 def test_surrogate_event_is_event_error_not_500(c: TestClient) -> None:
@@ -323,12 +286,12 @@ def test_surrogate_event_is_event_error_not_500(c: TestClient) -> None:
     assert [e["index"] for e in r.json()["event_errors"]] == [0, 1]
 
 
-def test_regex_field_cap_applied_by_route(c: TestClient) -> None:
+def test_a_regex_reads_only_texts_in_a_dry_run(c: TestClient) -> None:
     rule = v2()
     rule["pattern"]["where"] = _cmp("t", "regex", "^a")
     evs = [{"t": ["a" * 120] * 4}, {"t": "a"}]
     body = c.post("/v2/dry-run", json={"rule": rule, "events": evs}).json()
-    assert [e["index"] for e in body["event_errors"]] == [0]
+    assert body["event_errors"] == []
     assert len(body["matches"]) == 1
 
 

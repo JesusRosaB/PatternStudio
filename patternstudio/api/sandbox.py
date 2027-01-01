@@ -1,6 +1,6 @@
 """Runs a dry-run in a spawned child process with a wall-clock timeout and a concurrency cap.
 
-Regex backtracking and unbounded pattern loops cannot be interrupted in-process (and hold the
+Long work on large rules and many events cannot be interrupted in-process (and holds the
 GIL), so the work happens in a child that is terminated on timeout. ``spawn`` (not fork) keeps
 this Windows-safe and the child clean. The child is always reaped, also when ``start()`` fails.
 The deadline is taken before ``start()``, so the timeout covers process start-up.

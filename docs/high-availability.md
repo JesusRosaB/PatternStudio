@@ -374,10 +374,8 @@ is written to the workers with the same content, so they keep its open sequences
 of 2.0: register them again.
 
 - **A rule that this release refuses** (it was stored by an older one with fewer checks) is imported as it is. The log names it,
-  and the API lists it as `invalid`, as 2.0 did.
-- **A rule with an unsafe regex** (one that the API of 2.1 would refuse with `unsafe_regex`, for instance in a file that was
-  edited by hand) is imported switched off and is not given to the workers, whose regexes have no time limit. The log names
-  it. Enabling it answers `unsafe_regex` until the rule is changed.
+  and the API lists it as `invalid`, as 2.0 did. A rule with a regular expression that RE2 refuses (a backreference or a
+  lookaround, see [Regular expressions](api.md#regular-expressions)) is one of them: `regex_unsupported`.
 - **Rules that the workers run, and the file does not have.** Before anything is written, the file is compared with the rules
   topic. If it holds rules that are live there, and that the file neither holds nor has deleted, the import is refused, and the
   log names up to 10 of them: the import would take them away from the workers. The same goes for a file without any rule. Is

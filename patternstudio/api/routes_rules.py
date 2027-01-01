@@ -16,7 +16,6 @@ from patternstudio.api.context import (
     config_read,
     ensure_route_topic,
     ensure_runnable,
-    ensure_safe_regex,
     log,
     position_headers,
     store_errors,
@@ -115,7 +114,6 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         """Store a rule of format 3, or of format 2, which is upgraded: the answer then says
         ``"upgraded_from": 2``."""
         rule, upgraded = parse_rule_body(payload, ctx.settings)
-        ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
         ensure_route_topic(ctx, rule)
@@ -155,7 +153,6 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     def explain_payload(body: ExplainBody) -> ExplainOut:
         """Read-only: parses like validate (same hardening), never stores or deploys."""
         rule, upgraded = parse_rule_body(body.rule, ctx.settings)
-        ensure_safe_regex(rule, ctx.settings)
         return with_upgrade(_explain_out(explain(rule, body.lang)), upgraded)
 
     @router.get("/rules/{rule_id}/explain", response_model=ExplainOut, dependencies=reads)
@@ -215,7 +212,6 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         rule, upgraded = parse_rule_body(payload, ctx.settings)
         if rule.id != rule_id:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
-        ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
         ensure_route_topic(ctx, rule)
@@ -268,7 +264,6 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             with store_errors():
                 rule = change.rules.get(rule_id).rule  # an unreadable one: refused before the write
             if enabled:
-                ensure_safe_regex(rule, ctx.settings)  # it may have been stored under older limits
                 ensure_runnable(ctx, rule)
             with store_errors():
                 stored = change.rules.set_enabled(rule_id, enabled)
@@ -337,7 +332,6 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 enabled = change.rules.is_enabled(rule_id)  # the current rule may be unreadable
             # restore the rule body only: the current enabled flag is kept
             rule = old.rule.model_copy(update={"enabled": enabled}, deep=True)
-            ensure_safe_regex(rule, ctx.settings)
             ensure_within_cap(rule, ctx.settings)
             if rule.enabled:
                 ensure_runnable(ctx, rule)

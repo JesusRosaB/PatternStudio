@@ -28,6 +28,7 @@ from patternstudio.ir.models import (
     WindowNode,
     WindowOp,
 )
+from patternstudio.ir.regex import check_pattern
 
 MAX_SEQUENCE_EVENTS = 1000
 """Most events the steps of one sequence may name (:func:`named_events`)."""
@@ -51,14 +52,12 @@ class RuleValidationError(ValueError):
         self.path = path
 
 
-def _no_regex_check(pattern: str) -> None:
-    """Accept every pattern (the engine compiles it and refuses what Python cannot)."""
-
-
-REGEX_CHECK: Callable[[str], None] = _no_regex_check
+REGEX_CHECK: Callable[[str], None] = check_pattern
 """Called with each ``regex`` literal of a rule; a ``ValueError`` it raises refuses the rule as
-``regex_unsupported`` with its message. A hook: Task 32 of 3.0 sets it to the RE2 check. Assign
-``patternstudio.ir.validate.REGEX_CHECK``; a name imported from here would not see the change."""
+``regex_unsupported`` with its message. It compiles the pattern with RE2
+(:func:`patternstudio.ir.regex.check_pattern`, design R29), so a rule holds only patterns that the
+engine runs in linear time. Tests may assign ``patternstudio.ir.validate.REGEX_CHECK``; a name
+imported from here would not see the change."""
 
 NUMERIC_OPS = frozenset({">", ">=", "<", "<="})
 """Operators that compare numbers: their literal must be a number (``bool`` is not one)."""

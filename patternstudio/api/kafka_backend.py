@@ -17,7 +17,7 @@ the broker may have stored it and lost the reply. The API then records ``deploy_
 the previous version of the rule usually keeps running. For ``cooldown_s`` after a timeout further
 calls fail at once, so that an unreachable broker does not cost one timeout per stored rule at
 startup or hold the rule write lock for long. One API instance should own the rules topic: rules
-that others write there are not known here (nor are their regex fields).
+that others write there are not known here.
 
 **Several instances.** With ``rules_from`` the rules are in the config topic
 (:mod:`patternstudio.api.config_store`), which is written together with the rules topic. Then this
@@ -120,14 +120,8 @@ from patternstudio.api.backend import (
     RouteTopicMissing,
     SplitStreams,
 )
-from patternstudio.api.config_records import ConfigState, readable_rule, route_need, routed_topic
-from patternstudio.api.limits import (
-    MAX_STRING_LEN,
-    regex_field_too_long,
-    regex_fields_of,
-)
+from patternstudio.api.config_records import ConfigState, route_need, routed_topic
 from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams, shortest_within_ms
-from patternstudio.api.store import UnreadableRule
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.assignment import EMPTY_S, IdleMember
@@ -882,37 +876,18 @@ class _RulesOfState:
 
     def __init__(self, state: ConfigState) -> None:
         self._state = state
-        self._lock = threading.Lock()
-        self._of_rule: dict[str, tuple[str, frozenset[str]]] = {}  # operation, regex fields
-        self._known: tuple[int, int, frozenset[str]] = (-1, 0, frozenset())
+        self._known: tuple[int, int] = (-1, 0)  # version of the rules, rules switched on
 
-    def now(self) -> tuple[int, frozenset[str]]:
-        """How many rules run, and the fields that their regular expressions read. Only rules that
-        have changed since the last call are looked at."""
-        version, loaded, fields = self._known
+    def now(self) -> int:
+        """How many rules run (switched on, readable here or not: the workers decide)."""
+        version, loaded = self._known
         if version == self._state.rules_changed:
-            return loaded, fields
-        with self._lock:
-            version = self._state.rules_changed  # before the rules: a later change is seen again
-            of_rule: dict[str, tuple[str, frozenset[str]]] = {}
-            for rule_id, stamp in self._state.rule_stamps().items():
-                if not stamp.enabled:
-                    continue
-                before = self._of_rule.get(rule_id)
-                if before is not None and before[0] == stamp.operation:
-                    of_rule[rule_id] = before
-                    continue
-                head = self._state.rule(rule_id)
-                if head is None:
-                    continue
-                try:
-                    of_rule[rule_id] = head.operation, regex_fields_of(readable_rule(head).rule)
-                except UnreadableRule:  # the workers refuse it too
-                    of_rule[rule_id] = head.operation, frozenset()
-            self._of_rule = of_rule
-            fields = frozenset().union(*(found for _, found in of_rule.values()))
-            self._known = (version, len(of_rule), fields)
-            return len(of_rule), fields
+            return loaded
+        version = self._state.rules_changed  # before the rules: a later change is seen again
+        stamps = self._state.rule_stamps().items()
+        loaded = sum(1 for k, stamp in stamps if stamp.enabled and self._state.rule(k) is not None)
+        self._known = (version, loaded)
+        return loaded
 
 
 class KafkaBackend:
@@ -938,7 +913,6 @@ class KafkaBackend:
         event_key_fields: tuple[str, ...] = (),
         alert_buffer: int = 10_000,
         alert_buffer_bytes: int = MAX_BYTES,
-        max_regex_field_len: int = MAX_STRING_LEN,
         delivery_timeout_s: float = 10.0,
         ingest_timeout_s: float | None = None,  # of events; None: delivery_timeout_s
         max_late_requests: int = 64,
@@ -976,7 +950,6 @@ class KafkaBackend:
         if route_topics is None and rules_from is not None:  # routes are in the config topic
             route_topics = AdminRouteTopics(bootstrap, client_config)
         self._route_topics = route_topics
-        self._max_regex_field_len = max_regex_field_len
         self._start_timeout_s = start_timeout_s
         self._retry_s = retry_s
         self._refused_retry_s = refused_retry_s
@@ -1044,10 +1017,8 @@ class KafkaBackend:
             publisher(rules_topic, delivery_timeout_s, False) if rules_from is None else None
         )
         self._events = publisher(events_topic, ingest_timeout_s, True)
-        self._lock = threading.Lock()  # guards the four below; held for a few operations only
+        self._lock = threading.Lock()  # guards the two below; held for a few operations only
         self._loaded: set[str] = set()  # rules the broker confirmed
-        self._rule_regex_fields: dict[str, frozenset[str]] = {}  # rules that may be running
-        self._regex_fields: frozenset[str] = frozenset()  # their union
         self._counters = dict.fromkeys(
             (
                 "accepted",
@@ -1200,17 +1171,12 @@ class KafkaBackend:
             return
         publisher = self._rules_publisher()
         self.check_rule(rule)
-        fields = regex_fields_of(rule)
-        # until the broker confirms the change either version may be running
-        self._set_regex_fields(rule.id, fields | self._rule_regex_fields.get(rule.id, frozenset()))
         publisher.send([self._rule_record(rule.id, rule.model_dump_json().encode())])
-        self._set_regex_fields(rule.id, fields)
         with self._lock:
             self._loaded.add(rule.id)
 
     def remove_rule(self, rule_id: str) -> None:
         self._rules_publisher().send([self._rule_record(rule_id, None)])
-        self._set_regex_fields(rule_id, None)
         with self._lock:
             self._loaded.discard(rule_id)
 
@@ -1225,20 +1191,12 @@ class KafkaBackend:
             raise RuntimeError("the rules are written through the config topic")
         return self._rules
 
-    def _rules_now(self) -> tuple[int, frozenset[str]]:
-        """How many rules are loaded, and the fields that their regular expressions read."""
+    def _rules_now(self) -> int:
+        """How many rules are loaded."""
         if self._of_state is not None:
             return self._of_state.now()
         with self._lock:
-            return len(self._loaded), self._regex_fields
-
-    def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:
-        with self._lock:
-            if fields is None:
-                self._rule_regex_fields.pop(rule_id, None)
-            else:
-                self._rule_regex_fields[rule_id] = fields
-            self._regex_fields = frozenset().union(*self._rule_regex_fields.values())
+            return len(self._loaded)
 
     # ----------------------------------------------------------------- events
     def ingest(
@@ -1255,13 +1213,10 @@ class KafkaBackend:
         failed: list[int] = []
         messages: list[Message] = []
         positions: list[int] = []  # index in ``events`` of each message
-        _, regex_fields = self._rules_now()
         headers: Headers = ((STREAM_HEADER, stream.encode()),) if self._shared else ()
         for index, event in enumerate(events):
             if stream != self._stream and not self._shared:
                 reason = f"only stream {self._stream!r} is ingested by this deployment"
-            elif regex_field_too_long(event, regex_fields, self._max_regex_field_len):
-                reason = "regex field value too long"
             else:
                 positions.append(index)
                 own = headers
@@ -1530,12 +1485,11 @@ class KafkaBackend:
     def info(self) -> dict[str, Any]:
         with self._lock:
             counters = dict(self._counters)
-        loaded, regex_fields = self._rules_now()
+        loaded = self._rules_now()
         return {
             "mode": "kafka",
             "rules_loaded": loaded,
             "rules_position": None if self._rules is None else self._rules.end,
-            "regex_fields": sorted(regex_fields),
             "event_key_fields": list(self._key_fields),
             "shared_events": self._shared,
             "alert_consumer_ready": self._ready.is_set(),

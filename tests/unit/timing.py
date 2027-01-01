@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import re
 import threading
+import time
 from collections.abc import Iterable
 
-from scripts.regex_worst_case import slowness
-
 MARGIN = 2.0  # the load can change between the test and the calibration
+REFERENCE = ("a*a*$b", 0.0155)  # a backtracking search of ``re`` and its seconds on the reference
+TEXTS = ("a" * 256, "a" * 255 + "\n", "a" * 255 + "b")  # machine, on the slowest of these texts
+
+
+def slowness() -> float:
+    """How much slower than the reference machine this one is now (at least 1)."""
+    compiled = re.compile(REFERENCE[0])
+    slowest = (0.0, "")
+    for text in TEXTS:
+        started = time.perf_counter()
+        compiled.search(text)
+        slowest = max(slowest, (time.perf_counter() - started, text))
+    started = time.perf_counter()  # again: the lower of the two is less disturbed by the machine
+    compiled.search(slowest[1])
+    return max(1.0, min(slowest[0], time.perf_counter() - started) / REFERENCE[1])
 
 
 def within(elapsed_s: float, budget_s: float) -> bool:
