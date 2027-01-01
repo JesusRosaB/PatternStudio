@@ -236,7 +236,14 @@ def test_one_server_sheds_counts_and_keeps_the_incidents() -> None:
 
 
 # ------------------------------------------------------------------------------ the estimate
+RSS_TEST_BYTES = 1536 * 1024 * 1024
+"""Free memory that the measurement of the estimate needs (it takes some 600 MB)."""
+
+
 def test_estimate_within_20_percent_of_rss() -> None:
+    psutil = pytest.importorskip("psutil")
+    if psutil.virtual_memory().available < RSS_TEST_BYTES:
+        pytest.skip("less than 1.5 GB of free memory for 100 000 keys")
     bench = ROOT / "tests" / "benchmarks" / "memory_estimate_bench.py"
     done = subprocess.run(
         [sys.executable, str(bench), "--keys", "100000", "--json"],
@@ -310,3 +317,93 @@ def test_the_reader_of_the_dead_letter_topic_counts_sheds() -> None:
     assert not reader.take(value, headers)  # written again after a takeover: counted once
     assert reader.counts("r1", "state_shed") == (1, 2000)
     assert reader.counts("r1") == (0, None)
+
+
+# ------------------------------------------------------------------------------ what shedding costs
+def test_a_shed_key_can_alert_again_within_its_cooldown() -> None:
+    """Pins the documented cost of shedding: the cooldown of a key goes with its state."""
+    rule = Rule.model_validate(
+        {
+            "id": "hot",
+            "name": "hot",
+            "pattern": {
+                "kind": "event",
+                "where": {"kind": "cmp", "field": "v", "op": ">", "value": 0},
+            },
+            "partition_by": ["k"],
+            "cooldown_ms": 60_000,
+        }
+    )
+    budget = StateBudget(None)
+    engine = Engine(state_budget=budget)
+    engine.add_rule(rule)
+    assert len(engine.on_event(_event("k1"), 0)) == 1
+    assert engine.on_event(_event("k1"), 10) == []  # within the cooldown
+    budget.limit = budget.used  # room for one key: the next key sheds k1
+    engine.on_event(_event("k2"), 20)
+    assert [s.key for s in budget.take_shed()] == ["k1"]
+    budget.limit = None
+    assert len(engine.on_event(_event("k1"), 30)) == 1  # again, still within its cooldown
+
+
+class _OrderedDeadLetter(MemoryDeadLetter):
+    """Notes how many incidents there were at each flush (the worker flushes before it commits)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.at_flush: list[int] = []
+
+    def flush(self) -> None:
+        self.at_flush.append(len(self.incidents))
+
+
+def test_a_shed_of_a_watermark_is_flushed_before_the_commit() -> None:
+    from patternstudio.runtime import EventTimeWatermark
+
+    broker = MemoryBroker({"t": 1, "u": 1})
+    broker.publish_rule(RuleUpdate("r1", _window_rule(), 1))
+    dead = _OrderedDeadLetter()
+    config = WorkerConfig(
+        topics={"t": "default", "u": "other"},  # no rule reads "other": only its watermark moves
+        watermark=EventTimeWatermark(max_out_of_orderness_ms=0),
+        snapshot_every_events=1,
+        max_state_bytes=10**9,
+    )
+    worker = Worker(
+        broker.join("g", "w1"),
+        MemoryRuleFeed(broker),
+        MemorySink(),
+        MemorySnapshotStore(),
+        ManualClock(),
+        config,
+        dead,
+    )
+    _produce(broker, 0, "k1")
+    worker.step()
+    budget = worker.state_budget
+    budget.limit = budget.used - 1
+    dead.at_flush.clear()
+    broker.produce("u", None, json.dumps({"k": "x", "v": 1.0, "timestamp": 5000}).encode())
+    worker.step()
+    assert [i["kind"] for i in dead.incidents] == ["state_shed"]
+    assert dead.at_flush and dead.at_flush[0] == 1  # in the flush of the first commit after it
+
+
+def test_one_server_writes_a_shed_to_its_alert_log(tmp_path: Path) -> None:
+    from patternstudio.api.sqlite_alert_log import SqliteAlertLog, connect
+
+    log = SqliteAlertLog(connect(str(tmp_path / "a.db")))
+    backend = EmbeddedBackend(max_state_bytes=10**9, alert_log=log)
+    backend.start()
+    try:
+        backend.apply_rule(_window_rule())
+        backend.ingest("default", [_event("k1")])
+        backend.state_budget.limit = backend.state_budget.used
+        backend.ingest("default", [_event("k2")])
+        backend.flush()
+        assert log.incident_counts("state_shed", "r1")[0] == 1
+        rows = log._conn.execute("SELECT record_json FROM incident_log").fetchall()
+        assert [json.loads(r[0])["key"] for r in rows] == ["k1"]
+    finally:
+        backend.stop()
+        log.close()

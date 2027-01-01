@@ -1121,6 +1121,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "with --max-state-bytes"
             )
         settings = replace(settings, max_state_bytes=args.max_state_bytes)
+    elif settings.max_state_bytes is not None and not args.embedded:
+        log.warning(
+            "PATTERNSTUDIO_API_MAX_STATE_BYTES is ignored with Kafka: the workers match, start "
+            "them with --max-state-bytes"
+        )
     problem = topic_problem(args, settings)
     if problem is not None:
         parser.error(problem)

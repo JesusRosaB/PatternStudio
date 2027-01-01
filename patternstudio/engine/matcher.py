@@ -143,9 +143,10 @@ class Matcher(Protocol[S]):
 
     def state_bytes(self, state: S) -> int:
         """Estimated bytes that ``state`` holds in memory (R30): a constant per run, window entry
-        or container, plus the events kept (:func:`value_bytes`). Cheap: it does not walk more
-        than the matcher itself walks on an event. Optional: the engine counts a constant
-        without it."""
+        or container, plus the events kept (:func:`value_bytes`). It is computed afresh after each
+        change, so it walks the whole state: every run and bound event of a sequence, which costs
+        about as much as the event itself where a key holds many open runs (the cost is in
+        ``docs/runtime.md``, Capacity). Optional: the engine counts a constant without it."""
         ...
 
     def expires_at(self, state: S) -> int | None:

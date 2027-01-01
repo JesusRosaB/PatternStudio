@@ -188,7 +188,7 @@ SHEDDING_WINDOW_S = 60.0
 MAX_SHED_RULES = 1024
 """Rules whose sheds :attr:`StateBudget.shed_by_rule` counts by id (the oldest is forgotten)."""
 
-_SLOT_BYTES = 360
+_SLOT_BYTES = 400
 """What the engine keeps per partition state besides the state and the key: the slot, its place
 in the dict of the rule and on a heap, and its place in the order of the budget (measured on
 CPython 3.12, ``tests/benchmarks/memory_estimate_bench.py``)."""
@@ -207,7 +207,10 @@ class StateBudget:
     :attr:`limit`, the states that were updated longest ago go first, across the rules and engines
     of the budget, until it is within the limit again; the state just updated is the last to go.
     Its open runs and windows are dropped, as if the key had never been seen: a later event of it
-    starts afresh.
+    starts afresh. So alerts are lost, and some can come **again**: the cooldown of the key goes
+    with it (it alerts again within its cooldown), a window of "fewer than" (``<``, ``<=``) can
+    alert on the fresh state, and an ``all_of`` forgets the matches it remembered. Nothing is kept
+    of a shed key (no tombstone).
 
     Every shed counts in :attr:`shed_by_rule` and :attr:`keys_shed`; :meth:`take_shed` gives the
     sheds as :class:`Shed` records, at most :data:`SHED_RECORDS_PER_MINUTE` a minute (the others
@@ -237,6 +240,7 @@ class StateBudget:
         self._last_shed: float | None = None
         self._order: OrderedDict[_BudgetKey, int] = OrderedDict()  # -> bytes, least recent first
         self._engines: dict[int, Engine] = {}
+        self._keys: dict[int, set[_BudgetKey]] = {}  # the keys of ``_order`` of each engine
         self._tokens = itertools.count()
         self._pending: list[Shed] = []
         self._touched: dict[int, None] = {}  # tokens of engines that shed since the last take
@@ -249,6 +253,7 @@ class StateBudget:
             engine._budget.leave(engine)
         token = next(self._tokens)
         self._engines[token] = engine
+        self._keys[token] = set()
         engine._budget, engine._budget_token = self, token
         engine._account_all()
 
@@ -257,7 +262,7 @@ class StateBudget:
         if engine._budget is not self:
             return
         token = engine._budget_token
-        for key in [k for k in self._order if k[0] == token]:
+        for key in self._keys.pop(token, ()):
             self.used -= self._order.pop(key)
         self._engines.pop(token, None)
         self._touched.pop(token, None)
@@ -269,15 +274,21 @@ class StateBudget:
         k = (token, rule_id, key)
         old = self._order.get(k)
         self._order[k] = size
-        self.used += size if old is None else size - old
-        if touch and old is not None:
-            self._order.move_to_end(k)
+        if old is None:
+            self.used += size
+            self._keys[token].add(k)
+        else:
+            self.used += size - old
+            if touch:
+                self._order.move_to_end(k)
 
     def drop(self, token: int, rule_id: str, key: PartitionKey) -> None:
         """The state of ``(rule_id, key)`` of an engine is gone."""
-        size = self._order.pop((token, rule_id, key), None)
+        k = (token, rule_id, key)
+        size = self._order.pop(k, None)
         if size is not None:
             self.used -= size
+            self._keys[token].discard(k)
 
     def over(self) -> bool:
         return self.limit is not None and self.used > self.limit
@@ -287,8 +298,10 @@ class StateBudget:
         many went."""
         n = 0
         while self.limit is not None and self.used > self.limit and self._order:
-            (token, rule_id, key), size = self._order.popitem(last=False)
+            k, size = self._order.popitem(last=False)
+            token, rule_id, key = k
             self.used -= size
+            self._keys[token].discard(k)
             self._engines[token]._shed_slot(rule_id, key)
             self._touched[token] = None
             self._count(rule_id, key, ts_ms)

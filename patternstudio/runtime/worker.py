@@ -1434,6 +1434,10 @@ class Worker:
 
         Returns whether the snapshot was saved (see the module doc for failures)."""
         self._beat()
+        if self._state_budget.keys_shed != self._shed_reported:
+            # a watermark of this record loop may have shed: its incidents go out with this flush,
+            # before the offset is committed past a snapshot that no longer holds the keys
+            self._report_shed()
         rt = self._runtimes.get(tp)
         if rt is None:
             return False

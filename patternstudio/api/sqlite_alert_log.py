@@ -10,11 +10,11 @@ already is not written again, and :meth:`SqliteAlertLog.append_many` gives it th
 first one. A caller that sees a ``seq`` it has seen before knows that the alert is a repeat.
 
 **Incidents** (P13) are kept in the same file, in a table of their own (``incident_log``): an
-``overflow`` records a run of a rule dropped at its bound (R26), ``{"kind", "rule_id", "key",
-"ts_ms"}``. They never take a ``seq``, so the ``seq`` of the alerts has no holes, which the stream
-and the webhooks read as lost alerts. The newest ``max_rows`` of each kind are kept, apart from the
-alerts, so a flood of them does not push alerts out. :meth:`SqliteAlertLog.incident_counts` counts
-them by rule.
+``overflow`` records a run of a rule dropped at its bound (R26), a ``state_shed`` the state of a key
+dropped to stay within the memory limit (R30), each ``{"kind", "rule_id", "key", "ts_ms"}``. They
+never take a ``seq``, so the ``seq`` of the alerts has no holes, which the stream and the webhooks
+read as lost alerts. The newest ``max_rows`` of each kind are kept, apart from the alerts, so a
+flood of them does not push alerts out. :meth:`SqliteAlertLog.incident_counts` counts them by rule.
 
 The embedded backend writes the alerts in batches, and only then hands them to the stream and the
 webhooks (:mod:`patternstudio.api.embedded`), so whoever got an alert finds it in the log after a

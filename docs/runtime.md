@@ -920,13 +920,20 @@ A worker does not wait for the system to stop it when its state outgrows its mem
 `--max-state-bytes N` bounds the engine state of all its partitions together. Without the option the bound is **60 % of the memory
 limit of the container** (`memory.max` of cgroups version 2, else `memory/memory.limit_in_bytes` of version 1); without a limit (or
 outside Linux) there is none. One server with `--embedded` has the same bound: `PATTERNSTUDIO_API_MAX_STATE_BYTES` or
-`serve --max-state-bytes`, with the same default. The rest of the limit is for Python, the client libraries, the events that wait
-and a save, which needs 1.3 times the state of the partition it saves on top (above).
+`serve --max-state-bytes`, with the same default. If the container runs without its own cgroup namespace, `memory.max` may not be
+at the root of `/sys/fs/cgroup`: then no limit is found and there is no default bound, so set `--max-state-bytes`.
+
+The rest of the limit is for Python and the client libraries (some 60 MB), the events that wait, and a save, which needs 1.3 times
+the state of the partition it saves on top (above). The bound fits only if **state × (1 + 1.3 / partitions of the worker) + 60 MB ≤
+the limit**. With 60 % that holds from about three partitions per worker of equal size; **with one or two partitions per worker it
+does not**: a worker of 512 MB with one partition can reach 0.6 × 512 × 2.3 + 60 ≈ 770 MB while it saves, and be stopped. There, set
+`--max-state-bytes` lower: (limit − 60 MB) / (1 + 1.3 / partitions), for instance 195 MB for one partition in 512 MB, 270 MB for two.
+The default has not yet been checked on the boards.
 
 - **What is counted** is an estimate, taken after every change of a state: a constant for each key, each open sequence, each window
   entry and each container, plus the events that a sequence or a window that alerts at its close keeps (their fields and values).
   `tests/benchmarks/memory_estimate_bench.py` compares it with the memory that the process really takes: 100 000 keys, each with a
-  sliding window of two events and two open sequences, took 584 MB, and the estimate was 557 MB (−4.6 %; Python 3.12, one x86-64
+  sliding window of two events and two open sequences, took 592 MB, and the estimate was 565 MB (−4.6 %; Python 3.12, one x86-64
   laptop with Windows). `tests/unit/engine/test_state_shedding.py` runs it and wants it within 20 %. `state_bytes` in the metrics is the estimate.
   Taking it costs time at each event that changes a state, the more the more open sequences a key has: on the same laptop 6 µs an event
   (+40 %) with 50 000 keys of a window and a sequence, 20 µs (+80 %) with 1 000 keys of some ten open sequences each. Without a
@@ -940,8 +947,13 @@ and a save, which needs 1.3 times the state of the partition it saves on top (ab
   letters, before the offset is committed). At most 1 000 such records a minute: the rest count in `state_shed_records_omitted`, and
   still in `state_keys_shed`. One server with `--db` writes them to its alert log instead (table `incident_log`). The first shed is a `WARNING` in
   the log, and `/healthz` has the warning `state_shedding` for a minute after the last one ([Is a worker healthy?](#is-a-worker-healthy)).
-- **What to do.** Shedding keeps the worker alive, but alerts of the keys that went are lost. Give it more memory, or more workers and
-  partitions, or shorter windows and `within_ms`, or a `--state-ttl-ms`.
+- **What shedding costs.** Shedding keeps the worker alive, but the alerts change for the keys that went. Their open windows and
+  sequences are gone, so those alerts are lost. And some alerts can come **again**, because nothing is kept of a key that went: its
+  cooldown goes with it, so it can alert again within its cooldown; a window of "fewer than" (`<`, `<=`) can alert on the fresh
+  state of its next event; and an `all_of` forgets the matches it remembered, so it needs all of them again.
+- **One bound for everything.** The bound is shared by all rules and partitions of the worker: many new keys of one busy rule shed
+  the quiet keys of the others.
+- **What to do.** Give it more memory, or more workers and partitions, or shorter windows and `within_ms`, or a `--state-ttl-ms`.
 
 **2.0.0 and 2.0.1 with the same events** (one worker each with 512 MB, two partitions, 160 new orders a second, about 930 events a second for an hour; the
 window lasts 150 s and the TTL one hour, so an hour here is like a day with a window of one hour):

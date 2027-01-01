@@ -74,9 +74,12 @@ default 60 % of the memory limit of the container, none without one). Past it th
 longest ago are shed, their open windows and sequences dropped: each one counts in
 ``info()["state_keys_shed_by_rule"]`` and, with the alert log, is written there as an incident of
 kind ``state_shed`` (at most 1 000 a minute, the rest count in
-``info()["state_shed_records_omitted"]``); :meth:`EmbeddedBackend.incident_counts` gives them as
-for overflows. ``info()["state_shedding"]`` is true for a minute after the last shed. A shed key is
-gone from the next engine snapshot: a later event of it starts afresh.
+``info()["state_shed_records_omitted"]``); :meth:`EmbeddedBackend.incident_counts` gives them as for
+overflows. ``info()["state_shedding"]`` is true for a minute after the last shed. A shed key is gone
+from the next engine snapshot: a later event of it starts afresh. A shed key can also alert
+**again**: its cooldown goes with its state, so it alerts again within the cooldown; a window of
+"fewer than" (``<``, ``<=``) can alert on the fresh state of its next event; and an ``all_of``
+forgets the matches it remembered. Nothing is kept of a shed key (no tombstone).
 
 **Engine snapshot** (``snapshots``, one server with ``--db``, R23). Every ``snapshot_interval_s``
 (5 s) the watermark thread writes the engine state (open windows, sequences, cooldowns, the
