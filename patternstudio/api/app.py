@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from typing import Any, TypedDict
+from functools import partial
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -75,6 +76,9 @@ from patternstudio.api.store import RuleStore, SqliteEngineSnapshot, SqliteRuleS
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
 from patternstudio.api.webhook_delivery import WebhookDelivery
 from patternstudio.api.webhooks import WebhookRegistry, Webhooks
+
+if TYPE_CHECKING:
+    import sqlite3
 from patternstudio.nl.provider import NLProvider
 
 log = logging.getLogger("patternstudio.api")
@@ -370,6 +374,29 @@ class AuthMiddleware:
         await self.app(scope, receive, send)
 
 
+def _owning[T](path: str, make: Callable[[sqlite3.Connection], T]) -> T:
+    """``make`` with a connection of its own to ``path``, which is closed if ``make`` fails."""
+    conn = connect(path)
+    try:
+        return make(conn)
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _close_all(opened: list[Callable[[], None]]) -> None:
+    """Close each of ``opened``, the newest first, also after one of them failed; empty it."""
+    failed: BaseException | None = None
+    while opened:
+        try:
+            opened.pop()()
+        except Exception as exc:  # noqa: BLE001 - the others are closed first
+            log.error("a connection to the database file was not closed: %s", type(exc).__name__)
+            failed = failed or exc
+    if failed is not None:
+        raise failed
+
+
 def create_app(
     settings: Settings,
     *,
@@ -415,44 +442,52 @@ def create_app(
     if replica is not None:
         store, streams = replica.rules, replica.streams
     opened: list[Callable[[], None]] = []  # what ``app.state.close_database`` closes
-    if store is None:  # first: it moves an older file to the new schema, after a backup
-        sqlite_store = SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions)
-        opened.append(sqlite_store.close)
-        store = sqlite_store
-    if streams is None:
-        if in_memory:
-            streams = MemoryStreamRegistry()
-        else:
-            sqlite_streams = SqliteStreamRegistry(settings.db_path)
-            opened.append(sqlite_streams.close)
-            streams = sqlite_streams
     kept_webhooks: SqliteWebhookStore | None = None
     alert_log: SqliteAlertLog | None = None
     snapshots: SqliteEngineSnapshot | None = None
-    if replica is None and not in_memory:
-        box = secret_box_for(
-            settings.db_path, settings.secret_key_file, settings.previous_secret_key_file
-        )
-        kept_webhooks = SqliteWebhookStore(connect(settings.db_path), box)
-        opened.append(kept_webhooks.close)
+    try:  # nothing is left open when the app cannot be made
+        if store is None:  # first: it moves an older file to the new schema, after a backup
+            sqlite_store = SqliteRuleStore(
+                settings.db_path, max_versions=settings.max_rule_versions
+            )
+            opened.append(sqlite_store.close)
+            store = sqlite_store
+        if streams is None:
+            if in_memory:
+                streams = MemoryStreamRegistry()
+            else:
+                sqlite_streams = SqliteStreamRegistry(settings.db_path)
+                opened.append(sqlite_streams.close)
+                streams = sqlite_streams
+        if replica is None and not in_memory:
+            box = secret_box_for(
+                settings.db_path, settings.secret_key_file, settings.previous_secret_key_file
+            )
+            kept_webhooks = _owning(settings.db_path, partial(SqliteWebhookStore, box=box))
+            opened.append(kept_webhooks.close)
+            if backend is None:
+                alert_log = _owning(
+                    settings.db_path, partial(SqliteAlertLog, max_rows=settings.alert_log_max)
+                )
+                opened.append(alert_log.close)
+                snapshots = _owning(settings.db_path, SqliteEngineSnapshot)
+                opened.append(snapshots.close)
         if backend is None:
-            alert_log = SqliteAlertLog(connect(settings.db_path), settings.alert_log_max)
-            opened.append(alert_log.close)
-            snapshots = SqliteEngineSnapshot(connect(settings.db_path))
-            opened.append(snapshots.close)
-    if backend is None:
-        backend = EmbeddedBackend(
-            alert_buffer=settings.alert_buffer,
-            alert_buffer_bytes=settings.alert_buffer_bytes,
-            max_regex_field_len=settings.max_event_string_len,
-            ingest_budget_s=settings.ingest_batch_budget_s,
-            state_ttl_ms=settings.state_ttl_ms,
-            max_future_skew_ms=settings.max_future_skew_ms,
-            max_run_events_cap=settings.max_run_events_cap,
-            alert_log=alert_log,
-            snapshots=snapshots,
-            snapshot_interval_s=settings.snapshot_interval_s,
-        )
+            backend = EmbeddedBackend(
+                alert_buffer=settings.alert_buffer,
+                alert_buffer_bytes=settings.alert_buffer_bytes,
+                max_regex_field_len=settings.max_event_string_len,
+                ingest_budget_s=settings.ingest_batch_budget_s,
+                state_ttl_ms=settings.state_ttl_ms,
+                max_future_skew_ms=settings.max_future_skew_ms,
+                max_run_events_cap=settings.max_run_events_cap,
+                alert_log=alert_log,
+                snapshots=snapshots,
+                snapshot_interval_s=settings.snapshot_interval_s,
+            )
+    except BaseException:
+        _close_all(opened)
+        raise
     if webhooks is None:
         webhooks = WebhookRegistry(
             allow_private=settings.allow_private_webhooks,
@@ -540,9 +575,7 @@ def create_app(
     def close_database() -> None:
         """Close the connections to the database file that this made, after the app stopped
         (``serve`` does it), so that, for example, ``rotate-secret-key --db`` may lock it."""
-        for close in opened:
-            close()
-        opened.clear()
+        _close_all(opened)
 
     app.state.close_database = close_database
     tokens = tokens_of(settings.tokens)

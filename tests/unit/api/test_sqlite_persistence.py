@@ -256,7 +256,7 @@ def test_log_keeps_the_newest_10000(db: Path) -> None:
     def oldest_seq_after(count: int) -> int | None:
         for first in range(1, count + 1, 1000):
             log.append_many([alert(n) for n in range(first, min(first + 1000, count + 1))])
-        return log.oldest()
+        return int(log.read(0, 1)[0]["seq"])
 
     assert oldest_seq_after(10_005) == 6
     assert log.newest() == 10_005

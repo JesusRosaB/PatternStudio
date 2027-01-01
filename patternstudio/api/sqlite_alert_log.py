@@ -157,12 +157,6 @@ class SqliteAlertLog:
             ).fetchone()
         return 0 if row is None else int(row[0])
 
-    def oldest(self) -> int | None:
-        """The ``seq`` of the oldest alert that is kept."""
-        with self._lock:
-            row = self._conn.execute("SELECT MIN(seq) FROM alert_log").fetchone()
-        return None if row is None or row[0] is None else int(row[0])
-
 
 def _alert(seq: int, text: str) -> dict[str, Any]:
     alert: dict[str, Any] = json.loads(text)

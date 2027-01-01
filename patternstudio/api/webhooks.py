@@ -13,8 +13,12 @@ The signing secret is shown once, when the webhook is made or rotated (:mod:`.ro
 
 The dispatcher subscribes to the alert feed and only appends to the queue of each webhook, so a
 slow endpoint delays neither ingestion nor the other webhooks. If the dispatcher itself falls
-behind and is dropped by the feed, it catches up from the feed's history. Every destination is
-checked again before each delivery attempt (see :mod:`patternstudio.api.ssrf`).
+behind and is dropped by the feed, it catches up from the feed's history (from the alert log,
+if there is one). If the log cannot be read, the dispatcher logs it (at most once a minute), counts
+it (:attr:`WebhookRegistry.log_read_failures`) and tries again before it takes a new alert. Every
+alert that a webhook did not get because the log had deleted it, or because its catch-up failed,
+counts in :meth:`WebhookRegistry.lost`. Every destination is checked again before each delivery
+attempt (see :mod:`patternstudio.api.ssrf`).
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from patternstudio.api.backend import AlertFeed
 from patternstudio.api.config_records import WebhookDefinition
 from patternstudio.api.metrics import WEBHOOK_OUTCOMES
 from patternstudio.api.ssrf import Resolver, resolve_webhook_url, validate_webhook_url
+from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.webhook import Sender, WebhookSender
 from patternstudio.runtime.webhook_http import parse_target
 from patternstudio.runtime.webhook_signing import header_key, new_secret
@@ -62,7 +67,6 @@ class AlertHistory(Protocol):
 
     def read(self, after: int, limit: int) -> list[dict[str, Any]]: ...
     def newest(self) -> int: ...
-    def oldest(self) -> int | None: ...
 
 
 class WebhookLimit(Exception):
@@ -202,6 +206,9 @@ class WebhookRegistry:
         self._catching: set[str] = set()
         self._lost: dict[str, int] = {}
         self._catchers: list[threading.Thread] = []
+        self.log_read_failures = 0
+        """Times the dispatcher could not read the alerts it missed from the alert log."""
+        self._logs = LogLimit()
 
     def keep_in(self, store: SqliteWebhookStore, history: AlertHistory | None = None) -> None:
         """Keep the webhooks in ``store``, and with ``history`` (the alert log, whose ``seq`` the
@@ -349,6 +356,7 @@ class WebhookRegistry:
             webhook = self._webhooks.pop(webhook_id)
             self._cursors.pop(webhook_id, None)
             self._catching.discard(webhook_id)
+            self._lost.pop(webhook_id, None)
         webhook.sender.close(0)
 
     # --------------------------------------------------------------- delivery
@@ -376,6 +384,7 @@ class WebhookRegistry:
             return
         seq = int(alert["seq"])
         targets: list[Webhook] = []
+        skipped: list[tuple[str, int]] = []
         with self._lock:
             for webhook in self._webhooks.values():
                 if webhook.id in self._catching:
@@ -384,9 +393,15 @@ class WebhookRegistry:
                 if cursor is not None:
                     if seq <= cursor:
                         continue
+                    if seq > cursor + 1:  # the seq of the alerts has no holes: these were lost
+                        self._lost[webhook.id] = self._lost.get(webhook.id, 0) + seq - cursor - 1
+                        skipped.append((webhook.id, seq - cursor - 1))
                     self._cursors[webhook.id] = seq
                 if not webhook.rule_ids or alert["rule_id"] in webhook.rule_ids:
                     targets.append(webhook)
+        for webhook_id, lost in skipped:
+            log.error("webhook %s: %d alerts were not handed to it (alerts of other rules count "
+                      "too)", webhook_id, lost)  # fmt: skip
         self._submit(targets, alert)
 
     def _submit(self, targets: Sequence[Webhook], alert: dict[str, Any]) -> None:
@@ -504,8 +519,30 @@ class WebhookRegistry:
                 "webhook %s did not catch up from the alert log: %s",
                 *(webhook_id, type(exc).__name__),
             )
-            with self._lock:
-                self._catching.discard(webhook_id)
+            self._give_up_catch_up(webhook_id)
+
+    def _give_up_catch_up(self, webhook_id: str) -> None:
+        """Leave the webhook to the dispatcher: what the log holds after its cursor is lost for
+        it. If the log cannot say how much, the dispatcher counts it with the next alert."""
+        history = self._history
+        try:
+            newest = None if history is None else history.newest()
+        except Exception:  # noqa: BLE001 - counted by the dispatcher instead
+            newest = None
+        with self._lock:
+            after = self._cursors.get(webhook_id)
+            lost = 0
+            if after is not None and newest is not None and newest > after:
+                lost = newest - after
+                self._cursors[webhook_id] = newest
+                self._lost[webhook_id] = self._lost.get(webhook_id, 0) + lost
+            self._catching.discard(webhook_id)
+        if lost:
+            log.error(
+                "webhook %s: %d alerts of the alert log were not handed to it (alerts of other "
+                "rules count too)",
+                *(webhook_id, lost),
+            )
 
     def _catch_up_from_log(self, webhook_id: str, stopping: threading.Event) -> None:
         history = self._history
@@ -585,8 +622,34 @@ class WebhookRegistry:
             except Exception as exc:  # noqa: BLE001 - the thread must outlive one bad alert
                 log.error("alert not handed to webhooks: %s", type(exc).__name__)
 
+        def catch_up() -> bool:
+            """Forward what was missed after ``seen``; false if the log could not be read."""
+            try:
+                for missed in self._missed(feed, seen):
+                    forward(missed)
+            except Exception as exc:  # noqa: BLE001 - the thread must outlive the log
+                with self._lock:
+                    self.log_read_failures += 1
+                left = self._logs.check("missed")
+                if left is not None:
+                    log.error(
+                        "webhooks: the alerts they missed could not be read from the alert log: "
+                        "%s; tried again%s",
+                        *(type(exc).__name__, left_out(left)),
+                    )
+                return False
+            return True
+
+        behind = False  # the alerts after ``seen`` are still to be read from the history
         try:
             while True:
+                if behind:
+                    behind = not catch_up()
+                    if behind:
+                        if stopping.is_set():
+                            return
+                        stopping.wait(POLL_S)
+                        continue
                 alert = sub.get(0 if stopping.is_set() else POLL_S)
                 if alert is not None:
                     forward(alert)
@@ -595,9 +658,8 @@ class WebhookRegistry:
                         sub = feed.subscribe()
                     except TooManySubscribers:
                         stopping.wait(POLL_S)  # keep reading the history until a slot is free
-                    for missed in self._missed(feed, seen):
-                        forward(missed)
-                    if sub.dropped and stopping.is_set():
+                    behind = not catch_up()
+                    if (behind or sub.dropped) and stopping.is_set():
                         return
                 elif stopping.is_set():
                     return
