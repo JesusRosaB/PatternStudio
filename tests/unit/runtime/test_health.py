@@ -519,6 +519,179 @@ def test_a_check_that_hangs_is_not_healthy() -> None:
     assert "check of the brokers" in (monitor.why() or "")
 
 
+# --------------------------------------------------------------------------- open transactions
+# R31: a transaction that is held open keeps the high watermark past the last stable offset, and a
+# read_committed reader gets nothing of it. Judged by the high watermark, the reader would seem to
+# make no progress; every judge takes the last stable offsets.
+OPEN = ("t", 0)
+ROUTED = ("patternstudio.routed.user_id", 0)  # written by the routers, in transactions
+
+
+def _views(
+    time: _Time, high: dict[tuple[str, int], int], stable: dict[tuple[str, int], int]
+) -> tuple[Any, Any]:
+    """``look`` (high watermarks) and ``committed`` (last stable offsets) of a monitor."""
+
+    def of(ends: dict[tuple[str, int], int], parts: Collection[tuple[str, int]]) -> View:
+        there = {tp: end for tp, end in ends.items() if tp in parts}
+        where = dict.fromkeys(there, "k1:9092")
+        return View(time.now, True, there, where, "id", proven=frozenset(there))
+
+    return (lambda parts: of(high, parts)), (lambda parts: of(stable, parts))
+
+
+def _worker_health(open_txn_s: int) -> list[str]:
+    """The rule feed of a worker: one rule, then a transaction of three records that stays open."""
+    time, cluster = _Time(), FakeCluster()
+    cluster.produce("rules", 0, b"a", _rule_json("a"))
+    feed = KafkaRuleFeed(
+        "k1:9092",
+        "rules",
+        consumer_factory=lambda conf: FakeConsumer(conf, cluster),
+        monotonic=time,
+    )
+    look, committed = _views(time, {RULES: 4}, {RULES: 1})
+    monitor = Monitor(feed, look, lambda: None, monotonic=time, committed=committed)
+    feed.check_with(monitor.hurry)
+    reasons = []
+    for _ in range(open_txn_s // 5):
+        monitor.round()
+        feed.poll()
+        time.now += 5
+        reasons.append(monitor.why())
+    return [r for r in reasons if r is not None]
+
+
+def _events_check(open_txn_s: int) -> list[str]:
+    """The consumer of the events has read all that is committed, of an events topic and of a
+    routed topic; behind it a transaction is open in each."""
+    time, reading = _Time(), _Reading()
+    reading.at = {OPEN: (5, 5), ROUTED: (7, 7)}
+    look, committed = _views(time, {OPEN: 40, ROUTED: 12}, {OPEN: 5, ROUTED: 7})
+    monitor = Monitor(None, look, lambda: None, monotonic=time, committed=committed)
+    monitor.worker = reading
+    reasons = []
+    for _ in range(open_txn_s // 5):
+        monitor.round()
+        time.now += 5
+        reasons.append(monitor.why())
+    return [r for r in reasons if r is not None]
+
+
+def _config_reader(open_txn_s: int) -> list[str]:
+    """The reader of the config topic of the API, with the probe that it makes itself."""
+    import time as clock
+
+    from patternstudio.api import config_reader
+    from patternstudio.api.config_records import ConfigState, encode_key, encode_value
+    from patternstudio.api.streams import StreamSchema
+    from tests.unit.api.fake_log import BOOTSTRAP, FakeLog
+
+    def stream(name: str) -> tuple[bytes, bytes]:
+        return encode_key(("stream", name)), encode_value(StreamSchema({}, name))
+
+    log, time = FakeLog(), _Time()
+    log.create("cfg")
+    asked = [0]
+
+    def ask_broker(config: Any, topic: str, timeout_s: float, *, committed: bool = False) -> Any:
+        ask = log.ask_broker(config, topic, timeout_s, committed=committed)
+
+        def counted(address: str, parts: Collection[tuple[str, int]]) -> Answer:
+            asked[0] += 1
+            return ask(address, parts)
+
+        return counted
+
+    def looks(n: int) -> None:
+        until = clock.monotonic() + 20
+        target = asked[0] + 3 * n  # three brokers answer each look
+        while asked[0] < target:
+            assert clock.monotonic() < until, "no look at the brokers"
+            clock.sleep(0.005)
+
+    saved = config_reader.ask_broker
+    config_reader.ask_broker = ask_broker  # type: ignore[assignment]
+    reader = None
+    try:
+        log.transaction("cfg", stream("a"))
+        reader = config_reader.ConfigFollower(
+            BOOTSTRAP,
+            "cfg",
+            ConfigState(),
+            read_config=log.read_config,
+            describe=log.describe,
+            consumer_factory=log.consumer,
+            timeout_s=2.0,
+            grace_s=0.2,
+            poll_s=0.02,
+            retry_s=0.02,
+            fail_after_s=0.0,
+            check_every_s=0.02,
+            monotonic=time,
+        )
+        reader.start()
+        assert reader.wait_loaded(20), reader.problem()
+        log.transaction("cfg", stream("b"), end=None)
+        reasons = []
+        for _ in range(open_txn_s // 5):
+            looks(2)
+            time.now += 5
+            looks(2)
+            reasons.append(reader.problem())
+        return [r for r in reasons if r is not None]
+    finally:
+        config_reader.ask_broker = saved  # type: ignore[assignment]
+        log.release_all()
+        if reader is not None:
+            reader.stop()
+
+
+def reasons_after(judge: str, open_txn_s: int) -> list[str]:
+    """What the judge says, every 5 s, while a transaction stays open for ``open_txn_s``."""
+    return {
+        "worker_health": _worker_health,
+        "config_reader": _config_reader,
+        "events_check": _events_check,
+    }[judge](open_txn_s)
+
+
+@pytest.mark.parametrize("judge", ["worker_health", "config_reader", "events_check"])
+def test_open_transaction_is_not_missing_progress(judge: str) -> None:
+    reasons = reasons_after(judge, open_txn_s=90)
+    assert "no progress" not in " ".join(reasons)
+    assert reasons == []  # nor any other reason: all that can be read was read
+
+
+def test_a_consumer_that_is_stuck_below_the_stable_end_is_not_healthy() -> None:
+    """Committed records past all that the consumer has seen, and it reads nothing: no progress."""
+    time, reading = _Time(), _Reading()
+    reading.at = {OPEN: (5, 5), ROUTED: (7, 7)}
+    look, committed = _views(time, {OPEN: 40, ROUTED: 12}, {OPEN: 30, ROUTED: 12})
+    monitor = Monitor(None, look, lambda: None, monotonic=time, committed=committed)
+    monitor.worker = reading
+    _rounds(monitor, time, 55)
+    assert monitor.why() is None
+    _rounds(monitor, time, 10)
+    why = monitor.why() or ""
+    assert why.startswith("events: no progress:")
+    assert "t[0] the topic reaches 30, but the consumer has seen only 5" in why
+    assert "patternstudio.routed.user_id[0] the topic reaches 12" in why
+
+
+def test_a_consumer_that_reads_uncommitted_is_judged_by_the_high_watermarks() -> None:
+    """It gets the records of open transactions: the ends for it are the high watermarks."""
+    time, reading = _Time(), _Reading()
+    reading.at = {OPEN: (5, 5)}
+    look, committed = _views(time, {OPEN: 40}, {OPEN: 5})
+    monitor = Monitor(
+        None, look, lambda: None, monotonic=time, committed=committed, events_committed=False
+    )
+    monitor.worker = reading
+    _rounds(monitor, time, 65)
+    assert "t[0] the topic reaches 40, but the consumer has seen only 5" in (monitor.why() or "")
+
+
 # --------------------------------------------------------------------------- settings of a topic
 def test_a_question_that_fails_once_is_asked_again() -> None:
     settings: list[Any] = [

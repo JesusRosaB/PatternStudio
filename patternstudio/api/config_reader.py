@@ -7,11 +7,12 @@ of the first record of that transaction.
 
 **Is that all?** The leader that the reader is connected to may be cut off from the others and not
 know of newer changes (:mod:`patternstudio.runtime.kafka_probe`). So a thread asks the brokers every
-few seconds how far the topic reaches. When more than half of them named an end, and the reader has
-read up to the highest, the state was complete at the time of the question:
-:meth:`ConfigFollower.confirmed_age_s` counts from there. If the reader does not get there, it is
-connected again, starting at a broker that has the rest, unless the rest is hidden by an open
-transaction.
+few seconds how far the topic reaches for a ``read_committed`` reader: the last stable offset, so
+that a transaction held open is no change that is missing (R31). When more than half of them
+named an end, and the reader has read up to the highest, the state was complete at the time of the
+question: :meth:`ConfigFollower.confirmed_age_s` counts from there. If the reader does not get
+there, it is connected again, starting at a broker that has the rest, unless the rest is hidden by
+an open transaction.
 
 **The load** is complete with the first confirmation. The ``["meta"]`` records that are read until
 then are kept back and only the newest is judged: an older one may be from a release that is no
@@ -188,16 +189,16 @@ class TopicFollower[S: Followed]:
             "enable.partition.eof": True,
             "isolation.level": "read_committed",
         }
+        if look is None:
+            # the reader is read_committed: its ends are the last stable offsets, which leave out
+            # a transaction that is held open, and it gets nothing of one (R31)
+            ask = ask_broker(self._conf, topic, PROBE_TIMEOUT_S, committed=True)
+            look = KafkaProbe(bootstrap, ask, monotonic=monotonic).look
         if consumer_factory is None:
-            if look is None:
-                ask = ask_broker(self._conf, topic, PROBE_TIMEOUT_S)
-                look = KafkaProbe(bootstrap, ask, monotonic=monotonic).look
             if read_config is None:
                 read_config = _config_reader(bootstrap, self._conf, timeout_s)
             if describe is None:
                 describe = _topic_id_asker(bootstrap, self._conf)
-        if look is None:
-            raise ValueError("consumer_factory needs look")
         self._look = look
         self._describe = self._described_by_look if describe is None else describe
         self._read_config = read_config

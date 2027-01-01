@@ -6,6 +6,16 @@ member reads nothing for ever, and says nothing. :class:`IdleMember` notices it:
 without a partition it asks the group, and if some partitions of the topics have no owner, it logs a
 warning and asks for a new consumer. A member that owns nothing because the others own every
 partition is fine, and stays so.
+
+**Partial assignment** (R32, option ``partial``, for the consumer of the events of a worker, which
+may read several topics). The group can be shared out while the brokers know only some of the
+topics: the members own partitions of topic A, and those of topic B have no owner, for ever. So a
+member that owns partitions asks the group every ``empty_s`` too. Once some partitions have had no
+owner for ``empty_s`` (the same grace, 60 s by default; the client finds new partitions and topics
+by itself within ``topic.metadata.refresh.interval.ms``, 10 s for the workers), ``why`` starts with
+``partial_assignment`` and :meth:`IdleMember.check` returns true: the caller gives up its
+partitions as in a rebalance and joins again with a new consumer. Every member of the group
+notices it; the first rebalance that shares out everything ends it for all of them.
 """
 
 from __future__ import annotations
@@ -28,6 +38,10 @@ DEADLINE_S = 10.0
 next check."""
 HANG_S = 120.0
 """A question that still runs after so long hangs: a warning says that the check is off."""
+
+EMPTY_ASSIGNMENT = "empty_assignment"
+PARTIAL_ASSIGNMENT = "partial_assignment"
+"""The values of :attr:`IdleMember.reason`."""
 
 GroupAsk = Callable[[], "tuple[int, int] | None"]
 """The partitions of the topics, and how many of them a member of the group owns; ``None`` while
@@ -85,8 +99,13 @@ class IdleMember:
         deadline_s: float | None = DEADLINE_S,
         hang_s: float = HANG_S,
         monotonic: Callable[[], float] = time.monotonic,
+        partial: bool = False,
     ) -> None:
+        """``partial``: notice a partial assignment too (module doc)."""
         self.what = what
+        self.partial = partial
+        self._partial_since: float | None = None  # first answer with partitions without owner
+        self._next_partial = float("-inf")
         self.deadline_s = deadline_s
         self.hang_s = hang_s
         # the question that runs: its thread, its answer, when it began, whether it was told
@@ -99,6 +118,8 @@ class IdleMember:
         self._monotonic = monotonic
         self._next_ask = float("-inf")
         self.why: str | None = None
+        self.reason: str | None = None
+        """``EMPTY_ASSIGNMENT`` or ``PARTIAL_ASSIGNMENT`` while ``why`` says something."""
 
     def joined(self) -> None:
         """A new consumer joins: it gets the whole time."""
@@ -107,9 +128,10 @@ class IdleMember:
     def check(self, owned: int) -> bool:
         if owned:
             self._empty.still(False)
-            self.why = None
             self._next_ask = float("-inf")
-            return False
+            if self.reason != PARTIAL_ASSIGNMENT:
+                self.why = self.reason = None
+            return self.partial and self._check_partial(owned)
         due = self._empty.still(True)
         now = self._monotonic()
         if (not due and self.why is None) or now < self._next_ask:
@@ -121,13 +143,15 @@ class IdleMember:
             return False
         total, held = answer
         if held >= total:
-            self.why = None
+            self.why = self.reason = None
+            self._partial_since = None
             self._next_ask = now + self._empty.limit_s
             return False
         if not due:  # the new consumer has not had its time yet
             self._next_ask = now + again
             return False
         names = ", ".join(map(repr, self.topics))
+        self.reason = EMPTY_ASSIGNMENT
         self.why = (
             f"this member of group {self.group!r} has had no partition of topic {names} for "
             f"{self._empty.limit_s:.0f} s, but {total - held} of {total} have no owner: it joins "
@@ -137,6 +161,39 @@ class IdleMember:
         self._empty.restart()
         self._empty.still(True)  # the new consumer begins now
         self._next_ask = now + again
+        return True
+
+    def _check_partial(self, owned: int) -> bool:
+        """A member that owns ``owned`` partitions, while others may have no owner (module doc)."""
+        now = self._monotonic()
+        if now < self._next_partial:
+            return False
+        limit = self._empty.limit_s
+        again = min(ASK_AGAIN_S, limit)
+        answer = self._answer()
+        if answer is None:
+            self._next_partial = now + again
+            return False
+        total, held = answer
+        if held >= total:
+            self._partial_since = None
+            self.why = self.reason = None
+            self._next_partial = now + limit
+            return False
+        if self._partial_since is None:
+            self._partial_since = now
+        self._next_partial = now + again
+        if now - self._partial_since < limit:
+            return False
+        names = ", ".join(map(repr, self.topics))
+        self.reason = PARTIAL_ASSIGNMENT
+        self.why = (
+            f"{PARTIAL_ASSIGNMENT}: this member of group {self.group!r} owns {owned} partitions, "
+            f"but {total - held} of {total} partitions of topic {names} have had no owner for "
+            f"{limit:.0f} s: it gives up its partitions and joins again with a new consumer"
+        )
+        logger.warning("%s: %s", self.what, self.why)
+        self._partial_since = now  # the new consumer gets the whole time
         return True
 
     def _answer(self) -> tuple[int, int] | None:

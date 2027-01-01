@@ -115,6 +115,8 @@ class FakeLog:
         self.consumers: list[Consumer] = []
         self.silent = False
         """Less than half of the brokers answer a look."""
+        self.asked: list[bool] = []
+        """``committed`` of each :meth:`ask_broker`."""
         self._writers: dict[str, _Writer] = {}
         self._next_txn = 0
         self._cut_off: dict[str, dict[tuple[str, int], int]] = {}
@@ -282,10 +284,26 @@ class FakeLog:
         *,
         silent: Collection[str] = (),
         endless: Collection[str] = (),
+        committed: bool = False,
     ) -> Callable[[Collection[tuple[str, int]]], View]:
         """The real ``KafkaProbe``, with a scripted answer of each broker: ``silent`` ones do not
         answer, ``endless`` ones cannot tell an end, and those cut off tell the one they know.
-        The collections may change later."""
+        The collections may change later. ``committed``: the ends for a ``read_committed``
+        reader (the last stable offsets), else the high watermarks."""
+        ask = self._asker(topic, silent, endless, committed)
+        return KafkaProbe(BOOTSTRAP, ask, monotonic=monotonic).look
+
+    def ask_broker(
+        self, config: Mapping[str, Any], topic: str, timeout_s: float, *, committed: bool = False
+    ) -> Callable[[str, Collection[tuple[str, int]]], Answer]:
+        """Shaped like :func:`patternstudio.runtime.kafka_probe.ask_broker`; ``asked`` notes the
+        ``committed`` of each call."""
+        self.asked.append(committed)
+        return self._asker(topic, (), (), committed)
+
+    def _asker(
+        self, topic: str, silent: Collection[str], endless: Collection[str], committed: bool
+    ) -> Callable[[str, Collection[tuple[str, int]]], Answer]:
         brokers = frozenset(BOOTSTRAP.split(","))
 
         def ask(address: str, parts: Collection[tuple[str, int]]) -> Answer:
@@ -293,12 +311,15 @@ class FakeLog:
                 raise kafka_error(KAFKA_ERROR_CODES["_TRANSPORT"], "_TRANSPORT")
             conf = {"bootstrap.servers": address}
             with self.changed:
-                ends = (
-                    {} if address in endless else {tp: len(self._view(conf, *tp)) for tp in parts}
-                )
+                ends: dict[tuple[str, int], int] = {}
+                if address not in endless:
+                    logs = {tp: self._view(conf, *tp) for tp in parts}
+                    ends = {
+                        tp: _stable_end(log) if committed else len(log) for tp, log in logs.items()
+                    }
                 return Answer(brokers, ends, self.topics[topic].id)
 
-        return KafkaProbe(BOOTSTRAP, ask, monotonic=monotonic).look
+        return ask
 
     # -- inside -------------------------------------------------------------------------------
 

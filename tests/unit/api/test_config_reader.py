@@ -361,6 +361,50 @@ def test_an_open_transaction_is_no_reason_to_replace_the_reader(s: _Setup) -> No
     until(lambda: reader.confirmed_age_s() == 0)
 
 
+def _own_probe(s: _Setup, monkeypatch: pytest.MonkeyPatch) -> Callable[..., ConfigFollower]:
+    """A follower with the probe that it makes itself, over the brokers of the fake log."""
+    from patternstudio.api import config_reader
+
+    monkeypatch.setattr(config_reader, "ask_broker", s.log.ask_broker)
+
+    def follower(**kw: Any) -> ConfigFollower:
+        reader = s.follower(look=None, **kw)
+        reader.start()
+        assert reader.wait_loaded(20), reader.problem()
+        return reader
+
+    return follower
+
+
+def test_the_reader_asks_for_the_last_stable_offsets(
+    s: _Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R31: an open transaction of 90 s is not a change that is missing."""
+    s.log.transaction(T, stream("a"))
+    reader = _own_probe(s, monkeypatch)()
+    assert s.log.asked == [True]
+    s.log.transaction(T, stream("b"), end=None)
+    for _ in range(18):
+        s.clock.now += 5
+        time.sleep(0.1)
+        assert reader.problem() is None
+    s.log.end(T, "commit")
+    assert reader.wait_for(4, 5)
+
+
+def test_a_reader_that_does_not_get_what_is_committed_is_still_told(
+    s: _Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s.log.transaction(T, stream("a"))
+    reader = _own_probe(s, monkeypatch)(replace_after_s=1e9)  # no other broker can be reached
+    s.log.cut_off("k1:9092")
+    s.log.transaction(T, stream("b"))
+    for _ in range(7):
+        s.clock.now += 5
+        time.sleep(0.1)
+    assert "read up to 2 of 4" in (reader.problem() or "")
+
+
 def test_changes_that_follow_each_other_do_not_hinder_the_confirmation(s: _Setup) -> None:
     reader = s.start()
     for i in range(20):

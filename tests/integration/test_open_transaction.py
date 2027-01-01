@@ -1,7 +1,14 @@
-"""An open transaction on one partition of the alerts topic does not stop the webhooks.
+"""An open transaction on one partition of the alerts topic does not stop the webhooks; one held
+open for 90 s on the events, config and rules topics leaves the worker and the API healthy (R31).
 
 No reader gets the records of an open transaction, so the brokers' ends that include them say
-nothing about the reader. Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server.
+nothing about the reader. Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server::
+
+    docker compose -p ps3-t34-three -f tests/integration/docker-compose.three.yml up -d
+    COMPOSE_PROJECT_NAME=ps3-t34-three python tests/integration/cluster.py
+    COMPOSE_PROJECT_NAME=ps3-t34-three PATTERNSTUDIO_CLUSTER=1 \\
+      PATTERNSTUDIO_KAFKA=127.0.0.1:27092,127.0.0.1:27093,127.0.0.1:27094 \\
+      python -m pytest -m integration tests/integration/test_open_transaction.py
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -139,3 +147,145 @@ def test_an_open_transaction_on_one_partition_does_not_stop_the_webhooks(
         hung.abort_transaction(30)
         delivery.stop(5)
         backend.stop()
+
+
+# ----------------------------------------------------------------------------- R31
+HOLD_S = 90.0
+"""How long the transaction stays open: more than the 60 s after which a judge of the high
+watermark said "no progress" in 2.1, and than the 30 s after which the readers of the config and
+rules topics said that changes are missing."""
+TRANSACTION_TIMEOUT_MS = 180_000  # the brokers would abort it after 60 s, the default
+
+
+def _ends(admin: Any, parts: list[tuple[str, int]], committed: bool) -> dict[tuple[str, int], int]:
+    """The ends of ``parts``: the last stable offsets (``committed``) or the high watermarks."""
+    from confluent_kafka import IsolationLevel, TopicPartition
+    from confluent_kafka.admin import OffsetSpec
+
+    level = IsolationLevel.READ_COMMITTED if committed else IsolationLevel.READ_UNCOMMITTED
+    asked = admin.list_offsets(
+        {TopicPartition(t, p): OffsetSpec.latest() for t, p in parts},
+        request_timeout=10,
+        isolation_level=level,
+    )
+    return {(tp.topic, tp.partition): f.result(15).offset for tp, f in asked.items()}
+
+
+def _status(url: str) -> tuple[int, str]:
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=10) as answer:
+            return answer.status, answer.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return 0, str(exc)
+
+
+def test_a_transaction_held_open_on_the_events_and_config_topics_is_no_missing_progress(
+    tmp_path: Path,
+) -> None:
+    """A transaction of another writer stays open for 90 s on the events, config and rules topics
+    (R31); records written without a transaction meanwhile pile up behind it. The worker
+    (``/healthz``) and the API (``/v2/ready``) stay healthy the whole time."""
+    from confluent_kafka import Consumer, Producer, TopicPartition
+    from confluent_kafka.admin import AdminClient
+    from replicated import Api, Topics, free_port, wait
+    from test_kafka_worker import _worker
+
+    topics = Topics("ps3-t34")
+    names = {
+        "events": topics["events"],
+        "rules": topics["rules"],
+        "alerts": topics["alerts"],
+        "group": topics["group"],
+    }
+    api = Api("api", topics, tmp_path)
+    port = free_port()
+    healthz = f"http://127.0.0.1:{port}/healthz"
+    worker: Any = None
+    admin: Any = AdminClient({"bootstrap.servers": BOOTSTRAP})
+    hung: Any = Producer(
+        {
+            "bootstrap.servers": BOOTSTRAP,
+            "transactional.id": f"{topics['config']}-hung",
+            "transaction.timeout.ms": TRANSACTION_TIMEOUT_MS,
+        }
+    )
+    plain: Any = Producer({"bootstrap.servers": BOOTSTRAP, "acks": "all"})
+    opened = False
+    try:
+        api.start()
+        api.wait_started()
+        wait(lambda: api.http.get("/v2/ready").status_code == 200, "the API is ready")
+        worker = _worker("worker", names, tmp_path / "state", tmp_path, "--metrics-port", str(port))
+        wait(lambda: _status(healthz)[0] == 200, "the worker is healthy", 120)
+        for i in range(30):
+            plain.produce(topics["events"], key=f"k{i}".encode(), value=b'{"t": "X"}')
+        assert plain.flush(30) == 0
+
+        hung.init_transactions(30)
+        hung.begin_transaction()
+        opened = True
+        for p in range(3):
+            hung.produce(topics["events"], key=b"h", value=b'{"t": "X"}', partition=p)
+        hung.produce(topics["config"], key=b'["hung"]', value=b"{}")
+        hung.produce(topics["rules"], key=b"hung", value=b"{}")
+        assert hung.flush(30) == 0
+        began = time.monotonic()
+
+        # what the judges rely on, asked of the real brokers: the ends for a read_committed
+        # reader leave the open transaction out, the high watermarks count it
+        parts = [(topics["events"], p) for p in range(3)]
+        parts += [(topics["config"], 0), (topics["rules"], 0)]
+        stable, high = _ends(admin, parts, True), _ends(admin, parts, False)
+        assert all(stable[tp] < high[tp] for tp in parts), (stable, high)
+        reader: Any = Consumer(
+            {
+                "bootstrap.servers": BOOTSTRAP,
+                "group.id": f"{topics['group']}-look",
+                "isolation.level": "read_committed",
+            }
+        )
+        try:
+            config = TopicPartition(topics["config"], 0)
+            assert (
+                reader.get_watermark_offsets(config, timeout=10, cached=False)[1]
+                == (stable[topics["config"], 0])
+            )
+        finally:
+            reader.close()
+
+        bad: list[str] = []
+        n = 0
+        while time.monotonic() - began < HOLD_S:
+            n += 1
+            plain.produce(topics["events"], key=f"k{n % 12}".encode(), value=b'{"t": "X"}')
+            plain.poll(0)
+            code, body = _status(healthz)
+            if code != 200:
+                bad.append(f"worker {time.monotonic() - began:.0f} s: {code} {body}")
+            ready = api.http.get("/v2/ready")
+            if ready.status_code != 200:
+                bad.append(f"api {time.monotonic() - began:.0f} s: {ready.status_code}")
+            time.sleep(1)
+        assert plain.flush(30) == 0
+        still = _ends(admin, parts, True)
+        assert all(still[tp] == stable[tp] for tp in parts), "the transaction ended too soon"
+        assert bad == [], "\n".join(bad[:20])
+
+        hung.abort_transaction(30)
+        opened = False
+        wait(lambda: _status(healthz)[0] == 200, "the worker is healthy afterwards")
+        wait(lambda: api.http.get("/v2/ready").status_code == 200, "the API is ready afterwards")
+    finally:
+        if opened:
+            hung.abort_transaction(30)
+        if worker is not None and worker.poll() is None:
+            worker.kill()
+            worker.wait(30)
+        api.kill()
+        api.http.close()
+        topics.delete("config", "rules", "events", "alerts", "webhooks")

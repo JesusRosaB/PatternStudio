@@ -12,6 +12,11 @@ it with what the event consumer sees, and writes an error when the worker stops 
 another broker has had records of a partition for ``RECONNECT_S`` that the event consumer does not
 know of, while the partition reads nothing, the worker reads through a new consumer that starts at
 that broker (``Monitor._reconnect``).
+
+The ends are the last stable offsets (those of a ``read_committed`` reader), not the high
+watermarks, for the rule feed and for a consumer of the events that reads ``read_committed`` (the
+default): a transaction that is held open, on the events, routed or rules topics, is no missing
+progress (R31). A consumer that does not get committed records past the end it knows is.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from typing import Protocol
 
-from patternstudio.runtime.assignment import IdleMember
+from patternstudio.runtime.assignment import PARTIAL_ASSIGNMENT, IdleMember
 from patternstudio.runtime.contracts import TopicPartition
 from patternstudio.runtime.kafka_probe import View
 from patternstudio.runtime.process_memory import MemoryUse, read_memory
@@ -120,14 +125,19 @@ class Monitor:
         memory: Callable[[], MemoryUse | None] = read_memory,
         idle: IdleMember | None = None,
         committed: Callable[[Collection[TopicPartition]], View] | None = None,
+        events_committed: bool = True,
     ) -> None:
-        """``committed``: as ``look``, the ends for a read_committed reader (the last stable
-        offsets), which the consumer of the events knows. Asked before a reconnect: the high
-        watermark is past them while a transaction is open."""
+        """``look`` gives the high watermarks, ``committed`` the ends for a ``read_committed``
+        reader (the last stable offsets). The high watermark is past them while a transaction is
+        open, and such a reader gets nothing of it. So the rule feed, which reads
+        ``read_committed``, and the consumer of the events, unless ``events_committed`` is false
+        (``isolation.level=read_uncommitted``), are judged by ``committed`` (R31): a transaction
+        held open is no missing progress. Without ``committed`` all is judged by ``look``."""
         self._feed = feed
         self._idle = idle
         self._look = look
         self._committed = committed
+        self._events_committed = events_committed
         self._stuck = stuck
         self._every_s = every_s
         self._unhealthy_s = unhealthy_s
@@ -179,15 +189,25 @@ class Monitor:
         self._full = None if full is None else (since, full)
         if self._look is not None:
             positions = self._positions()
-            wanted = set(positions) | set(self._feed.wanted() if self._feed else ())
-            if wanted:
-                view = self._look(wanted)
-                if self._stopping.is_set():
-                    return
-                if self._feed is not None:
-                    self._feed.offer(view)
-                self._compare(positions, view)
-                self._reconnect(view)
+            ruled = set(self._feed.wanted() if self._feed else ())
+            stable = self._committed is not None
+            events_stable = stable and self._events_committed
+            # one look for the stable ends, one for the high watermarks, each only if needed
+            of_stable = (ruled if stable else set()) | (set(positions) if events_stable else set())
+            of_high = (set() if stable else ruled) | (set() if events_stable else set(positions))
+            stable_view = self._committed(of_stable) if of_stable and self._committed else None
+            high_view = self._look(of_high) if of_high else None
+            if self._stopping.is_set():
+                return
+            feed_view = stable_view if stable else high_view
+            if self._feed is not None and feed_view is not None:
+                self._feed.offer(feed_view)
+            events_view = stable_view if events_stable else high_view
+            if of_stable or of_high:
+                empty = View(self._monotonic(), False)
+                self._compare(positions, events_view or empty, stable=events_stable)
+            if events_view is not None:
+                self._reconnect(events_view)
         self._check_idle()
         self._last_round = self._monotonic()
         why = self.why()
@@ -205,20 +225,33 @@ class Monitor:
         owned = getattr(worker, "owned_partitions", None)
         if self._idle.check(owned() if callable(owned) else len(worker.positions())):
             again = getattr(worker, "resubscribe", None)
-            if callable(again):
+            if not callable(again):
+                return
+            if self._idle.reason == PARTIAL_ASSIGNMENT:  # it gives up what it owns first
+                again(owned_too=True)
+            else:
                 again()
 
     def _positions(self) -> Mapping[TopicPartition, tuple[int, int | None]]:
         return {} if self.worker is None else self.worker.positions()
 
-    def _compare(self, before: Mapping[TopicPartition, tuple[int, int | None]], view: View) -> None:
+    def _compare(
+        self,
+        before: Mapping[TopicPartition, tuple[int, int | None]],
+        view: View,
+        *,
+        stable: bool = False,
+    ) -> None:
         """Which partitions have more than the consumer knows of. ``before`` was read before the
-        look, so the consumer has had the time of one look to get there."""
+        look, so the consumer has had the time of one look to get there. ``stable``: ``view`` has
+        the last stable offsets. The end that the consumer knows is the high watermark of its last
+        fetch, past them while a transaction is open: the lag counts to the stable end then."""
         now = self._monotonic()
         after = self._positions()
         pace = {}
         for tp, (position, fetched) in after.items():
-            end = max(view.ends.get(tp, 0), fetched or 0)
+            known = view.ends.get(tp)
+            end = known if stable and known is not None else max(known or 0, fetched or 0)
             was = self._pace.get(tp)
             if was is None or was.set_back(position):
                 was = _Pace(now, position)
@@ -270,12 +303,6 @@ class Monitor:
             return
         if now < self._next_reconnect:
             return
-        if self._committed is not None:
-            # an open transaction: past the end that the consumer knows, but no record for it yet
-            stable = self._committed(set(late)).ends
-            late = {tp: why for tp, why in late.items() if stable.get(tp, -1) > self._fetched(tp)}
-            if not late:
-                return
         address = view.where[min(late)]
         if again(address) is False:  # it reads none of them: a reconnect would not help
             return
@@ -289,10 +316,6 @@ class Monitor:
         self._reconnected_at = now
         self._next_reconnect = now + self._reconnect_wait
         self._reconnect_wait = min(2 * self._reconnect_wait, RECONNECT_MAX_S)
-
-    def _fetched(self, tp: TopicPartition) -> int:
-        fetched = self._unread[tp][1][1]
-        return -1 if fetched is None else fetched
 
     def why(self) -> str | None:
         """Why the worker is not healthy; ``None`` if it is. For any thread."""

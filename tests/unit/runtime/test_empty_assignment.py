@@ -216,6 +216,98 @@ def test_a_worker_without_partitions_because_the_others_own_all_stays_healthy(
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+# ------------------------------------------------------------------------------ partial assignment
+# R32: a worker that reads two events topics owns partitions of one; the other has partitions
+# without an owner (the group was shared out before the brokers knew that topic).
+class _Owning(_Reading):
+    """A worker that owns partitions of topic A; ``rejoined`` notes each ``resubscribe``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.at = {("a", 0): (0, 0), ("a", 1): (0, 0)}
+        self.rejoined: list[bool] = []
+
+    def resubscribe(self, owned_too: bool = False) -> None:  # type: ignore[override]
+        self.again += 1
+        self.rejoined.append(owned_too)
+
+
+def _partial(group: _Group) -> tuple[Monitor, _Owning, _Time, IdleMember]:
+    time, reading = _Time(), _Owning()
+    idle = IdleMember(
+        "events", ("a", "b"), "workers", group, empty_s=60.0, monotonic=time, partial=True
+    )
+    ends = {("a", 0): 0, ("a", 1): 0}  # what it owns is read
+    monitor = Monitor(
+        None, lambda parts: View(time.now, True, ends), lambda: None, monotonic=time, idle=idle
+    )
+    monitor.worker = reading
+    return monitor, reading, time, idle
+
+
+def test_partial_assignment_across_topics() -> None:
+    """Topic A (2 partitions) is owned, topic B (4) has none with an owner; the grace passes."""
+    group = _Group(6, 2)
+    monitor, reading, time, idle = _partial(group)
+    _rounds(monitor, time, 60)  # the group is asked, and the grace begins
+    assert monitor.why() is None and reading.again == 0
+    _rounds(monitor, time, 30)  # at 60 s it joins again; the next 60 s are the new consumer's
+    why = monitor.why() or ""
+    unhealthy_reason = why.removeprefix("events: ").split(":")[0]
+    resubscribed = reading.again
+    assert unhealthy_reason == "partial_assignment" and resubscribed == 1
+    assert idle.reason == "partial_assignment" and reading.rejoined == [True]
+    assert "'workers'" in why and "'a', 'b'" in why and "4 of 6" in why
+    group.answer = (6, 6)  # the new consumer took part in a rebalance that shared them all
+    _rounds(monitor, time, 10)
+    assert monitor.why() is None and idle.reason is None
+
+
+def test_a_partial_assignment_that_ends_within_the_grace_is_healthy() -> None:
+    """Partitions that were just added, and that the group gives out at its next refresh."""
+    group = _Group(6, 2)
+    monitor, reading, time, _ = _partial(group)
+    _rounds(monitor, time, 50)
+    group.answer = (6, 6)
+    _rounds(monitor, time, 120)
+    assert monitor.why() is None and reading.again == 0
+
+
+def test_a_group_that_owns_everything_is_asked_seldom() -> None:
+    group = _Group(6, 6)
+    monitor, reading, time, _ = _partial(group)
+    _rounds(monitor, time, 1000)
+    assert monitor.why() is None and reading.again == 0
+    assert 1 <= group.asked <= 1000 / 60 + 1
+
+
+def test_without_the_option_a_member_with_partitions_never_asks() -> None:
+    """The consumers of the API (alerts, webhooks) read one topic each, as before."""
+    time, group = _Time(), _Group(6, 2)
+    idle = _idle(group, time)
+    for _ in range(100):
+        assert not idle.check(2)
+        time.now += 5
+    assert group.asked == 0 and idle.why is None
+
+
+def test_the_source_gives_up_its_partitions_when_it_joins_again_for_a_partial_assignment() -> None:
+    cluster = FakeCluster()
+    source, made = _source(cluster)
+    revoked: list[set[tuple[str, int]]] = []
+    source.on_rebalance(revoked.append, lambda tps: None)
+    made[0].rebalance("assign", [("ev", 0)])
+    source.poll()
+    source.resubscribe()  # an empty assignment: not while it owns partitions
+    source.poll()
+    assert len(made) == 1
+    source.resubscribe(owned_too=True)
+    source.poll()
+    assert len(made) == 2 and made[1].subscribed == ["ev"]
+    assert revoked == [{("ev", 0)}]  # as in a rebalance: the worker saves and commits them
+    assert source.assign() == set() and source.group_metadata() is None
+
+
 # ------------------------------------------------------------------------------ asking the group
 class _Future:
     def __init__(self, value: Any) -> None:

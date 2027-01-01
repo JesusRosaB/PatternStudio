@@ -640,6 +640,7 @@ class KafkaSource:
         self._header_logs = LogLimit()
         self._factory = factory
         self._again = threading.Event()
+        self._again_owned = False  # set before _again: resubscribe also if it owns partitions
         self._move_to: str | None = None  # set by any thread, taken by the one that polls
         self._move_lock = threading.Lock()
         self.reconnects = 0
@@ -670,16 +671,21 @@ class KafkaSource:
         )
         self.topics = names  # a new consumer (resubscribe, reconnect) subscribes to them too
 
-    def resubscribe(self) -> None:
+    def resubscribe(self, owned_too: bool = False) -> None:
         """Join the group again with a new consumer, if this one still owns no partition. Any
-        thread may call it; the thread that polls does it."""
+        thread may call it; the thread that polls does it. ``owned_too``: also if it owns some
+        (a partial assignment, :mod:`patternstudio.runtime.assignment`); they are given up first
+        as in a rebalance, so that the worker saves and commits them."""
+        if owned_too:
+            self._again_owned = True
         self._again.set()
 
     def _renew(self) -> None:
         if not self._again.is_set():
             return
         self._again.clear()
-        if self._owned or self._closed:
+        owned_too, self._again_owned = self._again_owned, False
+        if (self._owned and not owned_too) or self._closed:
             return
         try:
             new = self._subscribed()
@@ -687,6 +693,19 @@ class KafkaSource:
             why = type(exc).__name__  # the text of the library can quote a secret option
             logger.warning("no new consumer of group %r: %s", self.config["group.id"], why)
             return
+        owned = set(self._owned)
+        if owned:
+            logger.warning(
+                "consumer of group %r joins again with a new consumer; it gives up %s as in a "
+                "rebalance",
+                self.config["group.id"],
+                sorted(owned),
+            )
+            try:
+                if self._revoked_cb is not None:
+                    self._revoked_cb(set(owned))  # still owned here: the worker may commit
+            finally:
+                self._release(owned)
         old, self._consumer, self._member = self._consumer, new, None
         # it leaves the group, so that no member of it waits for nothing; a close that hangs
         # must not hold up the worker

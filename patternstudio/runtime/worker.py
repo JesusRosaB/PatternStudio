@@ -1609,11 +1609,16 @@ class Worker:
         assign = getattr(self.source, "assign", None)
         return len(assign()) if callable(assign) else len(self.positions())
 
-    def resubscribe(self) -> None:
-        """Join the group again with a new consumer, if the source can. For any thread."""
+    def resubscribe(self, owned_too: bool = False) -> None:
+        """Join the group again with a new consumer, if the source can. For any thread.
+        ``owned_too``: for a partial assignment, also if it owns partitions, which it gives up
+        as in a rebalance first."""
         again = getattr(self.source, "resubscribe", None)
         if callable(again):
-            again()
+            if owned_too:
+                again(owned_too=True)
+            else:
+                again()
 
     def reconnect(self, address: str) -> bool:
         """Read through a new consumer that starts at the broker ``address``, if the source can:

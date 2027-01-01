@@ -475,16 +475,16 @@ which is usually connected to several brokers. That helped in one test, but not 
 kept its connection to the old leader: see "The events of a partition whose leader is cut off" below.) In a test of seven minutes the workers
 used the old rules all the time, without any error.
 
-So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches. If any of them has
-more than the worker has read for 2 s, the worker reads on from that broker. The log says
-`rule changes are late`, and `rule_feed_reconnects` grows. There is one exception: the broker that the worker reads from
-knows the rest too, but does not give it out, because the transaction that writes it has not ended. No other broker would give
-it out either, so the worker waits up to 22 s before it connects again. A transaction whose writer died ends sooner:
-the broker aborts it after its timeout (10 s), and looks for such transactions every 10 s.
+So each worker asks up to five brokers, every 5 s and over new connections, how far the rules topic reaches for a
+`read_committed` reader: the last stable offset, which leaves out a transaction that has not ended yet. No reader gets the
+records of such a transaction, so it is no change that is missing, however long it stays open (3.0; before, one of 30 s made the
+worker unhealthy). If any of them has more than the worker has read for 2 s, the worker reads on from that broker. The log says
+`rule changes are late`, and `rule_feed_reconnects` grows. The readers of the config topic in the API (and of the rules topic,
+and the routes in the worker) ask in the same way.
 
 If no majority of these brokers can say how far the topic reaches, the worker cannot know whether it has every change. After
-30 s without a confirmation that it has them all, for this reason or because changes are missing (behind an open transaction
-too), it is [not healthy](#is-a-worker-healthy). It goes on with the rules
+30 s without a confirmation that it has them all, for this reason or because changes are missing, it is
+[not healthy](#is-a-worker-healthy). It goes on with the rules
 that it has. It never starts with old rules in silence: at the start it waits up to 30 s for the answer of the majority, then it logs an error.
 
 Tried with three brokers and three workers. The columns say for how long after the API confirmed a change a worker still used
@@ -519,8 +519,9 @@ and commits their offsets through the old consumer, if the brokers still take th
 is lost; what was read after the last saved state is read again, as after any rebalance, and its alerts have the same
 `match_id`s. A partition that is quiet (the consumer knows its end), one that reads slowly, one that waits for a retry, and one whose
 leader does not answer at all (no broker knows better) do not count, nor a worker that hangs. An open transaction does not count
-either: the consumer reads `read_committed`, so before it connects again the worker asks the brokers for the ends that such a
-reader gets (the last stable offsets), and does nothing unless one of them is still past what the consumer has seen. Nor does a
+either, on an events topic or a routed one: the consumer reads `read_committed` (the default), so the worker asks the brokers for
+the ends that such a reader gets (the last stable offsets), for this and for its health; with
+`--consumer-config isolation.level=read_uncommitted` it takes the high watermarks. Nor does a
 worker that no longer owns any partition connect again: that would cost the group a rebalance and help nothing. A reconnect that
 does not help is tried again after 30 s, then after 60 s, and so on up to 5 minutes; once a reconnect has helped for 5 minutes,
 the next one waits 30 s again.
@@ -1498,8 +1499,13 @@ that the worker connects again: [When a broker is cut off](#when-a-broker-is-cut
   the others have all of them is healthy. To ask, the user of `--consumer-config` needs Describe on the group, which Read gives.
   After it joined again it asks every 10 s, so it is healthy again soon if the group says that every partition has an owner; the new consumer
   itself gets another minute. The health check waits at most 10 s for the group; a later answer is taken at its next look. A question that has had no
-  answer for two minutes is a `WARNING` that names the group and the topics: until it ends, an empty assignment is not noticed. Not noticed: with several events topics, a member that
-  got the partitions of some of them but not of the others, because it has a partition.
+  answer for two minutes is a `WARNING` that names the group and the topics: until it ends, an empty assignment is not noticed;
+- when some partitions of the events topics have had no owner in the group for a minute, while the worker has partitions
+  (`partial_assignment`, 3.0): with several events topics, the group can be shared out while the brokers know only some of them, and the
+  partitions of the others stay without an owner for ever. A worker that has partitions asks the group once a minute; after a
+  minute of partitions without an owner it logs a `WARNING`, gives up its partitions as in a rebalance (it saves their state and commits
+  their offsets) and joins again with a new consumer. Every worker of the group does so; the first rebalance that gives out every
+  partition ends it. Partitions added to a topic are given out within 10 s (`topic.metadata.refresh.interval.ms`), well within the minute.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
