@@ -413,7 +413,7 @@ def test_validate_warns_on_event_time_rule(c: TestClient) -> None:
     j = c.post("/v2/rules/validate", json=v2("e", time_semantics="event")).json()
     assert j["valid"] is True and j["errors"] == []
     first, second = j["warnings"]  # the runtime warning, then the undeclared field
-    for word in ("processing-time watermark", "late", "dry-run", "worker"):
+    for word in ("processing time", "late", "dry-run", "workers", "--event-time"):
         assert word in first
     assert len(first) <= 160 and "not declared" in second
     j = c.post("/v2/rules/validate", json=v2("p", time_semantics="processing")).json()

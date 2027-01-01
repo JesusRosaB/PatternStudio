@@ -113,7 +113,7 @@ ES = {
     "regex conditions too slow together: worst case estimated at {s} s per event, limit {max} s for one rule": "Las expresiones regulares de la regla son demasiado lentas en conjunto: podrían tardar {s} s por evento, y el límite es {max} s.",
     "over 1000000": "más de 1000000",
     # --- warnings
-    "event-time rule: the embedded API uses a processing-time watermark and drops late events; dry-run does not show this. Use a worker with event-time watermarks": "La regla usa la hora escrita en el evento, pero este servidor sigue la hora de llegada y descarta los eventos con retraso. La prueba no lo muestra. Para estas reglas hacen falta workers con --event-time.",
+    "event-time rule: this server runs in processing time and drops late events; dry-run does not show this. Start it, or the workers, with --event-time": "La regla usa la hora escrita en el evento, pero este servidor sigue la hora de llegada y descarta los eventos con retraso. La prueba no lo muestra. Inícialo, o inicia los workers, con --event-time.",
     "event-time rule: it needs workers started with --event-time; others use a processing-time watermark and drop late events. Dry-run does not show this": "La regla usa la hora escrita en el evento, así que necesita workers iniciados con --event-time: los demás siguen la hora de llegada y descartan los eventos con retraso. La prueba no lo muestra.",
     "within_ms is short: while Kafka changes a leader, events are stored late, and a sequence or an absence can then be wrong. Use at least 60 s (60000)": "El límite de tiempo es corto: mientras Kafka cambia de líder, los eventos se guardan tarde, y una secuencia o una ausencia puede salir mal. Usa al menos 60 s (60000).",
     "the workers cannot join streams: a rule may use only one per pattern part": "Los workers no combinan streams: cada parte de la regla puede usar solo uno.",
@@ -149,6 +149,7 @@ ES = {
     "event too large for the broker": "El evento es demasiado grande para el broker.",
     "event not delivered to the broker": "El evento no llegó al broker.",
     "event not sent: its partition did not answer a moment ago": "El evento no se envió: su partición no respondía hace un momento.",
+    'the sample events carry a timestamp, but the rule runs in processing time: with time_semantics "event" it follows the time written in the events, not the time they arrive': 'Los eventos de ejemplo llevan timestamp, pero la regla sigue la hora de llegada: con time_semantics "event" sigue la hora escrita en los eventos.',
     "pending deadlines: pass final_watermark_ms": "Hay plazos sin cerrar: indica final_watermark_ms.",
     # --- the assistant
     "JSON is nested too deeply": "El JSON tiene demasiados niveles.",

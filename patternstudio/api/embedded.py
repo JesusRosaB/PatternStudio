@@ -5,14 +5,14 @@ the app re-publishes the stored rules at startup. With ``--db`` the alert log an
 snapshot keep alerts and open state across a restart (below); without it all is lost.
 
 **Time.** An event's time is its ``timestamp`` field, else the clock. An event more than
-``max_future_skew_ms`` ahead of the clock is rejected. The watermark is processing time: a daemon
-thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
+``max_future_skew_ms`` ahead of the clock is rejected. A daemon thread calls
+:meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. By default the watermark is processing
+time: each tick moves it to the clock. So:
 
 * *Event-time rules* drop as late every event older than the clock minus their
   ``allowed_lateness_ms``. ``ingest`` still reports such an event as accepted;
   ``info()["late_dropped"]`` counts the drops (once per rule). Applying an event-time rule logs
-  a warning and counts in ``info()["semantics_mismatch"]``. Run those rules on a worker with an
-  event-time watermark policy; a configurable event-time watermark here is a later item.
+  a warning and counts in ``info()["semantics_mismatch"]``. Run those rules in event time (below).
 * *Processing-time rules* that keep state (sequences, windows, composites, cooldowns) use the
   clock, read for each event when it reaches the engine, and ignore ``timestamp``: old events sent
   now count as happening now, and the events of one batch as a burst (which the ``rate`` aggregate
@@ -21,6 +21,18 @@ thread calls :meth:`EmbeddedBackend.tick` every ``watermark_interval_ms``. So:
 * *Window closes.* A tumbling or session window that alerts at its close (``emit: on_close``, the
   default of new rules) closes on a tick: the tick at or after its end fires it, as it fires an
   absence, and the alert has ``ts_ms`` = the end of the window and ``emitted_at_ms`` = the tick.
+
+**Event time** (R27; ``event_time``, an
+:class:`~patternstudio.runtime.watermark.EventTimeWatermark`: ``serve --event-time``). The
+watermark is that of a worker with ``--event-time`` on one partition: after each event that reached
+the engine, the policy is asked with the event's time (the greatest timestamp seen minus
+``max_out_of_orderness_ms`` minus 1), and on each tick without one (only its ``idle_timeout_ms``
+moves it then, by the clock). Every rule runs on the timestamps of the events,
+those in processing time too, and no rule is warned about. So the same events in the same order,
+at the same clock, give the same alerts as such a worker, whatever the batches. The watermark is
+the engine's, and rides the engine snapshot with it: after a restart the policy starts empty, as in
+a worker, and never moves the watermark back, so what was late stays late. A snapshot of processing
+time holds the clock as watermark: event time goes on from there.
 
 **Locking.** The engine runs under a fair lock that a batch gives up every ``INGEST_CHUNK``
 events, so a rule change, a tick or another batch waits for one chunk at most, not for a whole
@@ -96,6 +108,7 @@ Operators who need isolation should use the Kafka backend, whose separate worker
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -132,6 +145,7 @@ from patternstudio.runtime.event_dedup import (
     EventId,
 )
 from patternstudio.runtime.serialize import match_to_dict
+from patternstudio.runtime.watermark import EventTimeWatermark
 
 if TYPE_CHECKING:
     from patternstudio.api.sqlite_alert_log import SqliteAlertLog
@@ -158,8 +172,8 @@ EVENT_DEDUP_FIELD = "event_dedup"
 
 
 EVENT_TIME_WARNING = (
-    "event-time rule: the embedded API uses a processing-time watermark and drops late events; "
-    "dry-run does not show this. Use a worker with event-time watermarks"
+    "event-time rule: this server runs in processing time and drops late events; dry-run does not "
+    "show this. Start it, or the workers, with --event-time"
 )
 
 
@@ -333,6 +347,8 @@ class EmbeddedBackend:
     ``max_regex_field_len`` caps ``str(value)`` of regex fields. ``boot`` (the event id prefix)
     and ``monotonic`` (the clock of the batch budget) are injectable for tests.
     ``event_dedup_window_ms`` and ``event_dedup_max_keys``: see "Resent events" in the module doc.
+    ``event_time``: the watermark policy of event time (module doc, Event time), copied; ``None``
+    (the default) is processing time.
     """
 
     def __init__(
@@ -354,6 +370,7 @@ class EmbeddedBackend:
         snapshot_interval_s: float = 5.0,
         event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
         event_dedup_max_keys: int = MAX_KEYS,
+        event_time: EventTimeWatermark | None = None,
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
@@ -382,6 +399,9 @@ class EmbeddedBackend:
         self._lock = FairLock()
         self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events_cap=max_run_events_cap)
         self._event_seq = 0
+        self._event_time = event_time
+        self._policy = copy.deepcopy(event_time)  # by ``_lock``; its one partition is 0
+        self._watermark_ms: int | None = None  # the last one given to the engine; by ``_lock``
         self._event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)  # by ``_lock``
         self._applied: dict[str, str] = {}  # the rules the engine runs, as JSON; by ``_lock``
         self._rules_lock = threading.Lock()
@@ -475,15 +495,26 @@ class EmbeddedBackend:
                 self.save_snapshot()
             now = time.monotonic()
 
+    @property
+    def event_time(self) -> EventTimeWatermark | None:
+        """The policy of event time that was given, or ``None``: processing time."""
+        return self._event_time
+
     def tick(self) -> None:
-        """Advance the watermark to the clock's now; publishes the matches that fire."""
+        """Advance the watermark to the clock's now (in event time: as far as the idle timeout of
+        the policy says); publishes the matches that fire."""
         with self._lock:
             try:
-                now_ms = self._clock.now_ms()
                 due = self._engine.next_deadline()
                 evicted = self._engine.stats["evicted_partitions"]
-                matches = self._engine.on_watermark(now_ms)
-                fired = due is not None and due <= now_ms
+                wm: int | None
+                if self._policy is None:
+                    wm = self._clock.now_ms()
+                    matches = self._engine.on_watermark(wm)
+                else:
+                    matches = self._advance(None, self._clock.now_ms())
+                    wm = self._watermark_ms
+                fired = due is not None and wm is not None and due <= wm
                 if matches or fired or self._engine.stats["evicted_partitions"] != evicted:
                     self._changed = True
                 self._publish(matches)
@@ -491,6 +522,24 @@ class EmbeddedBackend:
                 self._copy_engine_stats()
         if self._writer is not None:
             self._writer.kick()
+
+    def _advance(self, event_ts: int | None, now_ms: int) -> list[Match]:
+        """Event time: ask the policy, and give the engine a watermark newer than the last one.
+
+        The state TTL is checked only when the watermark enters a new tenth of it, as in a worker
+        that moves the watermark after each event (``PartitionRuntime.advance_watermark``)."""
+        assert self._policy is not None
+        wm = self._policy.advance(0, event_ts, now_ms)
+        previous = self._watermark_ms
+        if wm is None or (previous is not None and wm <= previous):
+            return []
+        self._watermark_ms = wm
+        ttl = self._engine.state_ttl_ms
+        evict = True
+        if ttl is not None and previous is not None:
+            part = max(1, ttl // 10)
+            evict = wm // part > previous // part
+        return self._engine.on_watermark(wm, evict=evict)
 
     def _publish(self, matches: list[Match]) -> None:
         for match in matches:
@@ -601,6 +650,7 @@ class EmbeddedBackend:
                         c for c in snap["closes"] if isinstance(c, list) and c and c[0] in kept
                     ]
                 self._engine.restore(merged, now_ms=found.written_ms)
+                self._watermark_ms = merged["watermark"]  # checked by ``restore``
                 self._copy_engine_stats()
         except Exception as exc:  # noqa: BLE001 - fail safe: the engine starts empty
             log.error(
@@ -654,7 +704,9 @@ class EmbeddedBackend:
         """One engine sees every event, so any ``partition_by`` works."""
 
     def rule_warnings(self, rule: Rule) -> list[str]:
-        return [EVENT_TIME_WARNING] if rule.time_semantics == "event" else []
+        if rule.time_semantics == "event" and self._event_time is None:
+            return [EVENT_TIME_WARNING]
+        return []
 
     def apply_rule(self, rule: Rule) -> None:
         """Run ``rule``. An equal rule that already runs keeps its open windows, sequences and
@@ -677,7 +729,7 @@ class EmbeddedBackend:
             self._changed = self._changed or self._restored
             self._set_regex_fields(rule.id, fields)
         self._save_after_rule_change()
-        if rule.time_semantics == "event":
+        if rule.time_semantics == "event" and self._event_time is None:
             self._count("semantics_mismatch")
             log.warning(
                 "rule %s uses event time, but the embedded backend advances a processing-time "
@@ -787,7 +839,10 @@ class EmbeddedBackend:
         self._event_seq += 1
         event_id = f"api:{self.boot}:{self._event_seq}"
         try:
-            matches = self._engine.on_event(event, ts_ms, stream, event_id, now_ms)
+            if self._policy is None:
+                matches = self._engine.on_event(event, ts_ms, stream, event_id, now_ms)
+            else:  # every rule on the time of the event, as in a worker with --event-time
+                matches = self._engine.on_event(event, ts_ms, stream, event_id)
         except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
             self._count("ingest_errors")
             log.error("event processing failed: %s", type(exc).__name__)
@@ -802,6 +857,12 @@ class EmbeddedBackend:
             self._count("ingest_errors")
             log.error("event processing failed: %s", type(exc).__name__)
             return "event could not be processed"
+        if self._policy is not None:
+            try:  # after each event, before the next one: the batches do not matter
+                self._publish(self._advance(ts_ms, now_ms))
+            except Exception as exc:  # noqa: BLE001 - the event itself was processed
+                self._count("watermark_errors")
+                log.error("watermark after an event failed: %s", type(exc).__name__)
         return None
 
     def _overflowed(self, overflow: Overflow) -> None:

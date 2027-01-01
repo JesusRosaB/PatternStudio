@@ -1,6 +1,10 @@
-"""Non-fatal checks for ``/v2/rules/validate``: backend warnings, fields absent from streams."""
+"""Non-fatal checks: for ``/v2/rules/validate`` backend warnings and fields absent from streams,
+for ``/v2/dry-run`` what the sample events suggest (:func:`sample_lint`)."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
 
 from patternstudio.api.backend import Backend
 from patternstudio.api.streams import StreamRegistry, StreamSchema
@@ -19,9 +23,14 @@ from patternstudio.ir.models import (
     SequenceNode,
     WindowNode,
 )
+from patternstudio.runtime.decode import TIMESTAMP_FIELD, DecodeError, event_timestamp
 
 MAX_WARNINGS = 50
 MAX_WARNING_LEN = 160
+EVENT_TIME_SUGGESTED = (
+    "the sample events carry a timestamp, but the rule runs in processing time: with "
+    'time_semantics "event" it follows the time written in the events, not the time they arrive'
+)
 
 
 def _aliases(node: PatternNode, out: dict[str, str]) -> None:
@@ -119,6 +128,26 @@ class _Linter:
 def rule_warnings(rule: Rule, streams: StreamRegistry, backend: Backend) -> list[str]:
     """Every warning of ``rule``, those of ``backend`` first, at most :data:`MAX_WARNINGS`."""
     return (backend.rule_warnings(rule) + stream_warnings(rule, streams))[:MAX_WARNINGS]
+
+
+def sample_lint(rule: Rule, events: Sequence[Any]) -> list[dict[str, str]]:
+    """What the sample events of a dry-run suggest for ``rule``, as ``{"code", "message"}``.
+
+    ``event_time_suggested``: the rule keeps state in processing time (the default), so it follows
+    the time at which each event arrives, while an event carries a valid ``timestamp``. A rule of
+    one event without cooldown keeps no state: time does not change what it matches."""
+    if rule.time_semantics == "event" or (
+        isinstance(rule.pattern, EventNode) and rule.cooldown_ms == 0
+    ):
+        return []
+    for event in events:
+        if isinstance(event, dict) and TIMESTAMP_FIELD in event:
+            try:
+                event_timestamp(event, 0)
+            except DecodeError:
+                continue
+            return [{"code": "event_time_suggested", "message": EVENT_TIME_SUGGESTED}]
+    return []
 
 
 def stream_warnings(rule: Rule, streams: StreamRegistry) -> list[str]:

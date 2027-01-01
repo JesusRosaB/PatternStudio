@@ -59,6 +59,14 @@ the request. Every line therefore goes through :class:`SafeFormatter`, which wri
 the error only. uvicorn's access log is off, because it would show query strings; the API's own
 access log (logger ``patternstudio.api.access``, one JSON object per line, no prefix) has none.
 
+**Event time** (one server, R27). ``serve --embedded --event-time`` runs the event-time watermark of
+a worker with ``--event-time``, with the same options and defaults: ``--max-out-of-orderness-ms``
+(0), ``--idle-timeout-ms`` (none; unsafe for backfills) and ``--lateness-ms``, a deprecated alias of
+the first. The variables ``PATTERNSTUDIO_API_EVENT_TIME``, ``_MAX_OUT_OF_ORDERNESS_MS``,
+``_IDLE_TIMEOUT_MS`` and ``_LATENESS_MS`` do the same; a flag wins over its variable. A bound or an
+idle timeout without event time, or event time with ``--bootstrap``, ends the start with code 2
+(:mod:`patternstudio.api.embedded`, Event time). Processing time stays the default.
+
 **Import and export.** ``serve --config-topic ... --import-db FILE`` imports the rules, versions and
 streams of a SQLite database of 2.x at the start, once (:mod:`patternstudio.api.config_transfer`);
 the file is only read. Live rules of the rules topic that the file does not hold refuse the import,
@@ -113,7 +121,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 # Keep this module light, and free of fastapi and uvicorn: a dry-run child process is spawned and
 # imports it again.
@@ -191,6 +199,20 @@ def _bootstrap(text: str) -> str:
     if not text.strip():
         raise argparse.ArgumentTypeError("must not be empty")
     return text.strip()
+
+
+def _non_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return value
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
 
 
 def _topic(text: str) -> str:
@@ -321,6 +343,32 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: the name of this machine and localhost)",
     )
     s.add_argument(
+        "--event-time",
+        action="store_true",
+        help="with --embedded: event-time watermark, as a worker with --event-time (default: "
+        "PATTERNSTUDIO_API_EVENT_TIME; otherwise processing time)",
+    )
+    s.add_argument(
+        "--max-out-of-orderness-ms",
+        type=_non_negative,
+        default=None,
+        help="event-time watermark bound: the watermark trails the greatest event timestamp "
+        "seen by this much (not the per-rule allowed_lateness_ms); default 0",
+    )
+    s.add_argument(
+        "--lateness-ms",
+        type=_non_negative,
+        default=None,
+        help="DEPRECATED alias of --max-out-of-orderness-ms",
+    )
+    s.add_argument(
+        "--idle-timeout-ms",
+        type=_positive,
+        default=None,
+        help="event-time idle rule: with no event for this long, the watermark follows the clock; "
+        "unsafe for backfills",
+    )
+    s.add_argument(
         "--insecure-http",
         action="store_true",
         help="serve plain HTTP on an address that is not loopback, such as 0.0.0.0: only behind a "
@@ -362,6 +410,31 @@ def build_parser() -> argparse.ArgumentParser:
         "PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE, or with --db in <FILE>.key",
     )
     return parser
+
+
+def with_event_time(args: argparse.Namespace, settings: Settings) -> Settings:
+    """``settings`` with the event-time options of ``serve``, which win over the variables
+    (``ValueError`` if they do not fit: as for a worker, and with ``--embedded`` only)."""
+    bound = args.max_out_of_orderness_ms
+    if args.lateness_ms is not None:
+        log.warning("--lateness-ms is deprecated: use --max-out-of-orderness-ms")
+        if bound is not None and bound != args.lateness_ms:
+            raise ValueError("--lateness-ms and --max-out-of-orderness-ms disagree")
+        bound = args.lateness_ms
+    changes: dict[str, Any] = {}
+    if args.event_time:
+        changes["event_time"] = True
+    if bound is not None:
+        changes["max_out_of_orderness_ms"] = bound
+    if args.idle_timeout_ms is not None:
+        changes["idle_timeout_ms"] = args.idle_timeout_ms
+    settings = replace(settings, **changes)
+    if settings.event_time and not args.embedded:
+        raise ValueError(
+            "event time (--event-time, PATTERNSTUDIO_API_EVENT_TIME) is for --embedded: with Kafka "
+            "the workers match, start them with --event-time"
+        )
+    return settings
 
 
 def rotate_problem(args: argparse.Namespace, settings: Settings) -> str | None:
@@ -1031,6 +1104,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = replace(settings, db_path=args.db)
     if args.previous_secret_key_file is not None:
         settings = replace(settings, previous_secret_key_file=str(args.previous_secret_key_file))
+    try:
+        settings = with_event_time(args, settings)
+    except ValueError as exc:
+        parser.error(str(exc))
     problem = topic_problem(args, settings)
     if problem is not None:
         parser.error(problem)

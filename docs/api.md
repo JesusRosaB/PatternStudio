@@ -401,6 +401,8 @@ bounds" in [runtime.md](runtime.md#failure-handling). Rules in which every step 
 overflow. `PATTERNSTUDIO_API_MAX_RUN_EVENTS` of 2.1 is gone: a server that finds it refuses to start.
 
 Other variables: `DB`, `CONSOLE` (`true`), `STATE_TTL_MS`, `MAX_FUTURE_SKEW_MS` (3 600 000), `EVENT_KEY_FIELDS`,
+`EVENT_TIME`, `MAX_OUT_OF_ORDERNESS_MS`, `IDLE_TIMEOUT_MS` and `LATENESS_MS` (see
+[Event time on one server](#event-time-on-one-server)),
 `SSE_HEARTBEAT_S` (15), `SSE_SEND_TIMEOUT_S` (10), `ALLOW_PRIVATE_WEBHOOKS`,
 `WEBHOOK_USE_ENV_PROXY`, `WEBHOOK_ALLOW_HTTP`, `SECRET_KEY_FILE` and `PREVIOUS_SECRET_KEY_FILE` (see
 "Secrets at rest" below), `RULES_SIGNING_KEY_FILE` (see "Signed rules" below) and the `AI_*` ones below. A malformed value, or a limit below 1, stops `serve` with
@@ -538,7 +540,8 @@ rejections**; always check them.
   event, or the worker's clock if [the topic](runtime.md#the-time-setting-of-the-events-topic) does not have it). So old
   events sent now count as happening now, and the events of one batch as a burst: the `rate` of a
   client that sends its readings in batches is far too high.
-  Use a dry-run to test such a rule on past events, or event time on a worker with `--event-time`.
+  Use a dry-run to test such a rule on past events, or event time: on one server with `--event-time`
+  ([Event time on one server](#event-time-on-one-server)) or on a worker with `--event-time`.
 - An event more than one hour ahead of the clock is rejected (`MAX_FUTURE_SKEW_MS`). In Kafka mode the
   worker decides (`--max-future-skew-ms`), after the API has answered 202, and compares with
   [the time at which Kafka stored the event](runtime.md#the-time-setting-of-the-events-topic).
@@ -621,15 +624,45 @@ The header `Idempotency-Key` makes a resend safe:
 
 ### Embedded mode
 
-- The engine's time follows the clock. Event-time rules drop events that lag behind it by more than
+- By default the engine's time follows the clock. Event-time rules drop events that lag behind it by more than
   `allowed_lateness_ms`, although they are reported as accepted, and a dry-run does not show this.
-  Validation warns about it. Use a worker with `--event-time` for such rules.
+  Validation warns about it. Start the server with `--event-time` for such rules (below), or use workers with
+  `--event-time`.
 - A sequence or `all_of` without `within_ms` waits for ever unless `STATE_TTL_MS` is set. With one partitioned by a field
   with many distinct values, memory grows. Windows, cooldowns and sequences with `within_ms` end by themselves. For event-time rules the TTL compares event timestamps with the clock, so
   leave it unset for backfills.
 - A batch is not atomic: rule changes and other batches can run in between.
 - Rules run in the API process, so slow rules slow the whole API. The time budget is checked between
   events, not within one: an event that many slow regex rules look at can exceed it by far.
+
+### Event time on one server
+
+`serve --embedded --event-time` runs the event-time watermark of a worker with `--event-time`, with the same options
+and defaults. Processing time stays the default.
+
+| Option | Variable (`PATTERNSTUDIO_API_...`) | Default | |
+|---|---|---|---|
+| `--event-time` | `EVENT_TIME` | off | event time instead of processing time |
+| `--max-out-of-orderness-ms` | `MAX_OUT_OF_ORDERNESS_MS` | 0 | how far the watermark trails the greatest `timestamp` seen (not the `allowed_lateness_ms` of a rule) |
+| `--idle-timeout-ms` | `IDLE_TIMEOUT_MS` | none | with no event for this long, the watermark follows the clock: `now - idle - bound - 1` |
+| `--lateness-ms` | `LATENESS_MS` | | deprecated name of `--max-out-of-orderness-ms` |
+
+- The watermark is the greatest `timestamp` seen minus the bound minus 1, moved after each event, so the batches do not
+  matter. An event behind it by more than a rule's `allowed_lateness_ms` is dropped for that rule: it is reported as
+  accepted and counted in `late_dropped`, as a worker counts it. An absence, a `within_ms` or a window close fires when
+  the watermark passes it, and never by the clock alone, unless `--idle-timeout-ms` is set.
+- **Every rule runs on the timestamps of the events**, rules in processing time too (one engine has one watermark), and
+  validation no longer warns about event-time rules. An event without `timestamp` gets the clock.
+- **One watermark for all keys**, as for one partition of a worker: a key whose events are far ahead makes the old
+  events of the other keys late. The same events in the same order give the same alerts as a worker with
+  `--event-time` (a property test compares them).
+- `--idle-timeout-ms` is unsafe for backfills: once the watermark has followed the clock, the old events that come
+  later are late.
+- With `--db` the watermark is in the engine snapshot, so what was late before a restart stays late. A server that
+  ran in processing time has the clock as its watermark: after a start with `--event-time` the older events are late.
+- A bound or an idle timeout without event time, `--lateness-ms` and `--max-out-of-orderness-ms` with different values
+  (or their variables), and event time with `--bootstrap` stop `serve` with exit code 2: with Kafka, start the workers
+  with `--event-time`. A flag wins over its variable.
 
 ### Kafka mode: which rules can run
 
@@ -703,6 +736,11 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
   The field that a window aggregates is expected to be a `number`, since a window records numbers only, and comes
   before the conditions of the window's `where`. Like every check it counts all events of the window's stream,
   including those that its `where` leaves out.
+- `lint` lists what the events suggest for the rule, each as `{"code", "message"}`; the code stays, the message
+  follows `Accept-Language`. `event_time_suggested`: the rule keeps state (a sequence, a window, `all_of`/`any_of` or a
+  cooldown) in processing time, while an event carries a valid `timestamp`. With `"time_semantics": "event"` the rule
+  follows the time written in the events; in processing time it follows the time at which they arrive. A rule of one
+  event without cooldown gets no suggestion: time does not change what it matches.
 
 ## Alerts
 
@@ -1309,4 +1347,3 @@ from 3.0 they run on the whole repository (`ruff check .`, `ruff format --check 
 - MQTT, and WebSocket ingestion.
 - Permissions per rule or per token, and tenants.
 - Without Kafka: storage for alerts and webhooks that survives a restart.
-- An event-time watermark in embedded mode.

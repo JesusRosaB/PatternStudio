@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -13,6 +14,7 @@ from patternstudio.api.scopes import parse_tokens, read_token_file, token_items,
 from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS_CAP
 from patternstudio.nl.gemini import DEFAULT_MODEL as DEFAULT_AI_MODEL
 from patternstudio.runtime.decode import DEFAULT_MAX_FUTURE_SKEW_MS
+from patternstudio.runtime.watermark import EventTimeWatermark
 
 MIN_ALERT_BUFFER_BYTES = 1_048_576
 AI_PROVIDERS = frozenset({"", "gemini"})
@@ -96,6 +98,11 @@ class Settings:
     # R26: a rule may state a max_run_events up to this (else 422 max_run_events_above_cap); the
     # embedded engine and dry-run clamp a larger one (a rule stored under a higher cap) to it
     max_run_events_cap: int = DEFAULT_MAX_RUN_EVENTS_CAP
+    # R27, one server: the event-time watermark of a worker with --event-time, with its options
+    # (``--max-out-of-orderness-ms``, 0 when unset, and ``--idle-timeout-ms``); off: processing time
+    event_time: bool = False
+    max_out_of_orderness_ms: int | None = None
+    idle_timeout_ms: int | None = None
     # Kafka backend: the event fields that make the message key. A rule runs only if its
     # partition_by contains all of them; () gives every event one constant key (one partition,
     # so one worker does all the matching) and then only rules without partition_by run.
@@ -189,8 +196,30 @@ class Settings:
             raise ValueError("state_ttl_ms must be >= 1 when set")
         if self.max_future_skew_ms < 0:
             raise ValueError("max_future_skew_ms must be >= 0")
+        if self.max_out_of_orderness_ms is not None and self.max_out_of_orderness_ms < 0:
+            raise ValueError("max_out_of_orderness_ms must be >= 0")
+        if self.idle_timeout_ms is not None and self.idle_timeout_ms < 1:
+            raise ValueError("idle_timeout_ms must be >= 1")
+        if not self.event_time and (
+            self.max_out_of_orderness_ms is not None or self.idle_timeout_ms is not None
+        ):
+            raise ValueError(
+                "max_out_of_orderness_ms and idle_timeout_ms need event time "
+                "(--event-time or PATTERNSTUDIO_API_EVENT_TIME)"
+            )
         if self.alert_buffer_bytes < MIN_ALERT_BUFFER_BYTES:
             raise ValueError(f"alert_buffer_bytes must be >= {MIN_ALERT_BUFFER_BYTES}")
+
+    def watermark_policy(self) -> EventTimeWatermark | None:
+        """The event-time watermark of one server, as a worker makes it; ``None``: processing
+        time."""
+        if not self.event_time:
+            return None
+        bound = self.max_out_of_orderness_ms
+        return EventTimeWatermark(
+            max_out_of_orderness_ms=0 if bound is None else bound,
+            idle_timeout_ms=self.idle_timeout_ms,
+        )
 
     @property
     def alert_dedup_window_ms(self) -> int:
@@ -224,6 +253,9 @@ class Settings:
             except ValueError:
                 raise ValueError(f"{p + name} must be an integer") from None
 
+        def optional(name: str) -> int | None:
+            return num(name, 0) if env.get(p + name, "").strip() else None
+
         def seconds(name: str, default: float) -> float:
             raw = env.get(p + name)
             try:
@@ -248,6 +280,15 @@ class Settings:
         skew = num("MAX_FUTURE_SKEW_MS", d.max_future_skew_ms)
         if skew < 0:
             raise ValueError(f"{p}MAX_FUTURE_SKEW_MS must be >= 0")
+        bound = optional("MAX_OUT_OF_ORDERNESS_MS")
+        lateness = optional("LATENESS_MS")  # the deprecated name of the worker's option, too
+        if lateness is not None:
+            logging.getLogger("patternstudio.api").warning(
+                "%sLATENESS_MS is deprecated: use %sMAX_OUT_OF_ORDERNESS_MS", p, p
+            )
+            if bound is not None and bound != lateness:
+                raise ValueError(f"{p}LATENESS_MS and {p}MAX_OUT_OF_ORDERNESS_MS disagree")
+            bound = lateness
         buffer_bytes = num("ALERT_BUFFER_BYTES", d.alert_buffer_bytes)
         if buffer_bytes < MIN_ALERT_BUFFER_BYTES:
             raise ValueError(f"{p}ALERT_BUFFER_BYTES must be >= {MIN_ALERT_BUFFER_BYTES}")
@@ -275,6 +316,9 @@ class Settings:
             state_ttl_ms=ttl,
             max_future_skew_ms=skew,
             max_run_events_cap=num("MAX_RUN_EVENTS_CAP", d.max_run_events_cap),
+            event_time=switch("EVENT_TIME", d.event_time),
+            max_out_of_orderness_ms=bound,
+            idle_timeout_ms=optional("IDLE_TIMEOUT_MS"),
             event_key_fields=_csv(env.get(p + "EVENT_KEY_FIELDS", "")),
             db_path=env.get(p + "DB", d.db_path),
             secret_key_file=env.get(p + "SECRET_KEY_FILE", "").strip(),

@@ -1,4 +1,7 @@
-"""``POST /v2/dry-run``: replay events through a fresh engine; read-only, no write lock."""
+"""``POST /v2/dry-run``: replay events through a fresh engine; read-only, no write lock.
+
+``lint`` lists what the events suggest for the rule (:func:`patternstudio.api.lint.sample_lint`),
+as ``{"code", "message"}``: the code stays, the message is translated."""
 
 from __future__ import annotations
 
@@ -9,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from patternstudio.api.context import ApiContext, ensure_safe_regex, store_errors
 from patternstudio.api.errors import ApiError
+from patternstudio.api.lint import sample_lint
 from patternstudio.api.messages import lang_of, translate, translate_details
 from patternstudio.api.sandbox import DryRunSandbox
 from patternstudio.api.schemas import RULE_ID_PATTERN, parse_rule_body
@@ -77,6 +81,10 @@ def build_dryrun_router(ctx: ApiContext) -> APIRouter:
         stats = out.get("stats")
         if isinstance(stats, dict) and isinstance(stats.get("hint"), str):
             stats["hint"] = translate(stats["hint"], lang)
+        out["lint"] = [
+            {"code": item["code"], "message": translate(item["message"], lang)}
+            for item in sample_lint(rule, body.events)
+        ]
         if upgraded is not None:
             out["upgraded_from"] = upgraded  # a rule of format 2 was upgraded
         return out

@@ -484,6 +484,7 @@ def create_app(
                 alert_log=alert_log,
                 snapshots=snapshots,
                 snapshot_interval_s=settings.snapshot_interval_s,
+                event_time=settings.watermark_policy(),
             )
     except BaseException:
         _close_all(opened)
