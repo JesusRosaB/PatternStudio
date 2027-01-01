@@ -1167,7 +1167,8 @@ python -m patternstudio.runtime route --bootstrap kafka:9092 --config-topic patt
 Required: `--bootstrap` and `--config-topic` (that of the API). Options: `--group` (default `patternstudio-router`),
 `--instance-id` (see below), `--transaction-timeout-ms` (see below; default that of librdkafka, 60000),
 `--consumer-config KEY=VALUE` (repeatable, for the consumer of the sources only, as
-`session.timeout.ms=10000`), `--progress-margin-ms` (1000, below),
+`session.timeout.ms=10000`; `group.id`, `isolation.level`, `enable.auto.commit` and `auto.offset.reset` are refused: exactly
+once needs them as they are), `--progress-margin-ms` (1000, below),
 `--rules-public-key FILE` (at most twice), `--dead-letter-topic`, `--kafka-config-file` and the
 `PATTERNSTUDIO_KAFKA_*` variables ([Connecting with TLS and SASL](#connecting-with-tls-and-sasl)), `--metrics-port`,
 `--metrics-host`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`, `--metrics-insecure` (as for a worker,
@@ -1220,11 +1221,19 @@ the sources: it holds each copy until every partition of every source topic of t
 progress records, and then moves the time of the partition to the least of those bounds. So a routed rule sees the events as
 a rule on one topic of all of them would, and an absence fires when the sources say that its time is up: a router that
 fails over, is killed or stands still makes the routed rules wait, it does not reorder them, nor make an absence fire early.
-No time marker goes into a routed topic; the progress records of a router whose sources are quiet move the time. The wait is
+No time marker goes into a routed topic; the progress records of a router whose sources are quiet move the time. With
+`--event-time` the events keep the times in their field, still run in the order of the sources, and the idle timeout of a
+routed partition (`--idle-timeout-ms`) counts on the time of the sources, the least bound, instead of the clock of the
+worker: a quiet routed partition goes idle once every source is past its last copy by the timeout, and a router that stands
+still holds the idle watermark back instead of letting an absence fire while its events may still come. The wait is
 a fifth of a second and the margin when all is well. A copy held longer than `--routed-max-wait-ms` (300000), or beyond
-`--routed-max-held` copies in one partition (100000), is run anyway, in order, with the time that it brings
+`--routed-max-held` copies in one partition (20000), is run anyway, in order, with the time that it brings
 (`routed_forced`); a copy that comes after a later one ran is run at once, at the time reached (`routed_late`). Each is logged
-once per partition, and a copy held for a minute gives the warning `routed_waiting` in `/healthz`. The checkpoint of a routed
+once per partition, and a copy held for a minute gives the warning `routed_waiting` in `/healthz`. **Memory:** a held copy
+takes its value and about 0.5 KB besides, so 20000 copies of 1 KB are about 30 MB in one routed partition, and a worker holds
+that for each routed partition that it owns at most: count it in its memory limit (512 MB in the HA file), and lower
+`--routed-max-held` with large events or many routed partitions per worker. The default holds about 5 minutes of a routed
+partition that gets 60 copies a second, which covers a failover of the routers (about 20 s). The checkpoint of a routed
 partition keeps the last copy that ran and the bounds, and commits the offset of the oldest copy still held: after a restart
 or a rebalance those copies are read again, and the ones that ran are passed over. A record of a routed topic without the
 source header goes to the dead letter (`routed_without_source`).
@@ -1257,7 +1266,10 @@ later takes the time of the newest one left: if it was that far behind, events b
 The default stream, the events topic and whether it is shared come from the `["meta"]` record of the config topic: nothing is
 copied before the router has read it, and a change of it is followed at once.
 
-**Refused records.** A time marker in a source topic is skipped. A record whose value is not a JSON object, or that lacks a key
+**Refused records.** A time marker in a source topic is skipped. A record without an append time (a source topic with
+`CreateTime`) is not copied: the routed rules run in the order of the append times, which a time chosen by a producer says
+nothing of. It goes to the dead letter with the reason `source_not_append_time`, is counted in `router_not_append_time` and
+is logged once per topic; set `message.timestamp.type=LogAppendTime` on such a source. A record whose value is not a JSON object, or that lacks a key
 field of one of its routes, goes to `--dead-letter-topic` with the reason `route_key_missing` (followed by the cause when the
 value cannot be read). A key field is a top-level field, as `partition_by` reads it: `a.b` is the field named `a.b`, not `b`
 inside `a`; a field whose value is `null` is there. A copy that the broker refuses for itself (too large for the routed topic,
@@ -1293,6 +1305,7 @@ it changes: disable one of its rules and enable it again (each change writes the
 **Metrics** (same endpoint, token and TLS options as a worker): counters `router_copied` (copies in committed transactions),
 `router_transactions`, `router_aborts`, `router_producers_replaced`, `router_dead_lettered`, `router_dead_letter_failures`,
 `router_time_markers_skipped`, `router_older_than_route`, `router_consumer_errors`, `router_progress_records`,
+`router_not_append_time`,
 `router_route_records_invalid` (label
 `reason`); gauges `router_routes`, `router_dead_letter_delivered` and `router_dead_letter_undelivered` (of the dead-letter topic),
 `router_lag` (labels `topic`, `partition`: the end of a source partition minus the position of the router) and
@@ -1329,7 +1342,7 @@ same options. Common options:
 `--metrics-port`/`--metrics-host` (127.0.0.1)/`--metrics-interval-ms`, `--metrics-token-file`, `--metrics-tls-cert`/`--metrics-tls-key`,
 `--metrics-insecure` ([Metrics](#metrics)), `--rules-public-key FILE` (at most twice: run only rules that the API signed,
 [Signed rules](high-availability.md#signed-rules)), `--routed-events CONFIG_TOPIC` (the routed rules,
-[The router](#the-router)), `--routed-max-wait-ms` (300000) and `--routed-max-held` (100000) (how long and how many copies of
+[The router](#the-router)), `--routed-max-wait-ms` (300000) and `--routed-max-held` (20000) (how long and how many copies of
 a routed partition are held for their order, [The router](#the-router)), `--rules-catchup-timeout-s`
 (0 = wait forever), `--watchdog-s` (120), `--dead-letter-topic`, `--kafka-config-file`,
 `--consumer-config`/`--rules-config`/`--producer-config KEY=VALUE` (extra

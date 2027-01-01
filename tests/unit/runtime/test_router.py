@@ -28,6 +28,7 @@ from patternstudio.runtime.routed_order import PROGRESS_HEADER, SOURCE_HEADER
 from patternstudio.runtime.router import (
     ROUTE_COPY_FAILED,
     ROUTE_KEY_MISSING,
+    ROUTE_NOT_APPEND_TIME,
     Router,
 )
 from patternstudio.runtime.rule_signing import RuleSigner
@@ -85,6 +86,7 @@ class Msg:
     _headers: list[tuple[str, bytes | None]] | None = None
     _key: bytes | None = None
     _ts: int | None = None
+    _kind: int = 2  # LogAppendTime; 1: CreateTime
 
     def topic(self) -> str:
         return self._topic
@@ -105,7 +107,7 @@ class Msg:
         return self._headers
 
     def timestamp(self) -> tuple[int, int]:
-        return (2, 1000 + self._offset if self._ts is None else self._ts)
+        return (self._kind, 1000 + self._offset if self._ts is None else self._ts)
 
     def error(self) -> None:
         return None
@@ -149,10 +151,11 @@ class Cluster:
         partition: int = 0,
         headers: list[tuple[str, bytes | None]] | None = None,
         ts: int | None = None,
+        kind: int = 2,
     ) -> int:
         log = self.logs.setdefault((topic, partition), [])
         raw = json.dumps(value).encode() if isinstance(value, dict) else value
-        log.append(Msg(topic, partition, len(log), raw, headers, None, ts))
+        log.append(Msg(topic, partition, len(log), raw, headers, None, ts, kind))
         return len(log) - 1
 
     def raise_if(self, step: str) -> None:
@@ -519,6 +522,43 @@ def test_event_without_key_goes_to_the_dead_letter() -> None:
     assert [o.key for o in cluster.copies()] == [b'["u1"]']
     assert cluster.committed == {("payments", 0): 2}  # consumed all the same
     assert router.metrics["router_dead_lettered"] == 1
+
+
+def test_a_source_record_without_an_append_time_is_dead_lettered_not_copied(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The routed rules run in the order of the append times: a time that the producer chose (a
+    topic with CreateTime) proves nothing of it, so such a record is never copied."""
+    cluster = Cluster()
+    dead = MemoryDeadLetter()
+    router, config = _opened(cluster, dead=dead)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"}, ts=5, kind=1)  # CreateTime
+    cluster.write("payments", {"user": "u2"}, ts=6, kind=1)
+    cluster.write("payments", {"user": "u3"}, ts=7, kind=0)  # no time at all
+    cluster.write("payments", {"user": "u4"})
+    with caplog.at_level("WARNING"):
+        _steps(router)
+    assert [(r.offset, reason) for r, reason in dead.records] == [
+        (0, ROUTE_NOT_APPEND_TIME), (1, ROUTE_NOT_APPEND_TIME), (2, ROUTE_NOT_APPEND_TIME),
+    ]  # fmt: skip
+    assert [o.key for o in cluster.copies()] == [b'["u4"]']
+    assert router.metrics["router_not_append_time"] == 3
+    assert cluster.committed == {("payments", 0): 4}
+    assert sum("without an append time" in r.message for r in caplog.records) == 1
+
+
+def test_a_record_without_an_append_time_moves_the_offset_of_a_bound_not_its_time() -> None:
+    cluster = Cluster()
+    router, _, clock, topic = _progressing(cluster, wall=0.5)
+    cluster.write("payments", {"user": "u1"}, ts=5000)
+    _steps(router)
+    cluster.write("payments", {"user": "u2"}, ts=9_999_999, kind=1)
+    _steps(router)
+    clock.now = 0.3
+    router.step()
+    [(_, got), _] = cluster.progress(topic)[-2:]
+    assert got["s"] == {"payments:0": [5000, 2]}
 
 
 def test_route_added_while_running_is_followed() -> None:
@@ -1415,6 +1455,25 @@ def test_route_command_builds_the_router(tmp_path: Path) -> None:
     assert (made["instance"], made["transaction_timeout_ms"]) == ("node1", 10_000)
     assert made["consumer_config"] == {"session.timeout.ms": "10000"}
     assert made["progress_margin_ms"] == 2500
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "isolation.level=read_uncommitted",
+        "enable.auto.commit=true",
+        "auto.offset.reset=latest",
+        "group.id=other",
+    ],
+)
+def test_route_command_refuses_a_consumer_setting_that_exactly_once_needs(
+    setting: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c", "--watchdog-s", "0"]
+    argv += ["--consumer-config", setting]
+    assert run_router(build_parser().parse_args(argv)) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert f"--consumer-config may not set {setting.split('=')[0]}" in err
 
 
 def test_route_command_progress_margin_defaults_to_a_second() -> None:

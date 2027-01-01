@@ -50,9 +50,10 @@ that show the problem. There is no guaranteed response time.
   APIs may read it, and, for its routes (R28), the users of the workers and of the routers; of format 2 these read the
   secrets of the webhooks sealed with the secret key of the APIs, which they do not hold, but the records that a release
   before it wrote stay in the log until Kafka compacts them. Whoever can read the topic, or a copy of it, has the secrets
-  that are not sealed. So an upgrade from 2.x writes every webhook record again, sealed, and forces the compaction of the
-  config topic (a short `segment.ms` and `min.compaction.lag.ms` while it runs) before it starts any router or worker with
-  `--routed-events`; until the old records are gone, do not give those users `Read` on the config topic.
+  that are not sealed. So an upgrade from 2.1 first starts only the APIs of 3.0, which write every webhook record again,
+  sealed, then forces the compaction of the config topic (a short `segment.ms` and `min.compaction.lag.ms` while it runs)
+  and waits until it is done; only then does it give the users of the routers and of the workers `Read` on the config
+  topic (`init`) and start them ([Routers](docs/high-availability.md#routers)).
 - Webhook deliveries are signed with HMAC-SHA256 and a time stamp ([Signed deliveries](docs/api.md#signed-deliveries)).
   A receiver that checks the signature, refuses a time stamp more than 300 s away and refuses a `match_id` it accepted
   before cannot be fooled by a captured request. Webhooks registered with 2.1 have no secret and are delivered unsigned

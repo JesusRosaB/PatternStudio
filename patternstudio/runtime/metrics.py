@@ -63,7 +63,7 @@ job of the deployment layer (Plan 3 Task 7).
 (R28): the counters ``router_copied``, ``router_transactions``, ``router_aborts``,
 ``router_producers_replaced``, ``router_dead_lettered``, ``router_dead_letter_failures``,
 ``router_time_markers_skipped``, ``router_older_than_route``, ``router_consumer_errors``,
-``router_progress_records`` and
+``router_progress_records``, ``router_not_append_time`` and
 ``router_route_records_invalid`` (label ``reason``), the gauges ``router_routes``,
 ``router_dead_letter_delivered`` and ``router_dead_letter_undelivered`` (of the dead-letter
 producer) and ``router_lag`` (labels ``topic``,
@@ -175,6 +175,7 @@ _HELP: dict[str, str] = {
     "router_dead_letter_undelivered": "Refused records that the dead-letter topic lost.",
     "router_lag": "Log end offset of a route source partition minus the position of the router.",
     "router_progress_records": "Progress records written into routed partitions.",
+    "router_not_append_time": "Source records without an append time: dead-lettered, not copied.",
     "routed_forced": "Copies of routed topics run early: they waited too long.",
     "routed_late": "Copies of routed topics that came after a later copy ran: run at once.",
     "routed_without_source": "Records of routed topics without a source header: dead-lettered.",

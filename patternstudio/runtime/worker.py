@@ -181,7 +181,11 @@ the sources (append time, topic, partition, offset) once every source partition 
 past them; its time is then the least of those bounds, so an absence of a routed rule fires when the
 sources say so, not when the router is quick, and neither a paused nor a restarted router reorders
 anything. No time marker is written into a routed topic: the heartbeats of the routers move the time
-of a quiet one. A copy held longer than ``WorkerConfig.routed_max_wait_ms``, or beyond
+of a quiet one. With an event-time policy the events keep their own times, and the idle timeout
+of a routed partition counts on the time of its sources (the least bound) instead of the clock of
+the worker: a quiet routed partition goes idle once the sources are past its last copy by the
+timeout, and a router that stands still holds it back. A copy held longer than
+``WorkerConfig.routed_max_wait_ms``, or beyond
 ``routed_max_held`` copies, is run anyway (``metrics["routed_forced"]``); a copy that comes after a
 later one ran is run at once at the time reached (``metrics["routed_late"]``); both are logged once
 per partition. A copy held for ``ROUTED_WARN_S`` gives the warning ``routed_waiting``. The
@@ -1843,7 +1847,13 @@ class Worker:
     ) -> bool:
         """Run one copy at the time of its source; ``False`` if that failed and the partition was
         reset. Its event id is where its source record is, as for the rules of the events topic."""
-        rec = replace(copy, ts_ms=key[0], append_time=True)
+        ts = key[0]
+        clock = rt.clock
+        if not self._event_time and clock is not None and clock.time_ms is not None:
+            # a late or forced copy runs at the time reached: its source time is behind it, which
+            # is no step back of a broker clock (module doc, Routed topics)
+            ts = max(ts, clock.time_ms)
+        rec = replace(copy, ts_ms=ts, append_time=True)
         rule_now: int | None = None
         if not self._event_time:
             rule_now = self._read_time(tp, rt, rec, arrival)
@@ -1895,7 +1905,8 @@ class Worker:
         self._dirty.add(tp)
         policy = self._wm_policies.get(tp)
         if self._event_time and policy is not None:
-            wm = self._next_watermark(tp, rt, policy, ts_ms, self.clock.now_ms())
+            # the idle clock of a routed partition is the time of its sources (module doc)
+            wm = self._next_watermark(tp, rt, policy, ts_ms, key[0])
             if wm is not None and not self._apply_watermark(tp, rt, wm):
                 return False
         return True
@@ -2240,11 +2251,18 @@ class Worker:
                 policy = self._wm_policies.get(tp)
                 if rt is None or policy is None or rt.topic not in topics or tp in self._asleep:
                     continue  # dropped by a reset earlier in this loop / unconfigured topic
+                at = now
                 if rt.topic in self._routed_topics:
-                    continue  # the progress of the sources moves its time
+                    # broker time: the progress of the sources moves its time. Event time: the
+                    # idle timeout counts on the time of the sources, not on the wall clock, so a
+                    # router that stands still holds it back (module doc, Routed topics)
+                    source_ms = None if rt.routed is None else rt.routed.time_ms()
+                    if not self._event_time or source_ms is None:
+                        continue
+                    at = source_ms
                 if rt.clock is not None:
                     continue  # only its log moves the time
-                wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), now)
+                wm = self._next_watermark(tp, rt, policy, max_ts.pop(tp, None), at)
                 if wm is not None:
                     self._beat()
                     touched.add(tp)

@@ -753,8 +753,8 @@ nothing: `config topic 'patternstudio.config' holds secrets sealed with the key 
 **From 2.1.** The first API of 3.0 that starts moves the config topic to format 2 in one transaction: `["meta"]` with the id of the key,
 then each webhook encrypted. APIs of 2.1 stop reading the topic then (they answer reads and refuse changes), so upgrade all of them.
 The records that 2.1 wrote, with the secrets in plain text, stay in the segments of the topic until compaction removes them. Force
-that after the upgrade, and before any router or worker with `--routed-events` starts: their users read the config topic too
-([Routers](#routers)):
+that once the APIs of 3.0 run, and before `init` gives the routers and the workers `Read` on the config topic and before they
+start (the order is in [Routers](#routers), "A cluster made before routers"):
 
 ```bash
 ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --entity-name patternstudio.config \
@@ -915,7 +915,7 @@ and the workers run it there (`--routed-events=patternstudio.config`). The answe
   machines within that, with NTP). The workers run the copies in the order of the events topic's append times once every source
   partition is past them, so a failover, a killed or a paused router changes neither the order nor what an absence says: a
   routed rule gives the alerts that it would give on the events in the order in which Kafka took them. While a router is away,
-  its routed rules wait, absences included. A copy that waits longer than 5 minutes (`--routed-max-wait-ms`), or beyond 100,000
+  its routed rules wait, absences included. A copy that waits longer than 5 minutes (`--routed-max-wait-ms`), or beyond 20,000
   held in one partition (`--routed-max-held`), is run anyway and counted (`patternstudio_routed_forced_total`); a copy that comes
   after one that ran later is counted as `patternstudio_routed_late_total`. Both are logged, and a copy held for a minute gives the
   warning `routed_waiting` in `/healthz`; alert on either counter and on `patternstudio_routed_held`.
@@ -930,14 +930,17 @@ and the workers run it there (`--routed-events=patternstudio.config`). The answe
   later than a rule on the events topic, and waits for the slowest source partition besides (a fifth of a second and the
   margin of a second when all is well). A source topic other than `patternstudio.events` (with `--events-topic`, a stream of
   its own topic) needs `Read` for `router` by hand.
-- **A cluster made before routers** has no user `router`: add a line `PATTERNSTUDIO_ROUTER_PASSWORD=` with a new password
-  (`openssl rand -hex 24`) to the env file of each of the three machines, run `ha up -d kafka` on them one after the other and
-  `ha --profile init run --rm init` for the permissions, then `ha up -d` on each. The `worker.env` of each machine without a
-  broker needs the line `PATTERNSTUDIO_ROUTER_PASSWORD=none` too (Compose asks for it; that machine runs no router).
-- **Before the first router of a cluster upgraded from 2.1**: the routers and the workers with `--routed-events` read the config
-  topic, where 2.1 wrote the secrets of the webhooks in plain text. The first API of 3.0 writes every webhook again, sealed;
-  then force the compaction of the topic and wait until it is done ([Secret key](#secret-key), From 2.1), and only then start
-  the routers and the workers with `--routed-events` ([SECURITY.md](../SECURITY.md)).
+- **A cluster made before routers** (from 2.1) has no user `router`, and the routers and the workers with `--routed-events`
+  read the config topic, where 2.1 wrote the secrets of the webhooks in plain text. So, in this order:
+  1. Add a line `PATTERNSTUDIO_ROUTER_PASSWORD=` with a new password (`openssl rand -hex 24`) to the env file of each of the
+     three machines, and the line `PATTERNSTUDIO_ROUTER_PASSWORD=none` to the `worker.env` of each machine without a broker
+     (Compose asks for it; that machine runs no router).
+  2. Run `ha up -d kafka` on the three machines, one after the other.
+  3. Start only the APIs of 3.0 (`ha up -d api` on each machine): the first one writes every webhook again, sealed. Then force
+     the compaction of the config topic and wait until it is done ([Secret key](#secret-key), From 2.1).
+  4. Only then run `ha --profile init run --rm init`, which gives `router` and the workers `Read` on the config topic, and
+     `ha up -d` on each machine, which starts the routers and the workers with `--routed-events`
+     ([SECURITY.md](../SECURITY.md)).
 
 ## Clients of the API
 

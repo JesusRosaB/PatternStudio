@@ -11,23 +11,30 @@ which the router writes in the header ``patternstudio-source``, with where the r
 ``<topic>:<partition>:<offset>:<time>``. The **order** is that of the key ``(time, topic, partition,
 offset)``: the same for every worker and for a replay of the sources.
 
-**Progress.** Within one source partition the times do not go back (they are append times, as in
-broker time, :mod:`patternstudio.runtime.broker_time`). So once the copy of offset ``o`` at time
-``t`` of a source partition ``s`` is read, every copy of ``s`` that comes later has a key of at
-least ``(t, s, o + 1)``: that is the **bound** of ``s``. A router also writes **progress records**
-into every partition of a routed topic (no value, header ``patternstudio-progress``, in the same
-transactions as its copies), with the bound of each source partition that it copies: after the
-last record that it copied, or, for one that it has read to its end, the wall time of the router
-less a margin (the brokers' clocks are trusted that far). The bound of the sources is the least of
-the bounds of their partitions (their number comes with the progress records too); every held copy
-below it is released, in key order, and the time of the partition moves to the time of that bound.
-A source partition without a bound holds everything back.
+**Progress.** Within one source partition the append times do not go back, as a rule: once the
+copy of offset ``o`` at time ``t`` of a source partition ``s`` is read, a copy of ``s`` that comes
+later is taken to have a key of at least ``(t, s, o + 1)``: that is the **bound** of ``s``. The rule
+has an exception, the same as in broker time (:mod:`patternstudio.runtime.broker_time`): when the
+leader of a source partition changes, the clock of the new leader may be a little behind, and a
+record appended then has an older time. No margin is taken for it (every copy would wait that
+long): such a copy comes late (below). A router also writes **progress records** into every
+partition of a routed topic (no value, header ``patternstudio-progress``), in a transaction of its
+own, after its copies are committed, with the bound of each source partition that it copies: after
+the last record that it copied, or, for one that it has read to its end, the wall time of the
+router less a margin (the clocks of the router and of the brokers are trusted to agree that far).
+The bound of the sources is the least of the bounds of their partitions (their number comes with
+the progress records too); every held copy below it is released, in key order, and the time of the
+partition moves to the time of that bound. A source partition without a bound holds everything
+back.
 
 **Held back too long.** A copy that waited ``max_wait_s`` (the clock of the worker) or more, or the
 oldest ones while more than ``max_held`` copies wait, are released anyway (``forced``): a source
 partition that no router copies must not stop the routed rules for good. A copy that comes after
 one with a larger key was released is **late**: it is released at once, at the time the partition
-already has (``late``). Both are counted; neither happens while the routers copy.
+already has (``late``). Both are counted and logged. Late copies come after a forced release, from
+an append time that stepped back (above), or from a router clock more than its margin ahead of the
+brokers; forced ones when a source partition has no router for ``max_wait_s``, or when more copies
+wait than ``max_held``.
 
 **Saved with the partition** (:meth:`RoutedOrder.snapshot`): the largest key released, the bounds,
 the numbers of partitions, and ``seen``, the offset up to which the partition was read. The held
@@ -62,7 +69,7 @@ __all__ = [
 SOURCE_HEADER = "patternstudio-source"
 PROGRESS_HEADER = "patternstudio-progress"
 DEFAULT_MAX_WAIT_S = 300.0
-DEFAULT_MAX_HELD = 100_000
+DEFAULT_MAX_HELD = 20_000  # about 20 MB of copies of 1 KB in one partition (docs/runtime.md)
 
 Key = tuple[int, str, int, int]
 """``(time, source topic, source partition, source offset)``."""

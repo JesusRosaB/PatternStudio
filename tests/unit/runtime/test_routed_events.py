@@ -36,6 +36,7 @@ from patternstudio.runtime.routed_order import (
 from patternstudio.runtime.router import RouteTable
 from patternstudio.runtime.streams import STREAM_HEADER, SharedTopic
 from patternstudio.runtime.topics import RoutedTopics
+from patternstudio.runtime.watermark import EventTimeWatermark, WatermarkPolicy
 
 T0 = 1_700_000_000_000
 CONFIG = "patternstudio.config"
@@ -85,10 +86,12 @@ class _World:
         topics: dict[str, str] | None = None,
         progress: bool = True,
         max_wait_ms: int = 300_000,
+        watermark: WatermarkPolicy | None = None,
     ) -> None:
         self.topics = topics or {}
         self.progressing = progress  # as the routers do: progress records at each ``at``
         self.max_wait_ms = max_wait_ms
+        self.watermark = watermark
         self.broker = MemoryBroker({EVENTS: 2, "payments": 1, BY_USER: 2, BY_CARD: 1})
         self.table = RouteTable(CONFIG)
         self.offset = 0
@@ -122,6 +125,7 @@ class _World:
                 topics=self.topics,
                 shared_topics={EVENTS: SharedTopic()},
                 routed_max_wait_ms=self.max_wait_ms,
+                **({} if self.watermark is None else {"watermark": self.watermark}),
             ),
             marker_writer=(
                 MemoryMarkerWriter(self.broker, self.clock.now_ms) if self.markers else None
@@ -385,6 +389,23 @@ def test_a_copy_that_waited_too_long_runs_out_of_order() -> None:
     assert world.worker.routed_held() == 0
 
 
+def test_a_late_copy_runs_at_the_time_reached_and_no_broker_clock_is_blamed() -> None:
+    """A copy 30 s older than the time of its partition is late, not a step back of the clock of a
+    broker (``append_time_steps_back`` counts those)."""
+    world = _World(_join("joined"), progress=False, max_wait_ms=10_000)
+    world.route(BY_USER, "joined")
+    world.run()
+    world.copy("payments", 40_000, 0, user="u1")
+    world.run()
+    world.clock.set(T0 + 51_000)
+    world.run()
+    world.copy("default", 10_000, 0, user="u1")  # same routed partition
+    world.run()
+    metrics = world.worker.metrics
+    assert (metrics["routed_forced"], metrics["routed_late"]) == (1, 1)
+    assert metrics["append_time_steps_back"] == 0
+
+
 def test_a_route_removed_while_running_drops_the_partition_state() -> None:
     """The partitions of a topic that is left are saved on revoke and dropped; when the route comes
     back they are restored, without the rules that run elsewhere by then."""
@@ -531,3 +552,54 @@ def test_the_topics_of_the_routes_count_once_meta_is_read(fields: tuple[str, ...
     table.apply(1, encode_key(("meta",)), encode_value(META))
     assert routed.refresh() == (True, True) and routed.topics == {topic}
     assert routed.home(_join("j")) == BY_USER and routed.home(_count("c")) is None
+
+
+def _event_time_world() -> _World:
+    """A worker in event time: each event has its time in ``timestamp``; a partition without an
+    event for 5 s is idle."""
+    steps = [_on("default"), {**_on("payments"), "mode": "not"}]
+    pattern = {"kind": "sequence", "within_ms": 10_000, "steps": steps}
+    rule = _rule("unpaid", pattern, partition_by=["user"], time_semantics="event")
+    policy = EventTimeWatermark(max_out_of_orderness_ms=100, idle_timeout_ms=5000)
+    world = _World(rule, markers=False, watermark=policy)
+    world.route(BY_USER, "unpaid")
+    world.run()
+    world.copy("default", 100, 0, user="u1", sensor="s1", timestamp=T0 + 100)
+    world.at(200)
+    world.run()
+    return world
+
+
+def test_in_event_time_a_quiet_routed_partition_goes_idle_on_the_time_of_the_sources() -> None:
+    """R8 with routes: the idle timeout of a routed partition counts on the sources' progress, so the
+    absence fires once the sources are past its deadline and the timeout, with no other event."""
+    world = _event_time_world()
+    world.at(10_000)  # the deadline (10.1 s) is not past
+    world.run()
+    assert world.fired("unpaid") == []
+    world.at(16_000)  # sources past 10.1 s + 5 s idle + 0.1 s out of order
+    world.run()
+    assert world.fired("unpaid") == [("u1",)]
+
+
+def test_in_event_time_a_router_that_stands_still_holds_the_idle_timeout_back() -> None:
+    """The wall clock of the worker runs on, but no progress record says that the sources moved: a
+    payment may still come, so the absence must wait."""
+    world = _event_time_world()
+    world.progressing = False
+    world.at(60_000)
+    world.run()
+    assert world.fired("unpaid") == []
+    world.progressing = True
+    world.at(60_000)
+    world.run()
+    assert world.fired("unpaid") == [("u1",)]
+
+
+def test_the_defaults_of_the_hold() -> None:
+    """20000 copies held in one routed partition at most (docs/runtime.md, Memory), 5 minutes."""
+    args = build_parser().parse_args(
+        ["worker", "--bootstrap", "b:9092", "--shared-events", EVENTS, "--state-dir", "s"]
+    )
+    assert (args.routed_max_held, args.routed_max_wait_ms) == (20_000, 300_000)
+    assert WorkerConfig(topics={}).routed_max_held == 20_000

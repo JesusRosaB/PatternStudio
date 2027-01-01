@@ -178,6 +178,7 @@ from patternstudio.runtime.metrics_http import (
     read_token,
     tls_context,
 )
+from patternstudio.runtime.routed_order import DEFAULT_MAX_HELD
 from patternstudio.runtime.sinks import DedupSink
 from patternstudio.runtime.snapshot import FileSnapshotStore, SnapshotStore
 from patternstudio.runtime.streams import SharedTopic
@@ -325,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument(
         "--routed-max-held",
         type=_positive,
-        default=100_000,
+        default=DEFAULT_MAX_HELD,
         metavar="N",
         help="routed copies that one partition holds back at most, waiting for the other sources; "
         "the oldest beyond that are run (metric routed_forced; default %(default)s)",

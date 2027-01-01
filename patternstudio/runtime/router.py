@@ -44,18 +44,21 @@ routed copy only once every source partition is past it, so a source that is qui
 others through, and a router that stands still holds them back instead of letting them through out
 of order.
 
-**Refused records.** A time marker of a source (no value, header ``patternstudio-time``) is not
-an event: it is skipped. A record whose value is not a JSON object, or that lacks a key field of a
-route (a top-level field, as the engine reads ``partition_by``; ``null`` is a value), goes to the
-dead letter with the reason ``route_key_missing`` (with the cause after ``: `` when the value cannot
-be read), once per record. A copy that the broker refuses for itself (too large, invalid) aborts
-its transaction; when the record comes again it goes to the dead letter with the reason
-``route_copy_failed: <error>`` and the others are copied, so no record stops the router. A dead
-letter that cannot be written is counted (``router_dead_letter_failures``) and the record is
-consumed all the same
-(:mod:`patternstudio.runtime.deadletter`). Dead letters are not part of the transaction: those of
-a batch are put after its commit, then flushed (at most the sink's ``flush_timeout_s``), so an
-aborted batch puts none; they are lost if the process ends between the commit and their delivery.
+**Refused records.** A time marker of a source (no value, header ``patternstudio-time``) is not an
+event: it is skipped. A record without an append time (a source topic with ``CreateTime``) is not
+copied: the order of the routed rules is that of the append times, and a time that a producer chose
+proves nothing of it. It goes to the dead letter with the reason ``source_not_append_time``, counted
+in ``router_not_append_time`` and logged once per topic. A record whose value is not a JSON object,
+or that lacks a key field of a route (a top-level field, as the engine reads ``partition_by``;
+``null`` is a value), goes to the dead letter with the reason ``route_key_missing`` (with the cause
+after ``: `` when the value cannot be read), once per record. A copy that the broker refuses for
+itself (too large, invalid) aborts its transaction; when the record comes again it goes to the dead
+letter with the reason ``route_copy_failed: <error>`` and the others are copied, so no record stops
+the router. A dead letter that cannot be written is counted (``router_dead_letter_failures``) and
+the record is consumed all the same (:mod:`patternstudio.runtime.deadletter`). Dead letters are not
+part of the transaction: those of a batch are put after its commit, then flushed (at most the sink's
+``flush_timeout_s``), so an aborted batch puts none; they are lost if the process ends between the
+commit and their delivery.
 
 **No backfill.** A route copies nothing older than itself: for each (route, source) the
 :class:`RouteTable` keeps the timestamp of the route record that first named the source, and a
@@ -142,6 +145,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_GROUP = "patternstudio-router"
 ROUTE_KEY_MISSING = "route_key_missing"
 ROUTE_COPY_FAILED = "route_copy_failed"
+ROUTE_NOT_APPEND_TIME = "source_not_append_time"
 INVALID_ROUTE_REASONS = ("signature",)
 BATCH = 500
 """Records in one transaction at most."""
@@ -151,6 +155,10 @@ COMMIT_TRIES = 10
 """Tries of one commit that fails with a retriable error; then a new producer settles it."""
 LAG_EVERY_S = 1.0
 IDLE_S = 0.1
+OWN_CONSUMER_KEYS = ("group.id", "isolation.level", "enable.auto.commit", "auto.offset.reset")
+"""Settings of the consumer that exactly once depends on: ``consumer_config`` may not change them
+(``group.id`` is ``--group``)."""
+LOG_APPEND_TIME = 2  # the timestamp type of confluent-kafka for an append time of the broker
 PROGRESS_EVERY_S = 0.2
 """How often the router writes progress records (module doc, Progress)."""
 PROGRESS_MARGIN_MS = 1000
@@ -166,6 +174,7 @@ ROUTER_METRIC_NAMES = (
     "router_dead_lettered",
     "router_dead_letter_failures",
     "router_time_markers_skipped",
+    "router_not_append_time",
     "router_older_than_route",
     "router_consumer_errors",
     "router_progress_records",
@@ -399,6 +408,13 @@ class Router:
         self._call_s = call_s
         self._transaction_timeout_ms = transaction_timeout_ms
         self._consumer_config = dict(consumer_config or {})
+        own = sorted(set(self._consumer_config) & set(OWN_CONSUMER_KEYS))
+        if own:
+            raise ValueError(
+                f"--consumer-config may not set {', '.join(own)}: the router reads read_committed, "
+                "commits its offsets only in its transactions and starts at the earliest offset "
+                "(the group is --group)"
+            )
         self._progress_every_s = progress_every_s
         self._margin_ms = progress_margin_ms
         self._wall = wall
@@ -421,6 +437,7 @@ class Router:
         self._progress_at = monotonic()
         self._lag_at = float("-inf")
         self._no_meta_logged = False
+        self._create_time_logged: set[str] = set()  # source topics without append times
         self._failing: tuple[float, str] | None = None
         """Since when transactions fail without one committed in between, and the last error."""
         self._refused: list[tuple[Record, str]] = []
@@ -580,7 +597,12 @@ class Router:
             self._recover(step, err)
             return
         for msg in records:  # in offset order within each partition
-            self._copied[(msg.topic(), msg.partition())] = (msg.timestamp()[1], msg.offset() + 1)
+            where = (msg.topic(), msg.partition())
+            kind, ts_ms = msg.timestamp()
+            if kind == LOG_APPEND_TIME and ts_ms >= 0:
+                self._copied[where] = (ts_ms, msg.offset() + 1)
+            elif where in self._copied:  # refused: its own time says nothing of what comes
+                self._copied[where] = (self._copied[where][0], msg.offset() + 1)
         self.metrics["router_copied"] += copies
         self.metrics["router_transactions"] += 1
         self._progress_at = self._monotonic()
@@ -720,6 +742,9 @@ class Router:
             return 0
         if record.is_time_marker:
             self.metrics["router_time_markers_skipped"] += 1
+            return 0
+        if not record.append_time:
+            self._not_append_time(record)
             return 0
         try:
             event, _ = decode_record(record)
@@ -873,6 +898,21 @@ class Router:
         self._rewind_needed = False
         return True
 
+    def _not_append_time(self, record: Record) -> None:
+        """A source record timed by its producer: its time says nothing of the order in which the
+        sources were written, so no routed rule may run on it (module doc, Refused records)."""
+        self.metrics["router_not_append_time"] += 1
+        if record.topic not in self._create_time_logged:
+            self._create_time_logged.add(record.topic)
+            logger.warning(
+                "source topic %r has records without an append time: they are not copied but "
+                "dead-lettered (%s); set message.timestamp.type=LogAppendTime on it "
+                "(logged once per topic; metric router_not_append_time)",
+                record.topic,
+                ROUTE_NOT_APPEND_TIME,
+            )
+        self._dead(record, ROUTE_NOT_APPEND_TIME)
+
     def _dead(self, record: Record, reason: str) -> None:
         """Kept until the transaction of the batch is committed (:meth:`_put_refused`)."""
         self._refused.append((record, reason))
@@ -959,7 +999,7 @@ def _record(msg: Any) -> Record:
         msg.key(),
         msg.value() or b"",
         ts_ms,
-        append_time=kind == 2,
+        append_time=kind == LOG_APPEND_TIME and ts_ms >= 0,
         headers=headers,
         headers_unreadable=unreadable,
     )
