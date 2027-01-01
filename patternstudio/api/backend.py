@@ -172,8 +172,17 @@ class Backend(Protocol):
         """Remove a rule (no-op when unknown); raises :class:`BackendError`."""
         ...
 
-    def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
+    def ingest(
+        self,
+        stream: str,
+        events: Sequence[dict[str, Any]],
+        event_ids: Sequence[tuple[str, int]] | None = None,
+    ) -> IngestResult:
         """Offer events already validated by :mod:`patternstudio.api.ingest`.
+
+        ``event_ids``: with an ``Idempotency-Key``, the id ``(key, position)`` of each event
+        (:mod:`patternstudio.runtime.event_dedup`); an event whose id was stored within the
+        window must count once. Only passed when there is a key.
 
         The indexes of ``rejected`` and ``failed`` refer to ``events``. Raises
         :class:`BackendError` when no event was confirmed."""

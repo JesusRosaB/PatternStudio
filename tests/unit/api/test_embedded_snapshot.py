@@ -466,3 +466,59 @@ def test_a_rule_changed_and_changed_back_then_a_crash_does_not_get_its_old_state
     assert logged(alert_log) == []
     second.stop()
     first.stop()
+
+
+# ------------------------------------------------------------------ resent events (R25)
+def test_the_seen_ids_ride_the_snapshot_and_a_broken_field_keeps_the_engine_state(
+    fake_clock: ManualClock, db: Path, opened: list[Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    first, _, snapshots = backend_on(db, fake_clock, opened, pair("seq"))
+    first.start()
+    first.ingest("default", [{"t": "a", "k": 1}], event_ids=[("key1", 0)])
+    first.stop()
+    (written,) = snapshots.writes
+    data = json.loads(zlib.decompress(written.data))
+    assert data["event_dedup"] == {"keys": [["key1", 1_000_000, [[0, 1]], False]]}
+    # a resend after the restart counts once, and the open sequence is back
+    second, alert_log, _ = backend_on(db, fake_clock, opened, pair("seq"))
+    second.start()
+    second.ingest("default", [{"t": "a", "k": 1}], event_ids=[("key1", 0)])
+    assert second.info()["event_repeats_dropped"] == 1
+    second.ingest("default", [{"t": "b", "k": 1}])
+    second.stop()
+    assert [a["rule_id"] for a in logged(alert_log)] == ["seq"]
+    # a field that cannot be read loses the seen ids only, and says so without the ids
+    data = json.loads(zlib.decompress(snapshots.read().data))  # type: ignore[union-attr]
+    data["event_dedup"] = {"keys": [["SECRET-KEY", "x", [], False]]}
+    blob = zlib.compress(json.dumps(data).encode())
+    snapshots.write(EngineSnapshot(written.rule_versions, blob, written.written_ms))
+    third, _, _ = backend_on(db, fake_clock, opened, pair("seq"))
+    with caplog.at_level(logging.INFO, "patternstudio.api"):
+        third.start()
+    third.ingest("default", [{"t": "a", "k": 1}], event_ids=[("key1", 0)])
+    assert third.info()["event_repeats_dropped"] == 0
+    third.stop()
+    (record,) = [r for r in caplog.records if "resent events" in r.getMessage()]
+    assert record.levelname == "ERROR" and "SECRET" not in record.getMessage()
+    assert any("restored" in r.getMessage() for r in caplog.records)  # the engine state was
+
+
+def test_a_snapshot_without_seen_ids_restores_as_before(
+    fake_clock: ManualClock, db: Path, opened: list[Any]
+) -> None:
+    """A snapshot of 2.1 has no ``event_dedup``: the engine state comes back, no id is seen."""
+    first, _, snapshots = backend_on(db, fake_clock, opened, pair("seq"))
+    first.start()
+    first.ingest("default", [{"t": "a", "k": 1}], event_ids=[("key1", 0)])
+    first.stop()
+    (written,) = snapshots.writes
+    data = json.loads(zlib.decompress(written.data))
+    del data["event_dedup"]
+    blob = zlib.compress(json.dumps(data).encode())
+    snapshots.write(EngineSnapshot(written.rule_versions, blob, written.written_ms))
+    second, alert_log, _ = backend_on(db, fake_clock, opened, pair("seq"))
+    second.start()
+    second.ingest("default", [{"t": "b", "k": 1}], event_ids=[("key1", 0)])
+    second.stop()
+    assert [a["rule_id"] for a in logged(alert_log)] == ["seq"]
+    assert second.info()["event_repeats_dropped"] == 0

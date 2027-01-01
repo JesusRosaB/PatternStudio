@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import pickle
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -315,9 +316,9 @@ def test_ingest_partial_failure_reports_what_was_accepted(sleeps: Sleeps) -> Non
         return json_response(202, {"accepted": n, "rejected": [{"index": 1, "reason": "r"}]})
 
     with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
-        c.ingest([{"t": i} for i in range(10)])
+        c.ingest([{"t": i} for i in range(10)], retry_events=False)
     e = exc.value
-    assert (e.accepted, e.failed_from, posts) == (6, 6, 3)  # the POST is never retried
+    assert (e.accepted, e.failed_from, posts) == (6, 6, 3)  # the POST is not retried
     assert [r["index"] for r in e.rejected] == [1, 4]
     assert isinstance(e.cause, ApiClientError) and e.cause.status == 503
     assert sleeps.calls == []
@@ -578,7 +579,7 @@ def test_retry_get_on_503_but_not_post_events(sleeps: Sleeps) -> None:
                 call()
             assert len(calls) == before + 1
         with pytest.raises(IngestError):
-            c.ingest([{"t": 1}])
+            c.ingest([{"t": 1}], retry_events=False)
         assert calls.count(("POST", "/v2/events")) == 1
 
 
@@ -943,7 +944,7 @@ CALLS: dict[str, Callable[[Client], Any]] = {
     "DELETE": lambda c: c.rules.delete("r1"),
     "POST rule": lambda c: c.rules.create(v2("r1")),
     "POST ai": lambda c: c.ai_generate("x"),
-    "POST events": lambda c: c.ingest([{"t": 1}]),
+    "POST events": lambda c: c.ingest([{"t": 1}], retry_events=False),
     "stream": lambda c: next(c.stream_alerts(reconnect=False)),
     "POST dry-run": lambda c: c.dry_run(v2("r1"), [{"t": 1}]),
     "POST enable": lambda c: c.rules.enable("r1"),
@@ -1025,8 +1026,8 @@ def test_timeout_502_and_503_go_to_the_next_address_only_for_get_put_delete(
     name: str, kind: str, sleeps: Sleeps
 ) -> None:
     """Task 44: "Server disconnected without sending a response" (both sides keep an idle connection
-    for 5 s) is no proof that nothing was done, so a POST, events included, is not sent again: POST
-    /v2/events has no idempotency key. ``retry_events=True`` sends events again (test below)."""
+    for 5 s) is no proof that nothing was done, so a POST, events included, is not sent again.
+    ``retry_events=True`` (the default) sends events again with their Idempotency-Key (below)."""
     hosts: list[tuple[str, str]] = []
     inner = failing(kind)
 
@@ -1058,31 +1059,37 @@ def late(*indexes: int) -> list[dict[str, Any]]:
     return [{"index": i, "reason": "not confirmed by the broker in time"} for i in indexes]
 
 
-def test_events_are_sent_again_only_with_retry_events_and_only_the_failed_ones(
+KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def test_events_are_sent_again_with_retry_events_as_the_whole_batch_with_its_key(
     sleeps: Sleeps,
 ) -> None:
-    sent: list[tuple[str, list[int]]] = []
+    sent: list[tuple[str, list[int], str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         health = health_or(request)
         if health is not None:
             return health
         events = [e["n"] for e in json.loads(request.content)["events"]]
-        sent.append((request.url.host, events))
-        if len(events) == 5:
-            bad = [{"index": 4, "reason": "invalid"}]
+        key = request.headers.get("Idempotency-Key")
+        sent.append((request.url.host, events, key))
+        bad = [{"index": 4, "reason": "invalid"}]
+        if len(sent) == 1:
             return events_answer(2, sorted(late(1, 3) + bad, key=lambda r: r["index"]), [1, 3])
-        return events_answer(len(events), [], [])
+        return events_answer(4, bad, [])  # 0 and 2 again: the server counts them once
 
     events = [{"n": n} for n in range(5)]
     with multi_client(handler, sleeps) as c:
-        out = c.ingest(events)
-        assert sent == [("a.test", [0, 1, 2, 3, 4])]
+        out = c.ingest(events, retry_events=False)
+        assert sent == [("a.test", [0, 1, 2, 3, 4], None)]  # once, and without a key
         assert out["failed"] == [1, 3] and [r["index"] for r in out["rejected"]] == [1, 3, 4]
         assert out["accepted"] == 2 and out["warnings"] == []
         sent.clear()
-        out = c.ingest(events, retry_events=True)
-    assert sent == [("a.test", [0, 1, 2, 3, 4]), ("a.test", [1, 3])]  # a 202: it stays
+        out = c.ingest(events)  # retry_events=True is the default
+    (key,) = {k for _, _, k in sent}
+    assert key is not None and KEY_RE.fullmatch(key)
+    assert [(h, e) for h, e, _ in sent] == [("a.test", [0, 1, 2, 3, 4])] * 2  # a 202: it stays
     assert out == {
         "accepted": 4,
         "rejected": [{"index": 4, "reason": "invalid"}],
@@ -1091,17 +1098,17 @@ def test_events_are_sent_again_only_with_retry_events_and_only_the_failed_ones(
     }
 
 
-def test_retry_events_after_a_503_sends_the_failed_ones_and_after_a_timeout_all(
+def test_retry_events_after_a_503_and_a_timeout_sends_the_whole_batch_elsewhere(
     sleeps: Sleeps,
 ) -> None:
-    sent: list[tuple[str, list[int]]] = []
+    sent: list[tuple[str, list[int], str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         health = health_or(request)
         if health is not None:
             return health
         events = [e["n"] for e in json.loads(request.content)["events"]]
-        sent.append((request.url.host, events))
+        sent.append((request.url.host, events, request.headers.get("Idempotency-Key")))
         if request.url.host == "a.test":
             body = {
                 "error": {
@@ -1111,15 +1118,153 @@ def test_retry_events_after_a_503_sends_the_failed_ones_and_after_a_timeout_all(
                 }
             }
             return json_response(503, body)
-        if request.url.host == "b.test" and len(events) == 2:
+        if request.url.host == "b.test":
             raise httpx.ReadTimeout("slow", request=request)
         return events_answer(len(events), [], [])
 
     with multi_client(handler, sleeps) as c:
         out = c.ingest([{"n": n} for n in range(3)], retry_events=True)
-    assert sent == [("a.test", [0, 1, 2]), ("b.test", [0, 2]), ("c.test", [0, 2])]
-    assert out["accepted"] == 2 and out["failed"] == []
-    assert [r["index"] for r in out["rejected"]] == [1]  # the 503 gave no reason for it
+    assert [(h, e) for h, e, _ in sent] == [(h, [0, 1, 2]) for h in ("a.test", "b.test", "c.test")]
+    assert len({k for _, _, k in sent}) == 1 and len(sleeps.calls) == 2
+    assert out == {"accepted": 3, "rejected": [], "failed": [], "warnings": []}
+
+
+def test_sdk_retries_with_the_same_key(sleeps: Sleeps) -> None:
+    """A timeout, a 503, then a 202: three tries of one batch, with one key and the same body."""
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        sent.append(request)
+        if len(sent) == 1:
+            raise httpx.ReadTimeout("slow", request=request)
+        if len(sent) == 2:
+            return json_response(503, err_body("backend_unavailable"))
+        n = len(json.loads(request.content)["events"])
+        return events_answer(n, [], [])
+
+    with mock_client(handler, sleeps) as c:
+        out = c.ingest([{"n": n} for n in range(4)])
+    assert len({r.headers["Idempotency-Key"] for r in sent}) == 1 and len(sent) == 3
+    assert len({r.content for r in sent}) == 1  # the same batch in the same order
+    assert out["accepted"] == 4 and len(sleeps.calls) == 2
+
+
+def test_sdk_retries_a_502_and_a_lost_connection_but_not_a_4xx(sleeps: Sleeps) -> None:
+    answers: list[Any] = [
+        json_response(502, err_body("bad_gateway")),
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
+        None,
+    ]
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        sent.append(request)
+        answer = answers.pop(0) if answers else json_response(409, err_body("conflict"))
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            return json_response(422, err_body("validation_error"))
+        return answer
+
+    with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
+        c.ingest([{"n": 1}])
+    assert len(sent) == 3 and exc.value.cause.status == 422  # a 4xx is not tried again
+
+
+def test_sdk_uses_a_fresh_key_per_batch(sleeps: Sleeps) -> None:
+    keys: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/health":
+            limits = {"max_ingest_batch": 2, "max_body_bytes": 1_000_000}
+            return json_response(200, {"status": "ok", "version": "x", "limits": limits})
+        keys.append(request.headers["Idempotency-Key"])
+        n = len(json.loads(request.content)["events"])
+        return events_answer(n, [], [])
+
+    with mock_client(handler, sleeps) as c:
+        assert c.ingest([{"n": n} for n in range(5)])["accepted"] == 5
+        c.ingest([{"n": 0}])
+    assert len(keys) == 4 and len(set(keys)) == 4
+    assert all(KEY_RE.fullmatch(k) for k in keys)
+
+
+def test_sdk_without_retries(sleeps: Sleeps) -> None:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        sent.append(request)
+        return json_response(503, err_body("backend_unavailable"))
+
+    with mock_client(handler, sleeps) as c, pytest.raises(IngestError):
+        c.ingest([{"n": 1}], retry_events=False)
+    assert len(sent) == 1 and "Idempotency-Key" not in sent[0].headers
+    assert sleeps.calls == []
+
+
+class Clock:
+    """A monotonic clock that the pauses and the requests move."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.pauses: list[float] = []
+
+    def sleep(self, s: float) -> None:
+        self.pauses.append(s)
+        self.now += s
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_sdk_stops_at_its_deadline() -> None:
+    clock = Clock()
+    sent: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        sent.append(clock.now)
+        clock.now += 1.0  # each try takes a second
+        return json_response(503, err_body("backend_unavailable"))
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    start = clock.now
+    with (
+        Client(
+            "http://api.test",
+            TOKEN,
+            http=http,
+            sleep=clock.sleep,
+            monotonic=clock,
+            max_attempts=3,
+            backoff_s=0.5,
+            max_backoff_s=4.0,
+        ) as c,
+        pytest.raises(IngestError) as exc,
+    ):
+        c.ingest([{"n": 1}], deadline_s=30.0)
+    assert exc.value.cause.status == 503
+    assert len(sent) > 3  # the deadline, not max_attempts, bounds the tries
+    assert all(t < start + 30.0 for t in sent)  # no try starts after it
+    assert clock.now <= start + 30.0 + 1.0  # no pause goes past it either
+    assert max(clock.pauses) <= 4.0 and clock.pauses[1] > clock.pauses[0] * 0.5
+
+
+@pytest.mark.parametrize("bad", [0, -1.0, float("inf"), float("nan")])
+def test_a_bad_deadline_is_refused(bad: float, sleeps: Sleeps) -> None:
+    with mock_client(ok_answer, sleeps) as c, pytest.raises(ValueError):
+        c.ingest([{"n": 1}], deadline_s=bad)
 
 
 def test_ingest_error_lists_the_failed_positions(sleeps: Sleeps) -> None:
@@ -1139,7 +1284,7 @@ def test_ingest_error_lists_the_failed_positions(sleeps: Sleeps) -> None:
         return json_response(503, body)
 
     with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
-        c.ingest([{"t": i} for i in range(6)])
+        c.ingest([{"t": i} for i in range(6)], retry_events=False)
     e = exc.value
     assert (e.accepted, e.failed_from, e.failed, posts) == (2, 3, [1, 3, 5], 2)
     assert e.cause.status == 503

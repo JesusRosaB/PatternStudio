@@ -10,8 +10,9 @@ Safety rules of this module:
   was sent) moves any call to the next address. After a timeout, another broken connection, 502
   or 503 only GET/HEAD/PUT/DELETE go on at the next address, with bounded exponential backoff
   between rounds. POSTs (ai-generate, create, dry-run, ...) are sent once. Events are sent again
-  only with ``retry_events=True``, and then only those the server did not store or whose fate is
-  unknown. A 429 raises :class:`RateLimited` and is never retried.
+  with ``retry_events=True`` (the default): the whole batch, in the same order, with the same
+  ``Idempotency-Key``, so that the server counts the events it stored already once. A 429 raises
+  :class:`RateLimited` and is never retried.
 * A client may be shared between threads: the address in use and the config position are
   guarded by a lock.
 """
@@ -19,10 +20,12 @@ Safety rules of this module:
 from __future__ import annotations
 
 import json
+import math
 import random
 import ssl
 import threading
 import time
+import uuid
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
@@ -50,6 +53,7 @@ RETRY_STATUSES = frozenset({502, 503})
 # the connection was not made, so nothing of the request was sent
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
 CONFIG_POSITION = "PatternStudio-Config-Position"
+IDEMPOTENCY_KEY = "Idempotency-Key"
 STALE = "PatternStudio-Stale"
 MAX_POSITION = 2**63 - 1  # what the server accepts in the header
 STALE_ASKED = 2  # at most so many other addresses are asked for a fresh answer
@@ -204,8 +208,8 @@ class Client:
     by default). ``verify``: ``False``, the path of a CA file (for instance the ``ca.pem`` of a
     private CA) or an ``ssl.SSLContext``; default: the system's CAs.
     ``max_attempts``: rounds over the addresses of an idempotent call, and tries of a batch of
-    events with ``retry_events=True`` (1 = no retries). ``sleep``: replaces ``time.sleep``
-    (tests).
+    events with ``retry_events=True`` without ``deadline_s`` (1 = no retries). ``sleep`` and
+    ``monotonic``: replace ``time.sleep`` and ``time.monotonic`` (tests).
     """
 
     def __init__(
@@ -220,6 +224,7 @@ class Client:
         backoff_s: float = 0.25,
         max_backoff_s: float = 10.0,
         sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._bases = _addresses(base_url)
         printable = isinstance(token, str) and token.isascii() and token.isprintable()
@@ -245,6 +250,7 @@ class Client:
         self._backoff_s = backoff_s
         self._max_backoff_s = max_backoff_s
         self._sleep = sleep
+        self._monotonic = monotonic
         self._lock = threading.Lock()
         self._current = 0  # index in ``_bases`` of the address in use
         self._position: int | None = None
@@ -379,6 +385,7 @@ class Client:
         body: Any = None,
         retry: bool | None = None,
         unknown: list[bool] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> tuple[httpx.Response, bool]:
         """The answer, and whether an earlier try of this call may have been carried out.
 
@@ -408,7 +415,7 @@ class Client:
             sent = self.config_position
 
             for _ in range(count):
-                kwargs = self._build(index, method, path, params, body)
+                kwargs = self._build(index, method, path, params, body, headers)
                 try:
                     response = self._http.request(**kwargs)
                 except NOT_SENT as exc:
@@ -622,23 +629,36 @@ class Client:
         return self._limits
 
     def ingest(
-        self, events: Iterable[JsonDict], stream: str = "default", *, retry_events: bool = False
+        self,
+        events: Iterable[JsonDict],
+        stream: str = "default",
+        *,
+        retry_events: bool = True,
+        deadline_s: float | None = None,
     ) -> JsonDict:
         """Send events in as many batches as the server limits need (read once from
         ``/v2/health``). Returns ``{"accepted": n, "rejected": [{"index", "reason"}], "failed":
         [index], "warnings": [text]}`` with indexes relative to ``events``. ``failed`` lists those
         of ``rejected`` that were valid but not stored: send them again.
 
-        Without ``retry_events`` each batch is sent once (to the next address only if the
-        connection was refused). If a batch fails, :class:`IngestError` tells how many events were
-        accepted before and where the failing batch starts; nothing is dropped silently.
+        With ``retry_events=True`` (the default) each batch gets a fresh ``Idempotency-Key``, and
+        after a timeout, a broken connection, 502 or 503, or a 202 with ``failed``, the whole batch
+        is sent again, in the same order and with the same key, at the next address after a
+        failure: the server counts the events that it stored already once, within 10 minutes. The
+        answer of the last try counts for the batch. Tries stop after ``max_attempts``, or, with
+        ``deadline_s``, once no further try could start within ``deadline_s`` seconds of the call
+        (then ``max_attempts`` does not count); the pause between tries grows from ``backoff_s``
+        up to ``max_backoff_s``. A server older than 3.0 ignores the key, and stores the events of
+        a resend again.
 
-        With ``retry_events=True`` a batch is tried up to ``max_attempts`` times, at the next
-        address after a timeout, a broken connection, 502 or 503: then the events of ``failed``
-        (of a 202, or of ``details.failed`` of a 503) are sent again, or all of the batch when the
-        answer did not say which. **Events can be stored twice** that way: deduplicate them, or
-        the alerts by ``match_id``.
+        With ``retry_events=False`` each batch is sent once, without a key (to the next address
+        only if the connection was refused). If a batch fails, :class:`IngestError` tells how many
+        events were accepted before and where the failing batch starts; nothing is dropped
+        silently.
         """
+        if deadline_s is not None and not (math.isfinite(deadline_s) and deadline_s > 0):
+            raise ValueError("deadline_s must be a finite number > 0")
+        ends_at = None if deadline_s is None else self._monotonic() + deadline_s
         max_batch, max_body = self._server_limits()
         budget = max_body - BODY_OVERHEAD_BYTES - len(stream)
         accepted = 0
@@ -649,58 +669,66 @@ class Client:
         size = 0
         start = 0  # index of the first event of ``chunk``
 
+        def pause(attempt: int, retry_after: float | None) -> bool:
+            """Wait before the next try of a batch; false when there is none."""
+            if not retry_events:
+                return False
+            delay = self._delay(attempt, retry_after)
+            if ends_at is None:
+                if attempt >= self._max_attempts - 1:
+                    return False
+            elif self._monotonic() + delay >= ends_at:
+                return False
+            self._sleep(delay)
+            return True
+
         def flush() -> None:
             nonlocal accepted, chunk, size, start
-            tries = self._max_attempts if retry_events else 1
-            pending = list(range(len(chunk)))  # positions in ``chunk`` of the events to send
-            decided: dict[int, JsonDict] = {}  # position in ``chunk`` -> its rejection
-
-            def give_up(exc: ApiClientError, known: list[int]) -> IngestError:
-                gone = sorted(decided.values(), key=lambda r: int(r["index"]))
-                return IngestError(
-                    exc,
-                    accepted=accepted,
-                    rejected=rejected + gone,
-                    failed_from=start,
-                    failed=failed + known,
-                )
-
-            for attempt in range(tries):
-                last = attempt == tries - 1
-                body = {"stream": stream, "events": [chunk[p] for p in pending]}
+            everything = list(range(len(chunk)))
+            headers = {IDEMPOTENCY_KEY: uuid.uuid4().hex} if retry_events else None
+            body = {"stream": stream, "events": chunk}
+            attempt = 0
+            while True:
                 retry_after: float | None = None
                 try:
-                    response, _ = self._call("POST", "/v2/events", body=body, retry=False)
+                    response, _ = self._call(
+                        "POST", "/v2/events", body=body, retry=False, headers=headers
+                    )
                     retry_after = _retry_after(response)
-                    out, done, refused, again_ = self._ingested(self._decode(response), pending)
+                    out, done, refused, again = self._ingested(self._decode(response), everything)
                 except ApiClientError as exc:
-                    again = _failed_of(exc, len(pending))
-                    if again is not None:
-                        for j in sorted(set(range(len(pending))) - set(again)):
-                            p = pending[j]
-                            decided[p] = {"index": start + p, "reason": NO_REASON}
-                        pending = [pending[j] for j in again]
                     unsure = isinstance(exc, ApiConnectionError) or exc.status in RETRY_STATUSES
-                    if retry_events and unsure and not last and pending:
-                        self._sleep(self._delay(attempt, retry_after))
+                    if unsure and pause(attempt, retry_after):
+                        attempt += 1
                         continue
-                    known = [] if again is None else [start + p for p in pending]
-                    raise give_up(exc, known) from exc
+                    named = _failed_of(exc, len(chunk))
+                    # after a 503 that names the events to send again, the others have no reason
+                    gone = [
+                        {"index": start + p, "reason": NO_REASON}
+                        for p in everything
+                        if named is not None and p not in named
+                    ]
+                    raise IngestError(
+                        exc,
+                        accepted=accepted,
+                        rejected=rejected + gone,
+                        failed_from=start,
+                        failed=failed + [start + p for p in named or ()],
+                    ) from exc
+                if again and pause(attempt, retry_after):
+                    attempt += 1
+                    continue
                 accepted += done
                 for text in out.get("warnings") or []:
                     if text not in warnings:
                         warnings.append(text)
-                for p, r in refused:
-                    decided[p] = {**r, "index": start + p}
-                if again_ and retry_events and not last:
-                    for p in again_:
-                        decided.pop(p, None)
-                    pending = again_
-                    self._sleep(self._delay(attempt, retry_after))
-                    continue
-                failed.extend(start + p for p in again_)
+                rejected.extend(
+                    sorted(
+                        ({**r, "index": start + p} for p, r in refused), key=lambda r: r["index"]
+                    )
+                )
+                failed.extend(start + p for p in again)
                 break
-            rejected.extend(sorted(decided.values(), key=lambda r: int(r["index"])))
             start += len(chunk)
             chunk, size = [], 0
 

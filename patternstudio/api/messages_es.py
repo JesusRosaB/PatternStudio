@@ -219,6 +219,7 @@ ES = {
     "the dry-run failed": "La prueba falló.",
     "dry-run exceeded {s} seconds": "La prueba tardó más de {s} segundos.",
     "the backend could not accept the events": "El servidor no puede recibir eventos ahora.",
+    "the Idempotency-Key header must have 1 to 128 characters: letters A-Z and a-z, digits and _ . : -": "La cabecera Idempotency-Key debe tener de 1 a 128 caracteres: letras de la A a la Z (mayúsculas o minúsculas), cifras y _ . : -",
     "too many ingestion requests are waiting; nothing was stored": "Hay demasiados envíos de eventos en espera; no se guardó nada.",
     "too many bytes of events are waiting; nothing was stored": "Hay demasiados bytes de eventos en espera; no se guardó nada.",
     "the server has no permission to read the alerts in Kafka; its log says which one is missing": "El servidor no tiene permiso para leer las alertas en Kafka. Su registro dice cuál falta.",

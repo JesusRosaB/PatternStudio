@@ -17,6 +17,8 @@ from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.kafka_backend import KafkaBackend
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.clock import ManualClock
+from patternstudio.runtime.event_dedup import EVENT_ID_HEADER, parse_event_id
+from patternstudio.runtime.streams import STREAM_HEADER
 
 from .conftest import TOKEN
 from .fake_kafka import MSG_TIMED_OUT, Cluster
@@ -367,3 +369,215 @@ def test_concurrent_requests_no_exception_no_deadlock(c: TestClient) -> None:
         t.join(20)
     assert not any(t.is_alive() for t in threads)
     assert bad == []
+
+
+# ------------------------------------------------------------------ Idempotency-Key (R25)
+def keyed(c: TestClient, key: str, *events: Any, path: str = "/v2/events") -> Any:
+    body: Any = {"events": list(events)} if path == "/v2/events" else events[0]
+    return c.post(path, json=body, headers={"Idempotency-Key": key})
+
+
+class Recorder:
+    """The positions (field ``n``) of the events that reached the engine of ``backend``."""
+
+    def __init__(
+        self,
+        backend: EmbeddedBackend,
+        monkeypatch: pytest.MonkeyPatch,
+        after: Any = None,
+    ) -> None:
+        self.saw: list[Any] = []
+        engine = backend._engine
+        on_event = engine.on_event
+
+        def record(event: dict[str, Any], *args: Any, **kw: Any) -> Any:
+            self.saw.append(event.get("n"))
+            try:
+                return on_event(event, *args, **kw)
+            finally:
+                if after is not None:
+                    after(len(self.saw))
+
+        monkeypatch.setattr(engine, "on_event", record)
+
+
+@pytest.mark.parametrize(
+    "key, ok",
+    [("a" * 128, True), ("a" * 129, False), ("", False), ("a b", False), ("k:1.2_3-x", True)],
+)
+def test_key_syntax(key: str, ok: bool) -> None:
+    cluster = Cluster()
+    with mk(on_kafka(cluster, shared=False)) as c:
+        for path in ("/v2/events", "/v2/events/default"):
+            r = keyed(c, key, {"t": 1}, path=path)
+            if ok:
+                assert r.status_code == 202 and r.json()["idempotency_key"] == key
+            else:
+                assert r.status_code == 422 and code(r) == "invalid_idempotency_key", r.text
+                spanish = c.post(
+                    path,
+                    json={"events": [{}]} if path == "/v2/events" else {},
+                    headers={"Idempotency-Key": key, "Accept-Language": "es"},
+                )
+                assert "Idempotency-Key" in spanish.json()["error"]["message"]
+                assert spanish.json()["error"]["message"] != r.json()["error"]["message"]
+    assert len(cluster.topic("ev")) == (2 if ok else 0)  # a refused key stores nothing
+
+
+@pytest.mark.parametrize("key", ["a/b", "ñ", "a\tb"])
+def test_key_with_a_character_outside_the_set_is_refused(key: str) -> None:
+    with mk(on_kafka(Cluster(), shared=False)) as c:
+        r = c.post(
+            "/v2/events",
+            json={"events": [{}]},
+            headers={"Idempotency-Key": key.encode()},
+        )
+    assert r.status_code == 422 and code(r) == "invalid_idempotency_key"
+
+
+def event_ids(cluster: Cluster) -> list[str | None]:
+    return [
+        next((v.decode() for k, v in headers if k == EVENT_ID_HEADER and v is not None), None)
+        for headers in cluster.headers
+    ]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_key_is_echoed_and_headers_carry_positions(shared: bool) -> None:
+    cluster = Cluster()
+    with mk(on_kafka(cluster, shared=shared)) as c:
+        r = keyed(c, "k1", {"t": 1}, {"t": 2}, {"t": 3})
+        body = r.json()
+        headers = event_ids(cluster)
+        assert body["idempotency_key"] == "k1" and headers == ["k1/0", "k1/1", "k1/2"]
+        assert body["accepted"] == 3
+        if shared:
+            assert all((STREAM_HEADER, b"default") in h for h in cluster.headers)
+        # the position is the index in the request, also when the API refused an event before it
+        cluster.headers.clear()
+        assert keyed(c, "k2", {"t": 1}, 5, {"t": 3}).json()["accepted"] == 2
+        assert event_ids(cluster) == ["k2/0", "k2/2"]
+        cluster.headers.clear()
+        keyed(c, "k3", {"t": 1}, path="/v2/events/default")
+        assert event_ids(cluster) == ["k3/0"]
+
+
+def test_without_a_key_there_is_no_header_and_no_echo() -> None:
+    cluster = Cluster()
+    with mk(on_kafka(cluster, shared=False)) as c:
+        out = send(c, {"t": 1}, {"t": 2})
+        one = c.post("/v2/events/default", json={"t": 3}).json()
+    assert "idempotency_key" not in out and "idempotency_key" not in one
+    assert cluster.headers == [()] * 3
+
+
+def test_the_kafka_backend_writes_the_ids_it_is_given() -> None:
+    cluster = Cluster()
+    backend = on_kafka(cluster, shared=False)
+    events = [{"t": n} for n in range(4)]
+    backend.ingest("default", events, event_ids=[("k", n) for n in range(4)])
+    assert event_ids(cluster) == [f"k/{n}" for n in range(4)]
+    assert [parse_event_id(h[0][1] or b"") for h in cluster.headers] == [("k", n) for n in range(4)]
+
+
+def test_one_server_counts_a_resent_batch_once() -> None:
+    backend = EmbeddedBackend()
+    with mk(backend) as c:
+        put(c, threshold())
+        for _ in range(3):
+            r = keyed(c, "b1", {"t": 10}, {"t": 31})
+            assert r.status_code == 202 and r.json()["accepted"] == 2, r.text
+        alerts_ = len(alerts(c))
+        assert alerts_ == 1
+        # another key is another batch; no key is the behaviour of 2.1: each one counts
+        keyed(c, "b2", {"t": 10}, {"t": 31})
+        send(c, {"t": 31})
+        send(c, {"t": 31})
+        assert len(alerts(c)) == 4
+        keyed(c, "b3", {"t": 31}, path="/v2/events/default")
+        keyed(c, "b3", {"t": 31}, path="/v2/events/default")
+        assert len(alerts(c)) == 5
+    info = backend.info()
+    assert info["event_repeats_dropped"] == 5 and info["event_dedup_keys_shed"] == 0
+
+
+def test_partly_stored_batch_sent_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first try stored 0 and 1 and ran out of time before 2: the key alone must not keep 2
+    out of the engine when the batch is sent again."""
+    late = False
+
+    def saw(count: int) -> None:
+        nonlocal late
+        late = count == 2  # the budget is over after the second event
+
+    backend = EmbeddedBackend(monotonic=lambda: 100.0 if late else 0.0, ingest_budget_s=5.0)
+    recorder = Recorder(backend, monkeypatch, saw)
+    batch = [{"n": n} for n in range(3)]
+    with mk(backend) as c:
+        first = keyed(c, "p", *batch).json()
+        assert (first["accepted"], first["failed"]) == (2, [2])
+        late = False
+        again = keyed(c, "p", *batch).json()
+    engine_saw = recorder.saw
+    assert engine_saw == [0, 1, 2]
+    assert (again["accepted"], again["failed"]) == (3, [])
+
+
+def test_the_same_key_at_once_from_many_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = EmbeddedBackend()
+    recorder = Recorder(backend, monkeypatch)
+    batch = [{"n": n} for n in range(40)]  # several chunks of the engine lock
+    with mk(backend) as c:
+        results: list[Any] = []
+
+        def post() -> None:
+            results.append(keyed(c, "same", *batch))
+
+        threads = [threading.Thread(target=post) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+    assert [r.status_code for r in results] == [202] * 6
+    assert sorted(recorder.saw) == list(range(40))  # each position once, whoever sent it
+
+
+def test_key_after_the_window_counts_again_at_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = ManualClock(1_000_000)
+    backend = EmbeddedBackend(clock=clock)
+    recorder = Recorder(backend, monkeypatch)
+    with mk(backend) as c:
+        keyed(c, "w", {"n": 0})
+        clock.advance(600_000)
+        keyed(c, "w", {"n": 0})
+        clock.advance(600_001)
+        keyed(c, "w", {"n": 0})
+    assert recorder.saw == [0, 0]
+
+
+def test_the_bound_of_the_server_sheds_and_is_counted(caplog: pytest.LogCaptureFixture) -> None:
+    backend = EmbeddedBackend(event_dedup_max_keys=2)
+    with mk(backend) as c:
+        for key in ("a", "b", "c"):
+            keyed(c, key, {"t": 1})
+        text = c.get("/v2/metrics").text
+    assert backend.info()["event_dedup_keys_shed"] == 1
+    assert "\npatternstudio_event_dedup_keys_shed_total 1\n" in text
+    assert "\npatternstudio_event_repeats_dropped_total 0\n" in text
+    assert "event_dedup_shedding" in caplog.text
+
+
+def test_a_resent_batch_after_a_restart_of_one_server_counts_once(tmp_path: Path) -> None:
+    db = tmp_path / "one.db"
+
+    def app() -> TestClient:
+        return mk(db_path=str(db))
+
+    with app() as c:
+        put(c, threshold())
+        assert keyed(c, "r1", {"t": 31}).status_code == 202
+    with app() as c:
+        assert keyed(c, "r1", {"t": 31}).json()["accepted"] == 1
+        c.app.state.backend.flush()  # type: ignore[attr-defined]
+        found = alerts(c)
+    assert len(found) == 1

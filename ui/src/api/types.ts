@@ -63,7 +63,9 @@ export interface paths {
          *
          *     With a config topic an id is valid on every instance, and alerts that are no longer in
          *     memory are read from Kafka. ``gap`` then has a ``cursor`` in place of ``oldest_seq``: the
-         *     id from which the stream goes on. A frame with only an ``id`` moves the position.
+         *     id from which the stream goes on. A frame with only an ``id`` moves the position. An
+         *     alert whose ``match_id`` came before, with a ``ts_ms`` within ``ALERT_DEDUP_WINDOW_S`` of
+         *     its own, is a repeat and not sent.
          */
         get: operations["stream_alerts_v2_alerts_stream_get"];
         put?: never;
@@ -107,6 +109,8 @@ export interface paths {
          *     ``failed`` lists those of ``rejected`` that are worth sending again: valid events whose
          *     storage failed or is unknown. The others would be rejected again. ``warnings`` is empty
          *     unless the server takes several streams and this one is not among the registered ones.
+         *     With ``Idempotency-Key``, send the whole batch again after a failure, in the same order
+         *     with the same key; ``idempotency_key`` echoes it.
          */
         post: operations["ingest_batch_v2_events_post"];
         delete?: never;
@@ -126,7 +130,8 @@ export interface paths {
         put?: never;
         /**
          * Ingest One
-         * @description Ingest one event: the body is the event object itself.
+         * @description Ingest one event: the body is the event object itself. ``Idempotency-Key`` as for a
+         *     batch: the event is at index 0.
          */
         post: operations["ingest_one_v2_events__stream__post"];
         delete?: never;
@@ -764,6 +769,8 @@ export interface components {
             accepted: number;
             /** Failed */
             failed: number[];
+            /** Idempotency Key */
+            idempotency_key?: string;
             /** Rejected */
             rejected: components["schemas"]["Rejection"][];
             /** Warnings */
@@ -1574,7 +1581,10 @@ export interface operations {
     ingest_batch_v2_events_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 1-128 characters of A-Z a-z 0-9 _ . : -, new for each batch. A batch sent again with the same key, the same events in the same order, within 10 minutes counts once: each event has the id <key>/<index>. Another text is 422 invalid_idempotency_key. */
+                "Idempotency-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -1663,7 +1673,10 @@ export interface operations {
     ingest_one_v2_events__stream__post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 1-128 characters of A-Z a-z 0-9 _ . : -, new for each batch. A batch sent again with the same key, the same events in the same order, within 10 minutes counts once: each event has the id <key>/<index>. Another text is 422 invalid_idempotency_key. */
+                "Idempotency-Key"?: string | null;
+            };
             path: {
                 stream: string;
             };

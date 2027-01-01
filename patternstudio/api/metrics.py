@@ -283,6 +283,14 @@ class Metrics:
             name = "patternstudio_alert_repeats_dropped_total"
             family(name, "counter", "Alerts dropped because their match_id came before.")
             out.append(f"{name} {_number(backend.get('alert_repeats_dropped'))}")
+        if backend.get("event_dedup_keys_shed") is not None:
+            # one server: the events of a batch sent again with its Idempotency-Key (R25)
+            name = "patternstudio_event_repeats_dropped_total"
+            family(name, "counter", "Events dropped because their id came before.")
+            out.append(f"{name} {_number(backend.get('event_repeats_dropped'))}")
+            name = "patternstudio_event_dedup_keys_shed_total"
+            family(name, "counter", "Keys of resent events forgotten because of the bound.")
+            out.append(f"{name} {_number(backend.get('event_dedup_keys_shed'))}")
         family("patternstudio_sse_subscribers", "gauge", "Open alert streams.")
         out.append(f"patternstudio_sse_subscribers {sse.get('active', 0)}")
         family("patternstudio_sse_stalled_dropped_total", "counter", "Slow stream clients cut.")

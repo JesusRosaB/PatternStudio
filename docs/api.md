@@ -145,6 +145,9 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
   absence that fell due while the server was down fires once, at the first tick. A graceful restart loses nothing;
   after a crash, rules, webhooks and every alert that anybody received are kept, and open windows and sequences go
   back at most 5 s. A snapshot that cannot be read is logged and the server starts with empty state.
+- **Resent events stay resent.** The events of a batch sent again with its `Idempotency-Key` count once also
+  across a restart: what the server has seen is in the engine snapshot (see
+  [Sending a batch again](#sending-a-batch-again-idempotency-key)).
 - **Webhooks survive a restart**, and their delivery goes on from their progress: after a start each webhook first gets,
   in a thread of its own, the alerts of the log that it had not got, then the new ones; a receiver that is down holds
   back only its own webhook. An alert can reach a receiver twice (after a crash, the ones in flight), always with the
@@ -413,7 +416,7 @@ itself.
 | 405 | `method_not_allowed` |
 | 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
-| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_rule`, `invalid_literal`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `webhook_http_refused`, `dryrun_timeout` |
+| 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_idempotency_key` (see [Sending a batch again](#sending-a-batch-again-idempotency-key)), `invalid_rule`, `invalid_literal`, `unknown_rule_format`, `unsafe_regex`, `id_mismatch`, `invalid_webhook`, `webhook_http_refused`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
 | 500 | `internal_error`, `store_corrupt` (a stored rule cannot be read) |
 | 502 | `deploy_failed`, `dryrun_failed`, `ai_provider_error` |
@@ -530,8 +533,9 @@ rejections**; always check them.
 - `ingest time budget exceeded` (embedded) means the batch took too long and this event was not
   processed. It is safe to send those events again, in the same order; `failed` lists them.
 - In Kafka mode `not confirmed by the broker in time`, `not delivered to the broker` and a 503
-  `backend_unavailable` are ambiguous: the event may be stored, and sending it again can duplicate it.
-- **Send only the events in `failed` again.** They were valid, but the broker did not confirm them or, in
+  `backend_unavailable` are ambiguous: the event may be stored, and sending it again without an
+  `Idempotency-Key` can duplicate it (see [Sending a batch again](#sending-a-batch-again-idempotency-key)).
+- **Without an `Idempotency-Key`, send only the events in `failed` again.** They were valid, but the broker did not confirm them or, in
   embedded mode, there was no time to process them. Every other rejected event was invalid or is too
   large for the broker: do not send it again, it would be rejected again. If no event was confirmed the
   answer is 503 `backend_unavailable` with the list in `error.details.failed`; there too, an event of the
@@ -569,6 +573,35 @@ rejections**; always check them.
   requests at once, of which 64 were let in. The queue of the producer holds at most twice `MAX_INGEST_BYTES`
   (`queue.buffering.max.kbytes`, which `--kafka-config-file` can change). Lower `MAX_INGEST_BYTES` where an API has
   little memory: `docker-compose.ha.yml` sets 32 MiB for its 640 MiB.
+
+### Sending a batch again: `Idempotency-Key`
+
+Events are delivered **at least once**: after a timeout or an ambiguous answer a client does not know what was stored.
+The header `Idempotency-Key` makes a resend safe:
+
+- The key has 1 to 128 characters of `A-Z a-z 0-9 _ . : -`; anything else (an empty header too) is 422
+  `invalid_idempotency_key`, and nothing is stored. Use a new key for each batch, such as a UUID; the answer echoes it
+  in `idempotency_key`, which is absent without a key. `POST /v2/events/{stream}` takes it too, for its one event.
+- Each event gets the id `<key>/<index>`, its index in the request (also when events before it were rejected).
+  **Send the whole batch again, the same events in the same order, with the same key**, not only `failed`: an event
+  whose id was stored counts once, and the others are stored now. A batch stored in part (a timeout after its first
+  events, `ingest time budget exceeded`) gets its missing events that way.
+- **Window.** An id counts once while its key was last sent at most 10 minutes before (by the clock of one server, by
+  the time at which Kafka stored the record for the workers). A resend after that is stored again.
+- **Bound.** At most 200 000 keys are kept (one server; per worker in Kafka mode). Past that the key sent longest ago
+  is forgotten first, and a resend of it counts again: the rule is best effort then. The first such key is logged as
+  a warning (`event_dedup_shedding`) and `patternstudio_event_dedup_keys_shed_total` counts them.
+- **One server** drops a repeat before its engine: it is reported as accepted, raises no alert and counts in
+  `patternstudio_event_repeats_dropped_total`. What it has seen is kept in its engine snapshot (with `--db`), so a
+  batch sent again after a restart counts once too. After a crash it is as old as the last snapshot, at most
+  `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S`: a batch that was stored after it and is sent again after the restart
+  counts twice.
+- **Kafka mode.** The API stores each event with the header `patternstudio-event-id: <key>/<index>`, and the
+  workers drop a record whose id they saw in the same partition within the window, before the engine. The raw
+  events topic holds both copies. A producer that writes to the topic itself may set that header to any text that
+  is unique per event.
+- Without a key nothing changes: no header, no dedup, and a resent event is stored again.
+- The Python SDK sets a fresh key per batch and sends a batch again by itself ([Python SDK](#python-sdk)).
 
 ### Embedded mode
 
@@ -1052,6 +1085,10 @@ The instance that delivers a webhook also has `webhook_oldest_undelivered_second
 `webhook_lost_total{webhook}`, by the id of the webhook. Every instance has `webhook_delivery_up`: 0 means that it does not take part in the delivery, and the log says why.
 For alerts that are no longer in memory, the age is that of the oldest one that still is; the real one is higher.
 
+One server also has `event_repeats_dropped_total`, the events of a batch sent again with its `Idempotency-Key` that
+counted once, and `event_dedup_keys_shed_total`, keys forgotten because of the bound of 200 000: alert on any
+increase of the latter, as a resend of such a key counts again.
+
 - Alert on `rules{deploy_status="failed"}` above 0. If the store cannot be read there are no `rules`
   samples, and an error is in the log, so alert on `absent(patternstudio_rules)` too.
 - `webhook_events` is a gauge: deleting a webhook lowers it, and with `--config-topic` so does another instance that takes it over.
@@ -1072,15 +1109,24 @@ with Client("http://127.0.0.1:8000", token) as client:
 ```
 
 - **Retries.** GET, PUT and DELETE are tried up to 3 times on connection errors, timeouts, 502 and 503,
-  with a growing pause between tries. A POST is sent once: it could ingest, create or pay for something
+  with a growing pause between tries. A POST is sent once: it could create or pay for something
   twice. Only a refused connection, after which nothing was sent, is tried again for a POST, at the next
-  address. Neither is a 429 retried: catch `RateLimited` and wait `retry_after_s`.
-- **Ingestion.** `ingest` returns `{"accepted", "rejected", "failed", "warnings"}`, with the indexes of
-  the events as given, over all batches. Send the events of `failed` again; see [Events](#events). It
-  raises `IngestError` if a batch fails. `failed_from` is the first event of that batch; after a
-  connection error, an `invalid_response` or a 5xx the server may still have accepted it. `IngestError.failed`
-  lists the events that were not stored and are worth sending again, of the batches before and, when a 503
-  names them, of the failing one.
+  address. Events are the exception, below. Neither is a 429 retried: catch `RateLimited` and wait
+  `retry_after_s`.
+- **Ingestion.** `ingest(events, stream="default", *, retry_events=True, deadline_s=None)` returns
+  `{"accepted", "rejected", "failed", "warnings"}`, with the indexes of the events as given, over all batches.
+  Each batch gets a fresh `Idempotency-Key` (a UUID), and after a timeout, a lost connection, 502, 503 or a 202 with
+  `failed` the whole batch is sent again with the same key, at the next address after a failure, with a pause of
+  `backoff_s` (0.25 s) doubled each time, at most `max_backoff_s` (10 s) and at least a `Retry-After` up to that. The
+  server counts what it stored already once ([Sending a batch again](#sending-a-batch-again-idempotency-key)), so
+  the answer of the last try counts for the batch. A batch is tried `max_attempts` times (3), or with `deadline_s`
+  until no try could start within that many seconds of the call. `retry_events=False` sends each batch once,
+  without a key, as 2.1 did by default: then send the events of `failed` again yourself. A server older than 3.0
+  ignores the key and stores a resent event again.
+- **`IngestError`** is raised if a batch still fails. `failed_from` is the first event of that batch; after a
+  connection error, an `invalid_response` or a 5xx the server may still have accepted some of it, which `accepted`
+  does not count. `IngestError.failed` lists the events that were not stored and are worth sending again, of the
+  batches before and, when a 503 names them, of the failing one.
 - **Errors.** `AuthError`, `RateLimited` and `ApiConnectionError` are kinds of `ApiClientError`, which
   has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both. `status` is 0
   when there was no usable answer: `connection_error`, `invalid_response` (cannot be decompressed) or
@@ -1120,11 +1166,11 @@ with Client(addresses, token, verify="ca.pem", timeout_s=40) as client:  # above
   PUT and DELETE go on at the next address, for `max_attempts` rounds over the addresses (3), with a pause
   of `backoff_s` (0.25 s) doubled each round, at most `max_backoff_s` (10 s) and at least a `Retry-After` up to
   that. A POST of a rule, a dry-run or `ai_generate` is not repeated: its error is raised.
-- **Events** are sent again only with `client.ingest(events, retry_events=True)`, and only those that were not
-  stored or whose fate is unknown: the `failed` of a 202 (at the same address), the `details.failed` of a 503,
-  or the whole batch after a timeout or an answer that names none, each at the next address. A batch is tried
-  up to `max_attempts` times. **Events can be stored twice** that way; accept it, or drop repeats by
-  `match_id` of the alerts.
+- **Events** are sent again by `client.ingest(events)` (`retry_events=True`), always the whole batch with its
+  `Idempotency-Key`: at the same address after a 202 with `failed`, at the next one after a timeout, a lost
+  connection, 502 or 503. The workers drop the events already stored, whichever instance wrote them
+  ([Sending a batch again](#sending-a-batch-again-idempotency-key)). A batch is tried up to `max_attempts` times,
+  or until `deadline_s`.
 - **A retried `replace(..., expected_version=n)` that gets 409 `version_conflict`** reads the rule: if it is the
   rule that was sent, the earlier try had been carried out, and the answer of that read is returned. It has the
   shape of `GET /v2/rules/{id}`: no `rules_position`, and a `version` that can be above `n + 1` when others wrote

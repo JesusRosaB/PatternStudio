@@ -68,6 +68,17 @@ down fires at the first tick; if the server dies before the next snapshot, the r
 raises it again with the same ``match_id``, and the alert log does not give it out twice. A
 snapshot that cannot be read is logged, by the kind of its fault only, and the engine starts empty.
 
+**Resent events** (R25). An event that comes with an id (the ``Idempotency-Key`` of its request
+and its index there) is passed to an :class:`~patternstudio.runtime.event_dedup.EventDedup` under
+the engine lock, right before the engine: one whose id was seen within ``event_dedup_window_ms``
+(10 min, by the clock) is reported as accepted and does not reach the engine
+(``info()["event_repeats_dropped"]``). An event that is refused or that the budget leaves out is not
+seen, so a resend of a batch stored in part gives the engine the rest. The seen state is in the
+engine snapshot (the field ``event_dedup`` next to the state of the engine; a snapshot without it,
+as one of 2.1, restores an empty one), so a restart does not count a resent batch twice; keys shed
+because of ``event_dedup_max_keys`` count in ``info()["event_dedup_keys_shed"]``, and the first one
+is logged as a warning.
+
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
 cap on every field a regex reads (:mod:`patternstudio.api.limits`) bound the time of one rule for
@@ -106,6 +117,12 @@ from patternstudio.runtime.decode import (
     check_future_skew,
     event_timestamp,
 )
+from patternstudio.runtime.event_dedup import (
+    DEFAULT_WINDOW_MS,
+    MAX_KEYS,
+    EventDedup,
+    EventId,
+)
 from patternstudio.runtime.serialize import match_to_dict
 
 if TYPE_CHECKING:
@@ -126,6 +143,8 @@ RETRY_S = 1.0
 WRITER_THREAD = "patternstudio-alert-log"
 SNAPSHOT_COMPRESSION = 1
 """zlib level of the snapshot: fast, and most of the bytes of a JSON state go."""
+EVENT_DEDUP_FIELD = "event_dedup"
+"""The field of the snapshot that holds the seen state of resent events, next to the engine's."""
 
 
 EVENT_TIME_WARNING = (
@@ -286,6 +305,7 @@ class EmbeddedBackend:
 
     ``max_regex_field_len`` caps ``str(value)`` of regex fields. ``boot`` (the event id prefix)
     and ``monotonic`` (the clock of the batch budget) are injectable for tests.
+    ``event_dedup_window_ms`` and ``event_dedup_max_keys``: see "Resent events" in the module doc.
     """
 
     def __init__(
@@ -305,6 +325,8 @@ class EmbeddedBackend:
         alert_log: SqliteAlertLog | None = None,
         snapshots: SqliteEngineSnapshot | None = None,
         snapshot_interval_s: float = 5.0,
+        event_dedup_window_ms: int = DEFAULT_WINDOW_MS,
+        event_dedup_max_keys: int = MAX_KEYS,
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
@@ -333,6 +355,7 @@ class EmbeddedBackend:
         self._lock = FairLock()
         self._engine = Engine(state_ttl_ms=state_ttl_ms, max_run_events=max_run_events)
         self._event_seq = 0
+        self._event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)  # by ``_lock``
         self._applied: dict[str, str] = {}  # the rules the engine runs, as JSON; by ``_lock``
         self._rules_lock = threading.Lock()
         self._rule_regex_fields: dict[str, frozenset[str]] = {}  # one entry per loaded rule
@@ -348,6 +371,7 @@ class EmbeddedBackend:
                 "semantics_mismatch",
                 "engine_snapshots_written",
                 "engine_snapshot_failures",
+                "event_repeats_dropped",
             ),
             0,
         )
@@ -472,7 +496,9 @@ class EmbeddedBackend:
                 if not self._changed:
                     return False
                 try:
-                    data = json.dumps(self._engine.snapshot(), separators=(",", ":"))
+                    state = self._engine.snapshot()
+                    state[EVENT_DEDUP_FIELD] = self._event_dedup.snapshot()
+                    data = json.dumps(state, separators=(",", ":"))
                 except Exception as exc:  # noqa: BLE001 - the next one tries again
                     self._snapshot_failed(exc)
                     return False
@@ -526,6 +552,7 @@ class EmbeddedBackend:
             snap = json.loads(zlib.decompress(found.data))
             if not isinstance(snap, dict) or not isinstance(snap.get("partitions"), dict):
                 raise TypeError("not an engine snapshot")
+            self._restore_event_dedup(snap.pop(EVENT_DEDUP_FIELD, None))
             with self._lock:
                 kept = {
                     rule_id
@@ -565,6 +592,24 @@ class EmbeddedBackend:
             with self._lock:
                 self._changed = True
         return bool(dropped)
+
+    def _restore_event_dedup(self, data: Any) -> None:
+        """The seen state of resent events; an empty one when the snapshot has none (2.1) or it
+        cannot be read, which is logged by the kind of its fault only. Rules do not matter here."""
+        if data is None:
+            return
+        current = self._event_dedup
+        try:
+            restored = EventDedup.restore(data, current.window_ms, current.max_keys)
+        except Exception as exc:  # noqa: BLE001 - fail safe: a resend may count again
+            log.error(
+                "the seen state of resent events could not be restored (%s): a batch sent again "
+                "now may count twice",
+                type(exc).__name__,
+            )
+            return
+        with self._lock:
+            self._event_dedup = restored
 
     # ------------------------------------------------------------------ rules
     def check_rule(self, rule: Rule) -> None:
@@ -631,14 +676,22 @@ class EmbeddedBackend:
             self._regex_fields = frozenset().union(*self._rule_regex_fields.values())
 
     # ----------------------------------------------------------------- events
-    def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
-        """Offer the events in order, ``INGEST_CHUNK`` per hold of the engine lock."""
+    def ingest(
+        self,
+        stream: str,
+        events: Sequence[dict[str, Any]],
+        event_ids: Sequence[EventId] | None = None,
+    ) -> IngestResult:
+        """Offer the events in order, ``INGEST_CHUNK`` per hold of the engine lock. An event whose
+        id (``event_ids``) was seen within the window is accepted without reaching the engine."""
+        if event_ids is not None and len(event_ids) != len(events):
+            raise ValueError("event_ids must have one id per event")
         rejected: list[Rejection] = []
         deadline = self._monotonic() + self._budget_s
         done = 0  # events offered so far
         while done < len(events) and self._monotonic() <= deadline:
             with self._lock:
-                done = self._ingest_chunk(stream, events, done, deadline, rejected)
+                done = self._ingest_chunk(stream, events, event_ids, done, deadline, rejected)
         rejected += [
             {"index": index, "reason": "ingest time budget exceeded"}
             for index in range(done, len(events))
@@ -652,6 +705,7 @@ class EmbeddedBackend:
         self,
         stream: str,
         events: Sequence[dict[str, Any]],
+        event_ids: Sequence[EventId] | None,
         first: int,
         deadline: float,
         rejected: list[Rejection],
@@ -660,7 +714,8 @@ class EmbeddedBackend:
         failed_before = len(rejected)
         index = first
         while index < min(first + INGEST_CHUNK, len(events)) and self._monotonic() <= deadline:
-            reason = self._offer(stream, events[index])
+            event_id = None if event_ids is None else event_ids[index]
+            reason = self._offer(stream, events[index], event_id)
             if reason is not None:
                 rejected.append({"index": index, "reason": reason})
             index += 1
@@ -670,8 +725,9 @@ class EmbeddedBackend:
         self._copy_engine_stats()
         return index
 
-    def _offer(self, stream: str, event: dict[str, Any]) -> str | None:
-        """Run one event through the engine; the rejection reason, or ``None``."""
+    def _offer(self, stream: str, event: dict[str, Any], seen_id: EventId | None) -> str | None:
+        """Run one event through the engine; the rejection reason, or ``None``. A repeat of an
+        event seen before (by ``seen_id``) is not run, and is no rejection."""
         # checked again under the engine lock, which every rule change holds: a regex rule may
         # have been applied since the caller validated the event against ``info()["regex_fields"]``
         if regex_field_too_long(event, self._regex_fields, self._max_regex_field_len):
@@ -682,8 +738,11 @@ class EmbeddedBackend:
             check_future_skew(ts_ms, now_ms, self._max_future_skew_ms)
         except DecodeError as exc:
             return exc.reason
-        self._event_seq += 1
         self._changed = True
+        if seen_id is not None and self._event_dedup.seen(seen_id, now_ms):
+            self._count("event_repeats_dropped")
+            return None
+        self._event_seq += 1
         event_id = f"api:{self.boot}:{self._event_seq}"
         try:
             self._publish(self._engine.on_event(event, ts_ms, stream, event_id, now_ms))
@@ -728,6 +787,7 @@ class EmbeddedBackend:
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
             "engine": engine_stats,
+            "event_dedup_keys_shed": self._event_dedup.shed,
             **writer,
             **(snapshot_counters if self._snapshots is not None else {}),
         }

@@ -49,7 +49,9 @@ stream.
 **Events** are accepted once the broker confirms them, for which they have ``ingest_timeout_s``; the
 others are rejected by index, and if none was confirmed ``ingest`` raises. ``failed`` lists those to
 send again: all but the ones too large for the broker. An unconfirmed event may still have been
-stored, so sending it again can duplicate it.
+stored, so sending it again can duplicate it. With an ``Idempotency-Key`` each record has the
+header :data:`~patternstudio.runtime.event_dedup.EVENT_ID_HEADER` (``<key>/<position>``), by which
+the workers count a resent event once (R25).
 
 **A partition without a leader** must not stop the others. The cooldown of events is one per
 partition: only events for a partition that did not answer are refused at once. After it one request
@@ -120,6 +122,7 @@ from patternstudio.ir.models import Rule
 from patternstudio.runtime.assignment import EMPTY_S, IdleMember
 from patternstudio.runtime.contracts import Headers, TopicPartition
 from patternstudio.runtime.dedup import DEFAULT_WINDOW_MS, AlertDedup, Readback
+from patternstudio.runtime.event_dedup import EVENT_ID_HEADER, event_id
 from patternstudio.runtime.kafka import (
     AUTHORIZATION_CODES,
     CONSUMER_TOLERATED,
@@ -1013,7 +1016,14 @@ class KafkaBackend:
             self._regex_fields = frozenset().union(*self._rule_regex_fields.values())
 
     # ----------------------------------------------------------------- events
-    def ingest(self, stream: str, events: Sequence[dict[str, Any]]) -> IngestResult:
+    def ingest(
+        self,
+        stream: str,
+        events: Sequence[dict[str, Any]],
+        event_ids: Sequence[tuple[str, int]] | None = None,
+    ) -> IngestResult:
+        """With ``event_ids`` each record gets the header ``patternstudio-event-id``
+        (``<key>/<position>``), by which the workers drop a resent event."""
         if self._stopped:
             raise BackendStopped("the backend is stopped")
         rejected: list[Rejection] = []
@@ -1029,11 +1039,14 @@ class KafkaBackend:
                 reason = "regex field value too long"
             else:
                 positions.append(index)
+                own = headers
+                if event_ids is not None:
+                    own = (*headers, (EVENT_ID_HEADER, event_id(*event_ids[index])))
                 messages.append(
                     (
                         event_key(event, self._key_fields),
                         json.dumps(event, allow_nan=False).encode(),
-                        headers,
+                        own,
                     )
                 )
                 continue

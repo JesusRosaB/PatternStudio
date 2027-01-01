@@ -604,6 +604,10 @@
             "title": "Failed",
             "type": "array"
           },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
           "rejected": {
             "items": {
               "$ref": "#/components/schemas/Rejection"
@@ -2335,8 +2339,28 @@
     },
     "/v2/events": {
       "post": {
-        "description": "Ingest a batch; the events that were not accepted are reported by index.\n\n``failed`` lists those of ``rejected`` that are worth sending again: valid events whose\nstorage failed or is unknown. The others would be rejected again. ``warnings`` is empty\nunless the server takes several streams and this one is not among the registered ones.",
+        "description": "Ingest a batch; the events that were not accepted are reported by index.\n\n``failed`` lists those of ``rejected`` that are worth sending again: valid events whose\nstorage failed or is unknown. The others would be rejected again. ``warnings`` is empty\nunless the server takes several streams and this one is not among the registered ones.\nWith ``Idempotency-Key``, send the whole batch again after a failure, in the same order\nwith the same key; ``idempotency_key`` echoes it.",
         "operationId": "ingest_batch_v2_events_post",
+        "parameters": [
+          {
+            "description": "1-128 characters of A-Z a-z 0-9 _ . : -, new for each batch. A batch sent again with the same key, the same events in the same order, within 10 minutes counts once: each event has the id <key>/<index>. Another text is 422 invalid_idempotency_key.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "1-128 characters of A-Z a-z 0-9 _ . : -, new for each batch. A batch sent again with the same key, the same events in the same order, within 10 minutes counts once: each event has the id <key>/<index>. Another text is 422 invalid_idempotency_key.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2446,7 +2470,7 @@
     },
     "/v2/events/{stream}": {
       "post": {
-        "description": "Ingest one event: the body is the event object itself.",
+        "description": "Ingest one event: the body is the event object itself. ``Idempotency-Key`` as for a\nbatch: the event is at index 0.",
         "operationId": "ingest_one_v2_events__stream__post",
         "parameters": [
           {
@@ -2457,6 +2481,24 @@
               "pattern": "^[A-Za-z0-9_.-]{1,64}$",
               "title": "Stream",
               "type": "string"
+            }
+          },
+          {
+            "description": "1-128 characters of A-Z a-z 0-9 _ . : -, new for each batch. A batch sent again with the same key, the same events in the same order, within 10 minutes counts once: each event has the id <key>/<index>. Another text is 422 invalid_idempotency_key.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "1-128 characters of A-Z a-z 0-9 _ . : -, new for each batch. A batch sent again with the same key, the same events in the same order, within 10 minutes counts once: each event has the id <key>/<index>. Another text is 422 invalid_idempotency_key.",
+              "title": "Idempotency-Key"
             }
           }
         ],

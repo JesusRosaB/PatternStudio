@@ -40,9 +40,17 @@ def check_event(event: object, settings: Settings, regex_fields: frozenset[str])
 
 
 def ingest_events(
-    backend: Backend, settings: Settings, stream: str, events: Sequence[Any]
+    backend: Backend,
+    settings: Settings,
+    stream: str,
+    events: Sequence[Any],
+    idempotency_key: str | None = None,
 ) -> IngestResult:
     """Validate ``events``, pass the good ones to ``backend`` and merge the rejections.
+
+    With ``idempotency_key`` each good event goes with its id ``(key, index in the request)``, so
+    that a resend of the same batch gives each event the same id whatever was rejected. Without it
+    ``backend.ingest`` is called as in 2.1, without ``event_ids``.
 
     Raises the ``BackendError`` of ``backend.ingest``, with ``failed`` in request indexes."""
     regex_fields = frozenset(backend.info()["regex_fields"])
@@ -61,7 +69,11 @@ def ingest_events(
     if not good:
         return IngestResult(0, rejected)
     try:
-        result = backend.ingest(stream, good)
+        if idempotency_key is None:
+            result = backend.ingest(stream, good)
+        else:
+            ids = [(idempotency_key, index) for index in positions]
+            result = backend.ingest(stream, good, event_ids=ids)
     except BackendError as exc:
         exc.failed = tuple(positions if exc.failed is None else (positions[i] for i in exc.failed))
         raise
