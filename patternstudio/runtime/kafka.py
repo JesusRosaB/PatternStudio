@@ -227,6 +227,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from patternstudio.engine.match import Match
 from patternstudio.ir.models import UNKNOWN_RULE_FORMAT, Rule
 from patternstudio.ir.upgrade import upgrade
+from patternstudio.runtime import tier_guard
 from patternstudio.runtime.clock import SystemClock
 from patternstudio.runtime.contracts import (
     CommitFailedError,
@@ -399,7 +400,7 @@ def _clients(
         client = _forgiving(getattr(ck, kind), None if kind == "Consumer" else 0)
 
         def build(conf: dict[str, Any]) -> Any:
-            return client({"logger": client_logger(), **conf})
+            return client(tier_guard.named({"logger": client_logger(), **conf}))
 
         return build, ck.TopicPartition
     return factory, _TopicPartition if tp_factory is None else tp_factory
@@ -424,7 +425,7 @@ def admin_client(bootstrap: str, config: Mapping[str, Any]) -> Any:
         "allow.auto.create.topics": False,
     }
     try:
-        return ck.AdminClient({**options, "logger": client_logger()})
+        return ck.AdminClient(tier_guard.named({**options, "logger": client_logger()}))
     except Exception as exc:
         why = refused_config(exc, options)
         if why is None:

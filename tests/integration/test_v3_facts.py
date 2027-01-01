@@ -66,7 +66,10 @@ that sets ``client.id=patternstudio-worker/<version>`` can tell itself from olde
 ``rdkafka``. The API's user may not describe that group (``GROUP_AUTHORIZATION_FAILED``, the ACLs of
 ``deploy/ha/init.sh``). So the guard of Task 36 runs in the workers, or init grants the API
 ``Describe`` on the group; only if neither is wanted does the fallback (a heartbeat record in the
-config topic) apply.
+config topic) apply. Task 36 took both (``patternstudio.runtime.tier_guard``): the workers set
+``client.id=patternstudio-worker/<version>`` and look at their group, and ``deploy/ha/init.sh`` grants
+the API ``Describe`` on ``patternstudio-worker``, so ``test_client_ids_are_visible_with_the_worker_acls``
+now checks those two facts.
 """
 
 from __future__ import annotations
@@ -651,8 +654,10 @@ def test_client_ids_are_visible_with_the_worker_acls(workers: Any) -> None:
     """V7: the members of the workers' group with their ``client.id``, as the worker sees them."""
     from ha import BOOTSTRAP as HA_BOOTSTRAP
 
+    from patternstudio.runtime.tier_guard import WORKER, client_id
+
     code = DESCRIBE.replace("BOOTSTRAP", HA_BOOTSTRAP)
     as_worker = json.loads(workers.run(code, WORKER_GROUP, "3", user="worker"))
-    assert as_worker.get("client_ids") == ["rdkafka"] * 3, as_worker
+    assert as_worker.get("client_ids") == [client_id(WORKER)] * 3, as_worker  # 2.1: "rdkafka"
     as_api = json.loads(workers.run(code, WORKER_GROUP, "3", user="api"))
-    assert as_api == {"error": "GROUP_AUTHORIZATION_FAILED"}, as_api
+    assert as_api.get("client_ids") == as_worker["client_ids"], as_api  # 2.1: refused

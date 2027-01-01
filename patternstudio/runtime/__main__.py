@@ -99,10 +99,18 @@ workers of a group must use the same option.
 
 Engine strict mode (``WorkerConfig.strict``) is a test aid and is not exposed here.
 
+**One major version in a group** (R36, design D9). Every Kafka client of a worker or a router says
+``patternstudio-worker/<version>`` as its client id (:mod:`patternstudio.runtime.tier_guard`). At
+the start, before it reads the rules, a worker asks its brokers for the members of ``--group``: if
+one of them has a client id that does not begin with ``patternstudio-worker/<major>.`` (the workers
+of 2.1 show ``rdkafka``), it exits 1 and names them. Stop every worker of the older version first;
+one that was killed stays a member for its session timeout. The question needs ``Describe`` on the
+group, which ``Read`` gives; without an answer the log warns and the worker starts.
+
 Exit codes: ``0`` clean stop (signal), ``1`` runtime failure (e.g. a fatal or unknown consumer
-error; the rules or the state topic missing, unreadable for 60 s, or with settings that lose what
-it holds; an events topic that refuses time markers; transactions that do not work; see the log),
-``2`` invalid arguments, ``3`` the
+error; members of another major version in the group; the rules or the state topic missing,
+unreadable for 60 s, or with settings that lose what it holds; an events topic that refuses time
+markers; transactions that do not work; see the log), ``2`` invalid arguments, ``3`` the
 ``kafka`` extra is missing (``pip install patternstudio[kafka]``), ``4`` fatal alerts
 producer error (:class:`~patternstudio.runtime.contracts.FatalSinkError`), ``5`` rule feed
 catch-up timeout, ``6`` ended by the watchdog. All but ``2`` and ``3`` can go away by themselves:
@@ -155,6 +163,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from patternstudio.engine.sequence import MAX_RUN_EVENTS_CAP
+from patternstudio.runtime import tier_guard
 from patternstudio.runtime.assignment import IdleMember, ask_group
 from patternstudio.runtime.certificates import CertificateWatch, certificate_files
 from patternstudio.runtime.clock import Clock, SystemClock
@@ -810,12 +819,13 @@ def run(
     end_process: Callable[[int], object] = os._exit,
     read_config: Callable[[str], Mapping[str, str]] | None = None,
     describe: Describe | None = None,
+    group_members: tier_guard.Describe | None = None,
 ) -> int:
     """Run the ``worker`` command until ``stop()``; returns the exit code (see module doc).
     The factories replace the confluent-kafka clients (tests), ``end_process`` what the watchdog
     calls, ``read_config`` what asks for the settings of the events topics, ``describe`` what asks
-    for the replication of all topics (with a ``consumer_factory`` and without them nothing is
-    checked)."""
+    for the replication of all topics, ``group_members`` what asks for the client ids of the
+    members of the group (with a ``consumer_factory`` and without them nothing is checked)."""
     try:
         config = build_config(args)
         dead_letter_topic = _dead_letter_topic(args, config)
@@ -981,6 +991,22 @@ def run(
     monitor.start()
     certificates.start()  # a warning now and once a day if one ends soon
     try:
+        if group_members is None and consumer_factory is None:
+            group_members = tier_guard.describe_group(args.bootstrap, consumer_config)
+        if group_members is not None:
+            watchdog.beat()
+            foreign = tier_guard.ask_foreign(
+                group_members, args.group, tier_guard.own_prefix(tier_guard.WORKER)
+            )
+            watchdog.beat()
+            if foreign:
+                what = (
+                    "This worker does not join it: all workers of a group run one major version. "
+                    "Stop the older ones before the workers of this version start"
+                )
+                print(f"error: {tier_guard.refusal(args.group, foreign, what)}", file=sys.stderr)
+                code = EXIT_FAILURE
+                return code
         if args.metrics_port is not None:
             server = MetricsServer(
                 # the files are read at each scrape: a renewed certificate shows without a restart
@@ -1272,6 +1298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    tier_guard.use(tier_guard.WORKER)  # the client id of every Kafka client of this process (R36)
     if args.command == "delete-state":
         return delete_state(args)
     if args.command == "route":

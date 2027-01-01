@@ -20,6 +20,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from patternstudio.runtime import tier_guard
 from patternstudio.runtime.contracts import TopicPartition
 from patternstudio.runtime.kafka_config import connection_options
 from patternstudio.runtime.kafka_logs import client_logger
@@ -90,7 +91,7 @@ def ask_broker(
             # an admin client is a producer inside, and to ask about a missing topic creates it
             "allow.auto.create.topics": False,
         }
-        admin = ck.AdminClient(conf)
+        admin = ck.AdminClient(tier_guard.named(conf))
         meta = admin.list_topics(topic, timeout=timeout_s)
         topic_id = None
         try:

@@ -178,6 +178,7 @@ allow api Read --topic $topic.dead-letter  # the overflows of the rules (R26)
 allow api Read --group patternstudio-api- --resource-pattern-type prefixed  # the one of the webhooks too
 allow api Describe --group patternstudio-config- --resource-pattern-type prefixed
 allow api Describe --group patternstudio-rules- --resource-pattern-type prefixed
+allow api Describe --group patternstudio-worker  # no worker of 2.1 is left when a config topic moves to format 2 (R36)
 allow api Write --transactional-id $topic.config-writer
 allow api Create,Describe --topic $topic.routed. --resource-pattern-type prefixed  # the routed topics (R28)
 allow producer Write --topic $topic.events

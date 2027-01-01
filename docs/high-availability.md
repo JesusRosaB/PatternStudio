@@ -1009,6 +1009,7 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `api` | groups with the prefix `patternstudio-api-` | Read |
 | `api` | groups with the prefix `patternstudio-config-` | Describe |
 | `api` | groups with the prefix `patternstudio-rules-` | Describe |
+| `api` | group `patternstudio-worker` (to see that no worker of 2.1 is left before the config topic moves to format 2) | Describe |
 | `api` | transactional id `patternstudio.config-writer` | Write |
 | `api` | topics with the prefix `patternstudio.routed.` (the routed topics, which it makes) | Create, Describe |
 | `producer` | topic `patternstudio.events` | Write |

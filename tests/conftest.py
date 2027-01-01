@@ -9,6 +9,7 @@ By default every run tries the same inputs, so that a failure can be repeated an
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Generator, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,16 @@ def pytest_runtest_makereport() -> Generator[None, Any, Any]:
 def pytest_make_collect_report() -> Generator[None, Any, Any]:
     """A module that skips itself never gets as far as the reports of tests."""
     return _forbid_skip((yield))
+
+
+@pytest.fixture(autouse=True)
+def _no_client_tier() -> Iterator[None]:
+    """A command line that a test runs chooses the client id of its tier for the whole process
+    (``patternstudio.runtime.tier_guard``): the next test starts without one."""
+    yield
+    tier_guard = sys.modules.get("patternstudio.runtime.tier_guard")  # imported only if used
+    if tier_guard is not None:
+        tier_guard.use(None)
 
 
 @pytest.fixture

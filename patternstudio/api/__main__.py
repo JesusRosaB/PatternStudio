@@ -104,6 +104,19 @@ every record of the rules topic is signed (:mod:`patternstudio.runtime.rule_sign
 start the rules whose records are not signed with it are written again; a file that holds no such
 key is exit code 2. Without it the log warns at the start that the records are not signed.
 
+**Before an upgrade.** ``upgrade-check FILE [--json]`` reads a SQLite file of 2.x (a database, or
+what ``export-db`` wrote) or the records of a config topic, one JSON object ``{"key", "value"}``
+per line, and lists what 3.0 does otherwise, with the fix of each
+(:mod:`patternstudio.api.upgrade_check`). It never changes the file. Exit code ``0`` when nothing
+is listed, ``1`` when something is, ``2`` when the file cannot be read.
+
+**One major version in each tier** (R36). Every Kafka client of the API says
+``patternstudio-api/<version>`` as its client id (:mod:`patternstudio.runtime.tier_guard`). An
+instance that finds a config topic of format 1 does not move it to format 2 while the webhooks group
+or the group ``patternstudio-worker`` has members of another major version (2.1 shows
+``rdkafka``): the start ends with code 1 and names them. When the brokers do not say (no
+``Describe`` on the group), the log warns and the start goes on.
+
 Exit codes: ``0`` clean stop, ``1`` failure (port in use, unusable database, failed startup; see
 the log), ``2`` invalid arguments or environment, ``3`` the ``api`` or ``kafka`` extra is missing.
 """
@@ -382,6 +395,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="serve plain HTTP on an address that is not loopback, such as 0.0.0.0: only behind a "
         "proxy that ends TLS. Anyone on the way can read the tokens",
     )
+    u = sub.add_parser(
+        "upgrade-check",
+        help="list what 3.0 does otherwise with a database, an export or config records of 2.x; "
+        "changes nothing",
+    )
+    u.add_argument(
+        "file",
+        type=Path,
+        metavar="FILE",
+        help="a SQLite file (database or export-db), or config records as JSON lines",
+    )
+    u.add_argument("--json", action="store_true", help="one JSON object with every section")
     e = sub.add_parser("export-db", help="write the config topic into a new SQLite database")
     e.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
     e.add_argument("--config-topic", type=_topic, required=True, metavar="TOPIC")
@@ -553,6 +578,7 @@ def build_replica(
     if args.config_topic is None:
         return None
     from patternstudio.api.replica import connect
+    from patternstudio.runtime import tier_guard
     from patternstudio.runtime.kafka_config import connection_config
 
     topic, stream, shared = events_source(args)
@@ -572,6 +598,7 @@ def build_replica(
         import_allow_removals=args.import_allow_removals,
         box=box,
         signer=signer,
+        tiers=tier_guard.api_tiers(),
     )
 
 
@@ -1095,6 +1122,13 @@ def rotate(args: argparse.Namespace, settings: Settings) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)  # exits with 2 on invalid arguments
+    from patternstudio.runtime import tier_guard
+
+    tier_guard.use(tier_guard.API)  # the client id of every Kafka client of this process (R36)
+    if args.command == "upgrade-check":
+        from patternstudio.api import upgrade_check
+
+        return upgrade_check.main(args.file, as_json=args.json)
     if args.command == "export-db":
         return export(args)
     try:

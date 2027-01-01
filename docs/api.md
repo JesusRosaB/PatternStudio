@@ -475,6 +475,32 @@ never rewritten. A stored rule that format 3 refuses, such as `"op": ">", "value
 replace or delete it. The other rules start as before. `export-db` writes the rules and versions in format 3;
 one that this release refuses is copied as it is stored and named in the log.
 
+**Before the upgrade: `upgrade-check`.** With 2.x still running, run the command of 3.0 on a copy of the SQLite
+file, on what `export-db` wrote, or on the records of the config topic (one JSON object `{"key": ..., "value": ...}`
+per line, or `KEY<TAB>VALUE` lines as `kafka-console-consumer.sh --property print.key=true` prints them), with the
+`PATTERNSTUDIO_API_*` variables that the API of 3.0 will get:
+
+```bash
+python -m patternstudio.api upgrade-check rules.db           # a list for people, with the fix of each section
+python -m patternstudio.api upgrade-check rules.db --json    # the same as one JSON object
+```
+
+It never changes the file (SQLite opens it as one that never changes; a file with changes in its `-wal` is read
+from a copy). It lists, rule by rule (the newest version of each) and with the fix of each section:
+
+| Section | What 3.0 does otherwise |
+|---|---|
+| `broken` | Rules that format 3 refuses, with the reason: `invalid_literal` (numbers for `>` `>=` `<` `<=` `between`, a text for `contains` `starts_with` `ends_with` `regex`, a list for `in`, a window compared with one of those or `==` `!=`) or `regex_unsupported` (RE2 refuses the pattern). They stay as broken versions, not deployed. Some matched in 2.1 only because 2.1 converted values (`contains 7`, `regex 5.0`, `in 3`, a window `== "3"`) |
+| `numeric_comparisons` | Fields compared with numbers or booleans: `"75"` is no longer 75, and `true` is not 1 |
+| `regex_meaning` | Patterns with `\d` `\w` `\s` `\b` (ASCII only on RE2), POSIX classes such as `[[:alpha:]]`, or `$` without `(?m)` |
+| `windows_every_event` | Tumbling and session windows: they keep alerting at every event as in 2.1; new ones alert at close |
+| `run_bound_default` | Repeating steps without `max`: a run holds up to 1 000 events, 200 in 2.1 |
+| `bare_tokens` | Tokens without a name and scopes (they get `admin`), and tokens of 2.1 with `:` that 3.0 refuses or reads as `name:scopes:secret`; each named by its place, never by a piece of it |
+| `http_webhooks` | Webhooks with `http://` beyond loopback, by host (only the records of a config topic hold the webhooks of 2.1) |
+| `settings_gone` | Variables that 3.0 no longer reads, such as `PATTERNSTUDIO_API_V1_KEY_FIELD` |
+
+Exit code 0 when every section is empty, 1 when one lists something, 2 when the file cannot be read.
+
 **Two people, one rule.** A `PUT` wins over a change that somebody else made in the meantime. To avoid that,
 send back what you read of the stored rule, as `?expected_version=3&expected_updated_at_ms=1766660000000`: if it
 has changed, the answer is 409 `version_conflict`, with the current `version` and `updated_at_ms` in

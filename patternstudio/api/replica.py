@@ -39,7 +39,7 @@ import dataclasses
 import logging
 import threading
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -75,6 +75,7 @@ from patternstudio.api.config_writer import (
 from patternstudio.api.errors import ApiError
 from patternstudio.api.secret_box import SecretBox, key_id
 from patternstudio.api.webhooks import DRAIN_S, WebhookOut, WebhookRegistry, describe
+from patternstudio.runtime import tier_guard
 from patternstudio.runtime.contracts import SourceError
 from patternstudio.runtime.kafka import UNCONFIRMED_S, _confluent
 from patternstudio.runtime.kafka_config import connection_options, principal
@@ -100,6 +101,9 @@ CATCH_UP_POLL_S = 0.01
 
 Allowed = Callable[[str], Collection[str] | None]
 """Topic to the operations that this user may do with it; ``None`` if that is not known."""
+OlderMembers = Callable[[], list[str]]
+"""``group: client id`` of the members of another major version in the webhooks group and the
+workers' group (:func:`patternstudio.runtime.tier_guard.older_members`)."""
 
 _SAFE_TO_SHOW = (
     StartRefused, SourceError, RulesBusy, OutcomeUnknown, WriterUnavailable, RecordTooLarge,
@@ -128,6 +132,7 @@ class Replica:
         tend_every_s: float = TEND_EVERY_S,
         import_from: Path | None = None,
         import_allow_removals: bool = False,
+        older_members: OlderMembers | None = None,
     ) -> None:
         self.state: ConfigState = reader.state
         self.kafka_changes = KafkaChanges(
@@ -148,6 +153,7 @@ class Replica:
         self._tend_every_s = tend_every_s
         self._import_from = import_from
         self._import_allow_removals = import_allow_removals
+        self._older_members = older_members
         self._settle_later = False  # an import of another instance had not ended at the start
         self._gave_up = False  # on that, after the import
         self._stopping = threading.Event()
@@ -196,6 +202,7 @@ class Replica:
         self._load(self._reader)
         # before others are disturbed by a transaction, or it writes into a topic of others
         check_settings(self._reader.topic, self.state, self.expected)
+        self._check_tiers()
         self._load(self._rules_reader)
         if self._import_from is not None:
             self._import(self._import_from)
@@ -215,6 +222,22 @@ class Replica:
             self._settle_later = True
         self._thread = threading.Thread(target=self._tend, name="config-tend", daemon=True)
         self._thread.start()
+
+    def _check_tiers(self) -> None:
+        """A topic of format 1 moves to format 2 only when no instance of 2.1 reads it any more,
+        and no worker of 2.1 reads the rules that this instance republishes (R36, D9)."""
+        meta = self.state.meta
+        if meta is None or meta.format >= FORMAT or self._older_members is None:
+            return
+        older = self._older_members()
+        if older:
+            raise StartRefused(
+                f"config topic {self._reader.topic!r} has format {meta.format}, and instances of "
+                f"an older version still run: {', '.join(older)}. This instance would move the "
+                "topic to a format that they do not read. Stop every instance and worker of 2.1 "
+                "first: the workers, then the API instances (docs/high-availability.md, "
+                "\"Upgrade\"). Releases before 3.0 show the client id 'rdkafka'"
+            )
 
     def _import(self, path: Path) -> None:
         limit = self._load_timeout_s
@@ -562,10 +585,13 @@ def connect(
     import_allow_removals: bool = False,
     box: SecretBox,
     signer: RuleSigner | None = None,
+    tiers: Sequence[tuple[str, str]] = (),
 ) -> Replica:
     """An instance that is ready to start. ``client_config`` holds connection options; ``box``
     seals and opens the secrets of the webhooks, and its current key is that of the topic;
-    ``signer`` signs the records of the rules topic (R19)."""
+    ``signer`` signs the records of the rules topic (R19). ``tiers``: the groups (and the prefix of
+    their client ids) that must have no member of another major version before a topic of format 1
+    moves (R36)."""
     config = dict(client_config or {})
     reader = ConfigFollower(bootstrap, config_topic, ConfigState(box), config=config)
     return Replica(
@@ -590,7 +616,15 @@ def connect(
         principal=principal(config),
         import_from=import_from,
         import_allow_removals=import_allow_removals,
+        older_members=_older_members(bootstrap, config, tiers) if tiers else None,
     )
+
+
+def _older_members(
+    bootstrap: str, config: Mapping[str, Any], tiers: Sequence[tuple[str, str]]
+) -> OlderMembers:
+    describe = tier_guard.describe_group(bootstrap, config)
+    return lambda: tier_guard.older_members(describe, tiers)
 
 
 def _ask_allowed(bootstrap: str, config: Mapping[str, Any], timeout_s: float = 10.0) -> Allowed:
@@ -602,12 +636,14 @@ def _ask_allowed(bootstrap: str, config: Mapping[str, Any], timeout_s: float = 1
         ck: Any = module
         try:
             admin = ck.AdminClient(
-                {
-                    **connection_options(config),
-                    "bootstrap.servers": bootstrap,
-                    "logger": client_logger(),
-                    "allow.auto.create.topics": False,
-                }
+                tier_guard.named(
+                    {
+                        **connection_options(config),
+                        "bootstrap.servers": bootstrap,
+                        "logger": client_logger(),
+                        "allow.auto.create.topics": False,
+                    }
+                )
             )
             [answer] = admin.describe_topics(
                 TopicCollection([topic]),

@@ -230,6 +230,28 @@ def short_secrets(items: Iterable[str]) -> tuple[int, int]:
     return bare, named
 
 
+def upgrade_notes(text: str, source: Literal["env", "file"]) -> list[tuple[str, list[str]]]:
+    """``(where, reasons)`` of each item of ``text`` that 2.1 took and 3.0 takes otherwise, for
+    ``upgrade-check``: ``refused`` (3.0 does not start with it: a 2.1 token with ``:``),
+    ``no_scopes`` (it gets ``admin``, D4) and ``short_secret`` (a named token with a short secret:
+    perhaps a 2.1 token with ``:`` that now reads as name, scopes and secret). ``where`` is the
+    place of the item, never a piece of it."""
+    out: list[tuple[str, list[str]]] = []
+    for where, item in _items(text, source):
+        try:
+            token = _parse_item(item, where)
+        except ValueError:
+            out.append((where, ["refused"]))
+            continue
+        reasons = ["no_scopes"] if token.bare else []
+        secret = item if token.bare else item.split(":", 2)[2]
+        if len(secret) < MIN_SECRET_CHARS:
+            reasons.append("short_secret")
+        if reasons:
+            out.append((where, reasons))
+    return out
+
+
 def read_token_file(path: str, variable: str) -> str:
     """The text of a token file; a file that others can read gives a warning (POSIX)."""
     try:

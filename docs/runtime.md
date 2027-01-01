@@ -1548,6 +1548,7 @@ The least that works on a cluster with ACLs, tried with SCRAM-SHA-512 on Kafka 3
 | API with `--config-topic` | transactional id `CONFIG_TOPIC-writer` | Write |
 | API with `--config-topic`, better with | config topic, rules topic, webhooks topic | DescribeConfigs, as for the workers |
 | API with `--config-topic`, better with | groups with the prefixes `patternstudio-config-` and `patternstudio-rules-` | Describe, see below |
+| API with `--config-topic`, better with | group `patternstudio-worker` | Describe: without it a config topic of format 1 moves to format 2 without looking for workers of 2.1 (see [One major version in each tier](#one-major-version-in-each-tier)), and the log warns |
 
 Describe on topics need not be granted: it comes with Read and Write. The groups with Describe belong to readers that never join
 them. Without that right everything works, and the log has a `GROUP_AUTHORIZATION_FAILED`, but each reader asks again for ever, and the brokers log every
@@ -1573,6 +1574,25 @@ What happens if one is missing, as tried:
 
 If a permission is taken away from a running worker: without events Read or group Read it ends with code 1. Without rules Read, state Write, alerts Write
 or the transactional ids it goes on trying, `/healthz` answers 503 after 30 s to about a minute, and it recovers by itself when it has the permission again.
+
+### One major version in each tier
+
+All workers of a consumer group run one major version, and so do all API instances of a config topic: there is no rolling
+upgrade from 2.1 to 3.0 inside a tier. Workers are upgraded first, then the API instances. This is checked:
+
+- Every Kafka client of a worker or a router says `patternstudio-worker/<version>` as its `client.id`, and every one of the API
+  `patternstudio-api/<version>`; a `client.id` in the options is replaced. Releases before 3.0 set none, so they show `rdkafka`.
+- At its start a worker asks for the members of its group (`Describe`, which Read on the group gives). If one has a client id that
+  does not begin with `patternstudio-worker/3.` (the same major version, with its dot), the worker exits 1 and names them:
+  `group 'patternstudio-worker' has 2 member(s) of another version: rdkafka (x2)`. Stop every older worker first; one that was
+  killed stays a member for its session timeout.
+- An API instance that finds a config topic of format 1 does not move it to format 2 while the group `patternstudio-api-webhooks`
+  or the group `patternstudio-worker` has members of another major version: those of 2.1 would no longer read the config topic or
+  the rules. It exits 1 and names them. It needs Describe on `patternstudio-worker` (`deploy/ha/init.sh` gives it). An instance of
+  2.1 refuses a config topic of format 2 by itself.
+
+If the brokers do not answer, or refuse the question, the log has a warning and the start goes on, so a cluster with the
+permissions of 2.1 and a first start are never blocked.
 
 ### Topics and a lost broker
 
