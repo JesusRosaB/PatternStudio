@@ -1055,12 +1055,12 @@ def run_router(
     watchdog = Watchdog(limit_s, end=end_process, tick_s=min(1.0, (limit_s or 1.0) / 10))
     make = Router if router_factory is None else router_factory
     logger.info("connecting to Kafka at %s as %s", args.bootstrap, principal(client_config))
+    dead_letter: Any = None
     try:
-        dead_letter = (
-            None
-            if args.dead_letter_topic is None
-            else KafkaDeadLetter(args.bootstrap, args.dead_letter_topic, config=client_config)
-        )
+        if args.dead_letter_topic is not None:
+            dead_letter = KafkaDeadLetter(
+                args.bootstrap, args.dead_letter_topic, config=client_config
+            )
         router = make(
             client_config,
             args.config_topic,
@@ -1070,15 +1070,17 @@ def run_router(
             dead_letter=dead_letter,
             beat=watchdog.beat,
         )
-    except KafkaUnavailableError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_NO_KAFKA
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
-    except Exception as exc:  # the client library refused an option
-        why = refused_config(exc, client_config)
-        if why is None:
+    except Exception as exc:
+        if dead_letter is not None:  # its producer has threads of its own
+            try:
+                dead_letter.close()
+            except Exception:
+                logger.warning("close failed", exc_info=True)
+        if isinstance(exc, KafkaUnavailableError):
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_NO_KAFKA
+        why = str(exc) if isinstance(exc, ValueError) else refused_config(exc, client_config)
+        if why is None:  # not an option that the client library refused
             raise
         print(f"error: {why}", file=sys.stderr)
         return EXIT_USAGE

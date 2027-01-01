@@ -404,6 +404,7 @@ from patternstudio.runtime.event_dedup import (
     EVENT_ID_HEADER,
     MAX_KEY_CHARS,
     MAX_KEYS,
+    ROUTE_ID_PREFIX,
     EventId,
     SharedKeys,
     read_event_id,
@@ -2253,7 +2254,7 @@ class Worker:
         for name, value in rec.headers:
             if name == EVENT_ID_HEADER:
                 found = read_event_id(value)
-                if found is None and value is not None:
+                if found is None and value is not None and not value.startswith(ROUTE_ID_PREFIX):
                     self.metrics["event_ids_invalid"] += 1
                     if not self._invalid_id_logged:
                         self._invalid_id_logged = True

@@ -277,7 +277,8 @@ producer that writes to the events topic itself may set it to any text that is u
   is not seen, and a good copy after it is processed.
 - **Never dropped:** a record without the header, and one whose id has an empty key or a key longer than 128 characters (the
   text before the last `/<position>`, or the whole text if there is no position): such an id is ignored, counted in
-  `event_ids_invalid` and logged once.
+  `event_ids_invalid` and logged once. An id that a router gave a copy, `route:<topic>:<partition>:<offset>`, is ignored
+  too, without a count: the copies of a router are exact already ([The router](#the-router)).
 - The seen ids are in the partition state (`event_seen` of the engine part of the snapshot), kept per key as ranges of
   positions, so a batch is one entry. They are saved with the partition and survive a crash, a rebalance and a takeover. A
   snapshot of 2.x has none: the ids of the events before the upgrade are not known.
@@ -1179,15 +1180,27 @@ the group. So a reader `read_committed` of a routed topic, as the workers are, s
 default the host name and the process id; give each router of a group its own `--instance-id` if they share a host name. A
 router that stops after SIGINT or SIGTERM finishes the transaction under way and leaves its group. While the coordinator of
 the group or of the transactions is away (a broker restarts), the copies stop for up to a minute: that shows as
-`router_lag`. A new group, and a source topic that its group has not read yet, are read from their start, as a worker does
-([Delivery guarantees](#delivery-guarantees)): the events still in such a topic are copied.
+`router_lag`.
+
+**No backfill.** A route copies only the events that arrive after it: for each source of a route the router keeps the time of
+the route record that first named that source (its timestamp in the config topic), and does not copy a record of the source
+whose timestamp is older; it is consumed all the same and counted in `router_older_than_route`. A route added later on a source
+that other routes already copy starts at its own record; a route removed and written again starts at its new record; a record
+that changes a route (another rule, another source) keeps the time of the sources that it had. A new group still reads a
+source from the start of its log, but copies nothing older than the route. The times are those of the records: the
+`CreateTime` of the API's producer in the config topic (or the append time if the topic has `LogAppendTime`) against the
+`CreateTime` or append time of each event, so clocks that differ by seconds move the border by as much. Limits: a route record
+without a timestamp gives its sources no start (everything is copied); and once the config topic is compacted (Kafka compacts
+a segment only after it is closed, by default after 7 days) the first record of a route can be gone, so a router started
+later takes the time of the newest one left: if it was that far behind, events between the two are not copied.
 
 **Each copy** holds the value of the event as it is and its headers, with:
 
 - the key: the compact JSON list of the values of the key fields, normalised as the API normalises event keys, so that
   `1`, `1.0` and `true` give `[1]`, and `"u1"` gives `["u1"]`; an object or a list is one text (its JSON with sorted keys);
 - `patternstudio-event-id`: that of the event if it has one (the API gives it with an `Idempotency-Key`), otherwise
-  `route:<source topic>:<partition>:<offset>`. A worker drops a second copy with the same id ([Resent events](#resent-events));
+  `route:<source topic>:<partition>:<offset>`. A worker drops a second copy of an event with an id of the API
+  ([Resent events](#resent-events)); an id `route:...` it ignores, as the transactions make each copy exact already;
 - `patternstudio-stream`: the stream of the event, by the rule the API uses to name the source topics. A topic other than the
   events topic of the API holds the stream of its name: the copies of topic `payments` are of stream `payments`. The events
   topic holds the default stream of the API; if it is shared (`--shared-events-topic`), each record keeps the stream that
@@ -1203,8 +1216,11 @@ value cannot be read). A key field is a top-level field, as `partition_by` reads
 inside `a`; a field whose value is `null` is there. A copy that the broker refuses for itself (too large for the routed topic,
 for instance) aborts its transaction; when the record comes again it goes to the dead letter with the reason
 `route_copy_failed: <error>`, and the other records are copied, so one record never stops the router. Without
-`--dead-letter-topic` such records are only counted. The dead letters are not in the transaction: after an abort a record can be
-there twice. A routed topic that is missing, or that the router may not write, makes every transaction fail: the router stays
+`--dead-letter-topic` such records are only counted. The dead letters are not in the transaction: the router writes those of a
+batch after its transaction is committed, then waits up to 2 s for the dead-letter topic to confirm them, so an aborted batch
+writes none and a record is there once. Lost are the dead letters of a batch whose router dies between the commit and their
+delivery, and those that the topic refuses: counted in `router_dead_letter_failures` (a write or a wait that failed) and the
+gauge `router_dead_letter_undelivered`. A routed topic that is missing, or that the router may not write, makes every transaction fail: the router stays
 unhealthy and tries again.
 
 **Routes change while it runs.** Before each batch the router looks at the routes that it has read, and subscribes to the
@@ -1229,12 +1245,13 @@ it changes: disable one of its rules and enable it again (each change writes the
 
 **Metrics** (same endpoint, token and TLS options as a worker): counters `router_copied` (copies in committed transactions),
 `router_transactions`, `router_aborts`, `router_producers_replaced`, `router_dead_lettered`, `router_dead_letter_failures`,
-`router_time_markers_skipped`, `router_consumer_errors`, `router_route_records_invalid` (label `reason`); gauges `router_routes`,
+`router_time_markers_skipped`, `router_older_than_route`, `router_consumer_errors`, `router_route_records_invalid` (label
+`reason`); gauges `router_routes`, `router_dead_letter_delivered` and `router_dead_letter_undelivered` (of the dead-letter topic),
 `router_lag` (labels `topic`, `partition`: the end of a source partition minus the position of the router) and
 `process_memory_bytes`. `/healthz` is `starting` until the config topic is read, and `unhealthy` when the config topic cannot be
 followed, when its transactions have failed for a minute without one committed (the reason names the last error), or when there
 are records to copy and no transaction was committed for a minute. **Alert on** a growing `router_lag`,
-`router_aborts` or `router_producers_replaced` that keeps growing, `router_dead_letter_failures`, and
+`router_aborts` or `router_producers_replaced` that keeps growing, `router_dead_letter_failures`, `router_dead_letter_undelivered`, and
 `router_route_records_invalid_total` that grows.
 
 ## CLI

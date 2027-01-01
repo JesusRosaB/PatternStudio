@@ -83,6 +83,7 @@ class Msg:
     _value: bytes | None
     _headers: list[tuple[str, bytes | None]] | None = None
     _key: bytes | None = None
+    _ts: int | None = None
 
     def topic(self) -> str:
         return self._topic
@@ -103,7 +104,7 @@ class Msg:
         return self._headers
 
     def timestamp(self) -> tuple[int, int]:
-        return (2, 1000 + self._offset)
+        return (2, 1000 + self._offset if self._ts is None else self._ts)
 
     def error(self) -> None:
         return None
@@ -143,10 +144,11 @@ class Cluster:
         *,
         partition: int = 0,
         headers: list[tuple[str, bytes | None]] | None = None,
+        ts: int | None = None,
     ) -> int:
         log = self.logs.setdefault((topic, partition), [])
         raw = json.dumps(value).encode() if isinstance(value, dict) else value
-        log.append(Msg(topic, partition, len(log), raw, headers))
+        log.append(Msg(topic, partition, len(log), raw, headers, None, ts))
         return len(log) - 1
 
     def raise_if(self, step: str) -> None:
@@ -349,11 +351,16 @@ class Config:
         self.router, self.signer, self.offset = router, signer, 0
 
     def put(
-        self, key: tuple[Any, ...], value: Any, signer: RuleSigner | None | str = "own"
+        self,
+        key: tuple[Any, ...],
+        value: Any,
+        signer: RuleSigner | None | str = "own",
+        ts: int = 0,
     ) -> None:
         key_bytes, value_bytes = encode_key(key), encode_value(value)
         sign = self.signer if signer == "own" else signer
         headers = () if sign is None else tuple(sign.headers(CONFIG, key_bytes, value_bytes))  # type: ignore[union-attr]
+        self.router.table.note_time(self.offset, ts)
         self.router.table.apply(self.offset, key_bytes, value_bytes, headers)
         self.offset += 1
 
@@ -367,13 +374,14 @@ class Config:
         key_fields: tuple[str, ...],
         rules: tuple[str, ...] = ("r1",),
         signer: RuleSigner | None | str = "own",
+        ts: int = 0,
     ) -> str:
         topic = routed_topic(key_fields)
-        self.put(("route", topic), Route(sources, key_fields, topic, rules), signer)
+        self.put(("route", topic), Route(sources, key_fields, topic, rules), signer, ts)
         return topic
 
-    def remove(self, topic: str, signer: RuleSigner | None | str = "own") -> None:
-        self.put(("route", topic), None, signer)
+    def remove(self, topic: str, signer: RuleSigner | None | str = "own", ts: int = 0) -> None:
+        self.put(("route", topic), None, signer, ts)
 
 
 def _router(
@@ -926,6 +934,185 @@ def test_health_before_open_is_starting() -> None:
     assert _router(Cluster()).health() == "starting"
 
 
+# -- fix round 1: no backfill, dead letters after the commit, limits ----------------------------
+
+
+def _users(cluster: Cluster, topic: str | None = None) -> list[str]:
+    return [json.loads(o.value)["user"] for o in cluster.copies(topic)]
+
+
+def test_a_route_copies_none_of_the_events_before_it() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    cluster.write("payments", {"user": "old1"}, ts=100)
+    cluster.write("payments", {"user": "old2"}, ts=200)
+    config.route(("payments",), ("user",), ts=500)
+    cluster.write("payments", {"user": "new"}, ts=600)
+    _steps(router)
+    assert _users(cluster) == ["new"]
+    assert cluster.committed == {("payments", 0): 3}  # the old ones are consumed
+    assert router.metrics["router_older_than_route"] == 2
+
+
+def test_a_route_removed_and_added_again_starts_at_its_new_record() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    topic = config.route(("payments",), ("user",), ts=100)
+    cluster.write("payments", {"user": "a"}, ts=200)
+    _steps(router)
+    config.remove(topic, ts=300)
+    _steps(router)
+    cluster.write("payments", {"user": "between"}, ts=400)
+    config.route(("payments",), ("user",), ts=500)
+    cluster.write("payments", {"user": "b"}, ts=600)
+    _steps(router)
+    assert _users(cluster) == ["a", "b"]
+
+
+def test_a_changed_route_keeps_the_start_of_its_sources() -> None:
+    cluster = Cluster()
+    cluster.topic("payments")
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",), ts=100)
+    router.step()
+    cluster.write("payments", {"user": "a"}, ts=200)  # not read yet when the route changes
+    cluster.write("orders", {"user": "old"}, ts=250)
+    config.route(("orders", "payments"), ("user",), rules=("r1", "r2"), ts=300)
+    cluster.write("orders", {"user": "o"}, ts=400)
+    _steps(router)
+    assert sorted(_users(cluster)) == ["a", "o"]
+
+
+def test_two_routes_of_one_source_with_other_starts() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    by_user = config.route(("payments",), ("user",), ts=100)
+    by_card = config.route(("payments",), ("card",), ts=500)
+    cluster.write("payments", {"user": "u1", "card": 1}, ts=300)
+    cluster.write("payments", {"user": "u2", "card": 2}, ts=600)
+    _steps(router)
+    assert _users(cluster, by_user) == ["u1", "u2"]
+    assert _users(cluster, by_card) == ["u2"]
+
+
+def test_a_restarted_router_neither_copies_again_nor_skips() -> None:
+    cluster = Cluster()
+
+    def started() -> Router:
+        router = _router(cluster)
+        config = Config(router)
+        config.meta()
+        config.route(("payments",), ("user",), ts=200)
+        router.open()
+        return router
+
+    first = started()
+    cluster.write("payments", {"user": "old"}, ts=100)
+    cluster.write("payments", {"user": "a"}, ts=300)
+    _steps(first)
+    first.close()
+    cluster.write("payments", {"user": "b"}, ts=400)
+    second = started()
+    _steps(second)
+    assert _users(cluster) == ["a", "b"]
+    assert cluster.committed == {("payments", 0): 3}
+
+
+def test_a_route_record_without_a_time_has_no_start() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",), ts=-1)
+    cluster.write("payments", {"user": "a"}, ts=5)
+    _steps(router)
+    assert _users(cluster) == ["a"]
+
+
+class CountingDeadLetter(MemoryDeadLetter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flushes = 0
+
+    def flush(self) -> None:
+        self.flushes += 1
+
+    def metrics(self) -> dict[str, int]:
+        return {"delivered": len(self), "undelivered": 3}
+
+
+def test_dead_letters_are_put_after_the_commit_and_flushed() -> None:
+    cluster = Cluster()
+    dead = CountingDeadLetter()
+    router, config = _opened(cluster, dead=dead)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"amount": 1})
+    cluster.fail["commit"] = [Err("INVALID_TXN_STATE", abort=True)]
+    router.step()
+    assert (dead.records, dead.flushes, router.metrics["router_dead_lettered"]) == ([], 0, 0)
+    router.step()
+    assert [reason for _, reason in dead.records] == [ROUTE_KEY_MISSING]  # once, not twice
+    assert dead.flushes == 1
+    text = Metrics.from_router(router).render_prometheus()
+    assert "patternstudio_router_dead_letter_undelivered 3" in text
+    assert "patternstudio_router_dead_letter_delivered 1" in text
+
+
+def test_a_failed_dead_letter_flush_is_counted() -> None:
+    class Failing(MemoryDeadLetter):
+        def flush(self) -> None:
+            raise RuntimeError("down")
+
+    cluster = Cluster()
+    router, config = _opened(cluster, dead=Failing())
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"amount": 1})
+    _steps(router)
+    assert router.metrics["router_dead_letter_failures"] == 1
+    assert cluster.committed == {("payments", 0): 1}
+
+
+def test_a_commit_is_tried_ten_times_then_a_new_producer_settles_it() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["commit"] = [Err("_TIMED_OUT", retriable=True)] * 12
+    router.step()
+    assert cluster.calls.count("commit") == 10
+    assert len(cluster.producers) == 2
+    _steps(router)
+    assert _users(cluster) == ["u1"]
+
+
+def test_a_retried_commit_ends_when_the_router_stops() -> None:
+    cluster = Cluster()
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    cluster.write("payments", {"user": "u1"})
+    cluster.fail["commit"] = [Err("_TIMED_OUT", retriable=True)] * 12
+    router.stop(0)
+    router.step()
+    assert cluster.calls.count("commit") == 1
+    assert cluster.copies() == []
+
+
+def test_refused_copies_of_a_revoked_partition_are_forgotten() -> None:
+    cluster = Cluster()
+    cluster.topic("payments", 2)
+    router, config = _opened(cluster)
+    config.route(("payments",), ("user",))
+    router.step()
+    consumer = cluster.consumers[0]
+    big = {"user": "b", "big": 1}
+    cluster.write("payments", big, partition=1)
+    cluster.refused_values.add(json.dumps(big).encode())
+    router.step()  # aborted: the copy is known to be refused
+    assert len(router._poison) == 1
+    consumer.revoke(("payments", 1))
+    cluster.write("payments", {"user": "a"}, partition=0)
+    router.step()
+    assert router._poison == {}
+
+
 # -- command line -----------------------------------------------------------------------------
 
 
@@ -994,3 +1181,27 @@ def test_route_command_builds_the_router(tmp_path: Path) -> None:
 
 def _no_router(*args: Any, **kw: Any) -> Any:
     raise AssertionError("no router is made")
+
+
+def test_route_command_closes_the_dead_letter_when_no_router_is_made(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from patternstudio.runtime import kafka
+
+    closed: list[str] = []
+
+    class FakeDeadLetter:
+        def __init__(self, bootstrap: str, topic: str, **kw: Any) -> None:
+            self.topic = topic
+
+        def close(self) -> None:
+            closed.append(self.topic)
+
+    def refused(*args: Any, **kw: Any) -> Any:
+        raise ValueError("no router")
+
+    monkeypatch.setattr(kafka, "KafkaDeadLetter", FakeDeadLetter)
+    argv = ["route", "--bootstrap", "b:9092", "--config-topic", "c", "--dead-letter-topic", "dl"]
+    assert run_router(build_parser().parse_args(argv), router_factory=refused) == EXIT_USAGE
+    assert closed == ["dl"]
+    assert "no router" in capsys.readouterr().err

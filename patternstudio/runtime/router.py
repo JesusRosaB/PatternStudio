@@ -39,8 +39,15 @@ its transaction; when the record comes again it goes to the dead letter with the
 ``route_copy_failed: <error>`` and the others are copied, so no record stops the router. A dead
 letter that cannot be written is counted (``router_dead_letter_failures``) and the record is
 consumed all the same
-(:mod:`patternstudio.runtime.deadletter`). Dead letters are not part of the transaction: after an
-abort a record can be dead-lettered twice.
+(:mod:`patternstudio.runtime.deadletter`). Dead letters are not part of the transaction: those of
+a batch are put after its commit, then flushed (at most the sink's ``flush_timeout_s``), so an
+aborted batch puts none; they are lost if the process ends between the commit and their delivery.
+
+**No backfill.** A route copies nothing older than itself: for each (route, source) the
+:class:`RouteTable` keeps the timestamp of the route record that first named the source, and a
+record of that source with an older timestamp is consumed without a copy for that route
+(``router_older_than_route``). See :class:`RouteTable` and ``docs/runtime.md`` for the limits
+(clocks, a compacted config topic).
 
 **Routes change while it runs.** Before each batch the router takes the routes and subscribes to
 the union of their sources, so a route added or removed is followed without a restart. Nothing is
@@ -71,7 +78,7 @@ from patternstudio.api.kafka_backend import routed_key
 from patternstudio.runtime.contracts import Headers, Record
 from patternstudio.runtime.deadletter import DeadLetterSink
 from patternstudio.runtime.decode import DecodeError, decode_record
-from patternstudio.runtime.event_dedup import EVENT_ID_HEADER
+from patternstudio.runtime.event_dedup import EVENT_ID_HEADER, ROUTE_ID_PREFIX
 from patternstudio.runtime.health import UNHEALTHY_S, stalled
 from patternstudio.runtime.kafka import (
     OFFSET_BEGINNING,
@@ -110,6 +117,8 @@ BATCH = 500
 """Records in one transaction at most."""
 CALL_S = 30.0
 """Limit of one call of the client."""
+COMMIT_TRIES = 10
+"""Tries of one commit that fails with a retriable error; then a new producer settles it."""
 LAG_EVERY_S = 1.0
 IDLE_S = 0.1
 
@@ -121,6 +130,7 @@ ROUTER_METRIC_NAMES = (
     "router_dead_lettered",
     "router_dead_letter_failures",
     "router_time_markers_skipped",
+    "router_older_than_route",
     "router_consumer_errors",
 )
 """The counters of :attr:`Router.metrics`."""
@@ -155,13 +165,21 @@ class Follower(Protocol):
 class RouteTable:
     """The routes and ``["meta"]`` of the config topic; the other records are passed over. A
     :class:`~patternstudio.api.config_reader.Followed`: only the thread that reads changes it, any
-    thread may ask."""
+    thread may ask.
+
+    **Starts.** For each source of each route, the time of the route record that first named it
+    (:meth:`note_time`, the timestamp of the record in the config topic): the router copies no
+    record of that source that is older (module doc, No backfill). A route removed and written
+    again starts anew; a record that changes a route keeps the start of the sources that it had."""
 
     def __init__(self, config_topic: str, public_keys: Sequence[Ed25519PublicKey] = ()) -> None:
         self.topic = config_topic
         self._keys = _verifying_keys(public_keys)
         self._state = ConfigState()
         self.invalid_reasons: dict[str, int] = dict.fromkeys(INVALID_ROUTE_REASONS, 0)
+        self._lock = threading.Lock()
+        self._starts: dict[tuple[str, str], int] = {}  # (routed topic, source) -> ms
+        self._time: tuple[int, int] | None = None  # offset and timestamp of the next record
 
     @property
     def verified(self) -> bool:
@@ -174,6 +192,11 @@ class RouteTable:
     def advance(self, position: int) -> None:
         self._state.advance(position)
 
+    def note_time(self, offset: int, ts_ms: int | None) -> None:
+        """The timestamp of the record at ``offset``, before :meth:`apply` gets it; ``None`` or
+        a negative one: not known (the sources of a new route then have no start)."""
+        self._time = None if ts_ms is None or ts_ms < 0 else (offset, ts_ms)
+
     def apply(self, offset: int, key: bytes, value: bytes | None, headers: Headers = ()) -> None:
         """Raises :class:`~patternstudio.api.config_records.ConfigRecordError` for an unreadable
         ``["meta"]`` or a newer format: the follower stops there."""
@@ -182,7 +205,7 @@ class RouteTable:
         elif key.startswith(_ROUTE_KEY):
             why = self._unsigned(key, value, headers)
             if why is None:
-                self._state.apply(offset, key, value)
+                self._apply_route(offset, key, value)
                 return
             self.invalid_reasons["signature"] += 1
             self._state.advance(offset + 1)
@@ -195,6 +218,31 @@ class RouteTable:
             )
         else:
             self._state.advance(offset + 1)
+
+    def _apply_route(self, offset: int, key: bytes, value: bytes | None) -> None:
+        noted, self._time = self._time, None
+        ts_ms = noted[1] if noted is not None and noted[0] == offset else None
+        with self._lock:
+            before = self._state.routes
+            self._state.apply(offset, key, value)
+            after = self._state.routes
+            for topic in before.keys() | after.keys():
+                old, new = before.get(topic), after.get(topic)
+                kept = set() if new is None else set(new.sources)
+                for source in (set() if old is None else set(old.sources)) - kept:
+                    self._starts.pop((topic, source), None)
+                if new is None:
+                    continue
+                for source in kept - (set() if old is None else set(old.sources)):
+                    if ts_ms is None:
+                        self._starts.pop((topic, source), None)
+                    else:
+                        self._starts[(topic, source)] = ts_ms
+
+    def active(self) -> tuple[dict[str, Route], dict[tuple[str, str], int], Meta | None]:
+        """The routes, the starts of their sources, and ``["meta"]``, of one moment."""
+        with self._lock:
+            return self._state.routes, dict(self._starts), self._state.meta
 
     def _unsigned(self, key: bytes, value: bytes | None, headers: Headers) -> str | None:
         if not self._keys:
@@ -223,6 +271,15 @@ class RouteFollower(TopicFollower[RouteTable]):
     """Follows the config topic for a :class:`RouteTable`."""
 
     held_back = _META_KEY
+
+    def _take(self, msg: Any) -> None:
+        if msg.error() is None:
+            try:
+                kind, ts_ms = msg.timestamp()
+            except Exception:  # noqa: BLE001 - as no time: the route has no start
+                kind, ts_ms = 0, -1
+            self.state.note_time(msg.offset(), ts_ms if kind else None)
+        super()._take(msg)
 
 
 def default_instance() -> str:
@@ -312,6 +369,8 @@ class Router:
         self._lag_at = float("-inf")
         self._no_meta_logged = False
         self._failing: tuple[float, str] | None = None
+        self._refused: list[tuple[Record, str]] = []
+        """The refused records of the batch under way, with their reasons."""
         """Since when transactions fail without one committed in between, and the last error."""
 
     # -- life -------------------------------------------------------------------------------------
@@ -383,7 +442,7 @@ class Router:
         if self._rewind_needed and not self._rewind():
             self._stopping.wait(IDLE_S)
             return
-        routes, meta = self.table.routes(), self.table.meta()
+        routes, starts, meta = self.table.active()
         if meta is None:
             if routes and not self._no_meta_logged:
                 logger.warning('no ["meta"] record in the config topic yet: nothing is copied')
@@ -406,13 +465,15 @@ class Router:
                 raise RouterError(f"the consumer failed: {_error_text(err)}")
             self.metrics["router_consumer_errors"] += 1
             logger.warning("consumer of the route sources: %s", _error_text(err))
-        if records:
+        if records or self._poison:
             # a partition revoked in this poll: its offsets cannot go with the copies, so its next
             # owner copies these records
             owned = {(p.topic, p.partition) for p in self._consumer.assignment()}
             records = [m for m in records if (m.topic(), m.partition()) in owned]
+            for where in [w for w in self._poison if (w[0], w[1]) not in owned]:
+                del self._poison[where]
         if records and meta is not None:
-            self._copy(records, routes, meta)
+            self._copy(records, routes, starts, meta)
         self.update_lag()
 
     def _follow(self, routes: Mapping[str, Route]) -> None:
@@ -426,11 +487,19 @@ class Router:
         logger.info("routes: copying from %s", ", ".join(sources) or "no topic")
         self._subscribed = sources
 
-    def _copy(self, records: list[Any], routes: Mapping[str, Route], meta: Meta) -> None:
-        by_source: dict[str, list[Route]] = {}
+    def _copy(
+        self,
+        records: list[Any],
+        routes: Mapping[str, Route],
+        starts: Mapping[tuple[str, str], int],
+        meta: Meta,
+    ) -> None:
+        by_source: dict[str, list[tuple[Route, int | None]]] = {}
         for route in routes.values():
             for source in route.sources:
-                by_source.setdefault(source, []).append(route)
+                start = starts.get((route.topic, source))
+                by_source.setdefault(source, []).append((route, start))
+        self._refused = []
         step = "begin_transaction"
         try:
             self._producer.begin_transaction()
@@ -449,19 +518,29 @@ class Router:
             err = _txn_error(exc)
             if err is None:
                 raise
+            self._refused = []  # they come again with their records
             self._recover(step, err)
             return
         self.metrics["router_copied"] += copies
         self.metrics["router_transactions"] += 1
         self._progress_at = self._monotonic()
         self._failing = None
+        self._put_refused()
 
-    def _route(self, msg: Any, by_source: Mapping[str, list[Route]], meta: Meta) -> int:
+    def _route(
+        self, msg: Any, by_source: Mapping[str, list[tuple[Route, int | None]]], meta: Meta
+    ) -> int:
         """Copies of ``msg`` produced."""
-        routes = by_source.get(msg.topic())
-        if not routes:
+        found = by_source.get(msg.topic())
+        if not found:
             return 0
         record = _record(msg)
+        kind, _ = msg.timestamp()
+        routes = [r for r, start in found if start is None or not kind or record.ts_ms >= start]
+        if len(routes) < len(found):
+            self.metrics["router_older_than_route"] += 1
+        if not routes:
+            return 0
         if record.is_time_marker:
             self.metrics["router_time_markers_skipped"] += 1
             return 0
@@ -522,8 +601,10 @@ class Router:
             self._poison[where] = _name(err)
 
     def _commit(self) -> None:
+        tries = 0
         while True:
             self._beat()
+            tries += 1
             try:
                 self._producer.commit_transaction(self._call_s)
                 return
@@ -533,6 +614,8 @@ class Router:
                     raise
                 if _flag(err, "txn_requires_abort") or _flag(err, "fatal"):
                     raise
+                if tries >= COMMIT_TRIES or self._stopping.is_set():
+                    raise  # a new producer settles the transaction
                 logger.info("commit of the copies: %s, tried again", _name(err))
 
     def _recover(self, step: str, err: Any) -> None:
@@ -609,14 +692,31 @@ class Router:
         return True
 
     def _dead(self, record: Record, reason: str) -> None:
-        self.metrics["router_dead_lettered"] += 1
-        if self.dead_letter is None:
+        """Kept until the transaction of the batch is committed (:meth:`_put_refused`)."""
+        self._refused.append((record, reason))
+
+    def _put_refused(self) -> None:
+        """The refused records of a committed batch into the dead letter, then a flush of at most
+        the sink's ``flush_timeout_s``; a failure is counted, the records stay consumed."""
+        refused, self._refused = self._refused, []
+        self.metrics["router_dead_lettered"] += len(refused)
+        if self.dead_letter is None or not refused:
             return
-        try:
-            self.dead_letter.put(record, reason)
-        except Exception:
-            self.metrics["router_dead_letter_failures"] += 1
-            logger.warning("a record refused by the router was not dead-lettered", exc_info=True)
+        for record, reason in refused:
+            try:
+                self.dead_letter.put(record, reason)
+            except Exception:
+                self.metrics["router_dead_letter_failures"] += 1
+                logger.warning(
+                    "a record refused by the router was not dead-lettered", exc_info=True
+                )
+        flush = getattr(self.dead_letter, "flush", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception:
+                self.metrics["router_dead_letter_failures"] += 1
+                logger.warning("dead letter flush failed", exc_info=True)
 
     # -- what it tells ----------------------------------------------------------------------------
 
@@ -688,7 +788,7 @@ def _copy_headers(record: Record, stream: bytes) -> list[tuple[str, bytes | None
         (k, v) for k, v in record.headers if k != STREAM_HEADER
     ]
     if not any(k == EVENT_ID_HEADER for k, _ in headers):
-        where = f"route:{record.topic}:{record.partition}:{record.offset}"
-        headers.append((EVENT_ID_HEADER, where.encode("utf-8")))
+        where = f"{record.topic}:{record.partition}:{record.offset}".encode()
+        headers.append((EVENT_ID_HEADER, ROUTE_ID_PREFIX + where))
     headers.append((STREAM_HEADER, stream))
     return headers

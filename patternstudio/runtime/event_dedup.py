@@ -26,7 +26,9 @@ The state is kept per key, as the set of positions seen (runs of positions as ra
 
 A worker takes the id from the header with :func:`read_event_id`, which refuses a key longer than
 an ``Idempotency-Key`` may be (``MAX_KEY_CHARS``) or an empty one: such an event has no id, and is
-never dropped.
+never dropped. An id that a router set (``route:<topic>:<partition>:<offset>``,
+:data:`ROUTE_ID_PREFIX`) is no id either: the copies of a router are exact already (Kafka
+transactions), and each such id would take a key.
 
 :meth:`EventDedup.snapshot` and :meth:`EventDedup.restore` carry the state over a restart (one
 server: in its engine snapshot) or a takeover (a worker: in the partition snapshot).
@@ -52,6 +54,9 @@ SHEDDING_WARNING = "event_dedup_shedding"
 """The health warning once a key was shed because of ``max_keys``."""
 MAX_KEY_CHARS = 128
 """Longest key of an id that a worker takes, as the longest ``Idempotency-Key``."""
+
+ROUTE_ID_PREFIX = b"route:"
+"""The start of an id that a router gives a copy of an event without one (R28)."""
 
 EventId = tuple[str, int | None]
 """The key, and the position of the event in its batch (``None``: the whole id is the key)."""
@@ -79,6 +84,8 @@ def read_event_id(value: bytes | None) -> EventId | None:
     it has none that counts: no value, an empty key, or a key of more than ``MAX_KEY_CHARS``
     characters. A direct producer may write any header, and each key takes memory."""
     if value is None or len(value) > 4 * MAX_KEY_CHARS + 21:  # UTF-8, a slash and an int64
+        return None
+    if bytes(value).startswith(ROUTE_ID_PREFIX):  # of a router: not a resent event
         return None
     key, position = parse_event_id(value)
     if not key or len(key) > MAX_KEY_CHARS:

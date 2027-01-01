@@ -222,6 +222,18 @@ def test_an_id_that_is_too_long_or_empty_is_no_id(value: str, caplog: Any) -> No
     assert len([r for r in caplog.records if EVENT_ID_HEADER in r.getMessage()]) == 1
 
 
+def test_an_id_of_a_router_is_no_id_and_not_invalid() -> None:
+    # the copies of a router are exact already; each route: id would take a key
+    broker = _broker()
+    _send(broker, "one", "route:payments:0:7")
+    _send(broker, "two", "route:payments:0:7")
+    worker, sink = _worker(broker)
+    _drain(worker)
+    assert _saw(sink) == ["one", "two"]
+    assert worker.metrics["event_ids_invalid"] == 0
+    assert "route:payments:0:7" not in worker.partition_runtimes["t", 0].event_dedup
+
+
 def test_an_id_of_128_characters_counts() -> None:
     broker = _broker()
     _send(broker, "one", "x" * 128 + "/0")

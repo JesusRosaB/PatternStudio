@@ -59,8 +59,10 @@ job of the deployment layer (Plan 3 Task 7).
 :meth:`Metrics.from_router` builds the registry of a :class:`~patternstudio.runtime.router.Router`
 (R28): the counters ``router_copied``, ``router_transactions``, ``router_aborts``,
 ``router_producers_replaced``, ``router_dead_lettered``, ``router_dead_letter_failures``,
-``router_time_markers_skipped``, ``router_consumer_errors`` and ``router_route_records_invalid``
-(label ``reason``), the gauges ``router_routes`` and ``router_lag`` (labels ``topic``,
+``router_time_markers_skipped``, ``router_older_than_route``, ``router_consumer_errors`` and
+``router_route_records_invalid`` (label ``reason``), the gauges ``router_routes``,
+``router_dead_letter_delivered`` and ``router_dead_letter_undelivered`` (of the dead-letter
+producer) and ``router_lag`` (labels ``topic``,
 ``partition``: the end of a source partition minus the position of the router), and the memory of
 the process.
 
@@ -164,6 +166,9 @@ _HELP: dict[str, str] = {
     "router_consumer_errors": "Errors that the consumer of the route sources reported.",
     "router_route_records_invalid": "Route records skipped: no valid signature.",
     "router_routes": "Routes that the router copies for.",
+    "router_older_than_route": "Source records older than a route of theirs: not copied for it.",
+    "router_dead_letter_delivered": "Refused records that the dead-letter topic confirmed.",
+    "router_dead_letter_undelivered": "Refused records that the dead-letter topic lost.",
     "router_lag": "Log end offset of a route source partition minus the position of the router.",
 }
 
@@ -353,6 +358,16 @@ class Metrics:
         for reason, n in dict(router.table.invalid_reasons).items():
             m.set_counter("router_route_records_invalid", n, {"reason": reason})
         m.set_gauge("router_routes", len(router.table.routes()) if router.table.meta() else 0)
+        component = getattr(router.dead_letter, "metrics", None)
+        if callable(component):
+            try:
+                values = component()
+            except Exception:  # a component's metrics never break the export
+                logger.debug("dead letter metrics unavailable", exc_info=True)
+                values = {}
+            for key, value in sorted(values.items()):
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    m.set_gauge(f"router_dead_letter_{key}", value)
         lag = router.lag
         for tp in sorted(lag):
             m.set_gauge("router_lag", lag[tp], {"topic": tp[0], "partition": tp[1]})
