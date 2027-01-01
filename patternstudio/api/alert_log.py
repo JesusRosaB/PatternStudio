@@ -1108,12 +1108,12 @@ class AlertLogReader:
         alerts = self.alerts
         before = [start if start > low else 0 for start, low in zip(filling.starts, filling.low)]
         dedup = AlertDedup(alerts.dedup_window_ms)
-        times = [alert["ts_ms"] for _, _, alert in history]
-        # no further back than the set keeps behind the newest of the history
-        oldest = max(times) - dedup.keep_ms if times else None
+        times = [(p, alert["ts_ms"]) for p, _, alert in history]
+        # no further back than the set keeps of the history, partition by partition
+        oldest = dedup.lowest_kept(times)
         readback = Readback(dedup, before, partial(read_back, alerts, before), not_before_ms=oldest)
         if times:  # raises if it fails: the memory is filled again
-            readback.cover(min(times))
+            readback.cover(min(ts for _, ts in times))
         self._filling = None
         alerts.begin(self._topic_id, filling.starts, history, filling.positions, readback)
 

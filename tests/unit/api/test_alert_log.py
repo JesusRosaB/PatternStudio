@@ -750,7 +750,24 @@ def test_the_start_reads_back_no_further_than_the_set_keeps(start: Instances) ->
     topic = AlertTopic()
     topic.fill(90)  # ts_ms 1 ... 90; the memory has 31 ... 90
     start(topic, alert_buffer=60, alert_dedup_window_ms=5)
-    assert topic.asked == [60]  # 90 - 20, then two windows back; not 31 - 10
+    # 85 (the second newest of partition 0) - 20, then two windows back; not 31 - 10
+    assert topic.asked == [55]
+
+
+def test_an_alert_far_in_the_future_before_the_start_does_not_switch_the_readback_off(
+    start: Instances,
+) -> None:
+    """At the start the bound is per partition, as the set keeps it: the second newest of
+    partition 0 is 88, not the outlier, and the bound is 66 (partition 1: 86 - 20). So a late copy
+    of 70 is read back and found, as a reader that read the whole topic would find it."""
+    topic = AlertTopic()
+    old = topic.fill(90)  # ts_ms 1 ... 90
+    topic.add(0, ts_ms=10**13)
+    log = start(topic, alert_buffer=6, alert_dedup_window_ms=5)  # the memory has 86 ... 90, far
+    assert topic.asked == [76]  # 86, the oldest of the memory, - 10
+    topic.copy(old[69])  # ts_ms 70, partition 0, before the memory
+    wait_until(lambda: log.repeats == 1)
+    assert topic.asked == [76, 60, 76] and names(log).count(old[69]) == 0
 
 
 def test_a_readback_that_takes_too_long_stops(

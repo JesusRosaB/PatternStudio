@@ -9,11 +9,12 @@ commit again, with the same ``match_id`` and ``ts_ms``. The rule that every cons
 The rule depends only on the topic, so all readers and restarts agree, with three limits:
 
 * **Time.** A reader remembers the alerts of a partition while their ``ts_ms`` is at most
-  ``keep_ms`` (4 windows by default) older than the *second* newest ``ts_ms`` it read there. A copy
-  that comes after the alerts of its partition have moved on further than that is not recognised,
-  and no readback is made for it. The second newest, not the newest: one alert with a time far in
-  the future (a worker with a wrong clock) must not make the reader forget the partition and
-  treat every later alert as too old. Two such alerts in one partition do.
+  ``keep_ms`` (4 windows by default) older than the *second* newest ``ts_ms`` it read there (the
+  second newest value: copies of the newest do not count). A copy that comes after the alerts of
+  its partition have moved on further than that is not recognised, and no readback is made for it.
+  The second newest, not the newest: one alert with a time far in the future (a worker with a wrong
+  clock), also when the worker raises it again, must not make the reader forget the partition and
+  treat every later alert as too old. Two such alerts with different times in one partition do.
 * **Size.** At most ``max_entries`` (``MAX_ENTRIES``) alerts are remembered; past that the oldest
   ``ts_ms`` is forgotten first, and the rule is best effort. ``overflowed`` counts them, and the
   first one is logged.
@@ -109,6 +110,27 @@ class AlertDedup:
         an alert of ``start_ts_ms``: ``offsets_for_times`` of it is where to begin."""
         return start_ts_ms - self.window_ms
 
+    def lowest_kept(self, alerts: Iterable[tuple[int, int]]) -> int | None:
+        """The oldest ``ts_ms`` that a reader which read ``alerts`` (``(partition, ts_ms)``) would
+        still keep: per partition the horizon of the module doc (the second newest value minus
+        ``keep_ms``), or the oldest alert of it while it has none; the lowest of all partitions.
+        ``None`` without alerts. A reader that starts after ``alerts`` needs no readback further
+        back than for this time; one alert far in the future does not move it."""
+        tops: dict[int, tuple[int, int, int | None]] = {}  # oldest, newest, second newest
+        for partition, ts_ms in alerts:
+            top = tops.get(partition)
+            if top is None:
+                tops[partition] = (ts_ms, ts_ms, None)
+                continue
+            oldest, newest, second = top
+            newest, second = _moved(newest, second, ts_ms)
+            tops[partition] = (min(oldest, ts_ms), newest, second)
+        bounds = [
+            oldest if second is None else second - self.keep_ms
+            for oldest, _, second in tops.values()
+        ]
+        return min(bounds) if bounds else None
+
     def _horizon(self, partition: int) -> int | None:
         second = self._top.get(partition, (0, None))[1]
         return None if second is None else second - self.keep_ms
@@ -118,12 +140,8 @@ class AlertDedup:
         if top is None:
             self._top[partition] = (ts_ms, None)
             return
-        newest, second = top
-        if ts_ms > newest:
-            newest, second = ts_ms, newest
-        elif second is None or ts_ms > second:
-            second = ts_ms
-        else:
+        newest, second = _moved(*top, ts_ms)
+        if (newest, second) == top or second is None:
             return
         self._top[partition] = (newest, second)
         order = self._order.get(partition)
@@ -157,6 +175,16 @@ class AlertDedup:
                     "repeat of one of them is no longer recognised",
                     self.max_entries,
                 )
+
+
+def _moved(newest: int, second: int | None, ts_ms: int) -> tuple[int, int | None]:
+    """The newest and the second newest value after ``ts_ms``. A value equal to the newest, such as
+    a copy of the newest alert, is not a second one."""
+    if ts_ms > newest:
+        return ts_ms, newest
+    if ts_ms < newest and (second is None or ts_ms > second):
+        return newest, ts_ms
+    return newest, second
 
 
 class Readback:

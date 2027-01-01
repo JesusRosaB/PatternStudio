@@ -93,13 +93,18 @@ def topic_fetch(log: Sequence[Rec], start: Sequence[int], fetches: list[tuple[in
     return fetch
 
 
-def restarted_at(log: Sequence[Rec], cut: int, partitions: int = 3) -> list[bool]:
-    """What a reader decides that starts at ``cut``, knowing nothing but the topic."""
+def restarted_at(
+    log: Sequence[Rec], cut: int, partitions: int = 3, *, bounded: bool = False
+) -> list[bool]:
+    """What a reader decides that starts at ``cut``, knowing nothing but the topic. ``bounded``:
+    it bounds its readback as the API does at the start, with what it read before ``cut``."""
     placed = with_offsets(log)
     start = [0] * partitions
     for offset, r in placed[:cut]:
         start[r.partition] = offset + 1
-    readback = Readback(AlertDedup(), start, topic_fetch(log[:cut], start, []))
+    dedup = AlertDedup()
+    bound = dedup.lowest_kept((r.partition, r.ts_ms) for r in log[:cut]) if bounded else None
+    readback = Readback(dedup, start, topic_fetch(log[:cut], start, []), not_before_ms=bound)
     return [readback.seen(r.partition, offset, r.match_id, r.ts_ms) for offset, r in placed[cut:]]
 
 
@@ -112,7 +117,9 @@ def test_streaming_equals_the_reference_rule(log: list[Rec]) -> None:
 def test_restart_at_a_repeat_agrees(log: list[Rec], cut: int) -> None:
     """Review focus 2: B starts at ``cut`` with the readback and decides as A, which read it all."""
     cut = min(cut, len(log))
-    assert restarted_at(log, cut) == decisions(AlertDedup(), log)[cut:]
+    streaming = decisions(AlertDedup(), log)[cut:]
+    assert restarted_at(log, cut) == streaming
+    assert restarted_at(log, cut, bounded=True) == streaming
 
 
 def test_a_restart_right_after_the_first_copy() -> None:
@@ -219,11 +226,33 @@ def test_a_second_one_does() -> None:
     assert dedup.too_old(0, 1_000_000) and not dedup.seen(0, "a", 1_000_000)
 
 
+def test_a_re_raised_outlier_does_not_switch_dedup_off() -> None:
+    """A worker raises the alert far in the future again after a crash: a copy of the newest is
+    no second newest."""
+    dedup = AlertDedup(1_000)
+    assert not dedup.seen(0, "a", 100_000)
+    assert not dedup.seen(0, "bogus", FAR)
+    assert dedup.seen(0, "bogus", FAR)
+    assert not dedup.seen(0, "b", 101_000) and dedup.seen(0, "b", 101_000)
+    assert not dedup.too_old(0, 101_000)
+
+
+def test_the_lowest_kept_is_per_partition_and_not_moved_by_one_outlier() -> None:
+    dedup = AlertDedup(1_000)  # keeps 4 000 ms
+    assert dedup.lowest_kept([]) is None
+    assert dedup.lowest_kept([(0, 50_000), (0, FAR), (0, FAR), (1, 60_000)]) == 46_000
+    assert dedup.lowest_kept([(0, 9_000), (0, 10_000), (0, FAR), (1, 30_000), (1, 31_000)]) == 6_000
+
+
 @st.composite
 def with_one_from_the_future(draw: st.DrawFn) -> tuple[list[Rec], int]:
+    """One alert far in the future, raised up to three times, in its partition or another one."""
     log = draw(alert_logs(partitions=3, repeat_rate=0.2, disorder_ms=2_000))
-    at = draw(st.integers(0, len(log)))
-    log.insert(at, Rec(draw(st.integers(0, 2)), "bogus", FAR))
+    partition = draw(st.integers(0, 2))
+    for _ in range(draw(st.integers(1, 3))):
+        at = draw(st.integers(0, len(log)))
+        moved = draw(st.integers(0, 4)) == 0
+        log.insert(at, Rec(draw(st.integers(0, 2)) if moved else partition, "bogus", FAR))
     return log, draw(st.integers(0, len(log)))
 
 
@@ -235,6 +264,7 @@ def test_one_alert_from_the_future_changes_no_decision_and_a_restart_agrees(
     streaming = decisions(AlertDedup(), log)
     assert streaming == reference(log)
     assert restarted_at(log, cut) == streaming[cut:]
+    assert restarted_at(log, cut, bounded=True) == streaming[cut:]
 
 
 # ------------------------------------------------------------------ size

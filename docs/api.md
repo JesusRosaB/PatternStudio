@@ -710,11 +710,11 @@ restart agrees:
   added to the alerts topic or a producer uses another partitioner, is a repeat too. Which of two such copies a
   client gets can differ between instances, but it gets one.
 - An instance remembers the alerts of a partition while their `ts_ms` is at most four windows older than the second newest
-  alert it read there (not the newest: one alert with a time far in the future, from a worker with a wrong clock, does not
-  make it forget the partition; two do). A copy that comes later than that is not recognised, and nothing is read back for it.
+  alert time it read there (not the newest: one alert with a time far in the future, from a worker with a wrong clock, does
+  not make it forget the partition, also when the worker raises it again; two with different times do). A copy that comes later than that is not recognised, and nothing is read back for it.
 - Past 200 000 remembered alerts in one set (the instance, and each stream or webhook while it reads old alerts) the oldest
   are forgotten, and the rule is best effort; the first time is logged as a `WARNING`.
-- A readback reaches at most four windows behind the newest alert of the memory, and stops after 30 s (logged as a
+- A readback reaches at most four windows behind the second newest alert time of each partition of the memory, and stops after 30 s (logged as a
   `WARNING`); a repeat of an alert further back is then not recognised.
 - Without `--config-topic` the instance shows the alerts from its start on, and drops repeats among them and of the alerts
   of one window before its start. With one server (`--embedded --db`) the alert log drops every alert whose `match_id` it
