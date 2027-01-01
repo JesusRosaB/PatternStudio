@@ -134,12 +134,15 @@ class AlertBuffer:
     def _forgotten(self, alert: StoredAlert) -> None:
         """For a subclass: ``alert`` left the ring. The lock is held."""
 
-    def publish(self, alert: dict[str, Any], source: Any = None) -> int:
+    def publish(self, alert: dict[str, Any], source: Any = None, *, seq: int | None = None) -> int:
         """Store a copy of ``alert`` with its ``seq``, hand it to subscribers, return ``seq``.
 
         The oldest alerts are dropped until both bounds hold. An alert bigger than
         ``max_bytes`` on its own reaches the current subscribers in full, and ``query`` and
         ``events_after`` as a stub (logged).
+
+        ``seq``: the one that the alert has already (in the alert log of one server); it must be
+        greater than ``latest_seq``. The next alert without one gets ``seq + 1``.
         """
         nbytes = _json_size(alert)
         stub: dict[str, Any] | None = None
@@ -148,7 +151,9 @@ class AlertBuffer:
             nbytes = _json_size(stub)
             log.warning("an alert of rule %r is too big for the alert buffer", alert["rule_id"])
         with self._lock:
-            self._seq += 1
+            if seq is not None and seq <= self._seq:
+                raise ValueError(f"seq {seq} is not after {self._seq}")
+            self._seq = self._seq + 1 if seq is None else seq
             doc = StoredAlert(alert, seq=self._seq)
             kept_doc = doc if stub is None else StoredAlert(stub, seq=self._seq)
             doc.place = kept_doc.place = self._place_of(source)

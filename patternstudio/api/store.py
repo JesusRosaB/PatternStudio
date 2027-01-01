@@ -7,6 +7,15 @@ Two implementations of :class:`RuleStore`: :class:`MemoryRuleStore` (tests, embe
 of a newer release can refuse a stored rule: reading it alone raises :class:`UnreadableRule`, and
 the lists hold an :class:`InvalidRule` or :class:`InvalidVersion` in its place. Of each rule the
 newest ``max_versions`` versions are kept, the current one included; a write drops the older ones.
+
+**Schema 3** adds the state that one server keeps (R23): ``webhooks`` and
+``webhook_progress`` (:mod:`.sqlite_webhooks`), ``alert_log`` (:mod:`.sqlite_alert_log`),
+``engine_snapshot`` and ``meta`` (the id of the key that seals the secrets of the webhooks). A
+file of an older schema is copied first, byte for byte, to ``<db>.2.1-backup`` (schema 2) or
+``<db>.2.0-backup`` (schema 1); a backup that exists is never written over
+(:func:`back_up_before_migration`). Then the new tables are added in place: the rows of the rules
+are not rewritten. 2.0.0 and 2.1 both write schema 2, so the file of either gets
+``<db>.2.1-backup``.
 """
 
 from __future__ import annotations
@@ -14,11 +23,14 @@ from __future__ import annotations
 import builtins
 import dataclasses
 import json
+import logging
+import shutil
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError
@@ -29,7 +41,14 @@ from patternstudio.ir.validate import RuleValidationError, refusal
 
 DeployStatus = Literal["pending", "deployed", "failed"]
 _DEPLOY_STATUSES: tuple[str, ...] = ("pending", "deployed", "failed")
-SCHEMA_VERSION = 2  # 2: pending_removals (created on open, so 1 upgrades in place)
+log = logging.getLogger("patternstudio.api")
+
+# 2: pending_removals (created on open, so 1 upgrades in place); 3: the state of one server
+SCHEMA_VERSION = 3
+RULES_SCHEMA_VERSION = 2
+"""The schema of a file with rules only, as ``export-db`` writes it: 2.x opens it."""
+BACKUP_NAMES = {1: "2.0", 2: "2.1"}
+"""The release in the name of the backup of a file of each older schema."""
 MAX_LIST_LIMIT = 1000
 DEFAULT_MAX_VERSIONS = 100
 
@@ -437,6 +456,90 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS pending_removals (rule_id TEXT PRIMARY KEY)",
 )
 
+WEBHOOK_TABLES = (
+    # ``record``: the value of a webhook record of the config topic, its secrets sealed
+    "CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+    # the ``seq`` of the alert log up to which the webhook is settled
+    """CREATE TABLE IF NOT EXISTS webhook_progress (
+        webhook_id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL
+    )""",
+    # one row: the id of the key that seals the secrets (``secret_box.key_id``)
+    """CREATE TABLE IF NOT EXISTS meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        secret_key_id TEXT NOT NULL
+    )""",
+)
+ALERT_LOG_TABLES = (
+    # AUTOINCREMENT: a ``seq`` is never given twice, even after the oldest rows were deleted
+    """CREATE TABLE IF NOT EXISTS alert_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        match_id TEXT UNIQUE,
+        alert_json TEXT NOT NULL
+    )""",
+)
+_STATE_SCHEMA = (
+    *WEBHOOK_TABLES,
+    *ALERT_LOG_TABLES,
+    """CREATE TABLE IF NOT EXISTS engine_snapshot (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        rule_versions TEXT NOT NULL,
+        data BLOB NOT NULL,
+        written_ms INTEGER NOT NULL
+    )""",
+)
+
+
+def _in_memory(path: str) -> bool:
+    return path in ("", ":memory:") or path.startswith("file::memory:")
+
+
+def schema_of(path: Path) -> int | None:
+    """The schema of the database file ``path``, read without writing; ``None`` if it is no
+    file of PatternStudio rules or cannot be read."""
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return row[0] if row and isinstance(row[0], int) else None
+
+
+def back_up_before_migration(path: str) -> Path | None:
+    """Copy the file of an older schema byte for byte to ``<path>.2.1-backup`` (schema 2) or
+    ``<path>.2.0-backup`` (schema 1), and its ``-wal`` file if it has one, before it is migrated.
+    A backup that exists is kept as it is. The backup, or ``None`` when none is needed."""
+    if _in_memory(path) or path.startswith("file:"):
+        return None
+    source = Path(path)
+    if not source.is_file() or source.stat().st_size == 0:
+        return None
+    found = schema_of(source)
+    if found is None or found >= SCHEMA_VERSION:
+        return None
+    backup = Path(f"{path}.{BACKUP_NAMES.get(found, '2.0')}-backup")
+    if backup.exists():
+        log.info("the backup %s exists and is kept as it is", backup)
+        return backup
+    part = Path(f"{backup}.part")
+    shutil.copyfile(source, part)
+    wal = Path(f"{path}-wal")
+    if wal.is_file() and wal.stat().st_size:
+        shutil.copyfile(wal, Path(f"{backup}-wal"))
+    part.replace(backup)
+    log.warning(
+        "the database %s has schema %d: it was copied to %s, and is now moved to schema %d. "
+        "PatternStudio 2.x opens the copy, not the file",
+        *(path, found, backup, SCHEMA_VERSION),
+    )
+    return backup
+
+
 _RULE_COLS = (
     "id, rule_json, version, created_at_ms, updated_at_ms, deploy_status, deploy_error, generation"
 )
@@ -496,35 +599,44 @@ class SqliteRuleStore:
         *,
         clock: Callable[[], int] = _now_ms,
         max_versions: int = DEFAULT_MAX_VERSIONS,
+        schema: int = SCHEMA_VERSION,
     ) -> None:
+        """``schema``: :data:`RULES_SCHEMA_VERSION` makes a new file of rules only (an export);
+        it does not migrate a file of an older schema."""
+        if schema not in (RULES_SCHEMA_VERSION, SCHEMA_VERSION):
+            raise ValueError(f"schema must be {RULES_SCHEMA_VERSION} or {SCHEMA_VERSION}")
         self._max_versions = _check_max_versions(max_versions)
         self._clock = clock
         self._lock = threading.RLock()
+        if schema == SCHEMA_VERSION:
+            back_up_before_migration(path)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         try:
             self._conn.execute("PRAGMA foreign_keys=ON")
-            if path != ":memory:" and not path.startswith("file::memory:"):
+            if not _in_memory(path):
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._init_schema()
+            self._init_schema(schema)
         except BaseException:
             self._conn.close()
             raise
 
-    def _init_schema(self) -> None:
+    def _init_schema(self, schema: int) -> None:
         with self._lock, self._conn:
-            for stmt in _SCHEMA:
-                self._conn.execute(stmt)
-            row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+            row = None
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+            ).fetchone():
+                row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
             current = row[0] if row else None
-            if current is None or current < SCHEMA_VERSION:
-                self._conn.execute(
-                    "INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,)
-                )
-            elif current > SCHEMA_VERSION:
+            if current is not None and current > SCHEMA_VERSION:
                 raise StoreError(
                     f"database schema version {current} is newer than supported {SCHEMA_VERSION}"
                 )
+            for stmt in _SCHEMA if schema < SCHEMA_VERSION else (*_SCHEMA, *_STATE_SCHEMA):
+                self._conn.execute(stmt)
+            if current is None or current < schema:
+                self._conn.execute("INSERT INTO schema_version (version) VALUES (?)", (schema,))
 
     def close(self) -> None:
         with self._lock:

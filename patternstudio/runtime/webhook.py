@@ -20,6 +20,11 @@ Counters (:meth:`WebhookSender.stats`):
   sent when the sender closed.
 * ``dropped_blocked``: the ``resolve`` hook refused the destination.
 
+A payload submitted with ``settled`` calls it once it is settled: sent, or dropped and counted,
+also when it is pushed out of a full queue. It is not called for a payload that ``close`` drops,
+nor for one whose retries ``close`` cut short: one server delivers those again after a restart
+(:mod:`patternstudio.api.webhooks`).
+
 Logs name the webhook (``name``, by default its host), never the URL path, the query, header
 values or response bodies.
 """
@@ -51,6 +56,7 @@ __all__ = [
     "Resolve",
     "Secrets",
     "Sender",
+    "Settled",
     "WebhookSender",
     "WebhookSink",
 ]
@@ -63,6 +69,9 @@ Sender = Callable[[str, Mapping[str, str], bytes, float], int]
 Resolve = Callable[[str], Sequence[str]]
 """``url -> addresses to connect to``; ``ValueError`` blocks the delivery, ``OSError`` is
 retried."""
+
+Settled = Callable[[], object]
+"""Called from the sending thread once a payload is settled; it must not raise."""
 
 Secrets = Callable[[int], Sequence[str]]
 """``now_ms -> secrets that sign now``, the newest first; empty: the delivery is not signed."""
@@ -173,7 +182,7 @@ class WebhookSender:
         self._abort = threading.Event()  # close() ran out of time: give up at once
         self._sleep = self._abort.wait if sleep is time.sleep else sleep
         self._cond = threading.Condition()  # guards everything below
-        self._queue: deque[tuple[bytes, str | None]] = deque()
+        self._queue: deque[tuple[bytes, str | None, Settled | None]] = deque()
         self._queued_bytes = 0
         self._closing = False
         self._stats = dict.fromkeys(
@@ -204,22 +213,36 @@ class WebhookSender:
         with self._cond:
             return {**self._stats, "queue_depth": len(self._queue)}
 
-    def submit_bytes(self, payload: bytes, match_id: str | None = None) -> None:
+    def submit_bytes(
+        self, payload: bytes, match_id: str | None = None, settled: Settled | None = None
+    ) -> None:
         """Queue a JSON document; never waits. Dropped (``dropped_failed``) once closed.
         ``match_id`` goes into the headers ``PatternStudio-Match-Id`` and ``Idempotency-Key``; it
-        must be a header value already (:func:`~.webhook_signing.header_key`)."""
+        must be a header value already (:func:`~.webhook_signing.header_key`). ``settled``: see
+        the module doc."""
+        pushed_out: list[Settled] = []
         with self._cond:
             if self._closing:
                 self._stats["dropped_failed"] += 1
                 return
-            self._queue.append((payload, match_id))
+            self._queue.append((payload, match_id, settled))
             self._queued_bytes += len(payload)
             while len(self._queue) > self._queue_size or (
                 self._queued_bytes > self._max_queue_bytes and len(self._queue) > 1
             ):
-                self._queued_bytes -= len(self._queue.popleft()[0])
+                old, _, done = self._queue.popleft()
+                self._queued_bytes -= len(old)
                 self._stats["dropped_overflow"] += 1
+                if done is not None:
+                    pushed_out.append(done)
             self._cond.notify()
+        for done in pushed_out:
+            done()
+
+    @property
+    def queue_depth(self) -> int:
+        with self._cond:
+            return len(self._queue)
 
     def close(self, timeout_s: float = 5.0) -> None:
         """Send what is queued for at most ``timeout_s``, then drop the rest and stop.
@@ -249,11 +272,13 @@ class WebhookSender:
                 self._cond.wait_for(lambda: self._queue or self._closing)
                 if not self._queue:
                     return
-                payload, match_id = self._queue.popleft()
+                payload, match_id, settled = self._queue.popleft()
                 self._queued_bytes -= len(payload)
             outcome = self._deliver(payload, match_id)
             with self._cond:
                 self._stats[outcome] += 1
+            if settled is not None and not (outcome == "dropped_failed" and self._abort.is_set()):
+                settled()
 
     def _headers(self, payload: bytes, match_id: str | None, attempt: int) -> dict[str, str]:
         """Of one attempt: signed again, with the time of now."""

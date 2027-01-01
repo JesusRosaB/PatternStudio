@@ -1,0 +1,128 @@
+"""The alert log of one server (R23): the newest alerts, kept in the SQLite file of ``--db``.
+
+Each alert gets the next ``seq`` (1, 2, 3, ...), which is never given twice: it goes on after a
+restart, and it is the ``seq`` that ``GET /v2/alerts``, the stream and the webhooks show. Of the
+alerts only the newest ``max_rows`` are kept (``PATTERNSTUDIO_API_ALERT_LOG_MAX``, 10 000 by
+default); a write deletes the older ones.
+
+``match_id`` is unique in the log (R24, one server): an alert whose ``match_id`` is in the log
+already is not written again, and :meth:`SqliteAlertLog.append_many` gives it the ``seq`` of the
+first one. A caller that sees a ``seq`` it has seen before knows that the alert is a repeat.
+
+The embedded backend writes the alerts in batches, and only then hands them to the stream and the
+webhooks (:mod:`patternstudio.api.embedded`), so whoever got an alert finds it in the log after a
+crash.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from patternstudio.api.store import ALERT_LOG_TABLES
+
+__all__ = ["DEFAULT_MAX_ROWS", "SqliteAlertLog", "connect"]
+
+DEFAULT_MAX_ROWS = 10_000
+_NOT_STORED = ("seq", "cursor")  # what the buffer and the API add to an alert
+
+
+def connect(path: str) -> sqlite3.Connection:
+    """A connection to the database file ``path`` for a component of its own, usable from any
+    thread (each component serialises its own calls)."""
+    conn = sqlite3.connect(path, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")  # with WAL, which the rule store sets
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+class SqliteAlertLog:
+    """Thread-safe. ``conn`` is used by this log only."""
+
+    def __init__(self, conn: sqlite3.Connection, max_rows: int = DEFAULT_MAX_ROWS) -> None:
+        if max_rows < 1:
+            raise ValueError("max_rows must be >= 1")
+        self._conn = conn
+        self.max_rows = max_rows
+        self._lock = threading.Lock()
+        with self._lock, self._conn:
+            for stmt in ALERT_LOG_TABLES:
+                self._conn.execute(stmt)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def append_many(self, alerts: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Write ``alerts`` in one transaction; their ``seq``, in order. An alert whose
+        ``match_id`` is in the log already keeps the ``seq`` it has there and is not written."""
+        seqs: list[int] = []
+        with self._lock, self._conn:
+            for alert in alerts:
+                match_id = alert.get("match_id")
+                if isinstance(match_id, str):
+                    row = self._conn.execute(
+                        "SELECT seq FROM alert_log WHERE match_id = ?", (match_id,)
+                    ).fetchone()
+                    if row is not None:
+                        seqs.append(int(row[0]))
+                        continue
+                else:
+                    match_id = None
+                stored = {k: v for k, v in alert.items() if k not in _NOT_STORED}
+                text = json.dumps(stored, separators=(",", ":"))
+                cur = self._conn.execute(
+                    "INSERT INTO alert_log (match_id, alert_json) VALUES (?, ?)", (match_id, text)
+                )
+                seqs.append(int(cur.lastrowid or 0))
+            if seqs:
+                self._conn.execute(
+                    "DELETE FROM alert_log WHERE seq <= (SELECT MAX(seq) FROM alert_log) - ?",
+                    (self.max_rows,),
+                )
+        return seqs
+
+    def read(self, after: int, limit: int) -> list[dict[str, Any]]:
+        """At most ``limit`` alerts with a greater ``seq`` than ``after``, ascending, each with
+        its ``seq``."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, alert_json FROM alert_log WHERE seq > ? ORDER BY seq LIMIT ?",
+                (after, max(0, limit)),
+            ).fetchall()
+        return [_alert(seq, text) for seq, text in rows]
+
+    def newest_alerts(self, limit: int) -> list[dict[str, Any]]:
+        """The newest ``limit`` alerts, ascending."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, alert_json FROM alert_log ORDER BY seq DESC LIMIT ?",
+                (max(0, limit),),
+            ).fetchall()
+        return [_alert(seq, text) for seq, text in reversed(rows)]
+
+    def newest(self) -> int:
+        """The last ``seq`` given (0 before the first alert)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'alert_log'"
+            ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def oldest(self) -> int | None:
+        """The ``seq`` of the oldest alert that is kept."""
+        with self._lock:
+            row = self._conn.execute("SELECT MIN(seq) FROM alert_log").fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
+
+def _alert(seq: int, text: str) -> dict[str, Any]:
+    alert: dict[str, Any] = json.loads(text)
+    alert["seq"] = int(seq)
+    return alert

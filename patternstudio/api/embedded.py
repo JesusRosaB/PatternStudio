@@ -38,6 +38,16 @@ than the clock minus the TTL. Idleness of event-time rules is measured on event 
 backfill of events older than the TTL loses its state at the next tick, so leave it unset for
 backfills.
 
+**Alert log** (``alert_log``, one server with ``--db``, R23). The alerts are written to it in
+batches before anyone gets them: a thread writes, in one transaction, what the engine raised in
+at most ``BATCH_WAIT_S`` (50 ms) or ``BATCH_MAX`` (500) alerts, and only then publishes it to the
+buffer, which the stream, ``GET /v2/alerts`` and the webhooks read. A batch of events or a tick
+that is over does not wait for more, so an alert comes a commit later than without the log, and
+right after ``ingest`` returns it may not be in the buffer yet. An alert whose ``match_id`` is in
+the log already is not published again. At the start the buffer is filled with the newest alerts
+of the log, and ``seq`` goes on from the log. :meth:`EmbeddedBackend.stop` writes what is left;
+:meth:`EmbeddedBackend.flush` does it at once.
+
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
 cap on every field a regex reads (:mod:`patternstudio.api.limits`) bound the time of one rule for
@@ -53,8 +63,9 @@ import math
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import BackendError, IngestResult, Rejection
@@ -73,18 +84,137 @@ from patternstudio.runtime.decode import (
 )
 from patternstudio.runtime.serialize import match_to_dict
 
+if TYPE_CHECKING:
+    from patternstudio.api.sqlite_alert_log import SqliteAlertLog
+
 log = logging.getLogger("patternstudio.api")
 
 THREAD_NAME = "patternstudio-watermark"
 STOP_TIMEOUT_S = 10.0
 INGEST_CHUNK = 16
 """Events processed per hold of the engine lock."""
+BATCH_MAX = 500
+"""Alerts written to the alert log in one transaction, at most."""
+BATCH_WAIT_S = 0.05
+"""How long the first alert of a batch waits for others before the batch is written."""
+RETRY_S = 1.0
+WRITER_THREAD = "patternstudio-alert-log"
 
 
 EVENT_TIME_WARNING = (
     "event-time rule: the embedded API uses a processing-time watermark and drops late events; "
     "dry-run does not show this. Use a worker with event-time watermarks"
 )
+
+
+class AlertWriter:
+    """Writes alerts to the alert log in batches, then publishes them to the buffer (see the module
+    doc). Thread-safe; :meth:`add` never waits for the database."""
+
+    def __init__(self, alert_log: SqliteAlertLog, buffer: AlertBuffer) -> None:
+        self._log = alert_log
+        self._buffer = buffer
+        self._cond = threading.Condition()
+        self._pending: deque[dict[str, Any]] = deque()  # by ``_cond``
+        self._first_at = 0.0  # when the oldest pending alert came
+        self._due = False  # the producer is done for now: write without waiting
+        self._stopping = False
+        self._thread: threading.Thread | None = None
+        self._writing = threading.Lock()  # one batch at a time: written and published in order
+        self.repeats = 0
+        for alert in alert_log.newest_alerts(buffer.size):
+            seq = alert.pop("seq")
+            buffer.publish(alert, seq=seq)
+
+    def add(self, alert: dict[str, Any]) -> None:
+        with self._cond:
+            if not self._pending:
+                self._first_at = time.monotonic()
+            self._pending.append(alert)
+            if len(self._pending) in (1, BATCH_MAX):  # a batch begins, or is full
+                self._cond.notify_all()
+
+    def kick(self) -> None:
+        """The caller has nothing more for now: write what is pending without waiting for more."""
+        with self._cond:
+            if self._pending:
+                self._due = True
+                self._cond.notify_all()
+
+    @property
+    def pending(self) -> int:
+        with self._cond:
+            return len(self._pending)
+
+    def start(self) -> None:
+        with self._cond:
+            if self._thread is not None:
+                return
+            self._stopping = False
+            self._thread = threading.Thread(target=self._run, name=WRITER_THREAD, daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        """Write what is pending and stop the thread; can be started again."""
+        with self._cond:
+            thread, self._thread = self._thread, None
+            self._stopping = True
+            self._cond.notify_all()
+        if thread is not None:
+            thread.join(STOP_TIMEOUT_S)
+        self.flush()
+
+    def flush(self) -> None:
+        """Write and publish every pending alert now, in the caller's thread; a batch that the
+        thread is writing is published first."""
+        with self._writing:
+            pass
+        while self.pending:
+            if not self._write_batch():
+                lost = self.pending
+                with self._cond:
+                    self._pending.clear()
+                log.error("%d alerts could not be written to the alert log and are lost", lost)
+                return
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._pending or self._stopping)
+                if self._stopping:
+                    return  # ``stop`` writes the rest
+                while len(self._pending) < BATCH_MAX and not self._stopping and not self._due:
+                    left = self._first_at + BATCH_WAIT_S - time.monotonic()
+                    if left <= 0:
+                        break
+                    self._cond.wait(left)
+            if not self._write_batch():
+                with self._cond:
+                    self._cond.wait_for(lambda: self._stopping, RETRY_S)
+
+    def _write_batch(self) -> bool:
+        """Write the oldest pending alerts, at most ``BATCH_MAX``, then publish them; false if the
+        log refused them (they stay pending)."""
+        with self._writing:
+            with self._cond:
+                batch = [self._pending.popleft() for _ in range(min(BATCH_MAX, len(self._pending)))]
+                self._first_at = time.monotonic()
+                self._due = bool(self._pending) and self._due
+            if not batch:
+                return True
+            try:
+                seqs = self._log.append_many(batch)
+            except Exception as exc:  # noqa: BLE001 - kept and tried again
+                with self._cond:
+                    self._pending.extendleft(reversed(batch))
+                log.error("alerts could not be written to the alert log: %s", type(exc).__name__)
+                return False
+            for alert, seq in zip(batch, seqs, strict=True):
+                if seq > self._buffer.latest_seq:
+                    self._buffer.publish(alert, seq=seq)
+                else:  # its ``match_id`` is in the log already
+                    self.repeats += 1
+            return True
 
 
 class EmbeddedBackend:
@@ -108,6 +238,7 @@ class EmbeddedBackend:
         max_run_events: int = DEFAULT_MAX_RUN_EVENTS,
         boot: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        alert_log: SqliteAlertLog | None = None,
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
@@ -127,6 +258,7 @@ class EmbeddedBackend:
         self._monotonic = monotonic
         self.boot = boot if boot is not None else secrets.token_hex(4)
         self._alerts = AlertBuffer(alert_buffer, max_bytes=alert_buffer_bytes)
+        self._writer = None if alert_log is None else AlertWriter(alert_log, self._alerts)
         # guards the engine and ``_event_seq``; held while publishing, so alert order is engine
         # order. The two locks below are only ever held for a few operations, and may be taken
         # while holding this one, never the reverse.
@@ -156,8 +288,10 @@ class EmbeddedBackend:
 
     # -------------------------------------------------------------- lifecycle
     def start(self) -> None:
-        """Start the watermark thread; no-op when running."""
+        """Start the watermark thread (and the writer of the alert log); no-op when running."""
         with self._lifecycle:
+            if self._writer is not None:
+                self._writer.start()
             if self._ticker is not None:
                 return
             stopping = threading.Event()
@@ -168,16 +302,23 @@ class EmbeddedBackend:
             thread.start()
 
     def stop(self) -> None:
-        """Stop and join the watermark thread; no-op when stopped. Can be started again."""
+        """Stop and join the watermark thread, then write the alerts that wait for the alert log;
+        no-op when stopped. Can be started again."""
         with self._lifecycle:
-            if self._ticker is None:
-                return
-            thread, stopping = self._ticker
-            self._ticker = None
-            stopping.set()
-            thread.join(STOP_TIMEOUT_S)
-            if thread.is_alive():  # a tick waits for the engine lock; it ends right after
-                log.error("the watermark thread did not stop in %s s", STOP_TIMEOUT_S)
+            if self._ticker is not None:
+                thread, stopping = self._ticker
+                self._ticker = None
+                stopping.set()
+                thread.join(STOP_TIMEOUT_S)
+                if thread.is_alive():  # a tick waits for the engine lock; it ends right after
+                    log.error("the watermark thread did not stop in %s s", STOP_TIMEOUT_S)
+            if self._writer is not None:
+                self._writer.stop()
+
+    def flush(self) -> None:
+        """Write the alerts that wait for the alert log, and publish them, now."""
+        if self._writer is not None:
+            self._writer.flush()
 
     def _run(self, stopping: threading.Event) -> None:
         while not stopping.wait(self._interval_s):
@@ -194,10 +335,16 @@ class EmbeddedBackend:
                 self._publish(self._engine.on_watermark(self._clock.now_ms()))
             finally:
                 self._copy_engine_stats()
+        if self._writer is not None:
+            self._writer.kick()
 
     def _publish(self, matches: list[Match]) -> None:
         for match in matches:
-            self._alerts.publish(match_to_dict(match, self._clock.now_ms()))
+            alert = match_to_dict(match, self._clock.now_ms())
+            if self._writer is None:
+                self._alerts.publish(alert)
+            else:  # the log first, then the buffer (the writer's thread)
+                self._writer.add(alert)
             self._count("alerts")
 
     def _count(self, name: str, n: int = 1) -> None:
@@ -274,6 +421,8 @@ class EmbeddedBackend:
             for index in range(done, len(events))
         ]
         self._count("rejected", len(events) - done)
+        if self._writer is not None:
+            self._writer.kick()
         return IngestResult(len(events) - len(rejected), rejected, list(range(done, len(events))))
 
     def _ingest_chunk(

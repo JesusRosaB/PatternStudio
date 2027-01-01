@@ -66,6 +66,8 @@ from patternstudio.api.scopes import (
 )
 from patternstudio.api.scopes import Scope as TokenScope
 from patternstudio.api.settings import Settings
+from patternstudio.api.sqlite_alert_log import SqliteAlertLog, connect
+from patternstudio.api.sqlite_webhooks import SqliteWebhookStore, secret_box_for
 from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
 from patternstudio.api.store import RuleStore, SqliteRuleStore
@@ -80,6 +82,10 @@ MAX_LOC_PARTS = 10  # of the location of one validation error
 WEBSOCKET = "WEBSOCKET"  # the method of a websocket route in ROUTE_SCOPES
 ADMIN = frozenset({"admin"})  # what a request has when auth is disabled
 OPEN = OPEN_ROUTES  # without a token; load balancers check /v2/ready with HEAD or OPTIONS as well
+NOTHING_PERSISTS = (
+    "no --db: nothing persists. Rules, streams, webhooks and alerts are lost on exit; give --db "
+    "FILE (or PATTERNSTUDIO_API_DB) to keep them"
+)
 
 _HTTP_CODES = {
     400: "bad_request",
@@ -392,7 +398,29 @@ def create_app(
     the replica in place of the publication of the stored rules, and stops it last. It can be
     started once. ``delivery`` sends the alerts to the webhooks of the replica; without it they are
     only stored.
+
+    Without a replica, a database file (``settings.db_path``) keeps the rules, the streams and the
+    webhooks, with their secrets encrypted (:func:`~.sqlite_webhooks.secret_box_for`), and with the
+    embedded backend that this makes also the alert log and how far each webhook was delivered
+    (R23). Raises ``ValueError`` for a secret key that cannot be read or is not the one of the
+    database.
     """
+    in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
+    if replica is not None:
+        store, streams = replica.rules, replica.streams
+    if store is None:  # first: it moves an older file to the new schema, after a backup
+        store = SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions)
+    if streams is None:
+        streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
+    kept_webhooks: SqliteWebhookStore | None = None
+    alert_log: SqliteAlertLog | None = None
+    if replica is None and not in_memory:
+        box = secret_box_for(
+            settings.db_path, settings.secret_key_file, settings.previous_secret_key_file
+        )
+        kept_webhooks = SqliteWebhookStore(connect(settings.db_path), box)
+        if backend is None:
+            alert_log = SqliteAlertLog(connect(settings.db_path), settings.alert_log_max)
     if backend is None:
         backend = EmbeddedBackend(
             alert_buffer=settings.alert_buffer,
@@ -402,20 +430,16 @@ def create_app(
             state_ttl_ms=settings.state_ttl_ms,
             max_future_skew_ms=settings.max_future_skew_ms,
             max_run_events=settings.max_run_events,
+            alert_log=alert_log,
         )
-    if replica is not None:
-        store, streams = replica.rules, replica.streams
-    if streams is None:
-        in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
-        streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
-    if store is None:
-        store = SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions)
     if webhooks is None:
         webhooks = WebhookRegistry(
             allow_private=settings.allow_private_webhooks,
             allow_http=settings.webhook_allow_http,
             use_env_proxy=settings.webhook_use_env_proxy,
         )
+    if kept_webhooks is not None:
+        webhooks.keep_in(kept_webhooks, alert_log)
     changes: Changes
     shown_webhooks: Webhooks
     if replica is not None:
@@ -445,6 +469,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if replica is None and in_memory:
+            log.warning(NOTHING_PERSISTS)
         ctx.alert_streams.reopen()
         try:
             if replica is None:

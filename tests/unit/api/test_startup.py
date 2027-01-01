@@ -76,6 +76,9 @@ def mk(store: Any = None, backend: Any = None, **kw: Any) -> TestClient:
 
 def fire(c: TestClient) -> list[str]:
     assert c.post("/v2/events/default", json={"t": 1000}).status_code == 202
+    flush = getattr(c.app.state.backend, "flush", None)  # type: ignore[attr-defined]
+    if flush is not None:  # with --db the alerts reach the buffer after the alert log
+        flush()
     return [a["rule_id"] for a in c.get("/v2/alerts").json()["alerts"]]
 
 

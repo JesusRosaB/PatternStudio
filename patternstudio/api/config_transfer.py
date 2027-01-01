@@ -88,7 +88,12 @@ from patternstudio.api.config_store import KafkaChanges
 from patternstudio.api.config_writer import ConfigWriter, Draft
 from patternstudio.api.limits import MAX_STRING_LEN
 from patternstudio.api.safety import check_regex_safety
-from patternstudio.api.store import SCHEMA_VERSION, SqliteRuleStore, UnreadableRule
+from patternstudio.api.store import (
+    RULES_SCHEMA_VERSION,
+    SCHEMA_VERSION,
+    SqliteRuleStore,
+    UnreadableRule,
+)
 from patternstudio.api.streams import SqliteStreamRegistry, StreamSchema
 from patternstudio.ir.models import is_current_ir
 from patternstudio.ir.upgrade import UpgradeError, upgrade
@@ -846,7 +851,8 @@ def _place(part: Path, path: Path) -> None:
 
 
 def _write(path: Path, state: KeepingState) -> ExportReport:
-    SqliteRuleStore(str(path)).close()  # the schema of the store, as it makes it
+    # the schema of the rules, as the store makes it: 2.x opens the file
+    SqliteRuleStore(str(path), schema=RULES_SCHEMA_VERSION).close()
     SqliteStreamRegistry(str(path)).close()
     left_out = sorted(str(key[1]) for key in state.broken if key[0] == "rule")
     broken: list[tuple[str, str]] = []

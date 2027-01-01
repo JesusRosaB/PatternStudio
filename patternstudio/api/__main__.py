@@ -17,7 +17,7 @@ TOPIC[=DEFAULT_STREAM]`` takes its place if the topic holds many streams, for wo
 tokens too (``PATTERNSTUDIO_API_TOKENS``): a flag would show them in the process list. The options
 to connect to Kafka (TLS, SASL) come from ``PATTERNSTUDIO_KAFKA_*`` variables or
 ``--kafka-config-file`` (:mod:`patternstudio.runtime.kafka_config`). ``--db``
-wins over ``PATTERNSTUDIO_API_DB``; without either, rules are lost on exit.
+wins over ``PATTERNSTUDIO_API_DB``; without either, nothing persists.
 
 Run one process per database file. With ``--config-topic`` instead of a database, rules, streams and
 webhooks are in that Kafka topic, and any number of processes with the same topics and
@@ -68,6 +68,14 @@ format 3; a rule that this release refuses is copied as it is stored, and the lo
     python -m patternstudio.api export-db --bootstrap k1:9092 --config-topic patternstudio.config \\
         backup.db
 
+**One server.** With ``--db FILE`` the database keeps the rules, the streams and the webhooks, and
+with ``--embedded`` also the newest alerts (``PATTERNSTUDIO_API_ALERT_LOG_MAX``, 10 000) and how far
+each webhook was delivered (:mod:`patternstudio.api.sqlite_alert_log`). A file of 2.x is copied to
+``FILE.2.1-backup`` (``FILE.2.0-backup`` for schema 1) and then moved to schema 3. The secrets of
+the webhooks are encrypted with ``PATTERNSTUDIO_API_SECRET_KEY_FILE``, or else with ``FILE.key``,
+which the first start makes (mode 600) and names in the log. Without ``--db`` nothing persists,
+and the start log says so.
+
 **Secrets at rest.** ``--config-topic`` needs ``PATTERNSTUDIO_API_SECRET_KEY_FILE`` (else exit code
 2): the webhooks are kept encrypted with that key (:mod:`patternstudio.api.secret_box`). During a
 rotation ``--previous-secret-key-file FILE`` (or ``PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE``)
@@ -77,6 +85,10 @@ takes the old key from those two variables::
 
     python -m patternstudio.api rotate-secret-key --bootstrap k1:9092 \\
         --config-topic patternstudio.config --new new.key
+
+``rotate-secret-key --db FILE --new NEW`` does the same for the database of one server, which
+must be stopped; the old key is ``FILE.key`` or in those variables. Then start the server with
+``NEW`` in ``PATTERNSTUDIO_API_SECRET_KEY_FILE``.
 
 **Signed rules.** With ``PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`` (an Ed25519 private key in PEM)
 every record of the rules topic is signed (:mod:`patternstudio.runtime.rule_signing`), and at the
@@ -316,10 +328,17 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("file", type=Path, metavar="FILE", help="a file that does not exist yet")
     r = sub.add_parser(
         "rotate-secret-key",
-        help="encrypt the secrets of the config topic again with a new key, in one transaction",
+        help="encrypt the secrets of the config topic, or of the database, again with a new key, "
+        "in one transaction",
     )
-    r.add_argument("--bootstrap", type=_bootstrap, required=True, help="HOST:PORT[,...]")
-    r.add_argument("--config-topic", type=_topic, required=True, metavar="TOPIC")
+    r.add_argument("--bootstrap", type=_bootstrap, help="HOST:PORT[,...]")
+    r.add_argument("--config-topic", type=_topic, metavar="TOPIC")
+    r.add_argument(
+        "--db",
+        metavar="FILE",
+        help="the SQLite file of one server, in place of --bootstrap and --config-topic; stop the "
+        "server first",
+    )
     r.add_argument(
         "--kafka-config-file",
         metavar="FILE",
@@ -331,9 +350,22 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         metavar="FILE",
         help="the new key file; the old key is in PATTERNSTUDIO_API_SECRET_KEY_FILE or "
-        "PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE",
+        "PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE, or with --db in <FILE>.key",
     )
     return parser
+
+
+def rotate_problem(args: argparse.Namespace, settings: Settings) -> str | None:
+    """Why the arguments of ``rotate-secret-key`` do not fit together."""
+    if args.db is not None:
+        if args.bootstrap is not None or args.config_topic is not None:
+            return "--db excludes --bootstrap and --config-topic: the secrets are in one place"
+        return None
+    if args.bootstrap is None or args.config_topic is None:
+        return "rotate-secret-key needs --bootstrap and --config-topic, or --db FILE"
+    if not settings.secret_key_file and not settings.previous_secret_key_file:
+        return f"rotate-secret-key needs the old key in {KEY_VARIABLE}"
+    return None
 
 
 def tls_problem(args: argparse.Namespace, settings: Settings) -> str | None:
@@ -711,8 +743,6 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
             short,
             MIN_SECRET_CHARS,
         )
-    if settings.db_path == ":memory:" and args.config_topic is None:
-        log.warning("no --db: rules are lost on exit (a Kafka rules topic would keep them)")
     try:
         if not args.embedded:  # the brokers' answer to a wrong password does not say whose it is
             user = principal(connection_config(args.kafka_config_file))
@@ -745,6 +775,9 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         app = create_app(settings, backend=backend, replica=replica, delivery=delivery)
     except (sqlite3.Error, StoreError) as exc:
         log.error("the rule database could not be opened: %s", type(exc).__name__)
+        return EXIT_FAILURE
+    except ValueError as exc:  # a secret key of the database: names files and key ids only
+        log.error("the server did not start: %s", exc)
         return EXIT_FAILURE
     server = build_server(app, settings, host=args.host, port=args.port, tls=tls)
 
@@ -829,6 +862,43 @@ def export(args: argparse.Namespace) -> int:
 
 
 ROTATE_TIMEOUT_S = 60.0
+
+
+def rotate_db(args: argparse.Namespace, settings: Settings) -> int:
+    """``rotate-secret-key --db FILE``; returns the exit code."""
+    import sqlite3
+
+    from patternstudio.api.sqlite_webhooks import RotationRefused, key_file_of, rotate_secret_key
+
+    _configure_logging()
+    default = key_file_of(args.db)
+    sources = [
+        (settings.secret_key_file, KEY_VARIABLE),
+        (settings.previous_secret_key_file, PREVIOUS_KEY_VARIABLE),
+    ]
+    if default.exists():
+        sources.append((str(default), "the secret key file"))
+    try:
+        new = read_key(str(args.new), "--new")
+        held = [read_key(path, what) for path, what in sources if path]
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    old = [key for key in held if key != new]
+    try:
+        done = rotate_secret_key(args.db, new, old)
+    except RotationRefused as exc:
+        log.error("the secret key was not changed: %s", exc)
+        return EXIT_FAILURE
+    except sqlite3.Error as exc:
+        log.error("the secret key was not changed: %s", type(exc).__name__)
+        return EXIT_FAILURE
+    log.info(
+        "database %s now uses the secret key %s (%s): %d webhooks were encrypted again. Start "
+        "the server with it in %s",
+        *(args.db, done.secret_key_id, args.new, done.webhooks, KEY_VARIABLE),
+    )
+    return EXIT_OK
 
 
 def rotate(args: argparse.Namespace, settings: Settings) -> int:
@@ -923,9 +993,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:  # names the variable, not its value
         parser.error(str(exc))
     if args.command == "rotate-secret-key":
-        if not settings.secret_key_file and not settings.previous_secret_key_file:
-            parser.error(f"rotate-secret-key needs the old key in {KEY_VARIABLE}")
-        return rotate(args, settings)
+        problem = rotate_problem(args, settings)
+        if problem is not None:
+            parser.error(problem)
+        return rotate(args, settings) if args.db is None else rotate_db(args, settings)
     if args.db is not None:
         settings = replace(settings, db_path=args.db)
     if args.previous_secret_key_file is not None:

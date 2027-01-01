@@ -1,10 +1,14 @@
 """Webhook registry of a single server, and the thread that hands alerts to it.
 
-The registry lives in memory, per API process: webhooks must be registered again after a
-restart. (With a config topic it only checks new ones, see
-:mod:`patternstudio.api.webhook_delivery`.) Secrets (the URL path and query, header values, the
-signing secret) are kept for sending only; :func:`describe` is the one public view. The signing
-secret is shown once, when the webhook is made or rotated (:mod:`.routes_webhooks`).
+Without ``--db`` the registry lives in memory, per API process: webhooks must be registered again
+after a restart. With it (:meth:`WebhookRegistry.keep_in`) they are kept in the SQLite file, their
+secrets encrypted (:mod:`patternstudio.api.sqlite_webhooks`), and with the alert log of the
+embedded backend so is how far each one was delivered: after a restart the dispatcher first hands
+each webhook the alerts of the log after its progress, then the new ones. An alert can then reach
+a receiver twice, with the same ``Idempotency-Key``. (With a config topic the registry only checks
+new ones, see :mod:`patternstudio.api.webhook_delivery`.) Secrets (the URL path and query, header
+values, the signing secret) are kept for sending only; :func:`describe` is the one public view.
+The signing secret is shown once, when the webhook is made or rotated (:mod:`.routes_webhooks`).
 
 The dispatcher subscribes to the alert feed and only appends to the queue of each webhook, so a
 slow endpoint delays neither ingestion nor the other webhooks. If the dispatcher itself falls
@@ -36,6 +40,7 @@ from patternstudio.runtime.webhook_http import parse_target
 from patternstudio.runtime.webhook_signing import header_key, new_secret
 
 if TYPE_CHECKING:
+    from patternstudio.api.sqlite_webhooks import SqliteWebhookStore
     from patternstudio.api.webhook_delivery import WebhookStats
 
 log = logging.getLogger("patternstudio.api")
@@ -46,6 +51,15 @@ THREAD_NAME = "patternstudio-webhook-dispatch"
 DRAIN_S = 2.0
 """How long :meth:`WebhookRegistry.stop` lets the webhooks finish, all together."""
 POLL_S = 0.25
+REPLAY_BATCH = 500
+"""Alerts read from the alert log at a time, when a webhook catches up after a restart."""
+
+
+class AlertHistory(Protocol):
+    """The alert log of one server (:class:`~.sqlite_alert_log.SqliteAlertLog`)."""
+
+    def read(self, after: int, limit: int) -> list[dict[str, Any]]: ...
+    def newest(self) -> int: ...
 
 
 class WebhookLimit(Exception):
@@ -175,6 +189,16 @@ class WebhookRegistry:
         self._webhooks: dict[str, Webhook] = {}  # in registration order
         self._draining: dict[str, Webhook] = {}  # forgotten by stop(), still sending their queue
         self._dispatcher: tuple[threading.Thread, threading.Event] | None = None
+        self._store: SqliteWebhookStore | None = None
+        self._history: AlertHistory | None = None
+        self._loaded = False
+
+    def keep_in(self, store: SqliteWebhookStore, history: AlertHistory | None = None) -> None:
+        """Keep the webhooks in ``store``, and with ``history`` (the alert log, whose ``seq`` the
+        alerts carry) how far each one was delivered. The stored ones are registered by
+        :meth:`start`. Call it before that."""
+        self._store = store
+        self._history = history
 
     # --------------------------------------------------------------- registry
     def add(
@@ -224,7 +248,11 @@ class WebhookRegistry:
         )
 
     def register(self, definition: WebhookDefinition) -> Webhook:
-        """The second half: ``WebhookLimit``, or ``ValueError`` for a bad header."""
+        """The second half: ``WebhookLimit``, or ``ValueError`` for a bad header. With a store
+        the webhook is kept there; it gets the alerts from now on."""
+        return self._register(definition, keep=True)
+
+    def _register(self, definition: WebhookDefinition, *, keep: bool) -> Webhook:
         with self._lock:
             if len(self._webhooks) >= self._max_webhooks:
                 raise WebhookLimit
@@ -246,6 +274,13 @@ class WebhookRegistry:
                 signed=definition.secret is not None,
             )
             webhook = Webhook(definition, frozenset(definition.rule_ids), sender)
+            if keep and self._store is not None:
+                begin = 0 if self._history is None else self._history.newest()
+                try:
+                    self._store.save(definition, begin)
+                except BaseException:
+                    sender.close(0)
+                    raise
             self._webhooks[webhook.id] = webhook
         return webhook
 
@@ -263,6 +298,8 @@ class WebhookRegistry:
             except KeyError:
                 raise WebhookNotFound from None
             definition = webhook.definition.rotated(secret, now_ms)
+            if self._store is not None:
+                self._store.save(definition)
             self._webhooks[webhook_id] = dataclasses.replace(webhook, definition=definition)
         return definition
 
@@ -293,9 +330,11 @@ class WebhookRegistry:
         """Forget a webhook with everything still queued for it. Its thread ends at once, or
         with the request it is waiting for."""
         with self._lock:
-            webhook = self._webhooks.pop(webhook_id, None)
-        if webhook is None:
-            raise WebhookNotFound
+            if webhook_id not in self._webhooks:
+                raise WebhookNotFound
+            if self._store is not None:
+                self._store.delete(webhook_id)
+            webhook = self._webhooks.pop(webhook_id)
         webhook.sender.close(0)
 
     # --------------------------------------------------------------- delivery
@@ -303,24 +342,62 @@ class WebhookRegistry:
         """Queue ``alert`` for every webhook whose ``rule_ids`` match; never waits."""
         rule_id = alert["rule_id"]
         targets = [w for w in self.list() if not w.rule_ids or rule_id in w.rule_ids]
-        if targets:
-            payload = json.dumps(alert, allow_nan=False, separators=(",", ":")).encode("ascii")
-            match_id = alert.get("match_id")
-            key = header_key(match_id) if isinstance(match_id, str) else None
-            for webhook in targets:
-                webhook.sender.submit_bytes(payload, key)
+        self._submit(targets, alert)
+
+    def _submit(self, targets: Sequence[Webhook], alert: dict[str, Any]) -> None:
+        if not targets:
+            return
+        payload = json.dumps(alert, allow_nan=False, separators=(",", ":")).encode("ascii")
+        match_id = alert.get("match_id")
+        key = header_key(match_id) if isinstance(match_id, str) else None
+        seq = alert.get("seq")
+        tracked = self._store is not None and self._history is not None
+        for webhook in targets:
+            settled = None
+            if tracked and isinstance(seq, int):
+                settled = partial(self._settled, webhook.id, seq)
+            webhook.sender.submit_bytes(payload, key, settled)
+
+    def _settled(self, webhook_id: str, seq: int) -> None:
+        """From the thread of a sender: everything up to ``seq`` is settled for the webhook."""
+        store = self._store
+        if store is None:
+            return
+        try:
+            store.set_progress(webhook_id, seq)
+        except Exception as exc:  # noqa: BLE001 - it is written again with the next alert
+            log.error("webhook %s: its progress was not stored: %s", webhook_id, type(exc).__name__)
+
+    def _load(self) -> None:
+        """Register the webhooks of the store, once."""
+        if self._store is None or self._loaded:
+            return
+        self._loaded = True
+        for definition in self._store.load():
+            try:
+                self._register(definition, keep=False)
+            except (WebhookLimit, ValueError) as exc:
+                log.error(
+                    "stored webhook %s is not delivered: %s", definition.id, type(exc).__name__
+                )
 
     def start(self, feed: AlertFeed) -> None:
-        """Start dispatching the alerts published from now on; no-op when running."""
+        """Start dispatching the alerts published from now on; no-op when running. With a store,
+        its webhooks are registered first, and with the alert log each one is handed what it
+        did not get before."""
+        self._load()
         with self._lock:
             if self._dispatcher is not None:
                 return
             stopping = threading.Event()
             sub = feed.subscribe()
             seen = feed.latest_seq  # after subscribing: no alert falls in between unseen
+            behind: dict[str, int] = {}
+            if self._store is not None and self._history is not None:
+                behind = {w: self._store.progress(w) for w in self._webhooks}
             thread = threading.Thread(
                 target=self._dispatch,
-                args=(feed, sub, seen, stopping),
+                args=(feed, sub, seen, stopping, behind),
                 name=THREAD_NAME,
                 daemon=True,
             )
@@ -348,8 +425,48 @@ class WebhookRegistry:
         with self._lock:
             self._draining = {}
 
+    def _catch_up(self, behind: dict[str, int], seen: int, stopping: threading.Event) -> None:
+        """Hand each webhook the alerts of the log after its progress, up to ``seen``."""
+        for webhook_id, after in behind.items():
+            if not self._catch_up_one(webhook_id, after, seen, stopping):
+                return
+
+    def _catch_up_one(
+        self, webhook_id: str, after: int, seen: int, stopping: threading.Event
+    ) -> bool:
+        """False if it was stopped. Waits while the queue of the webhook is half full, so that
+        none is pushed out."""
+        history = self._history
+        room = max(1, self._queue_size // 2)
+        while history is not None and after < seen:
+            alerts = history.read(after, REPLAY_BATCH)
+            if not alerts:
+                return True
+            for alert in alerts:
+                seq = int(alert["seq"])
+                if seq > seen:
+                    return True
+                with self._lock:
+                    webhook = self._webhooks.get(webhook_id)
+                if webhook is None:  # removed meanwhile
+                    return True
+                if not webhook.rule_ids or alert["rule_id"] in webhook.rule_ids:
+                    while webhook.sender.queue_depth >= room:
+                        if stopping.wait(0.05):
+                            return False
+                    self._submit([webhook], alert)
+                after = seq
+            if stopping.is_set():
+                return False
+        return True
+
     def _dispatch(
-        self, feed: AlertFeed, sub: Subscription, seen: int, stopping: threading.Event
+        self,
+        feed: AlertFeed,
+        sub: Subscription,
+        seen: int,
+        stopping: threading.Event,
+        behind: dict[str, int] | None = None,
     ) -> None:
         def forward(alert: dict[str, Any]) -> None:
             nonlocal seen
@@ -365,6 +482,13 @@ class WebhookRegistry:
                 log.error("alert not handed to webhooks: %s", type(exc).__name__)
 
         try:
+            if behind:
+                try:
+                    self._catch_up(behind, seen, stopping)
+                except Exception as exc:  # noqa: BLE001 - the new alerts go on
+                    log.error(
+                        "webhooks did not catch up from the alert log: %s", type(exc).__name__
+                    )
             while True:
                 alert = sub.get(0 if stopping.is_set() else POLL_S)
                 if alert is not None:

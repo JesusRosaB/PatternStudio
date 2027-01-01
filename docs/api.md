@@ -39,9 +39,9 @@ least: the certificate in PEM form followed by its chain, and its key without a 
 or a key that does not match the certificate, ends the start with code 1 and names the file; for a file that the
 user may not read, also the user, the owner of the file and its mode. The files are read at
 the start: restart after a renewal. On an address that is not loopback the API serves HTTPS only, see
-[HTTPS](#https). Without `--db` or `PATTERNSTUDIO_API_DB` the rules are in
-memory and lost on exit. `--config-topic` takes the place of the database: see
-[Several instances](#several-instances).
+[HTTPS](#https). Without `--db` or `PATTERNSTUDIO_API_DB` nothing persists: rules, streams, webhooks and alerts are
+in memory and lost on exit, and the start log says so. With it they are kept: see [One server](#one-server).
+`--config-topic` takes the place of the database: see [Several instances](#several-instances).
 
 Exit codes: 0 clean stop, 1 failure, 2 invalid arguments or environment, 3 missing extra.
 
@@ -123,6 +123,34 @@ complete ends it too, with exit code 0; it takes about 10 s if Kafka does not an
 buffer and the webhooks live in the process, so two processes on one file end up running different
 rules.
 
+### One server
+
+With `--db FILE` (or `PATTERNSTUDIO_API_DB`) the SQLite file keeps the rules and their versions, the streams and the
+webhooks, with how far each webhook was delivered. With `--embedded` it also keeps an **alert log**: the newest
+`PATTERNSTUDIO_API_ALERT_LOG_MAX` alerts (10 000 by default; a write deletes the older ones).
+
+- **The log first.** The engine's alerts are written to the log in batches, at most 50 ms or 500 alerts, in one
+  transaction, and only then does anyone get them: `GET /v2/alerts`, the stream and the webhooks. An alert that a
+  client or a receiver got is in the file. `seq` comes from the log, so it goes on after a restart, and after a start
+  `GET /v2/alerts` and the stream begin with the newest alerts of the log (up to `ALERT_BUFFER`). `match_id` is unique
+  in the log: an alert whose `match_id` is there already is not given out again.
+- **Webhooks survive a restart**, and their delivery goes on from their progress: after a start each webhook first gets
+  the alerts of the log that it had not got, then the new ones. An alert can reach a receiver twice (after a crash, the
+  ones in flight), always with the same `Idempotency-Key`. One whose alerts were deleted from the log by
+  `ALERT_LOG_MAX` before it got them does not get them. A new webhook gets the alerts from the moment it is made.
+- **Secrets encrypted.** The URL, the headers and the signing secrets of each webhook are stored with AES-256-GCM, with
+  the key in `PATTERNSTUDIO_API_SECRET_KEY_FILE`. Without it the first start makes `FILE.key` next to the database
+  (32 random bytes, mode 600) and logs its path; later starts use it. Whoever has both files has the secrets: keep the
+  key out of the backups of the database. The file names the id of its key, and a start with another key ends with
+  code 1 and names both ids. To change the key, stop the server, run
+  `python -m patternstudio.api rotate-secret-key --db FILE --new NEW.key` (the old key is `FILE.key`, or in
+  `PATTERNSTUDIO_API_SECRET_KEY_FILE` or `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`), which encrypts every secret again
+  in one transaction, and start the server with `PATTERNSTUDIO_API_SECRET_KEY_FILE=NEW.key`.
+- **Files of 2.x.** At the first start of 3.0 a file of schema 2 (written by 2.0.0 and by 2.1) is copied byte for
+  byte to `FILE.2.1-backup`, and one of schema 1 to `FILE.2.0-backup`; then the file moves to schema 3 in place. A backup
+  that exists is never written over. 2.x cannot open the moved file: to go back, start 2.1 with the backup.
+- **What is not kept yet.** The open windows and sequences of the engine are lost at a restart.
+
 ### Several instances
 
 With `--config-topic TOPIC` rules, their versions, streams and webhooks are in a Kafka topic instead of a
@@ -150,7 +178,8 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   encrypts every secret again with a new key, in one transaction. During a rotation the instances run with the
   new key in `PATTERNSTUDIO_API_SECRET_KEY_FILE` and the old one in `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`
   (or `serve --previous-secret-key-file FILE`). The steps, the old plain values of 2.1 and the loss of the key:
-  [Secret key](high-availability.md#secret-key). Without `--config-topic` the two variables are not used yet.
+  [Secret key](high-availability.md#secret-key). Without `--config-topic` they seal the webhooks of the database:
+  see [One server](#one-server).
 - **Signed rules.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` (an Ed25519 private key in PEM, mode 600, the same
   file on every instance) the API signs every record that it writes into the rules topic, with or without
   `--config-topic`; workers with `--rules-public-key` run only those. At the start an instance writes again, signed and
@@ -315,6 +344,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Dry-runs at once | 2 | `DRYRUN_MAX_CONCURRENT` | 429 `busy` |
 | Dry-run result | 10 000 matches, 2 MiB | fixed | truncated, flagged in `stats` |
 | Alerts in memory | 10 000 and 64 MiB of JSON | `ALERT_BUFFER`, `ALERT_BUFFER_BYTES` | the oldest are forgotten |
+| Alerts in the alert log of one server (`--embedded --db`) | 10 000 | `ALERT_LOG_MAX` | the oldest are deleted |
 | Alert stream clients | 99 | fixed | 503 `too_many_subscribers` |
 | Webhooks | 20 | fixed | 409 `webhook_limit` |
 | Registered streams | 200, of 500 fields | fixed | 409 `stream_limit`, 422 |
@@ -618,9 +648,10 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
   `EventSource` cannot send the token; use `fetch` or another client.
 - `POST /v2/webhooks` registers a URL that gets every alert, or those of `rule_ids`.
 
-**Without `--config-topic` the alert buffer and the webhook registry belong to one API process and are lost when it
-stops.** The `seq` numbers are its own too, so a client that reaches another process can miss alerts. In Kafka mode the
-durable record is the alerts topic; in embedded mode there is none.
+**Without `--config-topic` the alert buffer and the webhook registry belong to one API process.** Without `--db` they are
+lost when it stops; with it the webhooks are kept, and in embedded mode so are the newest alerts and their `seq`
+([One server](#one-server)). The `seq` numbers are those of the process or of its file, so a client that reaches
+another process can miss alerts. In Kafka mode the durable record is the alerts topic.
 
 ### Following alerts on any instance
 
@@ -655,7 +686,8 @@ was sent, by the clock of the worker (embedded mode: of the server). After an ou
 alert repeats. Alerts sent by a worker of 2.0 and the matches of a dry-run do not have it.
 
 Without `--config-topic` webhook delivery is best effort: 3 retries for 5xx, 408, 429 and connection errors, redirects are not
-followed, and a full queue drops the oldest alerts. In every mode, URLs that resolve to private, loopback or other
+followed, and a full queue drops the oldest alerts (dropped alerts count as delivered for the progress of
+[One server](#one-server)). In every mode, URLs that resolve to private, loopback or other
 non-public addresses are refused, and the address is checked again before each attempt.
 `ALLOW_PRIVATE_WEBHOOKS` lifts this for internal receivers. `WEBHOOK_USE_ENV_PROXY` weakens it,
 because the proxy resolves the host name again.

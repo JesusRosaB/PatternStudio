@@ -437,8 +437,8 @@ class TestSqliteSpecific:
         SqliteRuleStore(path).close()
         SqliteRuleStore(path).close()
         con = sqlite3.connect(path)
-        assert con.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
-        con.execute("UPDATE schema_version SET version = 3")
+        assert con.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
+        con.execute("UPDATE schema_version SET version = 4")
         con.commit()
         con.close()
         with pytest.raises(StoreError):
@@ -461,8 +461,9 @@ class TestSqliteSpecific:
         assert s.pending_removals() == ["r1"]
         s.close()
         con = sqlite3.connect(path)
-        assert con.execute("SELECT MAX(version) FROM schema_version").fetchone() == (2,)
+        assert con.execute("SELECT MAX(version) FROM schema_version").fetchone() == (3,)
         con.close()
+        assert Path(f"{path}.2.0-backup").is_file()
 
     @pytest.mark.parametrize("table", ["rules", "rule_versions"])
     def test_corrupt_row_raises_store_error_not_validation_crash(

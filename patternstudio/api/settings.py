@@ -28,6 +28,7 @@ _AT_LEAST_1 = (
     "max_rules",
     "max_rule_versions",
     "alert_buffer",
+    "alert_log_max",
     "max_connections",
     "keep_alive_s",
     "max_run_events",
@@ -79,6 +80,8 @@ class Settings:
     max_rule_versions: int = 100  # kept per rule, the current one included
     alert_buffer: int = 10_000
     alert_buffer_bytes: int = 64 * 1024 * 1024
+    # one server with --db: the newest alerts kept in the alert log of the SQLite file (R23)
+    alert_log_max: int = 10_000
     ingest_batch_budget_s: float = 5.0
     # Kafka backend: how long the events of a request may wait for the broker
     ingest_timeout_s: float = 10.0
@@ -245,6 +248,7 @@ class Settings:
             max_rule_versions=num("MAX_RULE_VERSIONS", d.max_rule_versions),
             alert_buffer=num("ALERT_BUFFER", d.alert_buffer),
             alert_buffer_bytes=buffer_bytes,
+            alert_log_max=num("ALERT_LOG_MAX", d.alert_log_max),
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
             ingest_timeout_s=seconds("INGEST_TIMEOUT_S", d.ingest_timeout_s),
             state_ttl_ms=ttl,
