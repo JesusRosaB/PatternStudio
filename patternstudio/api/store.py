@@ -10,8 +10,9 @@ newest ``max_versions`` versions are kept, the current one included; a write dro
 
 **Schema 3** adds the state that one server keeps (R23): ``webhooks`` and
 ``webhook_progress`` (:mod:`.sqlite_webhooks`), ``alert_log`` (:mod:`.sqlite_alert_log`),
-``engine_snapshot`` and ``meta`` (the id of the key that seals the secrets of the webhooks). A
-file of an older schema is copied first, byte for byte, to ``<db>.2.1-backup`` (schema 2) or
+``engine_snapshot`` (:class:`SqliteEngineSnapshot`) and ``meta`` (the id of the key that seals
+the secrets of the webhooks). A file of an older schema is copied first, byte for byte, to
+``<db>.2.1-backup`` (schema 2) or
 ``<db>.2.0-backup`` (schema 1); a backup that exists is never written over
 (:func:`back_up_before_migration`). Then the new tables are added in place: the rows of the rules
 are not rewritten. 2.0.0 and 2.1 both write schema 2, so the file of either gets
@@ -478,9 +479,8 @@ ALERT_LOG_TABLES = (
         alert_json TEXT NOT NULL
     )""",
 )
-_STATE_SCHEMA = (
-    *WEBHOOK_TABLES,
-    *ALERT_LOG_TABLES,
+SNAPSHOT_TABLES = (
+    # one row: the newest snapshot of the embedded engine (:class:`SqliteEngineSnapshot`)
     """CREATE TABLE IF NOT EXISTS engine_snapshot (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         rule_versions TEXT NOT NULL,
@@ -488,6 +488,65 @@ _STATE_SCHEMA = (
         written_ms INTEGER NOT NULL
     )""",
 )
+_STATE_SCHEMA = (*WEBHOOK_TABLES, *ALERT_LOG_TABLES, *SNAPSHOT_TABLES)
+
+
+@dataclass(frozen=True)
+class EngineSnapshot:
+    """What :class:`SqliteEngineSnapshot` keeps: the version of each rule whose state ``data``
+    holds, the snapshot itself (bytes, as the engine wrote them) and the clock when it was taken."""
+
+    rule_versions: dict[str, str]
+    data: bytes
+    written_ms: int
+
+
+class SqliteEngineSnapshot:
+    """The engine snapshot of one server (R23): one row of ``engine_snapshot``, replaced in one
+    transaction, so a reader finds the old snapshot or the new one, never a part. Thread-safe;
+    ``conn`` is used by this object only."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+        with self._lock, self._conn:
+            for stmt in SNAPSHOT_TABLES:
+                self._conn.execute(stmt)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def write(self, snapshot: EngineSnapshot) -> None:
+        versions = json.dumps(snapshot.rule_versions, sort_keys=True, separators=(",", ":"))
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO engine_snapshot (id, rule_versions, data, written_ms)"
+                " VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+                " rule_versions = excluded.rule_versions, data = excluded.data,"
+                " written_ms = excluded.written_ms",
+                (versions, sqlite3.Binary(snapshot.data), snapshot.written_ms),
+            )
+
+    def read(self) -> EngineSnapshot | None:
+        """The snapshot, or ``None`` when none was written. Raises ``ValueError`` when the row is
+        not one that :meth:`write` wrote, and ``sqlite3.Error`` when it cannot be read."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT rule_versions, data, written_ms FROM engine_snapshot WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        text, data, written_ms = row
+        versions = json.loads(text) if isinstance(text, str) else None
+        if not (
+            isinstance(versions, dict)
+            and all(isinstance(v, str) for v in versions.values())
+            and isinstance(data, bytes)
+            and type(written_ms) is int
+        ):
+            raise ValueError("the engine snapshot row is malformed")
+        return EngineSnapshot(versions, data, written_ms)
 
 
 def _in_memory(path: str) -> bool:

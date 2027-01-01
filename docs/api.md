@@ -138,6 +138,13 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
   and `patternstudio_alert_log_write_failures_total` the batches that it refused (they are tried again). The file is
   written with `synchronous=NORMAL`: a crash of the process loses no commit, but a power loss or a crash of the
   operating system can roll back the last commits, whose alerts may have been given out already.
+- **Open windows and sequences survive a restart.** Every `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S` (5 s by default),
+  and only when something changed, the engine state is written to the file in one transaction, after the alerts it
+  already raised are in the log; a graceful stop writes it too. The start restores it after the stored rules were
+  loaded: a rule that changed since (or that is gone) starts empty, the others keep their state. A window close or an
+  absence that fell due while the server was down fires once, at the first tick. A graceful restart loses nothing;
+  after a crash, rules, webhooks and every alert that anybody received are kept, and open windows and sequences go
+  back at most 5 s. A snapshot that cannot be read is logged and the server starts with empty state.
 - **Webhooks survive a restart**, and their delivery goes on from their progress: after a start each webhook first gets,
   in a thread of its own, the alerts of the log that it had not got, then the new ones; a receiver that is down holds
   back only its own webhook. An alert can reach a receiver twice (after a crash, the ones in flight), always with the
@@ -353,6 +360,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Dry-run result | 10 000 matches, 2 MiB | fixed | truncated, flagged in `stats` |
 | Alerts in memory | 10 000 and 64 MiB of JSON | `ALERT_BUFFER`, `ALERT_BUFFER_BYTES` | the oldest are forgotten |
 | Alerts in the alert log of one server (`--embedded --db`) | 10 000 | `ALERT_LOG_MAX` | the oldest are deleted |
+| Engine snapshot of one server (`--embedded --db`) | every 5 s, when the state changed | `SNAPSHOT_INTERVAL_S` | a crash loses the open state of that long |
 | Alert stream clients | 99 | fixed | 503 `too_many_subscribers` |
 | Webhooks | 20 | fixed | 409 `webhook_limit` |
 | Registered streams | 200, of 500 fields | fixed | 409 `stream_limit`, 422 |

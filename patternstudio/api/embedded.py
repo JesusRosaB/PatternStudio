@@ -1,7 +1,8 @@
 """``EmbeddedBackend``: one in-process ``Engine`` behind a lock (no Kafka).
 
-For tests, embedding and single-node use. State (partitions, alerts, counters) lives in memory
-and is lost on restart; the app re-publishes the stored rules at startup.
+For tests, embedding and single-node use. State (partitions, alerts, counters) lives in memory;
+the app re-publishes the stored rules at startup. With ``--db`` the alert log and the engine
+snapshot keep alerts and open state across a restart (below); without it all is lost.
 
 **Time.** An event's time is its ``timestamp`` field, else the clock. An event more than
 ``max_future_skew_ms`` ahead of the clock is rejected. The watermark is processing time: a daemon
@@ -48,6 +49,21 @@ the log already is not published again. At the start the buffer is filled with t
 of the log, and ``seq`` goes on from the log. :meth:`EmbeddedBackend.stop` writes what is left;
 :meth:`EmbeddedBackend.flush` does it at once.
 
+**Engine snapshot** (``snapshots``, one server with ``--db``, R23). Every ``snapshot_interval_s``
+(5 s) the watermark thread writes the engine state (open windows, sequences, cooldowns, the
+watermark) to the ``engine_snapshot`` row, compressed, in one transaction; only when the state
+changed since the last one (an event reached the engine, or a tick fired or dropped something), so
+an idle server does not write (L11). The alerts that the state already raised are written to the
+alert log first: the restored engine would not raise them again. :meth:`EmbeddedBackend.stop`
+writes one after the alerts. The first :meth:`EmbeddedBackend.start`, which the app calls after the
+stored rules were applied, restores it: a rule keeps its state only if it is the same rule as in the
+snapshot (its version there is a digest of its JSON), else it starts empty, as in a worker. So a
+graceful restart loses nothing, and a crash loses at most the last ``snapshot_interval_s`` of open
+state plus the time of one save. A window close or an absence that fell due while the server was
+down fires at the first tick; if the server dies before the next snapshot, the restored engine
+raises it again with the same ``match_id``, and the alert log does not give it out twice. A
+snapshot that cannot be read is logged, by the kind of its fault only, and the engine starts empty.
+
 **Residual risk.** Rules run user-supplied regexes inside the API process, and a running regex
 cannot be interrupted. The static regex guard (:mod:`patternstudio.api.safety`) and the length
 cap on every field a regex reads (:mod:`patternstudio.api.limits`) bound the time of one rule for
@@ -58,11 +74,14 @@ Operators who need isolation should use the Kafka backend, whose separate worker
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import secrets
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -71,6 +90,7 @@ from patternstudio.api.alerts import MAX_BYTES, AlertBuffer
 from patternstudio.api.backend import BackendError, IngestResult, Rejection
 from patternstudio.api.fairlock import FairLock
 from patternstudio.api.limits import MAX_STRING_LEN, regex_field_too_long, regex_fields_of
+from patternstudio.api.store import EngineSnapshot
 from patternstudio.engine.engine import Engine
 from patternstudio.engine.match import Match
 from patternstudio.engine.matcher import DEFAULT_MAX_RUN_EVENTS
@@ -86,6 +106,7 @@ from patternstudio.runtime.serialize import match_to_dict
 
 if TYPE_CHECKING:
     from patternstudio.api.sqlite_alert_log import SqliteAlertLog
+    from patternstudio.api.store import SqliteEngineSnapshot
 
 log = logging.getLogger("patternstudio.api")
 
@@ -99,6 +120,8 @@ BATCH_WAIT_S = 0.05
 """How long the first alert of a batch waits for others before the batch is written."""
 RETRY_S = 1.0
 WRITER_THREAD = "patternstudio-alert-log"
+SNAPSHOT_COMPRESSION = 1
+"""zlib level of the snapshot: fast, and most of the bytes of a JSON state go."""
 
 
 EVENT_TIME_WARNING = (
@@ -125,6 +148,9 @@ class AlertWriter:
         """Alerts whose ``match_id`` was in the log already, not published."""
         self.write_failures = 0
         """Batches that the log refused; they are tried again."""
+        self.added = 0
+        """Alerts given to :meth:`add` so far (by ``_cond``)."""
+        self._settled = 0  # of those, the ones written, or lost by ``flush``; by ``_cond``
         for alert in alert_log.newest_alerts(buffer.size):
             seq = alert.pop("seq")
             buffer.publish(alert, seq=seq)
@@ -133,6 +159,7 @@ class AlertWriter:
         with self._cond:
             self._arrived.append(time.monotonic())
             self._pending.append(alert)
+            self.added += 1
             if len(self._pending) in (1, BATCH_MAX):  # a batch begins, or is full
                 self._cond.notify_all()
 
@@ -173,12 +200,23 @@ class AlertWriter:
             pass
         while self.pending:
             if not self._write_batch():
-                lost = self.pending
                 with self._cond:
+                    lost = len(self._pending)
                     self._pending.clear()
                     self._arrived.clear()
+                    self._settled += lost
                 log.error("%d alerts could not be written to the alert log and are lost", lost)
                 return
+
+    def settle(self, mark: int) -> bool:
+        """Write the first ``mark`` alerts given to :meth:`add`, in the caller's thread if need be;
+        false if the log refused them (they stay pending)."""
+        while True:
+            with self._cond:
+                if self._settled >= mark:
+                    return True
+            if not self._write_batch():
+                return False
 
     def _run(self) -> None:
         while True:
@@ -216,6 +254,8 @@ class AlertWriter:
                     self.write_failures += 1
                 log.error("alerts could not be written to the alert log: %s", type(exc).__name__)
                 return False
+            with self._cond:
+                self._settled += count
             for alert, seq in zip(batch, seqs, strict=True):
                 if seq > self._buffer.latest_seq:
                     self._buffer.publish(alert, seq=seq)
@@ -246,6 +286,8 @@ class EmbeddedBackend:
         boot: str | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         alert_log: SqliteAlertLog | None = None,
+        snapshots: SqliteEngineSnapshot | None = None,
+        snapshot_interval_s: float = 5.0,
     ) -> None:
         if watermark_interval_ms < 1:
             raise ValueError("watermark_interval_ms must be >= 1")
@@ -257,6 +299,8 @@ class EmbeddedBackend:
             raise ValueError("state_ttl_ms must be >= 1 when set")
         if max_future_skew_ms is not None and max_future_skew_ms < 0:
             raise ValueError("max_future_skew_ms must be >= 0 when set")
+        if not math.isfinite(snapshot_interval_s) or snapshot_interval_s <= 0:
+            raise ValueError("snapshot_interval_s must be a finite number > 0")
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._interval_s = watermark_interval_ms / 1000
         self._max_regex_field_len = max_regex_field_len
@@ -285,18 +329,29 @@ class EmbeddedBackend:
                 "ingest_errors",
                 "watermark_errors",
                 "semantics_mismatch",
+                "engine_snapshots_written",
+                "engine_snapshot_failures",
             ),
             0,
         )
         self._engine_stats = dict(self._engine.stats)  # copy taken after each engine step
         self._runs_capped: dict[str, int] = {}  # likewise, by rule id
+        self._snapshots = snapshots
+        self._snapshot_interval_s = snapshot_interval_s
+        self._changed = False  # the engine state changed since the last snapshot; by ``_lock``
+        self._restored = False  # the snapshot was read (at the first start)
+        self._saving = threading.Lock()  # one snapshot at a time
         self._lifecycle = threading.Lock()
         self._ticker: tuple[threading.Thread, threading.Event] | None = None
 
     # -------------------------------------------------------------- lifecycle
     def start(self) -> None:
-        """Start the watermark thread (and the writer of the alert log); no-op when running."""
+        """Start the watermark thread (and the writer of the alert log); no-op when running. The
+        first start restores the snapshot, for the rules that were applied by then."""
         with self._lifecycle:
+            if not self._restored:
+                self._restored = True
+                self._restore()
             if self._writer is not None:
                 self._writer.start()
             if self._ticker is not None:
@@ -309,8 +364,8 @@ class EmbeddedBackend:
             thread.start()
 
     def stop(self) -> None:
-        """Stop and join the watermark thread, then write the alerts that wait for the alert log;
-        no-op when stopped. Can be started again."""
+        """Stop and join the watermark thread, write the alerts that wait for the alert log and then
+        the snapshot (if the state changed); no-op when stopped. Can be started again."""
         with self._lifecycle:
             if self._ticker is not None:
                 thread, stopping = self._ticker
@@ -319,6 +374,7 @@ class EmbeddedBackend:
                 thread.join(STOP_TIMEOUT_S)
                 if thread.is_alive():  # a tick waits for the engine lock; it ends right after
                     log.error("the watermark thread did not stop in %s s", STOP_TIMEOUT_S)
+            self.save_snapshot()
             if self._writer is not None:
                 self._writer.stop()
 
@@ -328,18 +384,38 @@ class EmbeddedBackend:
             self._writer.flush()
 
     def _run(self, stopping: threading.Event) -> None:
-        while not stopping.wait(self._interval_s):
-            try:
-                self.tick()
-            except Exception as exc:  # noqa: BLE001 - the thread must outlive one bad tick
-                self._count("watermark_errors")
-                log.error("watermark tick failed: %s", type(exc).__name__)
+        """Tick every ``watermark_interval_ms`` and, with a snapshot store, save every
+        ``snapshot_interval_s`` (counted from the start of the last save, so the state that a
+        crash loses is at most that old, plus the time of one save)."""
+        now = time.monotonic()
+        next_tick, next_save = now + self._interval_s, now + self._snapshot_interval_s
+        saving = self._snapshots is not None
+        while not stopping.wait(max(0.0, min(next_tick, next_save if saving else next_tick) - now)):
+            now = time.monotonic()
+            if now >= next_tick:
+                next_tick = now + self._interval_s
+                try:
+                    self.tick()
+                except Exception as exc:  # noqa: BLE001 - the thread must outlive one bad tick
+                    self._count("watermark_errors")
+                    log.error("watermark tick failed: %s", type(exc).__name__)
+            if saving and now >= next_save:
+                next_save = now + self._snapshot_interval_s
+                self.save_snapshot()
+            now = time.monotonic()
 
     def tick(self) -> None:
         """Advance the watermark to the clock's now; publishes the matches that fire."""
         with self._lock:
             try:
-                self._publish(self._engine.on_watermark(self._clock.now_ms()))
+                now_ms = self._clock.now_ms()
+                due = self._engine.next_deadline()
+                evicted = self._engine.stats["evicted_partitions"]
+                matches = self._engine.on_watermark(now_ms)
+                fired = due is not None and due <= now_ms
+                if matches or fired or self._engine.stats["evicted_partitions"] != evicted:
+                    self._changed = True
+                self._publish(matches)
             finally:
                 self._copy_engine_stats()
         if self._writer is not None:
@@ -364,6 +440,93 @@ class EmbeddedBackend:
             self._engine_stats = dict(self._engine.stats)
             self._runs_capped = self._engine.runs_capped_by_rule
 
+    # --------------------------------------------------------------- snapshot
+    def save_snapshot(self) -> bool:
+        """Write the engine snapshot if the state changed since the last one; whether it was
+        written. The alerts that the state already raised are written to the alert log first: the
+        restored engine would not raise them again. A write that fails leaves the snapshot before
+        it, and the next one tries again. Never raises."""
+        if self._snapshots is None:
+            return False
+        with self._saving:
+            with self._lock:
+                if not self._changed:
+                    return False
+                try:
+                    data = json.dumps(self._engine.snapshot(), separators=(",", ":"))
+                except Exception as exc:  # noqa: BLE001 - the next one tries again
+                    self._snapshot_failed(exc)
+                    return False
+                versions = {rule_id: _version(text) for rule_id, text in self._applied.items()}
+                written_ms = self._clock.now_ms()
+                raised = 0 if self._writer is None else self._writer.added
+                self._changed = False
+            try:
+                if self._writer is not None and not self._writer.settle(raised):
+                    raise OSError("the alert log refused the alerts before the snapshot")
+                blob = zlib.compress(data.encode(), SNAPSHOT_COMPRESSION)
+                self._snapshots.write(EngineSnapshot(versions, blob, written_ms))
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self._changed = True
+                self._snapshot_failed(exc)
+                return False
+        self._count("engine_snapshots_written")
+        return True
+
+    def _snapshot_failed(self, exc: Exception) -> None:
+        self._count("engine_snapshot_failures")
+        log.error("the engine snapshot was not written: %s", type(exc).__name__)
+
+    def _restore(self) -> None:
+        """Bring back the state of the snapshot, for each applied rule of the same version (the
+        same rule); the state of the others is dropped. An unreadable snapshot is logged, by the
+        kind of its fault only, and the engine starts empty."""
+        if self._snapshots is None:
+            return
+        try:
+            found = self._snapshots.read()
+            if found is None:
+                return
+            snap = json.loads(zlib.decompress(found.data))
+            if not isinstance(snap, dict) or not isinstance(snap.get("partitions"), dict):
+                raise TypeError("not an engine snapshot")
+            with self._lock:
+                kept = {
+                    rule_id
+                    for rule_id, text in self._applied.items()
+                    if found.rule_versions.get(rule_id) == _version(text)
+                }
+                merged = {
+                    **snap,
+                    "rules": self._engine.snapshot()["rules"],  # the rules applied now
+                    "partitions": {
+                        rule_id: parts
+                        for rule_id, parts in snap["partitions"].items()
+                        if rule_id in kept
+                    },
+                }
+                if isinstance(snap.get("closes"), list):
+                    merged["closes"] = [
+                        c for c in snap["closes"] if isinstance(c, list) and c and c[0] in kept
+                    ]
+                self._engine.restore(merged, now_ms=found.written_ms)
+                self._copy_engine_stats()
+        except Exception as exc:  # noqa: BLE001 - fail safe: the engine starts empty
+            log.error(
+                "the engine snapshot could not be restored (%s): the engine starts without the "
+                "open windows and sequences of the last run",
+                type(exc).__name__,
+            )
+            return
+        dropped = sorted(set(found.rule_versions) - kept)
+        log.info(
+            "engine snapshot restored: the state of %d rules is back; %d rules changed or are gone "
+            "and start empty",
+            len(kept),
+            len(dropped),
+        )
+
     # ------------------------------------------------------------------ rules
     def check_rule(self, rule: Rule) -> None:
         """One engine sees every event, so any ``partition_by`` works."""
@@ -387,6 +550,9 @@ class EmbeddedBackend:
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not applied ({type(exc).__name__})") from None
             self._applied[rule.id] = text
+            # the state of the rule went: a snapshot must not bring it back (before the first
+            # start the snapshot is still to be restored, and a rule change there is no change)
+            self._changed = self._changed or self._restored
             self._set_regex_fields(rule.id, fields)
         if rule.time_semantics == "event":
             self._count("semantics_mismatch")
@@ -402,7 +568,8 @@ class EmbeddedBackend:
                 self._engine.remove_rule(rule_id)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"rule not removed ({type(exc).__name__})") from None
-            self._applied.pop(rule_id, None)
+            if self._applied.pop(rule_id, None) is not None:
+                self._changed = self._changed or self._restored
             self._set_regex_fields(rule_id, None)
 
     def _set_regex_fields(self, rule_id: str, fields: frozenset[str] | None) -> None:
@@ -467,6 +634,7 @@ class EmbeddedBackend:
         except DecodeError as exc:
             return exc.reason
         self._event_seq += 1
+        self._changed = True
         event_id = f"api:{self.boot}:{self._event_seq}"
         try:
             self._publish(self._engine.on_event(event, ts_ms, stream, event_id, now_ms))
@@ -489,6 +657,10 @@ class EmbeddedBackend:
             rules_loaded, regex_fields = len(self._rule_regex_fields), self._regex_fields
         with self._counters_lock:
             counters, engine_stats = dict(self._counters), dict(self._engine_stats)
+            snapshot_counters = {
+                name: counters.pop(name, 0)
+                for name in ("engine_snapshots_written", "engine_snapshot_failures")
+            }
             runs_capped = dict(self._runs_capped)
         writer = {}
         if self._writer is not None:
@@ -508,4 +680,11 @@ class EmbeddedBackend:
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
             "engine": engine_stats,
             **writer,
+            **(snapshot_counters if self._snapshots is not None else {}),
         }
+
+
+def _version(text: str) -> str:
+    """The version of a rule in the snapshot: a digest of its JSON. A rule that is the same keeps
+    its state, whatever its number in the store, as in a worker; any change drops it."""
+    return hashlib.sha256(text.encode()).hexdigest()[:32]

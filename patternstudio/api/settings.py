@@ -82,6 +82,8 @@ class Settings:
     alert_buffer_bytes: int = 64 * 1024 * 1024
     # one server with --db: the newest alerts kept in the alert log of the SQLite file (R23)
     alert_log_max: int = 10_000
+    # one server with --db: the engine snapshot is written this often, when its state changed (R23)
+    snapshot_interval_s: float = 5.0
     ingest_batch_budget_s: float = 5.0
     # Kafka backend: how long the events of a request may wait for the broker
     ingest_timeout_s: float = 10.0
@@ -149,6 +151,8 @@ class Settings:
             raise ValueError("rule_lock_timeout_s must be > 0 and at most 3600")
         if self.dryrun_max_concurrent < 1:
             raise ValueError("dryrun_max_concurrent must be >= 1")
+        if not 0 < self.snapshot_interval_s <= 3600:
+            raise ValueError("snapshot_interval_s must be > 0 and at most 3600")
         if not math.isfinite(self.ingest_batch_budget_s) or self.ingest_batch_budget_s <= 0:
             raise ValueError("ingest_batch_budget_s must be a finite number > 0")
         if not 0 < self.ingest_timeout_s <= 120:
@@ -249,6 +253,7 @@ class Settings:
             alert_buffer=num("ALERT_BUFFER", d.alert_buffer),
             alert_buffer_bytes=buffer_bytes,
             alert_log_max=num("ALERT_LOG_MAX", d.alert_log_max),
+            snapshot_interval_s=seconds("SNAPSHOT_INTERVAL_S", d.snapshot_interval_s),
             ingest_batch_budget_s=seconds("INGEST_BATCH_BUDGET_S", d.ingest_batch_budget_s),
             ingest_timeout_s=seconds("INGEST_TIMEOUT_S", d.ingest_timeout_s),
             state_ttl_ms=ttl,

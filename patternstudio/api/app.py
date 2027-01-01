@@ -70,7 +70,7 @@ from patternstudio.api.sqlite_alert_log import SqliteAlertLog, connect
 from patternstudio.api.sqlite_webhooks import SqliteWebhookStore, secret_box_for
 from patternstudio.api.sse import AlertStreams
 from patternstudio.api.startup import republish_rules
-from patternstudio.api.store import RuleStore, SqliteRuleStore
+from patternstudio.api.store import RuleStore, SqliteEngineSnapshot, SqliteRuleStore
 from patternstudio.api.streams import MemoryStreamRegistry, SqliteStreamRegistry, StreamRegistry
 from patternstudio.api.webhook_delivery import WebhookDelivery
 from patternstudio.api.webhooks import WebhookRegistry, Webhooks
@@ -422,6 +422,7 @@ def create_app(
             streams = sqlite_streams
     kept_webhooks: SqliteWebhookStore | None = None
     alert_log: SqliteAlertLog | None = None
+    snapshots: SqliteEngineSnapshot | None = None
     if replica is None and not in_memory:
         box = secret_box_for(
             settings.db_path, settings.secret_key_file, settings.previous_secret_key_file
@@ -431,6 +432,8 @@ def create_app(
         if backend is None:
             alert_log = SqliteAlertLog(connect(settings.db_path), settings.alert_log_max)
             opened.append(alert_log.close)
+            snapshots = SqliteEngineSnapshot(connect(settings.db_path))
+            opened.append(snapshots.close)
     if backend is None:
         backend = EmbeddedBackend(
             alert_buffer=settings.alert_buffer,
@@ -441,6 +444,8 @@ def create_app(
             max_future_skew_ms=settings.max_future_skew_ms,
             max_run_events=settings.max_run_events,
             alert_log=alert_log,
+            snapshots=snapshots,
+            snapshot_interval_s=settings.snapshot_interval_s,
         )
     if webhooks is None:
         webhooks = WebhookRegistry(
