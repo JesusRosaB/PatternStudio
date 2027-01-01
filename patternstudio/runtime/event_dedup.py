@@ -80,6 +80,12 @@ class _Seen:
         self.ends: list[int] = []
         self.bare = False  # the id without a position
 
+    def has(self, position: int | None) -> bool:
+        if position is None:
+            return self.bare
+        i = bisect_right(self.starts, position) - 1
+        return i >= 0 and position < self.ends[i]
+
     def add(self, position: int | None) -> bool:
         """Note ``position``; whether it was there already."""
         if position is None:
@@ -135,6 +141,14 @@ class EventDedup:
     def warning(self) -> str | None:
         """:data:`SHEDDING_WARNING` once a key was shed, else ``None``."""
         return SHEDDING_WARNING if self.shed else None
+
+    def is_repeat(self, event_id: EventId, at_ms: int) -> bool:
+        """What :meth:`seen` would answer, without remembering anything. A caller that must not
+        remember an event it did not store asks this first and calls :meth:`seen` once it did
+        (under one lock with the storing, so that two copies are not both stored)."""
+        key, position = event_id
+        entry = self._keys.get(key)
+        return entry is not None and at_ms - entry.last_ms <= self.window_ms and entry.has(position)
 
     def seen(self, event_id: EventId, at_ms: int) -> bool:
         """Whether the event is a repeat of one seen before. It is remembered either way."""

@@ -67,9 +67,9 @@ class IngestError(_SdkError):
     ``rejected``: their rejections (``index`` relative to the whole input).
     ``failed_from``: index of the first event of the failing chunk. Events before it were
     delivered or rejected; from it on nothing is confirmed. When the cause is a connection error
-    or a 5xx the failing chunk may still have been accepted. With ``retry_events=True`` the
-    tries of the failing chunk may have stored some of its events; they are not counted in
-    ``accepted``. Sending that chunk again with a new key can store them twice.
+    or a 5xx the failing chunk may still have been accepted. ``accepted`` counts the events of
+    the failing chunk that a 202 of one of its tries confirmed; other tries may have stored more
+    of them. Sending that chunk again with a new key can store those twice.
     ``failed``: indexes of valid events that the server says it did not store, before the
     failing chunk (from its 202 answers) and in it (from ``details.failed`` of a 503): these are
     safe to send again. After a 503 that names them, the other events of that chunk are in

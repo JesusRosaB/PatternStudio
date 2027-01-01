@@ -595,9 +595,19 @@ class EmbeddedBackend:
 
     def _restore_event_dedup(self, data: Any) -> None:
         """The seen state of resent events; an empty one when the snapshot has none (2.1) or it
-        cannot be read, which is logged by the kind of its fault only. Rules do not matter here."""
+        cannot be read, which is logged by the kind of its fault only. Rules do not matter here.
+
+        The restored state replaces the one in memory. That is right because the restore runs at
+        the first :meth:`start`, which the app calls before it serves any request: no event with an
+        id has come yet. An embedder that ingests before ``start`` loses those ids here (and the
+        engine state of those events, as before)."""
         if data is None:
             return
+        if len(self._event_dedup):
+            log.warning(
+                "events with an Idempotency-Key came before the start: their ids are replaced by "
+                "those of the snapshot"
+            )
         current = self._event_dedup
         try:
             restored = EventDedup.restore(data, current.window_ms, current.max_keys)
@@ -739,13 +749,25 @@ class EmbeddedBackend:
         except DecodeError as exc:
             return exc.reason
         self._changed = True
-        if seen_id is not None and self._event_dedup.seen(seen_id, now_ms):
+        # only now, after every check that can refuse it: a refused event must not count as seen,
+        # or a resend of it would be dropped. Asked and noted under the engine lock, which the
+        # caller holds, so two copies sent at once are not both run.
+        if seen_id is not None and self._event_dedup.is_repeat(seen_id, now_ms):
+            self._event_dedup.seen(seen_id, now_ms)  # the copy keeps its key in the window
             self._count("event_repeats_dropped")
             return None
         self._event_seq += 1
         event_id = f"api:{self.boot}:{self._event_seq}"
         try:
-            self._publish(self._engine.on_event(event, ts_ms, stream, event_id, now_ms))
+            matches = self._engine.on_event(event, ts_ms, stream, event_id, now_ms)
+        except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
+            self._count("ingest_errors")
+            log.error("event processing failed: %s", type(exc).__name__)
+            return "event could not be processed"  # not seen: a resend runs it again
+        if seen_id is not None:
+            self._event_dedup.seen(seen_id, now_ms)
+        try:
+            self._publish(matches)
         except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
             self._count("ingest_errors")
             log.error("event processing failed: %s", type(exc).__name__)

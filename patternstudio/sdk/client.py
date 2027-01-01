@@ -648,8 +648,12 @@ class Client:
         answer of the last try counts for the batch. Tries stop after ``max_attempts``, or, with
         ``deadline_s``, once no further try could start within ``deadline_s`` seconds of the call
         (then ``max_attempts`` does not count); the pause between tries grows from ``backoff_s``
-        up to ``max_backoff_s``. A server older than 3.0 ignores the key, and stores the events of
-        a resend again.
+        up to ``max_backoff_s``.
+
+        A server older than 3.0 ignores the key. Its 202 does not echo the key
+        (``idempotency_key``), so from then on only the events of ``failed`` go again, without a
+        key, as in 2.1. After a timeout, a lost connection, 502 or 503 there is no answer to tell,
+        and the whole batch goes again: such a server stores again what it stored before.
 
         With ``retry_events=False`` each batch is sent once, without a key (to the next address
         only if the connection was refused). If a batch fails, :class:`IngestError` tells how many
@@ -685,50 +689,71 @@ class Client:
         def flush() -> None:
             nonlocal accepted, chunk, size, start
             everything = list(range(len(chunk)))
-            headers = {IDEMPOTENCY_KEY: uuid.uuid4().hex} if retry_events else None
-            body = {"stream": stream, "events": chunk}
+            key = uuid.uuid4().hex if retry_events else None
+            pending = everything  # positions in ``chunk`` of the events sent
+            confirmed = 0  # of this batch, by the 202 answers
+            decided: dict[int, JsonDict] = {}  # position in ``chunk`` -> its rejection
             attempt = 0
             while True:
                 retry_after: float | None = None
+                headers = None if key is None else {IDEMPOTENCY_KEY: key}
+                body = {"stream": stream, "events": [chunk[p] for p in pending]}
                 try:
                     response, _ = self._call(
                         "POST", "/v2/events", body=body, retry=False, headers=headers
                     )
                     retry_after = _retry_after(response)
-                    out, done, refused, again = self._ingested(self._decode(response), everything)
+                    out, done, refused, again = self._ingested(self._decode(response), pending)
                 except ApiClientError as exc:
+                    named = _failed_of(exc, len(pending))
                     unsure = isinstance(exc, ApiConnectionError) or exc.status in RETRY_STATUSES
                     if unsure and pause(attempt, retry_after):
                         attempt += 1
-                        continue
-                    named = _failed_of(exc, len(chunk))
+                        if key is None and named is not None:  # as 2.1: only those named
+                            for j in sorted(set(range(len(pending))) - set(named)):
+                                decided[pending[j]] = {
+                                    "index": start + pending[j],
+                                    "reason": NO_REASON,
+                                }
+                            pending = [pending[j] for j in named]
+                        continue  # with a key: the whole batch again
                     # after a 503 that names the events to send again, the others have no reason
-                    gone = [
-                        {"index": start + p, "reason": NO_REASON}
-                        for p in everything
-                        if named is not None and p not in named
-                    ]
+                    gone = {
+                        pending[j]: {"index": start + pending[j], "reason": NO_REASON}
+                        for j in range(len(pending))
+                        if named is not None and j not in named
+                    }
                     raise IngestError(
                         exc,
-                        accepted=accepted,
-                        rejected=rejected + gone,
+                        accepted=accepted + confirmed,
+                        rejected=rejected
+                        + sorted({**gone, **decided}.values(), key=lambda r: int(r["index"])),
                         failed_from=start,
-                        failed=failed + [start + p for p in named or ()],
+                        failed=failed + [start + pending[j] for j in named or ()],
                     ) from exc
-                if again and pause(attempt, retry_after):
-                    attempt += 1
-                    continue
-                accepted += done
+                if key is not None and out.get("idempotency_key") != key:
+                    # a server older than 3.0 ignores the key: a whole batch again would store
+                    # its events twice, so from here on only ``failed`` goes again, as in 2.1
+                    key = None
+                if len(pending) == len(chunk):  # this answer is about the whole batch
+                    confirmed, decided = 0, {}
+                confirmed += done
                 for text in out.get("warnings") or []:
                     if text not in warnings:
                         warnings.append(text)
-                rejected.extend(
-                    sorted(
-                        ({**r, "index": start + p} for p, r in refused), key=lambda r: r["index"]
-                    )
-                )
+                for p, r in refused:
+                    decided[p] = {**r, "index": start + p}
+                if again and pause(attempt, retry_after):
+                    attempt += 1
+                    if key is None:
+                        for p in again:
+                            decided.pop(p, None)
+                        pending = again
+                    continue  # with a key: the whole batch again
                 failed.extend(start + p for p in again)
                 break
+            accepted += confirmed
+            rejected.extend(sorted(decided.values(), key=lambda r: int(r["index"])))
             start += len(chunk)
             chunk, size = [], 0
 

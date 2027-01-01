@@ -1048,11 +1048,14 @@ def test_timeout_502_and_503_go_to_the_next_address_only_for_get_put_delete(
 
 
 def events_answer(
-    accepted: int, rejected: list[dict[str, Any]], failed: list[int]
+    accepted: int, rejected: list[dict[str, Any]], failed: list[int], key: str | None = None
 ) -> httpx.Response:
-    return json_response(
-        202, {"accepted": accepted, "rejected": rejected, "failed": failed, "warnings": []}
-    )
+    """A 202; with ``key`` it echoes it, as a server of 3.0 does."""
+    body: dict[str, Any] = {"accepted": accepted, "rejected": rejected, "failed": failed}
+    body["warnings"] = []
+    if key is not None:
+        body["idempotency_key"] = key
+    return json_response(202, body)
 
 
 def late(*indexes: int) -> list[dict[str, Any]]:
@@ -1076,8 +1079,9 @@ def test_events_are_sent_again_with_retry_events_as_the_whole_batch_with_its_key
         sent.append((request.url.host, events, key))
         bad = [{"index": 4, "reason": "invalid"}]
         if len(sent) == 1:
-            return events_answer(2, sorted(late(1, 3) + bad, key=lambda r: r["index"]), [1, 3])
-        return events_answer(4, bad, [])  # 0 and 2 again: the server counts them once
+            refused = sorted(late(1, 3) + bad, key=lambda r: r["index"])
+            return events_answer(2, refused, [1, 3], key)
+        return events_answer(4, bad, [], key)  # 0 and 2 again: the server counts them once
 
     events = [{"n": n} for n in range(5)]
     with multi_client(handler, sleeps) as c:
@@ -1765,3 +1769,78 @@ def test_a_failing_read_in_the_409_compare_raises_the_409(sleeps: Sleeps) -> Non
         c.rules.replace(v2("r1"), expected_version=1)
     assert (exc.value.status, exc.value.code) == (409, "version_conflict")
     assert isinstance(exc.value.__cause__, ApiClientError) and exc.value.__cause__.status == 404
+
+
+def test_a_server_that_does_not_echo_the_key_gets_only_failed_again(sleeps: Sleeps) -> None:
+    """A 202 without ``idempotency_key`` comes from a server older than 3.0, which ignores the key:
+    a whole batch again would store its events twice, so only ``failed`` goes again, without a
+    key, as in 2.1."""
+    sent: list[tuple[list[int], str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        events = [e["n"] for e in json.loads(request.content)["events"]]
+        sent.append((events, request.headers.get("Idempotency-Key")))
+        bad = [{"index": 4, "reason": "invalid"}]
+        if len(sent) == 1:
+            return events_answer(2, sorted(late(1, 3) + bad, key=lambda r: r["index"]), [1, 3])
+        if len(sent) == 2:
+            return events_answer(1, late(1), [1])  # of [1, 3]: 3 stored, 1 not yet
+        return events_answer(1, [], [])
+
+    with mock_client(handler, sleeps) as c:
+        out = c.ingest([{"n": n} for n in range(5)])
+    assert [events for events, _ in sent] == [[0, 1, 2, 3, 4], [1, 3], [3]]
+    assert sent[0][1] is not None and [k for _, k in sent[1:]] == [None, None]
+    assert out == {
+        "accepted": 4,
+        "rejected": [{"index": 4, "reason": "invalid"}],
+        "failed": [],
+        "warnings": [],
+    }
+
+
+def test_after_a_timeout_the_whole_batch_goes_again_whatever_the_server(sleeps: Sleeps) -> None:
+    """Without an answer the client cannot tell an old server: the batch goes again whole, with
+    its key. A server older than 3.0 then stores what it stored before twice (the residual risk
+    of the docs); the next 202, without the echo, ends the whole resends."""
+    sent: list[tuple[list[int], str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        health = health_or(request)
+        if health is not None:
+            return health
+        events = [e["n"] for e in json.loads(request.content)["events"]]
+        sent.append((events, request.headers.get("Idempotency-Key")))
+        if len(sent) == 1:
+            raise httpx.ReadTimeout("slow", request=request)
+        if len(sent) == 2:
+            return events_answer(2, late(1), [1])
+        return events_answer(1, [], [])
+
+    with mock_client(handler, sleeps) as c:
+        out = c.ingest([{"n": n} for n in range(3)])
+    assert [events for events, _ in sent] == [[0, 1, 2], [0, 1, 2], [1]]
+    assert sent[0][1] == sent[1][1] is not None and sent[2][1] is None
+    assert out == {"accepted": 3, "rejected": [], "failed": [], "warnings": []}
+
+
+def test_an_ingest_error_counts_what_a_202_of_the_failing_batch_confirmed(sleeps: Sleeps) -> None:
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        health = health_or(request)
+        if health is not None:
+            return health
+        posts += 1
+        key = request.headers["Idempotency-Key"]
+        if posts == 1:
+            return events_answer(2, late(1), [1], key)
+        return json_response(400, err_body("bad_request"))
+
+    with mock_client(handler, sleeps) as c, pytest.raises(IngestError) as exc:
+        c.ingest([{"n": n} for n in range(3)])
+    assert (exc.value.accepted, exc.value.failed_from, posts) == (2, 0, 2)

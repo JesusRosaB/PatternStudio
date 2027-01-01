@@ -587,8 +587,8 @@ The header `Idempotency-Key` makes a resend safe:
   whose id was stored counts once, and the others are stored now. A batch stored in part (a timeout after its first
   events, `ingest time budget exceeded`) gets its missing events that way.
 - **Window.** An id counts once while its key was last sent at most 10 minutes before (by the clock of one server, by
-  the time at which Kafka stored the record for the workers). A resend after that is stored again.
-- **Bound.** At most 200 000 keys are kept (one server; per worker in Kafka mode). Past that the key sent longest ago
+  the time at which Kafka stored the record for the workers of 3.0). A resend after that is stored again.
+- **Bound.** At most 200 000 keys are kept (one server; per worker of 3.0 in Kafka mode). Past that the key sent longest ago
   is forgotten first, and a resend of it counts again: the rule is best effort then. The first such key is logged as
   a warning (`event_dedup_shedding`) and `patternstudio_event_dedup_keys_shed_total` counts them.
 - **One server** drops a repeat before its engine: it is reported as accepted, raises no alert and counts in
@@ -596,9 +596,10 @@ The header `Idempotency-Key` makes a resend safe:
   batch sent again after a restart counts once too. After a crash it is as old as the last snapshot, at most
   `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S`: a batch that was stored after it and is sent again after the restart
   counts twice.
-- **Kafka mode.** The API stores each event with the header `patternstudio-event-id: <key>/<index>`, and the
-  workers drop a record whose id they saw in the same partition within the window, before the engine. The raw
-  events topic holds both copies. A producer that writes to the topic itself may set that header to any text that
+- **Kafka mode.** The API stores each event with the header `patternstudio-event-id: <key>/<index>`; the API itself
+  drops nothing. **Workers of 3.0** drop a record whose id they saw in the same partition within the window, before
+  the engine ([runtime](runtime.md)). A worker of 2.x ignores the header and matches both copies. The raw events
+  topic always holds both copies. A producer that writes to the topic itself may set that header to any text that
   is unique per event.
 - Without a key nothing changes: no header, no dedup, and a resent event is stored again.
 - The Python SDK sets a fresh key per batch and sends a batch again by itself ([Python SDK](#python-sdk)).
@@ -1121,11 +1122,13 @@ with Client("http://127.0.0.1:8000", token) as client:
   server counts what it stored already once ([Sending a batch again](#sending-a-batch-again-idempotency-key)), so
   the answer of the last try counts for the batch. A batch is tried `max_attempts` times (3), or with `deadline_s`
   until no try could start within that many seconds of the call. `retry_events=False` sends each batch once,
-  without a key, as 2.1 did by default: then send the events of `failed` again yourself. A server older than 3.0
-  ignores the key and stores a resent event again.
+  without a key, as 2.1 did by default: then send the events of `failed` again yourself.
+- **Servers older than 3.0** ignore the key. Their 202 has no `idempotency_key`, so the SDK then sends only the
+  events of `failed` again, without a key, as 2.1 did. After a timeout, a lost connection, 502 or 503 there is no
+  answer to tell, and the whole batch goes again: an older server then stores again the events it had stored.
 - **`IngestError`** is raised if a batch still fails. `failed_from` is the first event of that batch; after a
-  connection error, an `invalid_response` or a 5xx the server may still have accepted some of it, which `accepted`
-  does not count. `IngestError.failed` lists the events that were not stored and are worth sending again, of the
+  connection error, an `invalid_response` or a 5xx the server may still have accepted some of it. `accepted` counts
+  the events of it that a 202 confirmed, not those that a try without an answer may have stored. `IngestError.failed` lists the events that were not stored and are worth sending again, of the
   batches before and, when a 503 names them, of the failing one.
 - **Errors.** `AuthError`, `RateLimited` and `ApiConnectionError` are kinds of `ApiClientError`, which
   has `status`, `code`, `message` and `details`. `IngestError` is separate: catch both. `status` is 0
@@ -1168,7 +1171,7 @@ with Client(addresses, token, verify="ca.pem", timeout_s=40) as client:  # above
   that. A POST of a rule, a dry-run or `ai_generate` is not repeated: its error is raised.
 - **Events** are sent again by `client.ingest(events)` (`retry_events=True`), always the whole batch with its
   `Idempotency-Key`: at the same address after a 202 with `failed`, at the next one after a timeout, a lost
-  connection, 502 or 503. The workers drop the events already stored, whichever instance wrote them
+  connection, 502 or 503. The workers of 3.0 drop the events already stored, whichever instance wrote them
   ([Sending a batch again](#sending-a-batch-again-idempotency-key)). A batch is tried up to `max_attempts` times,
   or until `deadline_s`.
 - **A retried `replace(..., expected_version=n)` that gets 409 `version_conflict`** reads the rule: if it is the

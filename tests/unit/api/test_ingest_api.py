@@ -581,3 +581,58 @@ def test_a_resent_batch_after_a_restart_of_one_server_counts_once(tmp_path: Path
         c.app.state.backend.flush()  # type: ignore[attr-defined]
         found = alerts(c)
     assert len(found) == 1
+
+
+def test_a_refused_event_is_not_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only an event that passed every check counts as seen: a resend of one that the server
+    refused (too far ahead of its clock, a regex field too long) runs when it fits."""
+    clock = ManualClock(1_000_000)
+    backend = EmbeddedBackend(clock=clock)
+    recorder = Recorder(backend, monkeypatch)
+    ahead = {"n": 0, "timestamp": 1_000_000 + 3_600_000 + 60_000}  # one hour and a minute ahead
+    with mk(backend) as c:
+        first = keyed(c, "f", ahead).json()
+        assert first["accepted"] == 0 and "ahead of the clock" in first["rejected"][0]["reason"]
+        clock.advance(120_000)  # now 58 minutes ahead, and the key is still in the window
+        assert keyed(c, "f", ahead).json()["accepted"] == 1
+    assert recorder.saw == [0]
+    # the regex cap, checked again under the engine lock: the backend is called directly
+    backend.apply_rule(live_rule_regex())
+    long = {"n": 1, "m": "x" * 300}
+    out = backend.ingest("default", [long], event_ids=[("g", 0)])
+    assert out.rejected == [{"index": 0, "reason": "regex field value too long"}]
+    backend.remove_rule("rx")
+    assert backend.ingest("default", [long], event_ids=[("g", 0)]).accepted == 1
+    assert recorder.saw == [0, 1]
+    assert backend.info()["event_repeats_dropped"] == 0
+
+
+def live_rule_regex() -> Any:
+    from patternstudio.ir.models import Rule
+
+    doc = threshold("rx")
+    doc["pattern"]["where"] = cmp("m", "regex", "xy")
+    return Rule.model_validate(doc)
+
+
+def test_an_event_the_engine_failed_on_is_not_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = EmbeddedBackend()
+    recorder = Recorder(backend, monkeypatch)
+    engine = backend._engine
+    recording = engine.on_event
+    failing = {"left": 1}
+
+    def once(event: dict[str, Any], *args: Any, **kw: Any) -> Any:
+        if event.get("n") == 1 and failing["left"]:
+            failing["left"] -= 1
+            raise RuntimeError("boom")
+        return recording(event, *args, **kw)
+
+    monkeypatch.setattr(engine, "on_event", once)
+    batch = [{"n": n} for n in range(3)]
+    with mk(backend) as c:
+        first = keyed(c, "e", *batch).json()
+        assert [r["index"] for r in first["rejected"]] == [1]
+        again = keyed(c, "e", *batch).json()
+    assert again["accepted"] == 3
+    assert recorder.saw == [0, 2, 1]  # the resend runs only the one that failed

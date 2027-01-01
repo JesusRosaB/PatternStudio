@@ -202,4 +202,15 @@ def test_the_same_answers_as_the_plain_rule(
             last = (now, set())
         expected = position in last[1]
         model[key] = (now, last[1] | {position})
+        assert d.is_repeat((key, position), now) is expected  # asks only
         assert d.seen((key, position), now) is expected
+
+
+def test_is_repeat_remembers_nothing() -> None:
+    d = EventDedup(window_ms=W)
+    assert d.is_repeat(("k", 0), 0) is False and len(d) == 0
+    d.seen(("k", 0), 0)
+    assert d.is_repeat(("k", 0), W) is True and d.is_repeat(("k", 1), W) is False
+    assert d.is_repeat(("k", 0), W + 1) is False
+    assert d.seen(("k", 1), 5) is False  # not remembered by the question
+    assert d.repeats == 0
