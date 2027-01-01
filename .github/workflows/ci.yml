@@ -13,7 +13,8 @@ permissions:
 # a newer run of the same branch ends the older one; a push does not end the nightly run
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # but not on v3.0, whose long jobs (move, renewal) would never end if each push cancelled them
+  cancel-in-progress: ${{ github.ref != 'refs/heads/v3.0' }}
 
 jobs:
   test:
@@ -520,7 +521,8 @@ jobs:
   renewal:
     if: >-
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/v3.0')
+      (github.event_name == 'push' && github.ref == 'refs/heads/v3.0') ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:

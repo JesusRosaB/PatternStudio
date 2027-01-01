@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -71,30 +72,64 @@ class SkipCall:
     reason: str  # a key of ALLOWED_SKIPS, or what the skip is when it is not allowed
 
 
-def _dotted(node: ast.AST) -> str:
+def _dotted(node: ast.AST, aliases: dict[str, str] | None = None) -> str:
+    """``a.b.c`` of an attribute, its first name read through ``aliases`` (``import pytest as pt``)."""
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
     if isinstance(node, ast.Name):
-        parts.append(node.id)
+        parts.append((aliases or {}).get(node.id, node.id))
     return ".".join(reversed(parts))
 
 
+# unittest's own skips and expected failures, as a name or as a method of a TestCase (self.skipTest)
+UNITTEST = {"skip", "skipIf", "skipUnless", "expectedFailure", "SkipTest", "skipTest"}
+
+
+def _aliases(tree: ast.AST) -> dict[str, str]:
+    """The names under which the file imports pytest and unittest, or a module of them."""
+    found: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.partition(".")[0] in {"pytest", "_pytest", "unittest"}:
+                    found[alias.asname or alias.name.partition(".")[0]] = alias.name
+    return found
+
+
 def skip_calls(sources: dict[str, str]) -> list[SkipCall]:
-    """Each skip in the sources: a call of ``skip_for``/``skip_when`` with its reason, and every use of pytest's
-    own skips and expected failures, with the name used as the reason, so that it is never allowed."""
+    """Each skip in the sources: a call of ``skip_for``/``skip_when`` with its reason, and every use of the skips
+    and expected failures of pytest (any alias, or _pytest) and of unittest, with what it is as the reason, so that
+    it is never allowed."""
     found: list[SkipCall] = []
     for path, text in sources.items():
-        for node in ast.walk(ast.parse(text, path)):
-            if isinstance(node, ast.Attribute) and node.attr in BANNED:
-                if _dotted(node).startswith("pytest."):
-                    found.append(SkipCall(path, node.lineno, _dotted(node)))
-            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("pytest"):
+        tree = ast.parse(text, path)
+        aliases = _aliases(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                dotted = _dotted(node, aliases)
+                if (
+                    node.attr in BANNED
+                    and dotted.startswith(("pytest.", "_pytest."))
+                    or node.attr in UNITTEST
+                    and (dotted.startswith("unittest.") or node.attr == "skipTest")
+                ):
+                    found.append(SkipCall(path, node.lineno, dotted))
+            elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name in BANNED | {"mark"}:
+                    if alias.name.partition(".")[0] == "_pytest":
+                        found.append(SkipCall(path, node.lineno, f"import {alias.name}"))
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                for alias in node.names:
+                    if (
+                        module.startswith("_pytest")
+                        or (module.startswith("pytest") and alias.name in BANNED | {"mark"})
+                        or (module.startswith("unittest") and alias.name in UNITTEST)
+                    ):
                         found.append(
-                            SkipCall(path, node.lineno, f"from pytest import {alias.name}")
+                            SkipCall(path, node.lineno, f"from {module} import {alias.name}")
                         )
             elif isinstance(node, ast.Call):
                 name = _dotted(node.func).rpartition(".")[2]
@@ -127,9 +162,11 @@ print("\\nMARKED " + json.dumps({"code": int(code), "items": marks.found}))
 
 def collect() -> dict[str, object]:
     """The whole suite collected in a process of its own: the tests that carry the banned marker."""
+    # without PATTERNSTUDIO_NO_SKIPS: the modules that skip themselves would be errors of collection
+    env = {k: v for k, v in os.environ.items() if k != "PATTERNSTUDIO_NO_SKIPS"}
     done = subprocess.run(
         [sys.executable, "-c", COLLECT, "xfail", "tests/unit", "tests/integration", "tests/parity"],
-        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=600, check=False,
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=600, check=False, env=env,
     )  # fmt: skip
     line = next((x for x in done.stdout.splitlines() if x.startswith("MARKED ")), None)
     assert line is not None, done.stdout[-3000:] + done.stderr[-3000:]
@@ -167,6 +204,20 @@ def test_skips_only_for_allowed_reasons() -> None:
         ("import pytest\n@pytest.mark.xfail(strict=True)\ndef test(): pass\n", "pytest.mark.xfail"),
         ("import pytest\nck = pytest.importorskip('confluent_kafka')\n", "pytest.importorskip"),
         ("from pytest import skip\n", "from pytest import skip"),
+        ("import pytest as pt\npt.skip('x')\n", "pytest.skip"),
+        ("import pytest as pt\n@pt.mark.xfail\ndef test(): pass\n", "pytest.mark.xfail"),
+        ("from _pytest.outcomes import skip\n", "from _pytest.outcomes import skip"),
+        ("import _pytest.outcomes\n", "import _pytest.outcomes"),
+        (
+            "import _pytest.outcomes as o\no.skip('x')\n",
+            "import _pytest.outcomes|_pytest.outcomes.skip",
+        ),
+        ("import unittest\n@unittest.skip('x')\ndef test(): pass\n", "unittest.skip"),
+        ("import unittest as u\n@u.skipIf(True, 'x')\ndef test(): pass\n", "unittest.skipIf"),
+        ("import unittest\n@unittest.expectedFailure\ndef t(): pass\n", "unittest.expectedFailure"),
+        ("from unittest import skipUnless\n", "from unittest import skipUnless"),
+        ("def test(self): self.skipTest('x')\n", "self.skipTest"),
+        ("import unittest\nraise unittest.SkipTest('x')\n", "unittest.SkipTest"),
         ("from tests.skips import skip_for\nskip_for('docker', 'no broker')\n", "docker"),
         (
             "from tests.skips import skip_when\n@skip_when(True, 'platform', 'x')\ndef t(): pass\n",
@@ -176,7 +227,8 @@ def test_skips_only_for_allowed_reasons() -> None:
     ],
 )
 def test_the_scan_sees_each_kind_of_skip(source: str, reason: str) -> None:
-    assert [s.reason for s in skip_calls({"t.py": source})] == [reason]
+    """``reason``: what the scan names, one or more with |, in no order."""
+    assert sorted(s.reason for s in skip_calls({"t.py": source})) == sorted(reason.split("|"))
 
 
 def test_the_helpers_refuse_another_reason() -> None:

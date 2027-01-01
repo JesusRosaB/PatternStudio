@@ -291,9 +291,8 @@ def _run_python(_: Path, args: list[str], lines: bytes) -> str:
 
 
 def _run_java(tmp: Path, args: list[str], lines: bytes) -> str:
-    if (
-        shutil.which("docker") is None
-    ):  # a failure with PATTERNSTUDIO_NO_SKIPS=1, as in the jobs of CI
+    # a failure with PATTERNSTUDIO_NO_SKIPS=1, as in the jobs of CI
+    if shutil.which("docker") is None:
         skip_for("docker", "Docker is not installed")
     libs = tmp / "libs"
     if not libs.exists():

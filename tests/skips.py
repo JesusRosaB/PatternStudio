@@ -16,7 +16,8 @@ Reason = Literal["platform", "docker"]
 
 ALLOWED_SKIPS: dict[str, str] = {
     "platform": "the operating system or the machine lacks what the test needs (POSIX permissions, "
-    "symbolic links, bash, openssl)",
+    "symbolic links, bash, openssl, 1.5 GB of free memory), or the test cannot work as this user (root "
+    "writes any directory)",
     "docker": "Docker, or the Kafka brokers or the stack that it runs, is not there for this run",
 }
 

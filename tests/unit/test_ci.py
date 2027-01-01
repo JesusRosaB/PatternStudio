@@ -252,3 +252,60 @@ def test_the_jobs_of_the_unit_tests_have_the_tags() -> None:
             s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
         )
         assert checkout["with"]["fetch-depth"] == 0 and checkout["with"]["fetch-tags"] is True, name
+
+
+EVENTS = [
+    (event, ref)
+    for event in ("push", "pull_request", "schedule", "workflow_dispatch")
+    for ref in (
+        "refs/heads/v3.0",
+        "refs/heads/v2.1",
+        "refs/heads/release/3.0",
+        "refs/heads/feature",
+    )
+]
+
+
+def runs_on(job: dict[str, Any], event: str, ref: str) -> bool:
+    """The ``if`` of a job for one event and ref. It knows only what ci.yml uses: ==, !=, &&, ||, startsWith."""
+    condition = str(job.get("if", "true"))
+    if re.search(r"[^=!]![^=]|\$\{\{", condition):
+        raise AssertionError(f"a condition that this test cannot read: {condition}")
+    text = condition.replace("&&", " and ").replace("||", " or ").replace("startsWith(", "_starts(")
+    text = text.replace("github.event_name", repr(event)).replace("github.ref", repr(ref))
+    value = eval(text, {"__builtins__": {}, "_starts": str.startswith, "true": True})
+    return bool(value)
+
+
+def test_the_certificate_tests_run_wherever_they_ran_before_and_on_3_0() -> None:
+    """Before 3.0 test_certificate_files.py ran in the job integration and test_certificate_renewal.py in
+    integration-tls: on release branches and v2.1 too. The job renewal keeps all of those and adds v3.0 and a run
+    by hand."""
+    jobs = _jobs()
+    for event, ref in EVENTS:
+        before = runs_on(jobs["integration"], event, ref) or runs_on(
+            jobs["integration-tls"], event, ref
+        )
+        # and by hand, as the other nightly jobs
+        wanted = (
+            before or event == "workflow_dispatch" or (event, ref) == ("push", "refs/heads/v3.0")
+        )
+        assert runs_on(jobs["renewal"], event, ref) == wanted, (event, ref)
+    assert runs_on(jobs["renewal"], "push", "refs/heads/release/3.0")
+    assert runs_on(jobs["renewal"], "push", "refs/heads/v2.1")
+
+
+def test_move_runs_where_it_ran_before_and_on_3_0() -> None:
+    """In 2.1 the job move ran at night and by hand only."""
+    for event, ref in EVENTS:
+        wanted = event in ("schedule", "workflow_dispatch") or (event, ref) == (
+            "push",
+            "refs/heads/v3.0",
+        )
+        assert runs_on(_jobs()["move"], event, ref) == wanted, (event, ref)
+
+
+def test_a_push_of_3_0_does_not_cancel_the_long_jobs_of_the_one_before() -> None:
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    cancel = yaml.safe_load(text)["concurrency"]["cancel-in-progress"]
+    assert cancel == "${{ github.ref != 'refs/heads/v3.0' }}"
