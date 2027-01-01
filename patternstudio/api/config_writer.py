@@ -11,7 +11,8 @@ visible. So a change is:
    before is in the state then, and nobody can add to it without fencing this writer.
 4. Let ``work`` decide, against that state, what to write.
 5. Write the rules, each with its signature if the writer has a key (R19), then the config records,
-   which contain the offsets of the rules.
+   which contain the offsets of the rules. The routes among them (R28) are signed as the rules are,
+   for the routers: the config topic as the topic of the signed message.
 6. Commit, and wait until the reader has applied it.
 
 **Again.** After any failure except an error of ``work`` the producer is replaced and the change
@@ -117,6 +118,7 @@ CONCURRENT_TRANSACTIONS = 51
 """The last transaction of the id is still being ended. It may be one of this instance."""
 
 _BARRIER = encode_key(("barrier",))
+_ROUTE = encode_key(("route",))[:-1] + b","  # the start of the key of every route record
 _Record = tuple[bytes, bytes | None]
 _Report = tuple[Any, int]  # error or None, offset
 _Headers = Callable[[str, bytes, bytes | None], list[tuple[str, bytes]]]
@@ -404,7 +406,9 @@ class ConfigWriter:
             barrier,
             lambda: _encoded(draft.config(by_id), state),
         )
-        last = self._store(change, self.config_topic, records)[-1] if records else barrier
+        sign_routes = None if self.signer is None else partial(_routes_only, self.signer.headers)
+        stored = self._store(change, self.config_topic, records, sign=sign_routes)
+        last = stored[-1] if records else barrier
         written = Written(value, last + 1, max(offsets) + 1 if offsets else None)
 
         if not change.left():
@@ -624,6 +628,13 @@ def _encoded(records: Sequence[tuple[Key, Any]], state: ConfigState) -> list[_Re
                 )
             box = box.sealing_with(meta.secret_key_id)
     return [(encode_key(key), encode_value(value, box)) for key, value in records]
+
+
+def _routes_only(
+    sign: _Headers, topic: str, key: bytes, value: bytes | None
+) -> list[tuple[str, bytes]]:
+    """The signature of a route record; no headers for the other config records."""
+    return sign(topic, key, value) if key.startswith(_ROUTE) else []
 
 
 def _kafka_error(exc: BaseException) -> Any | None:

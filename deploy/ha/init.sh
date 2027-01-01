@@ -161,6 +161,7 @@ allow api Read --group patternstudio-api- --resource-pattern-type prefixed  # th
 allow api Describe --group patternstudio-config- --resource-pattern-type prefixed
 allow api Describe --group patternstudio-rules- --resource-pattern-type prefixed
 allow api Write --transactional-id $topic.config-writer
+allow api Create,Describe --topic $topic.routed. --resource-pattern-type prefixed  # the routed topics (R28)
 allow producer Write --topic $topic.events
 permissions > "$work/after"
 if cmp -s "$work/before" "$work/after"; then echo "permissions: exist"; else echo "permissions: added"; fi

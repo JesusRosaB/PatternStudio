@@ -934,8 +934,11 @@ export interface components {
          * RuleChangeOut
          * @description The answer of a rule change: ``rules_position`` is the offset after the change in the rules
          *     topic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing
-         *     was written there, or there is no rules topic. ``upgraded_from``: 2 when the body was a rule
-         *     of format 2, which was upgraded; absent for a body of format 3.
+         *     was written there, or there is no rules topic. ``routed``: whether routers copy the events of
+         *     the rule into a topic keyed by its ``partition_by`` (R28): only with ``--config-topic``, for
+         *     an enabled rule over several topics or whose ``partition_by`` does not fit the event key.
+         *     ``upgraded_from``: 2 when the body was a rule of format 2, which was upgraded; absent for a body
+         *     of format 3.
          */
         RuleChangeOut: {
             /** Created At Ms */
@@ -946,6 +949,8 @@ export interface components {
             deploy_status: string;
             /** Invalid */
             invalid: string | null;
+            /** Routed */
+            routed: boolean;
             /** Rule */
             rule: {
                 [key: string]: unknown;

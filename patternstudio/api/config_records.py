@@ -16,20 +16,32 @@ data is the key of the record, so a sealed value copied into another webhook can
 A state without a :class:`SecretBox`, or with other keys, cannot read such a record: it is broken.
 A webhook record of format 1 (plain values) is still read, so the first instance of format 2 can
 read the topic that it moves (:func:`patternstudio.api.config_repair.settle_meta`).
+
+**Routes** (R28, P15). A rule that reads streams of several topics, or whose ``partition_by`` does
+not hold every event key field (:func:`route_need`), is copied by the routers into an internal topic
+keyed by its ``partition_by`` (:func:`routed_topic`). ``["route", topic]`` names that topic's source
+topics, key fields and the enabled rules that use it; it is written in the same transaction as the
+rules (:mod:`patternstudio.api.config_store`), and a tombstone once no rule uses it. A stream is in
+the events topic when that is shared or the stream is its default, else in the topic of the same
+name. Format 2 has route records from its start: a release that knows only format 1 refuses the
+topic (``["meta"]``), so no reader that writes the topic skips them.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 import logging
+import re
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.api.cursor import Cursor
+from patternstudio.api.lint import rule_streams
 from patternstudio.api.secret_box import SecretBox
 from patternstudio.api.store import (
     InvalidRule,
@@ -41,7 +53,9 @@ from patternstudio.api.store import (
     _parse_rule,
 )
 from patternstudio.api.streams import StreamSchema
+from patternstudio.ir.models import Rule
 from patternstudio.runtime.contracts import Headers
+from patternstudio.runtime.topics import split_streams
 from patternstudio.runtime.webhook_signing import ROTATION_OVERLAP_MS, active_secrets
 
 log = logging.getLogger(__name__)
@@ -59,8 +73,59 @@ _KEY_PARTS: dict[str, tuple[type, ...]] = {
     "version": (str, int),
     "webhook": (str,),
     "stream": (str,),
+    "route": (str,),
     "barrier": (),
 }
+
+ROUTED_PREFIX = "patternstudio.routed."
+_ROUTED_FIELD = re.compile(r"[A-Za-z0-9_-]+")
+_HASHED = re.compile(r"h[0-9a-f]{12}")
+MAX_ROUTED_NAME = 80
+"""A longer name of readable fields is hashed too: Kafka takes 249 characters, and the topic is
+named in an error message of at most 160."""
+
+
+def routed_topic(key_fields: Sequence[str]) -> str:
+    """The internal topic of the routes keyed by ``key_fields`` (P15).
+
+    ``patternstudio.routed.<f1>.<f2>`` when every field matches ``[A-Za-z0-9_-]+`` and the name
+    has at most ``MAX_ROUTED_NAME`` characters. Otherwise, and for no fields or one field that looks
+    like a hashed name (``h`` and 12 hex digits), ``patternstudio.routed.h`` and the first 12 hex
+    digits of the SHA-256 of the UTF-8 of the JSON list of the fields, written compactly
+    (``json.dumps(fields, ensure_ascii=False, separators=(",", ":"))``: ``["usuario ñ"]``)."""
+    fields = list(key_fields)
+    name = ROUTED_PREFIX + ".".join(fields)
+    readable = bool(fields) and all(_ROUTED_FIELD.fullmatch(f) for f in fields)
+    if readable and len(name) <= MAX_ROUTED_NAME and not _HASHED.fullmatch(".".join(fields)):
+        return name
+    text = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    return f"{ROUTED_PREFIX}h{hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}"
+
+
+def route_need(
+    rule: Rule,
+    *,
+    events_topic: str,
+    default_stream: str,
+    shared: bool,
+    key_fields: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """The source topics and key fields of the route that ``rule`` needs, or ``None``.
+
+    A rule needs one when a part of it joins streams of several topics, or when its ``partition_by``
+    does not fit the event key fields (it lacks one of them, or there are none and it is not
+    empty): the rules that 2.1 refused. Its key fields are its ``partition_by``. A stream is in
+    ``events_topic`` when that is shared or the stream is ``default_stream``, else in the topic of
+    its name."""
+    partition_by = tuple(rule.partition_by)
+    fits = set(key_fields) <= set(partition_by) and not (partition_by and not key_fields)
+    if fits and not split_streams(rule, shared=shared):
+        return None
+    sources = {
+        events_topic if shared or stream == default_stream else stream
+        for stream in rule_streams(rule)
+    }
+    return tuple(sorted(sources)), partition_by
 
 
 class ConfigRecordError(Exception):
@@ -160,6 +225,16 @@ class WebhookDefinition:  # ["webhook", id]
 
 
 @dataclass(frozen=True)
+class Route:  # ["route", topic]
+    """Events of ``sources`` are copied into ``topic``, keyed by ``key_fields``, for ``rules``."""
+
+    sources: tuple[str, ...]
+    key_fields: tuple[str, ...]
+    topic: str
+    rules: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Barrier:  # ["barrier"]
     """First record of a change. ``operation`` may be empty, and so may the whole value."""
 
@@ -181,6 +256,8 @@ def encode_value(value: object, box: SecretBox | None = None) -> bytes | None:
         return None
     if isinstance(value, StreamSchema):
         data = {"fields": value.fields, "description": value.description}
+    elif isinstance(value, Route):
+        data = {"sources": value.sources, "key_fields": value.key_fields, "rules": value.rules}
     elif isinstance(value, (Meta, RuleHead, VersionRecord, WebhookDefinition, Barrier)):
         data = {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
         # what the key already says
@@ -348,6 +425,13 @@ def _decode_value(key: Key, value: bytes, box: SecretBox | None = None) -> Any:
         )
     if kind == "stream":
         return StreamSchema(data.mapping("fields"), data.get("description", str))
+    if kind == "route":
+        route = Route(
+            data.texts("sources"), data.texts("key_fields"), str(key[1]), data.texts("rules")
+        )
+        if routed_topic(route.key_fields) != route.topic or not route.sources or not route.rules:
+            raise ConfigRecordError("a route record does not fit its topic, or is empty")
+        return route
     return Barrier(data.get("operation", str))
 
 
@@ -460,6 +544,7 @@ class ConfigState:
         self._webhooks: dict[str, WebhookDefinition] = {}
         self._plain: set[str] = set()  # webhooks whose records hold their secrets in plain text
         self._streams: dict[str, StreamSchema] = {}
+        self._routes: dict[str, Route] = {}
         self._broken: set[Key] = set()
         self._operations: dict[str, None] = {}  # an ordered set, oldest first
         self._unknown = 0
@@ -480,7 +565,10 @@ class ConfigState:
         """Whether there is nothing but perhaps ``["meta"]`` and a barrier. A record that cannot
         be read counts, whatever its key: the topic may be that of another program."""
         with self._lock:
-            held = (self._rules, self._versions, self._webhooks, self._streams, self._broken)
+            held = (
+                *(self._rules, self._versions, self._webhooks, self._streams, self._routes),
+                self._broken,
+            )
             return not any(held) and not self._unknown and not self._bad
 
     @property
@@ -580,6 +668,14 @@ class ConfigState:
             _set(self._webhooks, name, value)
         elif kind == "stream":
             _set(self._streams, name, value)
+        elif kind == "route":
+            _set(self._routes, name, value)
+
+    @property
+    def routes(self) -> dict[str, Route]:
+        """By routed topic (:func:`routed_topic`); one that cannot be read is in :attr:`broken`."""
+        with self._lock:
+            return dict(sorted(self._routes.items()))
 
     def rule(self, rule_id: str) -> RuleHead | None:
         """A copy; ``None`` also for a rule in :attr:`broken`."""

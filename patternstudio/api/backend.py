@@ -48,6 +48,14 @@ class InvalidStreamName(BackendError):
         self.streams = tuple(streams)
 
 
+class RouteTopicMissing(BackendError):
+    """The routed topic of a rule does not exist, and this API may not create it."""
+
+    def __init__(self, topic: str) -> None:
+        super().__init__(f"routed topic {topic!r} is missing and may not be created")
+        self.topic = topic
+
+
 class Rejection(TypedDict):
     index: int
     reason: str
@@ -199,6 +207,19 @@ class Backend(Protocol):
         the applied rules) and the counters ``accepted``, ``rejected``, ``alerts`` and
         ``ingest_errors``. A backend that drops late events also reports ``late_dropped``, and one
         whose events of all streams go to one topic ``shared_events``."""
+        ...
+
+
+@runtime_checkable
+class Routes(Protocol):
+    """A backend that can run rules over several topics or keyed by any field through a route
+    (R28): the Kafka backend with the state in the config topic."""
+
+    def ensure_route_topic(self, rule: Rule) -> str | None:
+        """Make the routed topic of ``rule`` if it needs one that does not exist; its name, or
+        ``None`` when the rule needs no route. I/O, bounded: called before the change. Raises
+        :class:`RouteTopicMissing` when the topic is missing and may not be made, and
+        :class:`BackendError` when the brokers do not answer."""
         ...
 
 

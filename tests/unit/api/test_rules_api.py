@@ -43,9 +43,11 @@ def test_create_v2_rule_201_and_get_equal(c: TestClient) -> None:
         "updated_at_ms",
         "invalid",
         "rules_position",
+        "routed",
     }
     assert body["version"] == 1 and body["deploy_status"] == "deployed"
     assert body["deploy_error"] is None and body.pop("rules_position") is None
+    assert body.pop("routed") is False  # one server routes nothing (R28)
     assert body["rule"] == Rule.model_validate(v2("r1", tags=["a"])).model_dump(mode="json")
     g = c.get("/v2/rules/r1")
     assert g.status_code == 200 and g.json() == {**body, "overflow": {"count": 0, "last_ms": None}}

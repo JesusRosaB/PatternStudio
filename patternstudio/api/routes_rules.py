@@ -9,10 +9,12 @@ from fastapi import APIRouter, Body, Query, Request, Response
 from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict
 
+from patternstudio.api.backend import Routes
 from patternstudio.api.changes import Change, Done
 from patternstudio.api.context import (
     ApiContext,
     config_read,
+    ensure_route_topic,
     ensure_runnable,
     ensure_safe_regex,
     log,
@@ -89,13 +91,18 @@ def _version_out(v: RuleVersion | InvalidVersion, lang: Lang) -> VersionOut:
 
 
 def _changed(
-    done: Done[StoredRule], response: Response, upgraded: int | None = None
+    done: Done[tuple[StoredRule, bool]], response: Response, upgraded: int | None = None
 ) -> RuleChangeOut:
     """The answer of a rule change. ``rules_position`` can be compared with
     ``patternstudio_rule_feed_position`` of the workers; ``None`` when nothing was written to the
-    rules topic, or without one. ``upgraded``: see :func:`with_upgrade`."""
+    rules topic, or without one. ``routed``: whether routers copy the events of the rule (R28).
+    ``upgraded``: see :func:`with_upgrade`."""
     response.headers.update(position_headers(done))
-    out = cast(RuleChangeOut, {**stored_out(done.value), "rules_position": done.rules_position})
+    stored, routed = done.value
+    out = cast(
+        RuleChangeOut,
+        {**stored_out(stored), "rules_position": done.rules_position, "routed": routed},
+    )
     return with_upgrade(out, upgraded)
 
 
@@ -111,15 +118,16 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
+        ensure_route_topic(ctx, rule)
 
-        def work(change: Change) -> StoredRule:
+        def work(change: Change) -> tuple[StoredRule, bool]:
             with store_errors():
                 if change.rules.count() >= ctx.settings.max_rules:
                     raise ApiError(
                         409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
                     )
                 stored = change.rules.create(rule)
-            return change.publish(stored)
+            return change.publish(stored), change.routed(stored.rule.id)
 
         done = ctx.changes.run(work)
         response.headers["Location"] = f"/v2/rules/{quote(rule.id, safe='')}"
@@ -210,13 +218,14 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         ensure_safe_regex(rule, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
+        ensure_route_topic(ctx, rule)
 
-        def work(change: Change) -> StoredRule:
+        def work(change: Change) -> tuple[StoredRule, bool]:
             with store_errors():
                 if expected_version is not None or expected_updated_at_ms is not None:
                     _ensure_unchanged(change.rules, rule, expected_version, expected_updated_at_ms)
                 stored = change.rules.replace(rule)
-            return change.publish(stored)
+            return change.publish(stored), change.routed(stored.rule.id)
 
         return _changed(ctx.changes.run(work), response, upgraded)
 
@@ -252,7 +261,10 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         return Response(status_code=204, headers=position_headers(done))
 
     def _set_enabled(rule_id: str, enabled: bool, response: Response) -> RuleChangeOut:
-        def work(change: Change) -> StoredRule:
+        if enabled:
+            _route_topic_of_stored(rule_id)
+
+        def work(change: Change) -> tuple[StoredRule, bool]:
             with store_errors():
                 rule = change.rules.get(rule_id).rule  # an unreadable one: refused before the write
             if enabled:
@@ -260,7 +272,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 ensure_runnable(ctx, rule)
             with store_errors():
                 stored = change.rules.set_enabled(rule_id, enabled)
-            return change.publish(stored)
+            return change.publish(stored), change.routed(stored.rule.id)
 
         return _changed(ctx.changes.run(work), response)
 
@@ -297,9 +309,29 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         with store_errors():
             return _version_out(ctx.store.get_version(rule_id, version), lang_of(request))
 
+    def _route_topic_of_stored(rule_id: str, version: int | None = None) -> None:
+        """The routed topic of a stored rule that a change enables, made before the change, which
+        decides on the state that it finds. Nothing for a rule that cannot be read or run: the
+        change answers why."""
+        if not isinstance(ctx.backend, Routes):
+            return
+        try:
+            rule = ctx.store.get(rule_id).rule
+            enabled = rule.enabled if version is not None else True
+            if version is not None:
+                rule = ctx.store.get_version(rule_id, version).rule
+            rule = rule.model_copy(update={"enabled": enabled})
+            if enabled:
+                ensure_runnable(ctx, rule)
+        except Exception:  # noqa: BLE001 - see above
+            return
+        ensure_route_topic(ctx, rule)
+
     @router.post("/rules/{rule_id}/versions/{version}/restore", response_model=RuleChangeOut)
     def restore_version(rule_id: RuleId, version: VersionNo, response: Response) -> RuleChangeOut:
-        def work(change: Change) -> StoredRule:
+        _route_topic_of_stored(rule_id, version)
+
+        def work(change: Change) -> tuple[StoredRule, bool]:
             with store_errors():
                 old = change.rules.get_version(rule_id, version)
                 enabled = change.rules.is_enabled(rule_id)  # the current rule may be unreadable
@@ -311,7 +343,7 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
                 ensure_runnable(ctx, rule)
             with store_errors():
                 stored = change.rules.replace(rule, note=f"restore of version {version}")
-            return change.publish(stored)
+            return change.publish(stored), change.routed(stored.rule.id)
 
         return _changed(ctx.changes.run(work), response)
 

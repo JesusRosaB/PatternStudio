@@ -10,6 +10,12 @@ that is switched off or deleted. So a stored rule is always deployed, no removal
 and :meth:`~patternstudio.api.changes.Change.publish` has nothing to do. Writing a rule again that
 is stored already writes nothing.
 
+**Routes.** The records ``["route", topic]`` of the rules that a change touches are written with
+them, in the same transaction (:func:`patternstudio.api.config_records.route_need`, against
+``["meta"]``): an enabled rule that needs a route is one of its rules, a rule that is disabled,
+deleted or no longer needs it leaves it, and a route without rules gets a tombstone. The sources of
+a route are those of all its rules.
+
 **Records that cannot be read** belong to objects that exist. They count for the limits, their ids
 are taken (the name of such a rule is not known), and nothing here writes over them. An old version
 of a deleted rule that cannot be read keeps the id taken as well.
@@ -30,11 +36,14 @@ from patternstudio.api.config_reader import ConfigFollower, ConfigUnavailableErr
 from patternstudio.api.config_records import (
     ConfigState,
     Key,
+    Route,
     RuleHead,
     VersionRecord,
     WebhookDefinition,
     readable_rule,
     readable_version,
+    route_need,
+    routed_topic,
     stored_rule,
     stored_version,
 )
@@ -75,6 +84,9 @@ __all__ = ["KafkaChanges", "KafkaRuleStore", "KafkaStreamRegistry", "KafkaWebhoo
 READ_VERSIONS_S = 4.0
 """For all old versions that one call reads from the topic; less than a change may take."""
 UNREADABLE = "the stored record cannot be read"
+
+_Need = tuple[str, tuple[str, ...], tuple[str, ...]]
+"""Routed topic, source topics and key fields of the route of a rule."""
 
 
 class _View:
@@ -137,9 +149,75 @@ class _View:
         """By name."""
         return dict(sorted(_merged(self.state.streams(), self.streams).items()))
 
+    def _need(self, head: RuleHead | None) -> _Need | None:
+        """The route of ``head``: ``None`` when it needs none, is disabled, or cannot be read."""
+        meta = self.state.meta
+        if head is None or not head.enabled or meta is None:
+            return None
+        try:
+            rule = readable_rule(head).rule
+        except UnreadableRule:
+            return None
+        need = route_need(
+            rule,
+            events_topic=meta.events_topic,
+            default_stream=meta.default_stream,
+            shared=meta.shared,
+            key_fields=meta.event_key_fields,
+        )
+        return None if need is None else (routed_topic(need[1]), *need)
+
+    def routed(self, rule_id: str) -> bool:
+        """Whether the rule, as this change leaves it, is one of the rules of a route."""
+        head = self.rules[rule_id][0] if rule_id in self.rules else self.state.rule(rule_id)
+        return self._need(head) is not None
+
+    def routes(self) -> dict[str, Route | None]:
+        """The route records that the changed rules make different; ``None``: a tombstone."""
+        before = self.state.routes
+        changed = {rule_id: self._need(head) for rule_id, (head, _) in self.rules.items()}
+        joining = {rule_id: need for rule_id, need in changed.items() if need is not None}
+        broken = {str(key[1]) for key in self.state.broken if key[0] == "route"}
+        topics = {t for t, r in before.items() if not changed.keys().isdisjoint(r.rules)}
+        topics |= {need[0] for need in joining.values()}
+        out: dict[str, Route | None] = {}
+        for topic in sorted(topics):
+            old = before.get(topic)
+            if topic in broken:  # its rules are not known, but the state has them all
+                others = [r for r in self.state.rule_stamps() if r not in changed]
+                kept = {r for r in others if self._topic_of(self.state.rule(r)) == topic}
+            else:
+                kept = {r for r in (old.rules if old else ()) if r not in changed}
+            joined = {r: need for r, need in joining.items() if need[0] == topic}
+            if not kept and not joined:
+                if old is not None or topic in broken:
+                    out[topic] = None
+                continue
+            needs, sources, reread = dict(joined), set[str](), kept
+            if old is not None and changed.keys().isdisjoint(old.rules):
+                sources, reread = set(old.sources), set()  # only new rules: nothing to read again
+            for rule_id in reread:
+                need = self._need(self.state.rule(rule_id))
+                if need is not None and need[0] == topic:
+                    needs[rule_id] = need
+                elif old is not None:  # it cannot be read now: what the route had
+                    sources.update(old.sources)
+            sources.update(source for need in needs.values() for source in need[1])
+            key_fields = old.key_fields if old is not None else next(iter(needs.values()))[2]
+            rules = tuple(sorted(kept | joined.keys()))
+            route = Route(tuple(sorted(sources)), key_fields, topic, rules)
+            if route != old:
+                out[topic] = route
+        return out
+
+    def _topic_of(self, head: RuleHead | None) -> str | None:
+        need = self._need(head)
+        return None if need is None else need[0]
+
     def draft(self) -> Draft | None:
         if not (self.rules or self.versions or self.webhooks or self.streams):
             return None
+        routes = self.routes()
 
         def config(offsets: Mapping[str, int]) -> list[tuple[Key, Any]]:
             records: list[tuple[Key, Any]] = [
@@ -151,6 +229,7 @@ class _View:
                 records.append((("rule", rule_id), head))
             records += [(("webhook", name), found) for name, found in self.webhooks.items()]
             records += [(("stream", name), schema) for name, schema in self.streams.items()]
+            records += [(("route", topic), route) for topic, route in routes.items()]
             return records
 
         return Draft([(rule_id, sent) for rule_id, (_, sent) in self.rules.items()], config)
@@ -278,6 +357,10 @@ class KafkaRuleStore:
 
     def clear_removal(self, rule_id: str) -> None:
         self._view.operation()
+
+    def routed(self, rule_id: str) -> bool:
+        """Whether the rule is one of the rules of a route, as the change leaves it."""
+        return self._view.routed(rule_id)
 
     def mark_deploy(
         self,
@@ -495,6 +578,9 @@ class _KafkaChange:
 
     def unpublish(self, rule_id: str) -> None:
         """Nothing to do, see :meth:`publish`."""
+
+    def routed(self, rule_id: str) -> bool:
+        return self.rules.routed(rule_id)
 
 
 class KafkaChanges:

@@ -12,8 +12,11 @@ from fastapi import Depends, Header, Request, Response
 
 from patternstudio.api.backend import (
     Backend,
+    BackendError,
     InvalidStreamName,
     PartitionKeyMismatch,
+    Routes,
+    RouteTopicMissing,
     SplitStreams,
 )
 from patternstudio.api.errors import ApiError
@@ -134,6 +137,32 @@ def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
             "the rule reads a stream that no event can name: a stream name has 1 to 64 letters "
             "without accents, digits, '_', '.' or '-'",
             {"streams": list(exc.streams)},
+        ) from None
+
+
+def ensure_route_topic(ctx: ApiContext, rule: Rule) -> None:
+    """Before a change that leaves ``rule`` enabled: make the topic of its route if it needs one
+    that is missing (R28, P15). 503 ``route_topic_missing`` when this API may not make it."""
+    backend = ctx.backend
+    if not rule.enabled or not isinstance(backend, Routes):
+        return
+    try:
+        backend.ensure_route_topic(rule)
+    except RouteTopicMissing as exc:
+        log.error("routed topic %r is missing, and the API may not create it", exc.topic)
+        raise ApiError(
+            503,
+            "route_topic_missing",
+            f"topic {exc.topic} of this route is missing, and this API may not create it",
+            {"topic": exc.topic},
+        ) from None
+    except BackendError as exc:
+        log.error("the routed topic of rule %s could not be made: %s", rule.id, exc)
+        raise ApiError(
+            503,
+            "backend_unavailable",
+            "Kafka did not take the change; nothing was changed",
+            headers={"Retry-After": "5"},
         ) from None
 
 

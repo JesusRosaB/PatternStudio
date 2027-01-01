@@ -1015,7 +1015,7 @@
         "type": "object"
       },
       "RuleChangeOut": {
-        "description": "The answer of a rule change: ``rules_position`` is the offset after the change in the rules\ntopic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing\nwas written there, or there is no rules topic. ``upgraded_from``: 2 when the body was a rule\nof format 2, which was upgraded; absent for a body of format 3.",
+        "description": "The answer of a rule change: ``rules_position`` is the offset after the change in the rules\ntopic, which the workers report as ``patternstudio_rule_feed_position``; ``None`` when nothing\nwas written there, or there is no rules topic. ``routed``: whether routers copy the events of\nthe rule into a topic keyed by its ``partition_by`` (R28): only with ``--config-topic``, for\nan enabled rule over several topics or whose ``partition_by`` does not fit the event key.\n``upgraded_from``: 2 when the body was a rule of format 2, which was upgraded; absent for a body\nof format 3.",
         "properties": {
           "created_at_ms": {
             "title": "Created At Ms",
@@ -1046,6 +1046,10 @@
               }
             ],
             "title": "Invalid"
+          },
+          "routed": {
+            "title": "Routed",
+            "type": "boolean"
           },
           "rule": {
             "additionalProperties": true,
@@ -1084,7 +1088,8 @@
           "created_at_ms",
           "updated_at_ms",
           "invalid",
-          "rules_position"
+          "rules_position",
+          "routed"
         ],
         "title": "RuleChangeOut",
         "type": "object"

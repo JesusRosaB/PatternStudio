@@ -17,7 +17,14 @@ from fastapi.testclient import TestClient
 from patternstudio.api import kafka_backend
 from patternstudio.api.alert_log import MAX_ALERT_DEPTH
 from patternstudio.api.app import create_app
-from patternstudio.api.backend import BackendError, PartitionKeyMismatch, SplitStreams
+from patternstudio.api.backend import (
+    BackendError,
+    InvalidStreamName,
+    PartitionKeyMismatch,
+    RouteTopicMissing,
+    SplitStreams,
+)
+from patternstudio.api.config_records import ConfigState
 from patternstudio.api.embedded import EmbeddedBackend
 from patternstudio.api.kafka_backend import (
     BackendStopped,
@@ -30,6 +37,7 @@ from patternstudio.api.store import MemoryRuleStore
 from patternstudio.runtime.decode import MAX_DEPTH
 from patternstudio.runtime.streams import STREAM_HEADER
 
+from ..runtime.fakes import FakeError, FakeKafkaException
 from ..timing import within
 from .conftest import TOKEN
 from .fake_kafka import FATAL, MSG_TIMED_OUT, TOO_LARGE, Cluster, Err, Msg
@@ -1130,3 +1138,125 @@ def test_nothing_is_logged_about_events(cluster: Cluster, caplog: pytest.LogCapt
     with pytest.raises(BackendError):
         b.ingest("default", [{"card": "4111-1111"}])
     assert "4111" not in caplog.text
+
+
+# ------------------------------------------------------------------------ routes (R28, P15)
+class Admin:
+    """The brokers as :class:`AdminRouteTopics` asks them: ``topics`` holds (partitions,
+    replicas); ``failing`` the error of each call by name."""
+
+    def __init__(self, topics: dict[str, tuple[int, int]] | None = None) -> None:
+        self.topics = dict(topics or {})
+        self.created: list[tuple[str, int, int, dict[str, str]]] = []
+        self.failing: dict[str, Exception] = {}
+        self.calls = 0
+
+    def shape(self, topic: str) -> tuple[int, int] | None:
+        self.calls += 1
+        if "shape" in self.failing:
+            raise self.failing["shape"]
+        return self.topics.get(topic)
+
+    def min_insync(self, topic: str) -> str | None:
+        return "2"
+
+    def create(self, topic: str, partitions: int, replicas: int, config: dict[str, str]) -> None:
+        if "create" in self.failing:
+            raise self.failing["create"]
+        self.created.append((topic, partitions, replicas, config))
+        self.topics[topic] = (partitions, replicas)
+
+
+ROUTED = "patternstudio.routed.user_id"
+
+
+def test_a_routed_topic_gets_the_shape_of_the_events_topic() -> None:
+    admin = Admin({"ev": (6, 3)})
+    made = kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin)
+    made.ensure(ROUTED, "ev")
+    config = {"message.timestamp.type": "LogAppendTime", "min.insync.replicas": "2"}
+    assert admin.created == [(ROUTED, 6, 3, config)]
+    calls = admin.calls
+    made.ensure(ROUTED, "ev")  # known now: the brokers are not asked again
+    assert admin.calls == calls and len(admin.created) == 1
+
+
+def test_a_routed_topic_that_exists_is_used_as_it_is() -> None:
+    """Another number of partitions than the events topic is no fault: every copy is keyed."""
+    admin = Admin({"ev": (6, 3), ROUTED: (1, 1)})
+    kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin).ensure(ROUTED, "ev")
+    assert admin.created == []
+
+
+def test_a_routed_topic_made_meanwhile_by_another_instance() -> None:
+    admin = Admin({"ev": (6, 3)})
+    admin.failing["create"] = FakeKafkaException(FakeError(36, "TOPIC_ALREADY_EXISTS"))
+    kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin).ensure(ROUTED, "ev")
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "raised"),
+    [
+        ("create", FakeError(29, "TOPIC_AUTHORIZATION_FAILED"), RouteTopicMissing),
+        ("create", FakeError(31, "CLUSTER_AUTHORIZATION_FAILED"), RouteTopicMissing),
+        ("shape", FakeError(29, "TOPIC_AUTHORIZATION_FAILED"), RouteTopicMissing),
+        ("create", FakeError(17, "TOPIC_EXCEPTION"), BackendError),
+        ("shape", None, BackendError),
+    ],
+)
+def test_a_routed_topic_that_cannot_be_made(
+    call: str, error: FakeError | None, raised: type[BackendError]
+) -> None:
+    admin = Admin({"ev": (6, 3)})
+    admin.failing[call] = TimeoutError() if error is None else FakeKafkaException(error)
+    made = kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin)
+    with pytest.raises(raised) as found:
+        made.ensure(ROUTED, "ev")
+    assert ROUTED in str(found.value)
+    if raised is RouteTopicMissing:
+        assert found.value.topic == ROUTED  # type: ignore[attr-defined]
+    with pytest.raises(BackendError, match="events topic 'ev' is missing"):
+        kafka_backend.AdminRouteTopics("b:9092", admin=Admin).ensure(ROUTED, "ev")
+
+
+def routing(cluster: Cluster, **kw: Any) -> KafkaBackend:
+    """With the state in the config topic, which records the routes."""
+    return mk(cluster, rules_from=ConfigState(), look=lambda parts: None, **kw)
+
+
+def seq_of(*streams: str, partition_by: list[str]) -> Any:
+    return rule({**threshold("r"), "partition_by": partition_by, "pattern": seq(*streams)})
+
+
+def test_with_the_config_topic_a_rule_over_two_topics_is_routed(cluster: Cluster) -> None:
+    b = routing(cluster, event_key_fields=("k",))
+    joined = seq_of("orders", "payments", partition_by=["k"])
+    b.check_rule(joined)  # refused without the config topic, see above
+    assert b.route_of(joined) == ("patternstudio.routed.k", ("orders", "payments"), ("k",))
+    other_key = rule(threshold(partition_by=["user_id"]))
+    b.check_rule(other_key)
+    assert b.route_of(other_key) == (ROUTED, ("ev",), ("user_id",))
+    assert b.rule_warnings(other_key) == [kafka_backend.ROUTED_WARNING]
+    fits = rule(threshold(partition_by=["k", "user_id"]))
+    assert b.route_of(fits) is None and b.rule_warnings(fits) == []
+    for bad in (
+        seq_of("orders", "pay ments", partition_by=["k"]),
+        seq_of("orders", "..", partition_by=["k"]),
+    ):
+        with pytest.raises(InvalidStreamName):
+            b.check_rule(bad)
+    assert mk(cluster, event_key_fields=("k",)).route_of(joined) is None
+
+
+def test_the_routed_topic_is_made_before_the_change(cluster: Cluster) -> None:
+    made: list[tuple[str, str]] = []
+
+    class Topics:
+        def ensure(self, topic: str, like: str) -> None:
+            made.append((topic, like))
+
+    b = routing(cluster, event_key_fields=("k",), route_topics=Topics())
+    assert b.ensure_route_topic(rule(threshold(partition_by=["k"]))) is None
+    assert b.ensure_route_topic(rule(threshold(partition_by=["user_id"]))) == ROUTED
+    assert made == [(ROUTED, "ev")]
+    assert mk(cluster).ensure_route_topic(rule(threshold(partition_by=["user_id"]))) is None

@@ -953,6 +953,7 @@ These permissions are what `deploy/ha/init.sh` gives. [Permissions](runtime.md#p
 | `api` | groups with the prefix `patternstudio-config-` | Describe |
 | `api` | groups with the prefix `patternstudio-rules-` | Describe |
 | `api` | transactional id `patternstudio.config-writer` | Write |
+| `api` | topics with the prefix `patternstudio.routed.` (the routed topics, which it makes) | Create, Describe |
 | `producer` | topic `patternstudio.events` | Write |
 
 Give workers and API the address and the login with the variables of [Connecting with TLS and SASL](runtime.md#connecting-with-tls-and-sasl), and the options that

@@ -68,6 +68,11 @@ class Change(Protocol):
         """Take a rule that was deleted from the store out of the runtime."""
         ...
 
+    def routed(self, rule_id: str) -> bool:
+        """Whether the rule, as this change leaves it, is copied by the routers (R28): only with the
+        state in the config topic."""
+        ...
+
 
 @dataclass(frozen=True)
 class Done[T]:
@@ -164,6 +169,10 @@ class _LocalChange:
         if self._store is None:
             raise RuntimeError("a change with rules=False must not use the rules")
         return self._store
+
+    def routed(self, rule_id: str) -> bool:
+        """Never: routes are kept in the config topic."""
+        return False
 
     def unpublish(self, rule_id: str) -> None:
         """Raises what the deployer raises, and then the removal stays pending in the store."""

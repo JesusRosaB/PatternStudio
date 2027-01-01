@@ -46,6 +46,15 @@ join streams if its ``partition_by`` fits the key. A rule with a stream that no 
 refused, as by the workers. A worker without that option, or one of 2.0, takes every event for one
 stream.
 
+**Routes** (R28). With ``rules_from`` a rule that joins streams of several topics, or whose
+``partition_by`` does not fit the key, is not refused: the config topic records a route for it
+(:func:`patternstudio.api.config_records.route_need`), and routers copy its events into a topic
+keyed by its ``partition_by`` (:func:`~patternstudio.api.config_records.routed_topic`). Its streams
+must then be names that a record can carry, as in a shared topic. Before such a change
+:meth:`KafkaBackend.ensure_route_topic` makes that topic if it is missing
+(:class:`AdminRouteTopics`).
+Without ``rules_from`` nothing records routes, and these rules are refused as in 2.1.
+
 **Events** are accepted once the broker confirms them, for which they have ``ingest_timeout_s``; the
 others are rejected by index, and if none was confirmed ``ingest`` raises. ``failed`` lists those to
 send again: all but the ones too large for the broker. An unconfirmed event may still have been
@@ -90,7 +99,7 @@ import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from patternstudio.api.alert_log import (
     AlertLog,
@@ -107,9 +116,10 @@ from patternstudio.api.backend import (
     InvalidStreamName,
     PartitionKeyMismatch,
     Rejection,
+    RouteTopicMissing,
     SplitStreams,
 )
-from patternstudio.api.config_records import ConfigState, readable_rule
+from patternstudio.api.config_records import ConfigState, readable_rule, route_need, routed_topic
 from patternstudio.api.limits import (
     MAX_STRING_LEN,
     regex_field_too_long,
@@ -129,12 +139,14 @@ from patternstudio.runtime.kafka import (
     ERR_FATAL,
     ERR_MSG_SIZE_TOO_LARGE,
     ERR_PARTITION_EOF,
+    ERR_UNKNOWN_TOPIC_OR_PART,
     KAFKA_ERROR_CODES,
     ClientFactory,
     _clients,
     _code,
     _exc_code,
     _is_fatal,
+    admin_client,
 )
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.kafka_probe import KafkaProbe, View, ask_broker
@@ -194,8 +206,141 @@ EVENT_TIME_WARNING = (
 )
 
 
+ROUTED_WARNING = (
+    "routed rule: routers copy its events into one topic keyed by its partition_by, and workers "
+    "run it there with --routed-events (one extra hop)"
+)
+ROUTE_TOPIC_TIMEOUT_S = 5.0
+TOPIC_ALREADY_EXISTS = 36  # confluent_kafka.KafkaError.TOPIC_ALREADY_EXISTS (2.15.1)
+
+
 class BackendStopped(BackendError):
     """The backend was stopped and takes no more events."""
+
+
+class TopicAdmin(Protocol):
+    """What :class:`AdminRouteTopics` asks the brokers. Raises ``KafkaException`` (or another
+    exception that carries a ``KafkaError``) and ``TimeoutError``."""
+
+    def shape(self, topic: str) -> tuple[int, int] | None:
+        """The partitions and replicas of ``topic``; ``None`` when it does not exist."""
+        ...
+
+    def min_insync(self, topic: str) -> str | None:
+        """Its ``min.insync.replicas``; ``None`` when it cannot be read."""
+        ...
+
+    def create(
+        self, topic: str, partitions: int, replicas: int, config: dict[str, str]
+    ) -> None: ...
+
+
+class _ConfluentAdmin:
+    """:class:`TopicAdmin` over a ``confluent_kafka.admin.AdminClient``."""
+
+    def __init__(self, bootstrap: str, client_config: Mapping[str, Any], timeout_s: float) -> None:
+        self._admin = admin_client(bootstrap, client_config)
+        self._timeout_s = timeout_s
+
+    def shape(self, topic: str) -> tuple[int, int] | None:
+        found = self._admin.list_topics(topic, timeout=self._timeout_s).topics.get(topic)
+        if found is None or _code(found.error) == ERR_UNKNOWN_TOPIC_OR_PART:
+            return None
+        if found.error is not None:
+            from confluent_kafka import KafkaException
+
+            raise KafkaException(found.error)
+        parts = sorted(found.partitions.values(), key=lambda p: p.id)
+        return len(parts), len(parts[0].replicas) if parts else 0
+
+    def min_insync(self, topic: str) -> str | None:
+        from confluent_kafka import admin as module
+
+        ck: Any = module
+        try:
+            resource = ck.ConfigResource(ck.ResourceType.TOPIC, topic)
+            [answer] = self._admin.describe_configs(
+                [resource], request_timeout=self._timeout_s
+            ).values()
+            entry = answer.result(self._timeout_s + 1).get("min.insync.replicas")
+        except Exception:  # noqa: BLE001 - the broker's default then
+            return None
+        return None if entry is None or entry.value is None else str(entry.value)
+
+    def create(self, topic: str, partitions: int, replicas: int, config: dict[str, str]) -> None:
+        from confluent_kafka import admin as module
+
+        ck: Any = module
+        new = ck.NewTopic(
+            topic, num_partitions=partitions, replication_factor=replicas, config=config
+        )
+        [answer] = self._admin.create_topics([new], request_timeout=self._timeout_s).values()
+        answer.result(self._timeout_s + 1)
+
+
+class AdminRouteTopics:
+    """Makes the routed topics (P15): with the partitions, the replicas and the
+    ``min.insync.replicas`` of the events topic, and ``LogAppendTime``. A topic that exists is used
+    as it is, whatever its partitions: the routers key every copy, so its partitions need not be
+    those of the events topic (the workers check its time setting as for every topic they read).
+    The user of the API needs Create and Describe on the topics with the prefix
+    ``patternstudio.routed.``. ``admin`` replaces the client in tests."""
+
+    def __init__(
+        self,
+        bootstrap: str,
+        client_config: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = ROUTE_TOPIC_TIMEOUT_S,
+        admin: Callable[[], TopicAdmin] | None = None,
+    ) -> None:
+        config = dict(client_config or {})
+        self._admin = admin or (lambda: _ConfluentAdmin(bootstrap, config, timeout_s))
+        self._known: set[str] = set()  # topics that exist: asked once per process
+        self._lock = threading.Lock()
+
+    def ensure(self, topic: str, like: str) -> None:
+        """Raises :class:`RouteTopicMissing` when ``topic`` is missing and may not be made, and
+        :class:`BackendError` when the brokers do not answer or refuse for another reason."""
+        with self._lock:
+            if topic in self._known:
+                return
+        try:
+            self._ensure(self._admin(), topic, like)
+        except BackendError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the client raises what it likes
+            code = _exc_code(exc)
+            if code in AUTHORIZATION_CODES:
+                raise RouteTopicMissing(topic) from None
+            why = type(exc).__name__ if code is None else _error_name(exc.args[0])
+            raise BackendError(f"routed topic {topic!r} could not be made: {why}") from None
+        with self._lock:
+            self._known.add(topic)
+
+    def _ensure(self, admin: TopicAdmin, topic: str, like: str) -> None:
+        if admin.shape(topic) is not None:
+            return
+        shape = admin.shape(like)
+        if shape is None or not shape[0]:
+            raise BackendError(f"events topic {like!r} is missing: a routed topic copies its shape")
+        config = {"message.timestamp.type": "LogAppendTime"}
+        insync = admin.min_insync(like)
+        if insync is not None:
+            config["min.insync.replicas"] = insync
+        try:
+            admin.create(topic, *shape, config)
+        except Exception as exc:
+            if _exc_code(exc) != TOPIC_ALREADY_EXISTS:  # else another instance was faster
+                raise
+        else:
+            log.info("routed topic %r made with %d partitions and %d replicas", topic, *shape)
+
+
+class RouteTopics(Protocol):
+    """What :meth:`KafkaBackend.ensure_route_topic` uses: :class:`AdminRouteTopics`, or a fake."""
+
+    def ensure(self, topic: str, like: str) -> None: ...
 
 
 def _error_name(err: Any) -> str:
@@ -777,6 +922,7 @@ class KafkaBackend:
         empty_s: float = EMPTY_S,
         signer: RuleSigner | None = None,
         alert_dedup_window_ms: int = DEFAULT_WINDOW_MS,
+        route_topics: RouteTopics | None = None,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -791,6 +937,10 @@ class KafkaBackend:
         self._stream = stream
         self._shared = shared
         self._key_fields = tuple(event_key_fields)
+        self._events_topic = events_topic
+        if route_topics is None and rules_from is not None:  # routes are in the config topic
+            route_topics = AdminRouteTopics(bootstrap, client_config)
+        self._route_topics = route_topics
         self._max_regex_field_len = max_regex_field_len
         self._start_timeout_s = start_timeout_s
         self._retry_s = retry_s
@@ -853,6 +1003,7 @@ class KafkaBackend:
         self._signer = signer
         self._rules_topic = rules_topic
         self._of_state = None if rules_from is None else _RulesOfState(rules_from)
+        self._config = rules_from
         # two producers, so that a full queue of events cannot delay a rule change
         self._rules = (
             publisher(rules_topic, delivery_timeout_s, False) if rules_from is None else None
@@ -929,7 +1080,41 @@ class KafkaBackend:
             self._counters[name] += n
 
     # ------------------------------------------------------------------ rules
+    def route_of(self, rule: Rule) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
+        """The routed topic, source topics and key fields of the route that ``rule`` needs here;
+        ``None`` without one, or when this backend records no routes (see "Routes"). Decided as the
+        change decides it: by ``["meta"]`` of the config topic, which may say that the events topic
+        became a shared one while this instance does not know it yet."""
+        if self._config is None:
+            return None
+        meta = self._config.meta
+        need = route_need(
+            rule,
+            events_topic=self._events_topic if meta is None else meta.events_topic,
+            default_stream=self._stream if meta is None else meta.default_stream,
+            shared=self._shared if meta is None else meta.shared,
+            key_fields=self._key_fields if meta is None else meta.event_key_fields,
+        )
+        return None if need is None else (routed_topic(need[1]), *need)
+
+    def ensure_route_topic(self, rule: Rule) -> str | None:
+        """See :class:`patternstudio.api.backend.Routes`."""
+        route = self.route_of(rule)
+        if route is None or self._route_topics is None:
+            return None
+        self._route_topics.ensure(route[0], self._events_topic)
+        return route[0]
+
     def check_rule(self, rule: Rule) -> None:
+        if self.route_of(rule) is not None:
+            # the routers name the stream of each copy, and a stream without a topic of the
+            # events is read from the topic of its name
+            unnamable = unnamable_streams(rule) + [
+                s for s in rule_streams(rule) if s in (".", "..")
+            ]
+            if unnamable:
+                raise InvalidStreamName(sorted(unnamable))
+            return
         streams = split_streams(rule, shared=self._shared)
         if streams:
             raise SplitStreams(streams)
@@ -953,13 +1138,18 @@ class KafkaBackend:
             out.append(EVENT_TIME_WARNING)
         elif (shortest_within_ms(rule) or MIN_WITHIN_MS) < MIN_WITHIN_MS:
             out.append(SHORT_WITHIN_WARNING)
-        if split_streams(rule, shared=self._shared):
-            out.append("the workers cannot join streams: a rule may use only one per pattern part")
-        try:
-            self._check_key(rule)
-        except PartitionKeyMismatch:
-            keys = ", ".join(self._key_fields) or "none, so partition_by must be empty"
-            out.append(f"partition_by does not contain the event key fields ({keys})")
+        if self.route_of(rule) is not None:
+            out.append(ROUTED_WARNING)
+        else:
+            if split_streams(rule, shared=self._shared):
+                out.append(
+                    "the workers cannot join streams: a rule may use only one per pattern part"
+                )
+            try:
+                self._check_key(rule)
+            except PartitionKeyMismatch:
+                keys = ", ".join(self._key_fields) or "none, so partition_by must be empty"
+                out.append(f"partition_by does not contain the event key fields ({keys})")
         for name in self._unnamable(rule):
             out.append(f"no event can name stream {name!r}, so the rule never sees one of it")
         if not self._shared:
