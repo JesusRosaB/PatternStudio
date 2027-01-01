@@ -408,10 +408,18 @@ def create_app(
     in_memory = settings.db_path == ":memory:" or settings.db_path.startswith("file::memory:")
     if replica is not None:
         store, streams = replica.rules, replica.streams
+    opened: list[Callable[[], None]] = []  # what ``app.state.close_database`` closes
     if store is None:  # first: it moves an older file to the new schema, after a backup
-        store = SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions)
+        sqlite_store = SqliteRuleStore(settings.db_path, max_versions=settings.max_rule_versions)
+        opened.append(sqlite_store.close)
+        store = sqlite_store
     if streams is None:
-        streams = MemoryStreamRegistry() if in_memory else SqliteStreamRegistry(settings.db_path)
+        if in_memory:
+            streams = MemoryStreamRegistry()
+        else:
+            sqlite_streams = SqliteStreamRegistry(settings.db_path)
+            opened.append(sqlite_streams.close)
+            streams = sqlite_streams
     kept_webhooks: SqliteWebhookStore | None = None
     alert_log: SqliteAlertLog | None = None
     if replica is None and not in_memory:
@@ -419,8 +427,10 @@ def create_app(
             settings.db_path, settings.secret_key_file, settings.previous_secret_key_file
         )
         kept_webhooks = SqliteWebhookStore(connect(settings.db_path), box)
+        opened.append(kept_webhooks.close)
         if backend is None:
             alert_log = SqliteAlertLog(connect(settings.db_path), settings.alert_log_max)
+            opened.append(alert_log.close)
     if backend is None:
         backend = EmbeddedBackend(
             alert_buffer=settings.alert_buffer,
@@ -508,6 +518,15 @@ def create_app(
     app.state.alert_streams = ctx.alert_streams
     app.state.metrics = ctx.metrics
     app.state.readiness = readiness
+
+    def close_database() -> None:
+        """Close the connections to the database file that this made, after the app stopped
+        (``serve`` does it), so that, for example, ``rotate-secret-key --db`` may lock it."""
+        for close in opened:
+            close()
+        opened.clear()
+
+    app.state.close_database = close_database
     tokens = tokens_of(settings.tokens)
     if not settings.auth_disabled:
         warn_of_tokens(settings.tokens)

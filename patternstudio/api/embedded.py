@@ -116,20 +116,22 @@ class AlertWriter:
         self._buffer = buffer
         self._cond = threading.Condition()
         self._pending: deque[dict[str, Any]] = deque()  # by ``_cond``
-        self._first_at = 0.0  # when the oldest pending alert came
+        self._arrived: deque[float] = deque()  # when each pending alert came, by ``_cond``
         self._due = False  # the producer is done for now: write without waiting
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._writing = threading.Lock()  # one batch at a time: written and published in order
         self.repeats = 0
+        """Alerts whose ``match_id`` was in the log already, not published."""
+        self.write_failures = 0
+        """Batches that the log refused; they are tried again."""
         for alert in alert_log.newest_alerts(buffer.size):
             seq = alert.pop("seq")
             buffer.publish(alert, seq=seq)
 
     def add(self, alert: dict[str, Any]) -> None:
         with self._cond:
-            if not self._pending:
-                self._first_at = time.monotonic()
+            self._arrived.append(time.monotonic())
             self._pending.append(alert)
             if len(self._pending) in (1, BATCH_MAX):  # a batch begins, or is full
                 self._cond.notify_all()
@@ -174,6 +176,7 @@ class AlertWriter:
                 lost = self.pending
                 with self._cond:
                     self._pending.clear()
+                    self._arrived.clear()
                 log.error("%d alerts could not be written to the alert log and are lost", lost)
                 return
 
@@ -183,8 +186,9 @@ class AlertWriter:
                 self._cond.wait_for(lambda: self._pending or self._stopping)
                 if self._stopping:
                     return  # ``stop`` writes the rest
-                while len(self._pending) < BATCH_MAX and not self._stopping and not self._due:
-                    left = self._first_at + BATCH_WAIT_S - time.monotonic()
+                # the oldest pending alert waits BATCH_WAIT_S at most, also after a full batch
+                while 0 < len(self._pending) < BATCH_MAX and not self._stopping and not self._due:
+                    left = self._arrived[0] + BATCH_WAIT_S - time.monotonic()
                     if left <= 0:
                         break
                     self._cond.wait(left)
@@ -197,8 +201,9 @@ class AlertWriter:
         log refused them (they stay pending)."""
         with self._writing:
             with self._cond:
-                batch = [self._pending.popleft() for _ in range(min(BATCH_MAX, len(self._pending)))]
-                self._first_at = time.monotonic()
+                count = min(BATCH_MAX, len(self._pending))
+                batch = [self._pending.popleft() for _ in range(count)]
+                arrived = [self._arrived.popleft() for _ in range(count)]
                 self._due = bool(self._pending) and self._due
             if not batch:
                 return True
@@ -207,6 +212,8 @@ class AlertWriter:
             except Exception as exc:  # noqa: BLE001 - kept and tried again
                 with self._cond:
                     self._pending.extendleft(reversed(batch))
+                    self._arrived.extendleft(reversed(arrived))
+                    self.write_failures += 1
                 log.error("alerts could not be written to the alert log: %s", type(exc).__name__)
                 return False
             for alert, seq in zip(batch, seqs, strict=True):
@@ -483,6 +490,13 @@ class EmbeddedBackend:
         with self._counters_lock:
             counters, engine_stats = dict(self._counters), dict(self._engine_stats)
             runs_capped = dict(self._runs_capped)
+        writer = {}
+        if self._writer is not None:
+            writer = {
+                "alert_log_pending": self._writer.pending,
+                "alert_log_write_failures": self._writer.write_failures,
+                "alert_repeats_dropped": self._writer.repeats,
+            }
         return {
             "mode": "embedded",
             "rules_loaded": rules_loaded,
@@ -493,4 +507,5 @@ class EmbeddedBackend:
             "alert_subscribers": self._alerts.subscriber_count,
             "alert_subscribers_dropped": self._alerts.subscribers_dropped,
             "engine": engine_stats,
+            **writer,
         }

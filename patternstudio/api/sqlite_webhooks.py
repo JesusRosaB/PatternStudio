@@ -52,6 +52,8 @@ __all__ = [
 
 log = logging.getLogger("patternstudio.api")
 
+IN_USE_TIMEOUT_S = 0.5
+
 KEY_VARIABLE = "PATTERNSTUDIO_API_SECRET_KEY_FILE"
 PREVIOUS_KEY_VARIABLE = "PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE"
 
@@ -123,21 +125,27 @@ def _definition(webhook_id: str, record: str, box: SecretBox) -> WebhookDefiniti
 class SqliteWebhookStore:
     """Thread-safe. ``conn`` is used by this store only. Raises
     :class:`~.secret_box.SecretKeyMismatch` when the database names a key that ``box`` does not
-    hold; with both keys of a rotation it seals with the one that the database names."""
+    hold (and closes ``conn``); with both keys of a rotation it seals with the one that the
+    database names."""
 
     def __init__(self, conn: sqlite3.Connection, box: SecretBox) -> None:
         self._conn = conn
         self._lock = threading.Lock()
-        with self._lock, self._conn:
-            for stmt in WEBHOOK_TABLES:
-                self._conn.execute(stmt)
-            row = self._conn.execute("SELECT secret_key_id FROM meta WHERE id = 1").fetchone()
-            if row is None:
-                self._conn.execute(
-                    "INSERT INTO meta (id, secret_key_id) VALUES (1, ?)", (key_id(box.current),)
-                )
-            else:
-                box = box.sealing_with(str(row[0]))
+        try:
+            with self._lock, self._conn:
+                for stmt in WEBHOOK_TABLES:
+                    self._conn.execute(stmt)
+                row = self._conn.execute("SELECT secret_key_id FROM meta WHERE id = 1").fetchone()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO meta (id, secret_key_id) VALUES (1, ?)",
+                        (key_id(box.current),),
+                    )
+                else:
+                    box = box.sealing_with(str(row[0]))
+        except BaseException:
+            conn.close()  # it is of this store only
+            raise
         self._box = box
 
     @property
@@ -161,8 +169,9 @@ class SqliteWebhookStore:
                 log.error("webhook %s cannot be read, it is not delivered: %s", webhook_id, exc)
         return found
 
-    def save(self, definition: WebhookDefinition, progress: int = 0) -> None:
-        """Keep a new webhook or a new definition of one; ``progress`` is where a new one begins."""
+    def save(self, definition: WebhookDefinition, progress: int | None = None) -> None:
+        """Keep a new webhook or a new definition of one; ``progress`` is where a new one begins
+        (``None``: no alert log, so it begins when a server with one starts: :meth:`begin`)."""
         record = _record(definition, self._box)
         with self._lock, self._conn:
             self._conn.execute(
@@ -170,9 +179,19 @@ class SqliteWebhookStore:
                 " ON CONFLICT (id) DO UPDATE SET record = excluded.record",
                 (definition.id, record),
             )
+            if progress is not None:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO webhook_progress (webhook_id, seq) VALUES (?, ?)",
+                    (definition.id, progress),
+                )
+
+    def begin(self, webhook_id: str, seq: int) -> None:
+        """Give a webhook without progress the progress ``seq``; one with progress keeps it."""
+        with self._lock, self._conn:
             self._conn.execute(
-                "INSERT OR IGNORE INTO webhook_progress (webhook_id, seq) VALUES (?, ?)",
-                (definition.id, progress),
+                "INSERT OR IGNORE INTO webhook_progress (webhook_id, seq)"
+                " SELECT id, ? FROM webhooks WHERE id = ?",
+                (seq, webhook_id),
             )
 
     def delete(self, webhook_id: str) -> None:
@@ -221,33 +240,57 @@ def rotate_secret_key(db_path: str, new: bytes, old: list[bytes]) -> RotationDon
             "release with it once, which moves it to the new schema"
         )
     sealing = SecretBox(new)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=IN_USE_TIMEOUT_S, isolation_level=None)
     try:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")  # no other writer between the read and the write
-            row = conn.execute("SELECT secret_key_id FROM meta WHERE id = 1").fetchone()
-            keys = {key_id(key): key for key in old}
-            if row is not None and str(row[0]) not in keys and str(row[0]) != key_id(new):
-                raise RotationRefused(str(SecretKeyMismatch(str(row[0]), tuple(keys))))
-            named = None if row is None else keys.get(str(row[0]))
-            opening = SecretBox(new, named)
-            rows = conn.execute("SELECT id, record FROM webhooks ORDER BY rowid").fetchall()
-            for webhook_id, record in rows:
-                try:
-                    definition = _definition(str(webhook_id), str(record), opening)
-                except ConfigRecordError as exc:
-                    raise RotationRefused(
-                        f"webhook {webhook_id} cannot be read, so nothing was changed: {exc}"
-                    ) from None
-                conn.execute(
-                    "UPDATE webhooks SET record = ? WHERE id = ?",
-                    (_record(definition, sealing), webhook_id),
-                )
-            conn.execute(
-                "INSERT INTO meta (id, secret_key_id) VALUES (1, ?)"
-                " ON CONFLICT (id) DO UPDATE SET secret_key_id = excluded.secret_key_id",
-                (key_id(new),),
-            )
+        # an exclusive lock, which SQLite refuses while any other connection has the file open
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("SELECT COUNT(*) FROM webhooks").fetchone()  # takes the lock in WAL mode
+        except sqlite3.OperationalError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise RotationRefused(
+                f"{db_path} is in use, by a server or another program: stop it first, the server "
+                "holds the old key only"
+            ) from None
+        try:
+            done = _reseal(conn, new, old, sealing)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
     finally:
         conn.close()
+    return done
+
+
+def _reseal(
+    conn: sqlite3.Connection, new: bytes, old: list[bytes], sealing: SecretBox
+) -> RotationDone:
+    """Seal every webhook again with ``new`` and name it in ``meta``; in the caller's
+    transaction."""
+    row = conn.execute("SELECT secret_key_id FROM meta WHERE id = 1").fetchone()
+    keys = {key_id(key): key for key in old}
+    if row is not None and str(row[0]) not in keys and str(row[0]) != key_id(new):
+        raise RotationRefused(str(SecretKeyMismatch(str(row[0]), tuple(keys))))
+    named = None if row is None else keys.get(str(row[0]))
+    opening = SecretBox(new, named)
+    rows = conn.execute("SELECT id, record FROM webhooks ORDER BY rowid").fetchall()
+    for webhook_id, record in rows:
+        try:
+            definition = _definition(str(webhook_id), str(record), opening)
+        except ConfigRecordError as exc:
+            raise RotationRefused(
+                f"webhook {webhook_id} cannot be read, so nothing was changed: {exc}"
+            ) from None
+        conn.execute(
+            "UPDATE webhooks SET record = ? WHERE id = ?",
+            (_record(definition, sealing), webhook_id),
+        )
+    conn.execute(
+        "INSERT INTO meta (id, secret_key_id) VALUES (1, ?)"
+        " ON CONFLICT (id) DO UPDATE SET secret_key_id = excluded.secret_key_id",
+        (key_id(new),),
+    )
     return RotationDone(key_id(new), len(rows))

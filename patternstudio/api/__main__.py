@@ -808,6 +808,7 @@ def serve(args: argparse.Namespace, settings: Settings) -> int:
         stopped.set()
         if certificates is not None:
             certificates.stop()
+        app.state.close_database()
     cancelled = replica is not None and replica.cancelled  # by a signal, during the start
     return EXIT_OK if cancelled or (server.started and not ended) else EXIT_FAILURE
 

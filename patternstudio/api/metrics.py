@@ -119,6 +119,7 @@ class Metrics:
         delivery: Mapping[str, WebhookStats] | None = None,
         delivering: bool | None = None,
         unsigned_webhooks: int = 0,
+        webhooks_lost: Mapping[str, int] | None = None,
     ) -> str:
         with self._lock:
             requests = dict(self._requests)
@@ -265,6 +266,21 @@ class Metrics:
             family(name, "counter", "Alerts that Kafka deleted before they were delivered.")
             for webhook, stats in sorted(delivery.items()):
                 out.append(f"{name}{_labels(webhook=webhook)} {stats.lost}")
+        if delivery is None and webhooks_lost is not None:
+            name = "patternstudio_webhook_lost_total"
+            family(name, "counter", "Alerts that the alert log deleted before they were delivered.")
+            for webhook, lost in sorted(webhooks_lost.items()):
+                out.append(f"{name}{_labels(webhook=webhook)} {lost}")
+        if backend.get("alert_log_pending") is not None:
+            name = "patternstudio_alert_log_pending"
+            family(name, "gauge", "Alerts waiting to be written to the alert log (one server).")
+            out.append(f"{name} {_number(backend.get('alert_log_pending'))}")
+            name = "patternstudio_alert_log_write_failures_total"
+            family(name, "counter", "Batches the alert log refused; they are tried again.")
+            out.append(f"{name} {_number(backend.get('alert_log_write_failures'))}")
+            name = "patternstudio_alert_repeats_dropped_total"
+            family(name, "counter", "Alerts dropped because their match_id came before.")
+            out.append(f"{name} {_number(backend.get('alert_repeats_dropped'))}")
         family("patternstudio_sse_subscribers", "gauge", "Open alert streams.")
         out.append(f"patternstudio_sse_subscribers {sse.get('active', 0)}")
         family("patternstudio_sse_stalled_dropped_total", "counter", "Slow stream clients cut.")

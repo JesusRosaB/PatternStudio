@@ -7,6 +7,7 @@ from fastapi.responses import PlainTextResponse
 
 from patternstudio.api.context import ApiContext, log
 from patternstudio.api.metrics import CONTENT_TYPE, sum_webhook_stats
+from patternstudio.api.webhooks import WebhookRegistry
 
 
 def build_metrics_router(ctx: ApiContext) -> APIRouter:
@@ -33,6 +34,9 @@ def build_metrics_router(ctx: ApiContext) -> APIRouter:
             delivery=ctx.webhooks.delivery(),
             delivering=ctx.webhooks.delivering(),
             unsigned_webhooks=ctx.webhooks.unsigned(),
+            webhooks_lost=ctx.webhooks.lost()
+            if isinstance(ctx.webhooks, WebhookRegistry)
+            else None,
             sse=ctx.alert_streams.stats(),
         )
         return PlainTextResponse(text, media_type=CONTENT_TYPE)

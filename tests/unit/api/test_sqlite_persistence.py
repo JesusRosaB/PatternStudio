@@ -9,6 +9,7 @@ import shutil
 import socket
 import sqlite3
 import stat
+import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -463,6 +464,7 @@ def test_rotate_secret_key_with_db(
     db = tmp_path / "one.db"
     with app_on(db) as c:
         wid = c.post("/v2/webhooks", json={"url": URL, "headers": {"X-Key": SECRET}}).json()["id"]
+    c.app.state.close_database()  # type: ignore[attr-defined]  # as serve does when it stops
     new = tmp_path / "new.key"
     create_key_file(new)
     assert main(["rotate-secret-key", "--db", str(db), "--new", str(new)]) == 0
@@ -484,3 +486,138 @@ def test_rotate_secret_key_needs_one_place(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         main(argv)
     assert exc.value.code == 2
+
+
+def test_rotation_is_refused_while_the_database_is_in_use(db: Path) -> None:
+    old = os.urandom(32)
+    two_webhooks(db, old).close()
+    held = SqliteAlertLog(connect(str(db)))  # as a running server holds it
+    try:
+        held.newest()
+        with pytest.raises(RotationRefused, match="in use"):
+            rotate_secret_key(str(db), os.urandom(32), [old])
+    finally:
+        held.close()
+    kept = SqliteWebhookStore(connect(str(db)), SecretBox(old))  # nothing changed
+    assert len(kept.load()) == 2
+    kept.close()
+
+
+# ------------------------------------------------------------------------------- catch-up per webhook
+URL_DOWN = "https://down.example.com/hook"
+URL_UP = "https://up.example.com/hook"
+
+
+class ByUrl:
+    """Records per host; the receiver at ``URL_DOWN`` hangs until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.seqs: dict[str, list[int]] = {URL_DOWN: [], URL_UP: []}
+
+    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> int:
+        if url == URL_DOWN:
+            self.release.wait(30)
+        self.seqs[url].append(int(json.loads(body)["seq"]))
+        return 200
+
+
+def restarted(
+    db: Path, sender: Any, stopping: list[Any], **registry_kw: Any
+) -> tuple[EmbeddedBackend, WebhookRegistry, SqliteWebhookStore]:
+    log = SqliteAlertLog(connect(str(db)), **registry_kw.pop("log_kw", {}))
+    store = SqliteWebhookStore(connect(str(db)), BOX)
+    backend = EmbeddedBackend(alert_log=log)
+    registry = WebhookRegistry(resolver=public, sender=sender, **registry_kw)
+    registry.keep_in(store, log)
+    backend.apply_rule(rule(threshold()))
+    backend.start()
+    stopping.append(backend)
+    registry.start(backend.alerts())
+    stopping.append(registry)
+    return backend, registry, store
+
+
+BOX = SecretBox(os.urandom(32))
+
+
+def made(db: Path, *webhooks: dict[str, Any]) -> list[str]:
+    """Webhooks made by a server that then stopped; their progress is the log's newest."""
+    log = SqliteAlertLog(connect(str(db)))
+    registry = WebhookRegistry(resolver=public, sender=Recorder())
+    registry.keep_in(SqliteWebhookStore(connect(str(db)), BOX), log)
+    registry.start(AlertBuffer())
+    try:
+        return [registry.add(**w).id for w in webhooks]
+    finally:
+        registry.stop()
+
+
+def test_a_receiver_that_is_down_holds_back_only_its_own_webhook(
+    db: Path, stopping: list[Any]
+) -> None:
+    down, up = made(db, {"url": URL_DOWN}, {"url": URL_UP})
+    SqliteAlertLog(connect(str(db))).append_many([alert(n) for n in range(1, 9)])
+    sender = ByUrl()
+    backend, _, store = restarted(db, sender, stopping, queue_size=2)
+    try:
+        wait_until(lambda: sender.seqs[URL_UP] == list(range(1, 9)))
+        backend.ingest("default", [{"t": 50}, {"t": 51}])  # live: 9 and 10
+        wait_until(lambda: sender.seqs[URL_UP] == list(range(1, 11)))
+        assert sender.seqs[URL_DOWN] == [] and store.progress(down) == 0
+    finally:
+        sender.release.set()
+    wait_until(lambda: sender.seqs[URL_DOWN] == list(range(1, 11)))
+    wait_until(lambda: (store.progress(down), store.progress(up)) == (10, 10))
+
+
+def test_catch_up_keeps_to_the_rule_ids(db: Path, stopping: list[Any]) -> None:
+    made(db, {"url": URL_UP, "rule_ids": ["hot"]})
+    log = SqliteAlertLog(connect(str(db)))
+    log.append_many([alert(n, "hot" if n % 2 else "cold") for n in range(1, 9)])
+    sender = ByUrl()
+    restarted(db, sender, stopping)
+    wait_until(lambda: len(sender.seqs[URL_UP]) >= 4)
+    assert sender.seqs[URL_UP] == [1, 3, 5, 7]
+
+
+def test_catch_up_counts_what_the_log_deleted(
+    db: Path, stopping: list[Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    (wid,) = made(db, {"url": URL_UP})
+    SqliteAlertLog(connect(str(db)), max_rows=5).append_many([alert(n) for n in range(1, 11)])
+    sender = ByUrl()
+    _, registry, _ = restarted(db, sender, stopping, log_kw={"max_rows": 5})
+    wait_until(lambda: len(sender.seqs[URL_UP]) >= 5)
+    assert sender.seqs[URL_UP] == [6, 7, 8, 9, 10]
+    assert registry.lost() == {wid: 5}
+    assert f"webhook {wid}: 5 alerts were deleted from the alert log" in caplog.text
+
+
+def test_a_webhook_kept_without_the_alert_log_begins_at_the_newest_alert(
+    db: Path, stopping: list[Any]
+) -> None:
+    """As a server with Kafka and --db keeps it; later a start with --embedded."""
+    registry = WebhookRegistry(resolver=public, sender=Recorder())
+    store = SqliteWebhookStore(connect(str(db)), BOX)
+    registry.keep_in(store)
+    registry.start(AlertBuffer())
+    wid = registry.add(URL_UP).id
+    registry.stop()
+    SqliteAlertLog(connect(str(db))).append_many([alert(n) for n in range(1, 4)])
+    sender = ByUrl()
+    backend, _, store2 = restarted(db, sender, stopping)
+    wait_until(lambda: store2.progress(wid) == 3)
+    backend.ingest("default", [{"t": 50}])
+    wait_until(lambda: sender.seqs[URL_UP] == [4])
+
+
+def test_the_alert_writer_has_metrics(tmp_path: Path) -> None:
+    with app_on(tmp_path / "one.db") as c:
+        assert c.post("/v2/rules", json=threshold()).status_code == 201
+        c.post("/v2/events", json={"events": [{"t": 50}]})
+        c.app.state.backend.flush()  # type: ignore[attr-defined]
+        text = c.get("/v2/metrics").text
+    assert "patternstudio_alert_log_pending 0" in text
+    assert "patternstudio_alert_log_write_failures_total 0" in text
+    assert "patternstudio_alert_repeats_dropped_total 0" in text

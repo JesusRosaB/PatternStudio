@@ -133,17 +133,25 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
   transaction, and only then does anyone get them: `GET /v2/alerts`, the stream and the webhooks. An alert that a
   client or a receiver got is in the file. `seq` comes from the log, so it goes on after a restart, and after a start
   `GET /v2/alerts` and the stream begin with the newest alerts of the log (up to `ALERT_BUFFER`). `match_id` is unique
-  in the log: an alert whose `match_id` is there already is not given out again.
-- **Webhooks survive a restart**, and their delivery goes on from their progress: after a start each webhook first gets
-  the alerts of the log that it had not got, then the new ones. An alert can reach a receiver twice (after a crash, the
-  ones in flight), always with the same `Idempotency-Key`. One whose alerts were deleted from the log by
-  `ALERT_LOG_MAX` before it got them does not get them. A new webhook gets the alerts from the moment it is made.
+  in the log: an alert whose `match_id` is there already is not given out again (counted in
+  `patternstudio_alert_repeats_dropped_total`). `patternstudio_alert_log_pending` shows the alerts that wait for the log
+  and `patternstudio_alert_log_write_failures_total` the batches that it refused (they are tried again). The file is
+  written with `synchronous=NORMAL`: a crash of the process loses no commit, but a power loss or a crash of the
+  operating system can roll back the last commits, whose alerts may have been given out already.
+- **Webhooks survive a restart**, and their delivery goes on from their progress: after a start each webhook first gets,
+  in a thread of its own, the alerts of the log that it had not got, then the new ones; a receiver that is down holds
+  back only its own webhook. An alert can reach a receiver twice (after a crash, the ones in flight), always with the
+  same `Idempotency-Key`. Alerts that `ALERT_LOG_MAX` deleted from the log before a webhook got them are not sent; the
+  log names the webhook and `patternstudio_webhook_lost_total` counts them (alerts of other rules count too). A new
+  webhook gets the alerts from the moment it is made. With Kafka (`--bootstrap ... --db`) the file keeps the webhooks
+  only, without alert log or progress; a later start with `--embedded` begins them at the newest alert of the log.
 - **Secrets encrypted.** The URL, the headers and the signing secrets of each webhook are stored with AES-256-GCM, with
   the key in `PATTERNSTUDIO_API_SECRET_KEY_FILE`. Without it the first start makes `FILE.key` next to the database
   (32 random bytes, mode 600) and logs its path; later starts use it. Whoever has both files has the secrets: keep the
   key out of the backups of the database. The file names the id of its key, and a start with another key ends with
   code 1 and names both ids. To change the key, stop the server, run
-  `python -m patternstudio.api rotate-secret-key --db FILE --new NEW.key` (the old key is `FILE.key`, or in
+  `python -m patternstudio.api rotate-secret-key --db FILE --new NEW.key` (it refuses, and changes nothing, while
+  another program has the file open; the old key is `FILE.key`, or in
   `PATTERNSTUDIO_API_SECRET_KEY_FILE` or `PATTERNSTUDIO_API_PREVIOUS_SECRET_KEY_FILE`), which encrypts every secret again
   in one transaction, and start the server with `PATTERNSTUDIO_API_SECRET_KEY_FILE=NEW.key`.
 - **Files of 2.x.** At the first start of 3.0 a file of schema 2 (written by 2.0.0 and by 2.1) is copied byte for
