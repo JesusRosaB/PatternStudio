@@ -122,6 +122,31 @@ def test_compiled_equals_evaluate_edge_cases(event: dict[str, Any]) -> None:
             assert compile_predicate(pred)(event, binds) is evaluate(pred, event, binds), pred
 
 
+NUMBERS: list[Any] = [0, 1, -1, 5, 5.0, 5 + 1e-10, 5 + 1e-8, 0.1 + 0.2, 0.3, HUGE, -HUGE,
+                      float(10**300), math.inf, -math.inf, float("nan"), True, False, "5"]  # fmt: skip
+
+
+@pytest.mark.parametrize("op", ["==", "!="])
+@pytest.mark.parametrize("target", [t for t in NUMBERS if not isinstance(t, bool | str)])
+def test_the_equality_of_numbers_is_that_of_json(op: str, target: Any) -> None:
+    """The quick path for ``int`` and ``float`` (design 13 of 3.0: throughput) keeps the rule:
+    exact between two integers, else within 1e-9 as ``float``; a boolean is no number; an integer
+    beyond ``float`` equals no float."""
+    test = compile_predicate(Cmp(field="t", op=op, value=target))
+    for value in NUMBERS:
+        number = isinstance(value, int | float) and not isinstance(value, bool)
+        if not number:
+            same = False
+        elif isinstance(value, int) and isinstance(target, int):
+            same = value == target
+        else:
+            try:
+                same = abs(float(value) - float(target)) < 1e-9
+            except OverflowError:
+                same = False
+        assert test({"t": value}, None) is (same if op == "==" else not same), (value, target)
+
+
 @pytest.mark.parametrize("pattern", ["(", "a{1001}", "(" * 5000, 5.0])
 def test_an_invalid_regex_does_not_compile(pattern: Any) -> None:
     """As a false condition it would hold for every event under ``not``."""

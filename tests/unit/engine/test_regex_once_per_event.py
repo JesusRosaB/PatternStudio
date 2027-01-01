@@ -8,7 +8,7 @@ import pytest
 
 from patternstudio.engine import predicates
 from patternstudio.engine.engine import Engine
-from patternstudio.engine.predicates import compile_predicate
+from patternstudio.engine.predicates import REGEX_MEMO, REGEX_MEMO_CHARS, compile_predicate
 from patternstudio.ir.models import Cmp, Rule
 
 
@@ -75,3 +75,24 @@ def test_the_remembered_result_belongs_to_the_text() -> None:
     assert [test({"m": v}, None) for v in events] == [
         True, False, False, True, False, False, False, True,
     ]  # fmt: skip
+
+
+def test_a_short_text_is_searched_once_across_events(searched: dict[str, _Counting]) -> None:
+    """Design 13 of 3.0 (a regex rule in the throughput): a field of few values, such as a
+    sensor name, is searched once per value; a long text at each event that brings it; and the
+    memo of one condition stays bounded."""
+    test = compile_predicate(Cmp(field="m", op="regex", value="^sensor-1$"))
+    names = [f"sensor-{i % 20}" for i in range(200)]
+    assert [test({"m": n}, None) for n in names] == [n == "sensor-1" for n in names]
+    assert sorted(searched["^sensor-1$"].texts) == sorted(set(names))
+    long_a, long_b = "a" * (REGEX_MEMO_CHARS + 1), "b" * (REGEX_MEMO_CHARS + 1)
+    searched["^sensor-1$"].texts.clear()
+    for text in (long_a, long_a, long_b, long_a):
+        assert test({"m": text}, None) is False
+    assert searched["^sensor-1$"].texts == [long_a, long_b, long_a]
+    searched["^sensor-1$"].texts.clear()
+    many = [f"s{i}" for i in range(3 * REGEX_MEMO)]
+    for text in many + many:
+        test({"m": text}, None)
+    assert len(searched["^sensor-1$"].texts) == 2 * len(many)  # more values than the memo holds
+    assert [test({"m": n}, None) for n in ("sensor-1", "sensor-2")] == [True, False]

@@ -37,6 +37,10 @@ from patternstudio.ir.validate import RuleValidationError
 
 _EPS = 1e-9
 _MAX_SHOWN = 80  # characters of a refused pattern in the error
+REGEX_MEMO = 64
+"""Texts whose result one regex condition keeps (a few KB at most): see ``_compile_test``."""
+REGEX_MEMO_CHARS = 64
+"""The longest text kept there; a longer one is remembered only until the next."""
 
 
 def _found_nowhere(text: str) -> bool:
@@ -425,18 +429,30 @@ def _compile_test(op: str, target: Any) -> Test:
     if op == "regex":
         search = check_regex(target)
 
-        # A sequence evaluates a step once per open run, with the same event each time: the last
-        # result is remembered, so that a slow search runs once per event and not once per run.
-        # One tuple, replaced as a whole: safe if two threads share the predicate.
+        # A sequence evaluates a step once per open run, with the same event each time, and most
+        # fields that a regex reads take few values (names, kinds, states), while a call into RE2
+        # costs ten times a lookup (some 0.8 us on a PC): the results of up to REGEX_MEMO texts of
+        # at most REGEX_MEMO_CHARS are kept, emptied when full (each get and set of the dict is
+        # atomic), and a longer text is remembered until the next one (one tuple, replaced as a
+        # whole). Both are safe if two threads share the predicate.
         last: tuple[str, bool] | None = None
+        memo: dict[str, bool] = {}
 
         def regex(value: Any) -> bool:
             nonlocal last
             if not isinstance(value, str):
                 return False
-            known = last
-            if known is not None and known[0] == value:
-                return known[1]
+            if len(value) <= REGEX_MEMO_CHARS:
+                known = memo.get(value)
+                if known is None:
+                    known = search(value)
+                    if len(memo) >= REGEX_MEMO:
+                        memo.clear()
+                    memo[value] = known
+                return known
+            remembered = last
+            if remembered is not None and remembered[0] == value:
+                return remembered[1]
             found = search(value)
             last = (value, found)
             return found
@@ -505,8 +521,23 @@ def _compile_equality(equal: bool, target: Any) -> Test:
 
         return bool_eq
     if _is_number(target):
+        try:
+            target_float: float | None = float(target)
+        except OverflowError:  # an integer beyond ``float``: only the general path
+            target_float = None
+        target_int = isinstance(target, int)
 
         def number_eq(value: Any) -> bool:
+            # as ``_is_number(value) and _number_equal(value, target)``, without their calls for
+            # the ``int`` and ``float`` of a JSON event (most rules of ``==`` are not indexed)
+            kind = type(value)
+            if kind is int and target_int:
+                return (value == target) is equal
+            if (kind is float or kind is int) and target_float is not None:
+                try:
+                    return (abs(float(value) - target_float) < _EPS) is equal
+                except OverflowError:
+                    return not equal
             return (_is_number(value) and _number_equal(value, target)) is equal
 
         return number_eq
