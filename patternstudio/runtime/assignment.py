@@ -249,8 +249,12 @@ def ask_group(
     admin: Callable[[], Any] | None = None,
 ) -> GroupAsk:
     """Asks the brokers (:data:`GroupAsk`); ``config`` may hold the options of another client.
-    Needs Describe on the group, which Read gives. ``admin`` replaces the client in tests."""
+    Needs Describe on the group, which Read gives. ``admin`` replaces the client in tests.
+
+    One client asks every question, as :class:`IdleMember` asks one at a time; after an error the
+    next question makes a new one."""
     wanted = tuple(topics)
+    kept: list[Any] = []
 
     def new_admin() -> Any:
         from patternstudio.runtime.kafka import admin_client
@@ -260,9 +264,17 @@ def ask_group(
     make = admin or new_admin
 
     def ask() -> tuple[int, int] | None:
+        if not kept:
+            kept.append(make())
+        try:
+            return _asked(kept[0])
+        except BaseException:
+            kept.clear()
+            raise
+
+    def _asked(client: Any) -> tuple[int, int] | None:
         from confluent_kafka import ConsumerGroupState
 
-        client = make()
         total = 0
         for topic in wanted:
             found = client.list_topics(topic, timeout=timeout_s).topics.get(topic)

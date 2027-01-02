@@ -380,6 +380,28 @@ def test_the_group_is_asked_which_partitions_have_an_owner() -> None:
     assert ask() == (3, 0)
 
 
+def test_one_client_asks_the_group_until_it_fails() -> None:
+    """A question once a minute on every worker: not a new client with its connections each time."""
+    from confluent_kafka import ConsumerGroupState
+
+    made: list[_Admin] = []
+
+    def admin() -> _Admin:
+        made.append(_Admin(ConsumerGroupState.STABLE, [_member(("ev", 0))]))
+        return made[-1]
+
+    ask = ask_group("b:9092", {}, "workers", ["ev"], 1.0, admin=admin)
+    assert ask() == (3, 1) and ask() == (3, 1) and len(made) == 1
+
+    def broken(topic: str | None = None, timeout: float = -1) -> Any:
+        raise RuntimeError("the client is broken")
+
+    made[0].list_topics = broken  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        ask()
+    assert ask() == (3, 1) and len(made) == 2  # a new one after a failure
+
+
 # ------------------------------------------------------------------------------ review fixes
 def test_a_question_that_hangs_is_no_answer_and_is_not_asked_twice() -> None:
     """I1: the thread that checks never waits longer than the deadline for the group."""
