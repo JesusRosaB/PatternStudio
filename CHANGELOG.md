@@ -187,6 +187,8 @@ and of 3.0 on random rules and events, and allow only differences with these lab
 - `python -m patternstudio.api upgrade-check FILE [--json]`.
 - `/healthz` of a worker gives `warnings` (`event_dedup_shedding`, `state_shedding`, `routed_waiting`) to a client
   with the token.
+- One server with `--db`: `patternstudio_webhook_log_read_failures_total`, the failed reads of the alerts that the
+  webhooks missed. With CORS a page may send `Idempotency-Key` and `Accept-Language`.
 
 ### Changed
 
