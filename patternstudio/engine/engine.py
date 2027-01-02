@@ -1157,7 +1157,13 @@ class Engine:
             return []
         due: dict[PartitionKey, None] = {}  # ordered set, deadline order
         while heap and heap[0][0] <= ts_ms:
-            due[heapq.heappop(heap)[2]] = None
+            at, _, key = heapq.heappop(heap)
+            slot = parts.get(key)
+            # only the live entry places a slot: a stale one (an older deadline) would put it
+            # before others armed earlier, and whether it is still here depends on who asked for
+            # ``next_deadline`` before, which drops stale entries (``_earliest``)
+            if slot is not None and slot.armed == at:
+                due[key] = None
         matcher = self._matchers[rule_id]
         out: list[Match] = []
         for key in due:

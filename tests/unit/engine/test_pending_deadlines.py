@@ -60,3 +60,23 @@ def test_stateless_rule_has_no_deadlines() -> None:
     )
     e.on_event({"t": "a"}, 1)
     assert e.has_pending_deadlines() is False
+
+
+def test_a_stale_heap_entry_does_not_order_the_alerts() -> None:
+    """Deadlines due at one watermark fire in the order in which they were armed, whether or not
+    someone asked for the next deadline before (which drops stale entries). Else one server, whose
+    tick asks, and a worker, which does not, gave the same alerts in another order (the flaky
+    ``test_one_server_equals_a_worker_with_event_time``)."""
+
+    def fired(ask: bool) -> list[Any]:
+        e = Engine()
+        e.add_rule(_rule())
+        e.on_event({"t": "a", "k": "y"}, 0)  # y: deadline 1000
+        e.on_event({"t": "a", "k": "x"}, 100)  # x: deadline 1100
+        e.on_event({"t": "b", "k": "y"}, 100)  # the run of y ends: its entry is stale
+        e.on_event({"t": "a", "k": "y"}, 100)  # y: deadline 1100, armed after x
+        if ask:
+            assert e.next_deadline() == 1100
+        return [m.partition_key for m in e.on_watermark(5000)]
+
+    assert fired(ask=False) == fired(ask=True) == [("x",), ("y",)]

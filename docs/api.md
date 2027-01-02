@@ -144,7 +144,7 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
   loaded: a rule that changed since (or that is gone) starts empty, the others keep their state. A window close or an
   absence that fell due while the server was down fires once, at the first tick. A graceful restart loses nothing;
   after a crash, rules, webhooks and every alert that anybody received are kept, and open windows and sequences go
-  back at most 5 s. A snapshot that cannot be read is logged and the server starts with empty state.
+  back by `SNAPSHOT_INTERVAL_S` and the batch that was running at most (measured: 4.8 s). A snapshot that cannot be read is logged and the server starts with empty state.
 - **Resent events stay resent.** The events of a batch sent again with its `Idempotency-Key` count once also
   across a restart: what the server has seen is in the engine snapshot (see
   [Sending a batch again](#sending-a-batch-again-idempotency-key)).

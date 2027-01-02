@@ -214,6 +214,25 @@ def test_one_server_equals_a_worker_with_event_time(case: dict[str, Any]) -> Non
     assert embedded(case) == worker_in_memory(case, event_time=True)
 
 
+def test_absences_due_together_come_in_one_order_on_both() -> None:
+    """A case that the property test found: the absence of y was armed twice, and its old entry
+    put it before x on the worker only (``test_a_stale_heap_entry_does_not_order_the_alerts``)."""
+    one = [_event("x", "a", 0, START_MS)] * 3
+    case = {
+        "bound": 0,
+        "idle": None,
+        "ops": [
+            ("events", [_event("y", "a", 0, START_MS - 100)]),
+            ("events", one),
+            ("events", [_event("y", "b", 0, START_MS), _event("y", "a", 0, START_MS)]),
+            ("events", [_event("x", "a", 0, START_MS + n) for n in (93, 452, 1001)]),
+        ],
+    }
+    alerts, _ = embedded(case)
+    assert [a["partition_key"] for a in alerts if a["rule_id"] == "absent"] == [["x"]] * 3 + [["y"]]
+    assert (alerts, 0) == worker_in_memory(case, event_time=True)
+
+
 def test_the_cases_reach_every_kind_of_alert_and_late_events() -> None:
     """The property test is not vacuous: a fixed case gives closes, absences, pairs and drops."""
     ops: list[Op] = [
