@@ -664,7 +664,10 @@ docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOK
 The copy of the config topic holds the URLs and headers of the webhooks in plain text: only the user of the API (10001)
 may read it, and step 6 removes it. `--isolation-level read_committed` matters: without it the console shows the records of transactions that the APIs aborted too,
 as if they were valid. `patternstudio-api:dev` is the image of 3.0 (`ha build api`; the containers of 2.1 that run keep their
-image), and `PATTERNSTUDIO_API_TOKENS` is that of your env file, which `set -a` exports. Only the records of the config topic hold the webhooks; `rules-2.1.db` is
+image). Both Compose files give their images the same tags, `patternstudio-api:dev` and `patternstudio-runtime:dev`, so
+from here on `ha21` would start the images of 3.0 under the Compose file of 2.1: do not recreate a container of 2.1 with `ha21 up`
+until step 3, and on the way back (below) build the images of 2.1 again first, `ha21 build worker api` on every machine. Forward
+again, the `--build` of steps 2 and 3 makes them those of 3.0. And `PATTERNSTUDIO_API_TOKENS` is that of your env file, which `set -a` exports. Only the records of the config topic hold the webhooks; `rules-2.1.db` is
 also what you go back with (below). `upgrade-check` lists what 3.0 does otherwise, with the fix of each
 ([Rules](api.md#rules), "Before the upgrade"), and ends with exit code 1 when it lists anything (0 when nothing, 2 when it
 cannot read the file), so a script with `set -e` stops there. The test finds what a cluster of 2.1 usually has:
@@ -741,7 +744,8 @@ gets its permissions there. Until then the three machines take their partitions;
 
 **Going back from here costs the open state once.** 2.1 does not read the snapshots of 3.0: a worker of 2.1 that takes a partition
 logs `... for partition ...: restarting from the committed offset, open runs are lost`, and the sequences and windows that were open
-there are gone, once. To go back before step 3: `ha stop worker` on every machine, then `ha21 up -d --no-deps --scale worker=N worker`.
+there are gone, once. To go back before step 3: `ha stop worker` on every machine, then `ha21 build worker` and
+`ha21 up -d --no-deps --scale worker=N worker` (without the build, `patternstudio-runtime:dev` is still the image of 3.0).
 Never start a worker of 2.1 while one of 3.0 runs: a worker of 3.0 looks at the group only at its start, so a worker of 2.1 that
 joins later is not refused, and the partitions that it takes lose their open state in the same way.
 
@@ -780,7 +784,8 @@ API every rule that you do not know.
 
 **Going back after step 3, once, with the open state lost.** Only with the export of step 0: changes of rules and webhooks made since
 are not in it. On every machine stop the workers of 3.0 first, `ha stop worker`; wait until `patternstudio_webhook_queue_depth` of the
-APIs is 0, so that the webhooks have what the workers wrote; then `ha stop api`. Then a new, empty config topic and rules topic, on one
+APIs is 0, so that the webhooks have what the workers wrote; then `ha stop api`, and `ha21 build worker api` (the images of 2.1
+under their tags again: both Compose files use `patternstudio-api:dev` and `patternstudio-runtime:dev`). Then a new, empty config topic and rules topic, on one
 machine (after each of the first two lines, wait until `kafka-topics.sh --list` no longer shows the topic):
 
 <!-- upgrade: a new config topic -->
