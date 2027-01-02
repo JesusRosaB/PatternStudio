@@ -1314,7 +1314,7 @@ def _run_steps(cluster: Cluster, report: Report) -> None:
                 cluster.compose(node, "3.0", "up", "-d", "--no-deps", "api")
             _wait(lambda n=node: cluster.serves(n), f"the API of 3.0 on node {node} is ready", 240)
         said = "".join(cluster.logs(cluster.container(node, "api")) for node in NODES)
-        assert "SIGN_UNSIGNED=once is ignored" not in said, said[-3000:]
+        assert "cannot start" not in said, said[-3000:]
         assert "NOT signed" not in said, said[-3000:]
 
     step("step 3", step3)

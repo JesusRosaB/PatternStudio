@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from patternstudio.api.__main__ import rule_signer
+from patternstudio.api.config_repair import SettingRefused
 from patternstudio.api.settings import Settings
 from patternstudio.runtime.rule_signing import (
     HEADER,
@@ -92,13 +93,23 @@ def test_head_rules_republished_signed(
             assert json.loads(entry.value)["ir_version"] == 3, rule_id
     assert "not signed with the key" in caplog.text
     assert "did not come through the config topic" not in caplog.text
-    # the next start finds every rule signed, and writes nothing, with the setting left on too
+    # the next start finds every rule signed, and writes nothing
     end = cluster_2_1.log.end_of(RULES)
-    for signer in (SIGNER, ONCE):
-        again = replica(cluster_2_1.log, signer=signer)
-        again.start()
-        again.stop()
-        assert cluster_2_1.log.end_of(RULES) == end
+    _start(cluster_2_1, SIGNER)
+    assert cluster_2_1.log.end_of(RULES) == end
+    # one with the setting left on does not start (exit code 2), and writes nothing
+    _refused(cluster_2_1)
+    assert cluster_2_1.log.end_of(RULES) == end
+
+
+def _refused(cluster: Cluster) -> None:
+    made = replica(cluster.log, signer=ONCE)
+    try:
+        with pytest.raises(SettingRefused, match="remove the setting"):
+            made.start()
+        assert made.refused_setting
+    finally:
+        made.stop()
 
 
 def test_without_the_setting_the_rules_of_2_1_are_not_signed(
@@ -147,22 +158,21 @@ def test_unsigned_copies_of_every_rule_do_not_make_a_start_sign_them(
 ) -> None:
     """The intruder of the test before also writes an unsigned copy of the newest record of every
     other rule, so that no newest record is signed, as after the upgrade from 2.1: a start still
-    signs nothing that no trusted key signed (final review of 3.0, the bypass of I1); nor does one
-    with the setting of the upgrade left on, as older records are signed: it says so."""
+    signs nothing that no trusted key signed (final review of 3.0, the bypass of I1); and one with
+    the setting of the upgrade left on does not start, as older records are signed."""
     _start(cluster_2_1, ONCE)
     intruder = cluster_2_1.instance()
     intruder.do(lambda change: change.rules.create(rule(threshold("evil"))))
     for rule_id, entry in _newest(cluster_2_1).items():
         if rule_id != "evil":
             cluster_2_1.log.append(RULES, rule_id.encode(), entry.value)
-    for signer in (SIGNER, ONCE):
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
-            _start(cluster_2_1, signer)
-        assert not _signed("evil", _newest(cluster_2_1)["evil"])
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert any("evil" in m for m in errors), errors
-    assert "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once is ignored" in caplog.text
+    with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
+        _start(cluster_2_1, SIGNER)
+    assert not _signed("evil", _newest(cluster_2_1)["evil"])
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("evil" in m for m in errors), errors
+    _refused(cluster_2_1)
+    assert not _signed("evil", _newest(cluster_2_1)["evil"])
 
 
 def test_a_new_cluster_needs_no_setting(caplog: pytest.LogCaptureFixture) -> None:

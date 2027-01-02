@@ -1099,9 +1099,10 @@ One exception, which only you can ask for: `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNE
 [Upgrade from 2.1](#upgrade-from-21). With it, if no record that the API reads of the rules topic, and no route, carries any
 signature, the API signs every rule and route of the config topic, and says so: `no record of rules topic ... is signed: as
 PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once asks, this instance signs every rule`. If any record is signed, it signs none of them
-that way and says `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once is ignored`. Remove the setting right after that start: while it is
-set, whoever has the Kafka password of the APIs and can wait until compaction has removed every signed record could have their
-own rules signed at the next start. The only other value is empty; `true` or `1` stop the start. The same holds for an API that
+that way, and the start ends with code 2: `this instance cannot start: PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once: ... already
+holds a signed record ...: remove the setting`. So the setting cannot stay: remove it right after that start. Were it left and
+ignored, whoever has the Kafka password of the APIs and can wait until compaction has removed every signed record could have
+their own rules signed at a later start. The only other value is empty; `true` or `1` stop the start. The same holds for an API that
 ran without a key file and gets one: its rules are not signed, and this setting signs them once. A new cluster needs nothing of
 this: each rule is signed when it is created through an API. A deletion or a switched-off rule is signed in any case: it can only
 stop a rule. An API without the key file signs nothing, and warns at its start.

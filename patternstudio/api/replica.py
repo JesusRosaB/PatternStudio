@@ -53,6 +53,7 @@ from patternstudio.api.config_repair import (
     LookAgain,
     RulesFollower,
     RulesTopic,
+    SettingRefused,
     StartRefused,
     check_settings,
     repair,
@@ -158,6 +159,7 @@ class Replica:
         self._gave_up = False  # on that, after the import
         self._stopping = threading.Event()
         self._cancelled = threading.Event()
+        self.refused_setting = False  # the start ended for a setting: exit code 2
         self._thread: threading.Thread | None = None
         self._positions = _Positions(lambda: self.state.position)
         self._said_unusable: tuple[bool, bool] = (False, False)
@@ -177,6 +179,7 @@ class Replica:
                 raise StartStopped from None
             if isinstance(exc, _SAFE_TO_SHOW):
                 log.error("this instance cannot start: %s", exc)
+            self.refused_setting = isinstance(exc, SettingRefused)
             raise
         finally:
             done.set()

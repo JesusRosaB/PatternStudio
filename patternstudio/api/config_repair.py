@@ -23,10 +23,11 @@ and signed with a trusted key: this instance's or the one before it
 and named in an error. One exception, asked for by hand once, in step 3 of the upgrade from 2.1:
 with ``PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`` (:attr:`RuleSigner.sign_unsigned`) every rule
 is signed while no record that this instance has read of the rules topic, and no route record,
-carries a signature at all (2.1 signed nothing). If one does, nothing is signed that way, and an
-error says so. There is no such exception without the setting: unsigned records that the config
-topic alone vouches for could be anybody's. Route records are signed again in the same way
-(:func:`_resign_routes`). They are counted apart from foreign records.
+carries a signature at all (2.1 signed nothing). If one does, the start ends with code 2
+(:class:`SettingRefused`): the setting must not stay. There is no such exception without the
+setting: unsigned records that the config topic alone vouches for could be anybody's. Route
+records are signed again in the same way (:func:`_resign_routes`). They are counted apart from
+foreign records.
 
 **What is compared must be of the same time.** The rules topic is read after the state was noted
 (``known``); a rule that was changed since then is skipped, as that change wrote both topics.
@@ -98,6 +99,10 @@ Signatures = Mapping[str, tuple[int, bytes | None]]
 
 class StartRefused(Exception):
     """This instance must not run with this config topic. The text is for the log."""
+
+
+class SettingRefused(StartRefused):
+    """A setting that must be removed; the start ends with code 2."""
 
 
 class LookAgain(StartRefused):
@@ -443,11 +448,10 @@ def repair(
         # signed are signed again
         first = signer.sign_unsigned and _nothing_signed(state, signatures, any_signed)
         if signer.sign_unsigned and not first:
-            log.error(
-                "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once is ignored: rules topic %r or config "
-                "topic %r already holds a signed record, so this is not the upgrade from 2.1, and "
-                "unsigned rules are NOT signed. Remove the setting",
-                *(writer.rules_topic, writer.config_topic),
+            raise SettingRefused(
+                f"PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once: rules topic {writer.rules_topic!r} "
+                f"or config topic {writer.config_topic!r} already holds a signed record, so this "
+                "is not the upgrade from 2.1, and nothing is signed that way: remove the setting"
             )
         if not first:
             trusted = partial(_trusted, signer, writer.rules_topic, signatures)
