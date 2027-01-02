@@ -657,6 +657,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def order_of_round[T](sides: Sequence[T], rnd: int) -> list[T]:
+    """Both sides, the first one first in odd rounds and last in even ones (round 1 is odd)."""
+    return list(sides) if rnd % 2 else list(sides)[::-1]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.child:
@@ -679,7 +684,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for group in groups:
             children = ["memory_window", "memory_sequence"] if group == "memory" else [group]
             for child in children:
-                for side in sides if rnd % 2 else sides[::-1]:  # A, B in odd rounds; B, A else
+                for side in order_of_round(sides, rnd):
                     t0 = time.perf_counter()
                     if child == "startup":
                         values = measure_startup(side, scratch)
@@ -762,7 +767,7 @@ def write_csv(
         "server_events": args.server_events,
         "order": "odd rounds: 2.1.0 then the candidate; even rounds: the candidate then 2.1.0; "
         "a fresh process each",
-        "first_by_round": ["oracle" if r % 2 else "candidate" for r in range(1, args.rounds + 1)],
+        "first_by_round": [order_of_round(SIDES, r)[0] for r in range(1, args.rounds + 1)],
     }
     out.with_suffix(".env.json").write_text(json.dumps(env, indent=2) + "\n", encoding="utf-8")
 
