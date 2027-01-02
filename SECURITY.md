@@ -59,7 +59,10 @@ From 2.1, see [Upgrade from 2.1](docs/high-availability.md#upgrade-from-21); fro
   APIs names it in an error. The one exception is asked for by hand: `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`, for
   one start of one API in step 3 of the upgrade from 2.1, signs every rule and route of the config topic if no record
   of the rules topic, and no route, carries any signature; otherwise it signs nothing that way, and the start ends
-  with code 2, so the setting cannot be left on after the upgrade. Remove it right after that start.
+  with code 2, so the setting cannot be left on after the upgrade. Remove it right after that start. That one start
+  signs whatever the config topic holds at that moment, also a rule written there with the Kafka password of the APIs
+  before or during the upgrade: compare `GET /v2/rules` with the copy of step 0 before the workers get the public key
+  (step 5 of the guide).
 - Whoever may use Docker on one of the three machines of `docker-compose.ha.yml` holds every secret of the cluster:
   `docker inspect` shows the environment of each container, and the one of Kafka holds the password of every Kafka user,
   the one of the API every API token and the Kafka password of the APIs. Give the group `docker` to nobody else.

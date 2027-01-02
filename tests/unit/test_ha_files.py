@@ -525,6 +525,17 @@ def test_step_3_waits_until_the_rules_are_signed() -> None:
     )
 
 
+def test_step_3_says_to_look_at_the_rules_before_step_5() -> None:
+    """What the setting signs is whatever the config topic holds: the rules are compared with the
+    copy of step 0 before the workers run them with the public key (review of 3.0)."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    step_3 = guide.partition("<!-- upgrade: step 3 -->")[2].partition("**Going back")[0]
+    text = " ".join(step_3.split())
+    assert "before step 5, compare the rules that `GET /v2/rules` lists" in text
+    security = " ".join((ROOT / "SECURITY.md").read_text(encoding="utf-8").split())
+    assert "compare `GET /v2/rules` with the copy of step 0" in security
+
+
 def test_a_stolen_key_is_not_given_as_the_key_before() -> None:
     """docs/high-availability.md, "A new key pair": an API signs again what the key before signed,
     so after a theft that key must not be given; the rules are looked at and saved again instead."""

@@ -740,14 +740,20 @@ are written again, signed`. The workers find each rule equal to the one that the
 `the rules (N) and routes (M) of config topic 'patternstudio.config' are signed: start this instance again without
 PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED`, or that it cannot start. Run the last line only then: it starts the same API again
 without the setting, which must never stay. Then `ha up -d --build --no-deps api` on the other two machines, without the setting.
+From now on an API of 2.1 does not start: `the config topic has format 2, this release knows up to 1`. The windows of 2.1 are
+listed with `"emit": "every_event"`, and the webhooks with `"signed": false`.
 
 If the second line shows `cannot start`, the API stopped before it had signed every rule (a broker that did not answer, for
 instance; the line says why). Run the last line all the same, and read the log of the API that it starts: `... they are NOT
 signed ...` names the rules that are still not signed. If it names every rule, nothing was signed: run the three lines again.
 If it names only some, the setting no longer works (part of the rules topic is signed): write each rule that it names again
 through an API, as step 3 of [A new key pair](#signed-rules) says (switch it off and on, or `PUT` it with a changed
-`description`), until a start of an API names none. From now on an API of 2.1 does not start: `the config topic has format 2, this release
-knows up to 1`. The windows of 2.1 are listed with `"emit": "every_event"`, and the webhooks with `"signed": false`.
+`description`), until a start of an API names none.
+
+The setting signs whatever the config topic holds at that moment: also a rule that someone wrote there with the Kafka password of
+the APIs before or during this step, which the workers run once they have the public key. So before step 5, compare the rules
+that `GET /v2/rules` lists with those of the copy of step 0 (`SELECT id FROM rules` in `rules-2.1.db`), and delete through an
+API every rule that you do not know.
 
 **Going back after step 3, once, with the open state lost.** Only with the export of step 0: changes of rules and webhooks made since
 are not in it. On every machine stop the workers of 3.0 first, `ha stop worker`; wait until `patternstudio_webhook_queue_depth` of the
