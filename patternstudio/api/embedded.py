@@ -415,6 +415,7 @@ class EmbeddedBackend:
         self._event_time = event_time
         self._policy = copy.deepcopy(event_time)  # by ``_lock``; its one partition is 0
         self._watermark_ms: int | None = None  # the last one given to the engine; by ``_lock``
+        self._failed_wm: int | None = None  # one the engine did not take: given again; by ``_lock``
         self._event_dedup = EventDedup(event_dedup_window_ms, event_dedup_max_keys)  # by ``_lock``
         self._applied: dict[str, str] = {}  # the rules the engine runs, as JSON; by ``_lock``
         self._rules_lock = threading.Lock()
@@ -546,16 +547,23 @@ class EmbeddedBackend:
         that moves the watermark after each event (``PartitionRuntime.advance_watermark``)."""
         assert self._policy is not None
         wm = self._policy.advance(0, event_ts, now_ms)
+        if wm is None:  # the policy gives each watermark once
+            wm = self._failed_wm
         previous = self._watermark_ms
         if wm is None or (previous is not None and wm <= previous):
             return []
-        self._watermark_ms = wm
         ttl = self._engine.state_ttl_ms
         evict = True
         if ttl is not None and previous is not None:
             part = max(1, ttl // 10)
             evict = wm // part > previous // part
-        return self._engine.on_watermark(wm, evict=evict)
+        try:
+            matches = self._engine.on_watermark(wm, evict=evict)
+        except Exception:
+            self._failed_wm = wm  # given again with the next event or tick
+            raise
+        self._watermark_ms, self._failed_wm = wm, None
+        return matches
 
     def _publish(self, matches: list[Match]) -> None:
         for match in matches:
@@ -892,19 +900,20 @@ class EmbeddedBackend:
             self._event_dedup.seen(seen_id, now_ms)
         for overflow in self._engine.take_overflows():
             self._overflowed(overflow)
+        reason = None
         try:
             self._publish(matches)
         except Exception as exc:  # noqa: BLE001 - one event must not fail the batch
             self._count("ingest_errors")
             log.error("event processing failed: %s", type(exc).__name__)
-            return "event could not be processed"
+            reason = "event could not be processed"
         if self._policy is not None:
-            try:  # after each event, before the next one: the batches do not matter
+            try:  # after each event, also one whose alerts failed: the engine has taken it
                 self._publish(self._advance(ts_ms, now_ms))
             except Exception as exc:  # noqa: BLE001 - the event itself was processed
                 self._count("watermark_errors")
                 log.error("watermark after an event failed: %s", type(exc).__name__)
-        return None
+        return reason
 
     def _overflowed(self, overflow: Overflow) -> None:
         """Report a run dropped at its bound (module doc, Run bounds)."""

@@ -291,6 +291,52 @@ def test_event_time_ignores_the_clock_and_keeps_no_warning(
     assert (alert["rule_id"], alert["ts_ms"]) == ("abs", 1005)
 
 
+def test_a_watermark_that_failed_is_given_again() -> None:
+    """The server takes a watermark as its own only once the engine has taken it: else the absence
+    due at it would wait for a later one."""
+    backend = EmbeddedBackend(
+        clock=ManualClock(START_MS), watermark_interval_ms=NEVER_MS, event_time=EventTimeWatermark()
+    )
+    backend.apply_rule(rule(absence() | {"time_semantics": "event"}))
+    backend.ingest("default", [{"t": "a", "k": 1, "timestamp": 5}])
+    engine = backend._engine
+    real = engine.on_watermark
+    failures = [RuntimeError("once")]
+
+    def fails_once(wm: int, **kw: Any) -> list[Match]:
+        if failures:
+            raise failures.pop()
+        return real(wm, **kw)
+
+    engine.on_watermark = fails_once  # type: ignore[method-assign]
+    backend.ingest("default", [{"t": "c", "k": 2, "timestamp": 1006}])  # watermark 1005: fails
+    assert backend.alerts().query() == [] and backend.info()["watermark_errors"] == 1
+    backend.ingest("default", [{"t": "c", "k": 3, "timestamp": 1006}])  # the same watermark
+    (alert,) = backend.alerts().query()
+    assert (alert["rule_id"], alert["ts_ms"]) == ("abs", 1005)
+
+
+def test_the_watermark_moves_after_an_event_whose_alerts_failed() -> None:
+    backend = EmbeddedBackend(
+        clock=ManualClock(START_MS), watermark_interval_ms=NEVER_MS, event_time=EventTimeWatermark()
+    )
+    backend.apply_rule(rule(absence() | {"time_semantics": "event"}))
+    backend.apply_rule(rule(threshold(op="==", value="c") | {"time_semantics": "event"}))
+    backend.ingest("default", [{"t": "a", "k": 1, "timestamp": 5}])
+    real = backend._publish
+    failures = [RuntimeError("once")]
+
+    def fails_once(matches: list[Match]) -> None:
+        if matches and failures:
+            raise failures.pop()
+        real(matches)
+
+    backend._publish = fails_once  # type: ignore[method-assign]
+    # its own alert is not published; the absence that its watermark (1005) makes due is
+    backend.ingest("default", [{"t": "c", "k": 2, "timestamp": 1006}])
+    assert [alert["rule_id"] for alert in backend.alerts().query()] == ["abs"]
+
+
 # ------------------------------------------------------------------------------------ edges
 @pytest.fixture
 def fake_clock() -> ManualClock:
