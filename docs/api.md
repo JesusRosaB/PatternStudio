@@ -579,7 +579,8 @@ written again or the API restarts.
 `POST /v2/events` takes `{"stream": "default", "events": [...]}`, and `POST /v2/events/{stream}` one
 event as the body. Both answer 202 with
 `{"accepted": n, "rejected": [{"index", "reason"}], "failed": [index], "warnings": [text]}`. **A 202 can contain
-rejections**; always check them.
+rejections**; always check them. A 202 says that the events were taken, not that their alerts are in the alert log:
+in Kafka mode a worker makes them later, and a `GET /v2/alerts` right after the 202 may not list them yet.
 
 - An event's time is its `timestamp` field in epoch milliseconds, else the server's clock. Rules in
   processing time (the default) that keep state (sequences, windows, `all_of`/`any_of`, cooldowns)
@@ -644,6 +645,9 @@ The header `Idempotency-Key` makes a resend safe:
 - The key has 1 to 128 characters of `A-Z a-z 0-9 _ . : -`; anything else (an empty header too) is 422
   `invalid_idempotency_key`, and nothing is stored. Use a new key for each batch, such as a UUID; the answer echoes it
   in `idempotency_key`, which is absent without a key. `POST /v2/events/{stream}` takes it too, for its one event.
+- **The keys of all tokens are one set.** A client that sends a key that another client used within the window
+  makes the events of the other at the same indexes count as repeats, and they are dropped. So keys must be random
+  (a UUID, as the Python client sends), never a counter or a name that two clients could both choose.
 - Each event gets the id `<key>/<index>`, its index in the request (also when events before it were rejected).
   **Send the whole batch again, the same events in the same order, with the same key**, not only `failed`: an event
   whose id was stored counts once, and the others are stored now. A batch stored in part (a timeout after its first
@@ -806,7 +810,8 @@ key fields and it is not empty). A disabled rule needs none.
   topic holds the routes) with `kafka-topics.sh --delete`, while no rule needs them.
 - **Signed routes.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` the route records are signed as the rules are,
   with the config topic as their topic, and at the start signed again as the rules are (after a new key pair).
-- `POST /v2/rules/validate` warns that a rule is routed.
+- `POST /v2/rules/validate` warns that a rule is routed. The web console does not show `routed` yet, nor
+  `upgraded_from`: read them in the answers of the API.
 
 ## Dry-run
 
@@ -908,7 +913,10 @@ find where to begin. It has side effects for alerts whose `ts_ms` is old, such a
 backfill, or an absence that was due long ago: retention by time (`retention.ms` of the alerts topic) can delete them
 sooner than their sending suggests, and a webhook that has not got them yet counts them in `patternstudio_webhook_lost_total`;
 a broker with `log.message.timestamp.before.max.ms` or `log.message.timestamp.after.max.ms` (Kafka 3.6 and later; check the
-defaults of your version) refuses records whose time is further off, and the worker then fails to write the alert. Keep `retention.ms` of the alerts topic well above the oldest `ts_ms` you expect, and leave those two broker
+defaults of your version) refuses records whose time is further off, and the worker then fails to write the alert: it tries
+again and does not go past it. The Kafka 3.8 of the Compose files leaves both unlimited. Kafka 4.0 sets
+`log.message.timestamp.after.max.ms` to one hour by default (KIP-937; not tested here, as Kafka 4 runs only in the nightly
+job), so an alert whose `ts_ms` is more than an hour ahead of the broker's clock would stop its worker there. Keep `retention.ms` of the alerts topic well above the oldest `ts_ms` you expect, and leave those two broker
 settings unlimited for the alerts topic.
 
 An alert has two times, in epoch milliseconds. `ts_ms` is when the match happened, or when an absence was due. `emitted_at_ms` is when the alert
@@ -1124,7 +1132,9 @@ the regexes of a rule may have at most 16000 characters together, these have 160
 
 **Time and memory.** The engine searches a condition once per event. Texts are limited by `MAX_EVENT_STRING_LEN`
 (256 by default) on ingestion and in dry-runs. Each pattern may take 1 MiB in RE2. Compiled patterns are kept for
-the 128 most recent ones, refused ones too (a pattern that a `ref` takes from an event is compiled once). Measured
+the 128 most recent ones, refused ones too (a pattern that a `ref` takes from an event is compiled once). So in the
+worst case, large patterns that `ref` takes from the events, they hold about 128 MiB in each process (API or worker):
+count it in its memory limit. Measured
 on 2027-01-01 on an Intel i7-13620H under Windows, Python 3.12, `google-re2` 1.1.20261208:
 
 | | |

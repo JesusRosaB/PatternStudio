@@ -69,7 +69,7 @@ events count once.
   permissions like the three machines: its first start writes them into `secrets/`, and producers on the host log in
   with `secrets/producer.properties`. `docker-compose.ha.yml` needs two new passwords in the env file,
   `PATTERNSTUDIO_WORKER_EXTRA_PASSWORD` and `PATTERNSTUDIO_ROUTER_PASSWORD`, and runs a router on each machine. Docker
-  Engine 28 or later is required.
+  Engine 28 or later is required; Kafka and `init` check it only when `PATTERNSTUDIO_DOCKER_ENGINE` is passed.
 - **The Python client sends batches of events again by default**, with an `Idempotency-Key` (`retry_events=True`):
   after a timeout, a lost connection, 502, 503 or a 202 with `failed`, the whole batch goes again with the same key.
   `retry_events=False` is the behaviour of 2.1. `IngestError.accepted` counts only what a 202 confirmed. Servers older

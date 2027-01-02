@@ -719,6 +719,8 @@ gets its permissions there. Until then the three machines take their partitions;
 **Going back from here costs the open state once.** 2.1 does not read the snapshots of 3.0: a worker of 2.1 that takes a partition
 logs `... for partition ...: restarting from the committed offset, open runs are lost`, and the sequences and windows that were open
 there are gone, once. To go back before step 3: `ha stop worker` on every machine, then `ha21 up -d --no-deps --scale worker=N worker`.
+Never start a worker of 2.1 while one of 3.0 runs: a worker of 3.0 looks at the group only at its start, so a worker of 2.1 that
+joins later is not refused, and the partitions that it takes lose their open state in the same way.
 
 **3. Every API of 2.1 stops; the APIs of 3.0 start.** `ha21 stop api` on the three machines. Ingestion through the API stops until
 the first API of 3.0 is ready; producers that write to Kafka do not notice. Then, on one machine:

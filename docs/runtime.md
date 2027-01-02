@@ -320,6 +320,9 @@ producer that writes to the events topic itself may set it to any text that is u
   is a `WARNING` in the log, and `/healthz` gives the warning `event_dedup_shedding` ([Is a worker healthy?](#is-a-worker-healthy)).
   In spike V8 (20 000 events/s, a full window, 12 partitions) the seen state of the largest partition was at most 3.9 MB of
   JSON, far below `--max-snapshot-bytes`; batches of fewer than about 60 events at that rate fill the bound.
+  The bound counts keys, not positions: a producer that gives one key to many events with positions that are not
+  consecutive makes a range for each, without a bound (one key with 100 000 such positions took 1.7 MB of JSON). Give each
+  batch its own key, as the API does.
 - A worker of 2.x ignores the header and matches both copies.
 
 ## Checkpoint order
@@ -983,6 +986,11 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
     when the rules do little: 0.83 to 0.88 with 250 light rules (some 38 µs an event), 0.97 to 0.99 with 250 heavier ones (some 700
     µs). Events without an id cost nothing more.
 
+  These rows were measured without a limit of the state (Windows has no container limit, and no `--max-state-bytes` was
+  given). The Compose files give every container a memory limit, so there the estimate of the state is taken at each event
+  and costs 40 to 80 % more engine time in the cases measured below ([The memory limit of the state](#the-memory-limit-of-the-state)).
+  With such a limit these ratios have not been measured yet.
+
   The memory per key is counted with `tracemalloc`, in bytes that Python allocates; the growth of the RSS takes one of two values on
   either side, as the arenas of the allocator fall.
 
@@ -1583,6 +1591,7 @@ that the worker connects again: [When a broker is cut off](#when-a-broker-is-cut
   minute of partitions without an owner it logs a `WARNING`, gives up its partitions as in a rebalance (it saves their state and commits
   their offsets) and joins again with a new consumer. Every worker of the group does so; the first rebalance that gives out every
   partition ends it. Partitions added to a topic are given out within 10 s (`topic.metadata.refresh.interval.ms`), well within the minute.
+  It uses the same question to the group as above: while that question hangs, partitions without an owner are not noticed either.
 
 The worker goes on trying, and answers 200 again when it succeeds. The change to 503 is an `ERROR` in the log
 (`not healthy: ...`), the way back a `WARNING`. What to do about memory and load: [Capacity](#capacity).
