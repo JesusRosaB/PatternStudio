@@ -188,6 +188,15 @@ def human(path: Path, report: Report, content: _Content) -> str:
         lines.append(f"  Fix: {FIXES[name]}")
     if not any(report.values()):
         lines += ["", "Nothing to change: every section is empty."]
+    if content.records and content.rules:
+        lines += [
+            "",
+            (
+                "Step 3 of the upgrade: the first API of 3.0 signs the rules of the config topic "
+                "only with PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once, for that one start "
+                "(docs/high-availability.md, Upgrade from 2.1)."
+            ),
+        ]
     if not content.records:
         lines += [
             "",

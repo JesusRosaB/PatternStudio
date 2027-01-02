@@ -143,7 +143,9 @@ def test_the_export_of_2_1_gives_the_same_report(
     assert report_of(export, capsys) == report_of(store, capsys)
 
 
-def test_the_records_of_a_config_topic(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_records_of_a_config_topic(
+    tmp_path: Path, store: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The config topic of 2.1 as JSON lines, webhooks in plain text: the http:// ones that 3.0
     refuses are listed by host, never with their path or headers."""
     lines = (FIXTURES / "config_records.jsonl").read_text(encoding="utf-8").splitlines()
@@ -164,6 +166,9 @@ def test_the_records_of_a_config_topic(tmp_path: Path, capsys: pytest.CaptureFix
     assert report["broken"] == [{"rule": "r-text", "reason": "invalid_literal"}]
     code, out = run([str(records)], capsys)
     assert code == 1 and "T0PSECRET" not in out and "S3CRET" not in out
+    # the rules of a config topic are signed in step 3 only with the setting of that step
+    assert "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once" in out
+    assert "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED" not in run([str(store)], capsys)[1]
     # the same records as kafka-console-consumer.sh prints them: KEY<TAB>VALUE, a tombstone as
     # the key and "null" (the guide, step 0)
     tabbed = tmp_path / "config-2.1.tsv"
