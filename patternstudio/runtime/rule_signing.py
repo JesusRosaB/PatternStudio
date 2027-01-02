@@ -204,12 +204,15 @@ def load_public_key(path: Path) -> Ed25519PublicKey:
 
 
 class RuleSigner:
-    """What the API signs the records of the rules topic with."""
+    """What the API signs the records of the rules topic with. ``trusted``: public keys of pairs
+    before this one, for a new pair; a record that one of them signed is :meth:`verified`, and the
+    API may sign it again with its own key."""
 
-    def __init__(self, key: Ed25519PrivateKey) -> None:
+    def __init__(self, key: Ed25519PrivateKey, trusted: Iterable[Ed25519PublicKey] = ()) -> None:
         self._key = key
         self._public = {public_key_id(key.public_key()): key.public_key()}
         [self.key_id] = self._public
+        self._trusted = {public_key_id(k): k for k in trusted} | self._public
 
     def headers(
         self, topic: str, key_bytes: bytes | None, value: bytes | None
@@ -223,6 +226,16 @@ class RuleSigner:
         """Whether ``header`` is a signature of the record by this key."""
         try:
             verify_record(self._public, topic, key_bytes, value, header)
+        except SignatureInvalid:
+            return False
+        return True
+
+    def verified(
+        self, topic: str, key_bytes: bytes | None, value: bytes | None, header: bytes | None
+    ) -> bool:
+        """Whether ``header`` is a signature of the record by this key or a trusted one."""
+        try:
+            verify_record(self._trusted, topic, key_bytes, value, header)
         except SignatureInvalid:
             return False
         return True

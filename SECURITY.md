@@ -53,7 +53,16 @@ From 2.1, see [Upgrade from 2.1](docs/high-availability.md#upgrade-from-21); fro
   both compose files, run only rules with a valid signature ([Signed rules](docs/high-availability.md#signed-rules)).
   A worker without the public key trusts the rules topic: whoever can write to it skips the checks of the API, and the
   start log says so. A signed record written again later, an older one for instance, is valid again; the `["meta"]`
-  record of the config topic is not signed.
+  record of the config topic is not signed. The records of rules in the config topic are not signed either, so an API
+  never signs a rule only because the config topic holds it: a rule that someone wrote there with the Kafka password of
+  the APIs, without `rules-signing.key`, stays unsigned and runs on no worker with the public key, and the start log of the
+  APIs names it in an error. One exception: while no record of the rules topic carries any signature (the first start
+  after 2.1, or a new rules topic), an API signs every rule of the config topic once. So the Kafka password of the APIs
+  must be kept as carefully as the key: with it, someone who can also wait for the compaction of the rules topic after
+  deleting every rule in it could reach that state.
+- Whoever may use Docker on one of the three machines of `docker-compose.ha.yml` holds every secret of the cluster:
+  `docker inspect` shows the environment of each container, and the one of Kafka holds the password of every Kafka user,
+  the one of the API every API token and the Kafka password of the APIs. Give the group `docker` to nobody else.
 - The URL, the headers and the signing secrets of each webhook are stored encrypted with AES-256-GCM, in the config topic
   and in the SQLite file, with the key of `PATTERNSTUDIO_API_SECRET_KEY_FILE` (one server without it: `FILE.key` next to
   the database). Whoever has the key file and the data has the secrets: keep the key out of the backups of the data. TLS

@@ -101,8 +101,10 @@ must be stopped; the old key is ``FILE.key`` or in those variables. Then start t
 
 **Signed rules.** With ``PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE`` (an Ed25519 private key in PEM)
 every record of the rules topic is signed (:mod:`patternstudio.runtime.rule_signing`), and at the
-start the rules whose records are not signed with it are written again; a file that holds no such
-key is exit code 2. Without it the log warns at the start that the records are not signed.
+start the rules whose records are signed with the key before it
+(``PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE``) are written again, signed
+(:mod:`patternstudio.api.config_repair`); a file that holds no such key is exit code 2. Without
+it the log warns at the start that the records are not signed.
 
 **Before an upgrade.** ``upgrade-check FILE [--json]`` reads a SQLite file of 2.x (a database, or
 what ``export-db`` wrote) or the records of a config topic, one JSON object ``{"key", "value"}``
@@ -636,20 +638,35 @@ def secret_box(settings: Settings) -> SecretBox:
 
 
 RULES_KEY_VARIABLE = "PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"
+RULES_PREVIOUS_VARIABLE = "PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE"
 
 
 def rule_signer(settings: Settings) -> RuleSigner | None:
     """What signs the records of the rules topic (R19); ``None`` without a key file. Raises
     ``ValueError`` naming the file, never a byte of it."""
     if not settings.rules_signing_key_file:
+        if settings.rules_previous_public_key_file:
+            raise ValueError(f"{RULES_PREVIOUS_VARIABLE} needs {RULES_KEY_VARIABLE}")
         return None
-    from patternstudio.runtime.rule_signing import KeyFileError, RuleSigner, load_private_key
+    from patternstudio.runtime.rule_signing import (
+        KeyFileError,
+        RuleSigner,
+        load_private_key,
+        load_public_key,
+    )
 
     path = Path(settings.rules_signing_key_file)
     try:
-        signer = RuleSigner(load_private_key(path))
+        private = load_private_key(path)
     except KeyFileError as exc:
         raise ValueError(f"{RULES_KEY_VARIABLE}: {exc}") from None
+    trusted = []
+    if settings.rules_previous_public_key_file:
+        try:
+            trusted.append(load_public_key(Path(settings.rules_previous_public_key_file)))
+        except KeyFileError as exc:
+            raise ValueError(f"{RULES_PREVIOUS_VARIABLE}: {exc}") from None
+    signer = RuleSigner(private, trusted)
     try:
         mode = path.stat().st_mode
     except OSError:

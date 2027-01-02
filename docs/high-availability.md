@@ -1072,8 +1072,17 @@ deletion stays for `delete.retention.ms` (one day) after that.
 A worker started without `--rules-public-key` runs every record, and says once at its start `rules are not verified`.
 
 **Each start of an API** compares the rules topic with the config topic, and writes again, signed and as `ir_version` 3, every rule
-whose record is not signed with its key. Its log counts them: `rules topic 'patternstudio.rules' holds records that are not signed
-with the key ...; they are written again, signed`. An API without the key file signs nothing, and warns at its start.
+whose record is equal to what the config topic says and signed with a key that it trusts, but not with its own: the key before
+(`PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE`, see "A new key pair"). Its log counts them: `rules topic 'patternstudio.rules'
+holds records that are not signed with the key ...; they are written again, signed`. It does the same with the routes of the config
+topic, which routers and workers check with the same public keys. **The config topic itself is not signed**, so an API never signs a
+rule only because the config topic holds it: whoever has the Kafka password of the APIs but not `rules-signing.key` can write a
+rule into both topics, and no worker with the public key runs it, before or after the next start of an API, whose log says
+`... they are NOT signed, and workers with the public key do not run them` with the ids. Change or delete such rules through an API.
+One exception: while no record of the rules topic carries any signature (the first start of 3.0 after 2.1, or a new rules topic),
+the API signs every rule of the config topic once, and says so: `no record of rules topic ... is signed: this instance signs every
+rule`. A deletion or a switched-off rule is signed in any case: it can only stop a rule. An API without the key file signs nothing,
+and warns at its start.
 
 **From 2.1.** The rules that 2.1 wrote are not signed, and a worker with the public key would skip all of them. So the workers of
 3.0 start without `--rules-public-key` (step 2 of [Upgrade from 2.1](#upgrade-from-21), with `upgrade.yml`), the first API of 3.0
@@ -1085,20 +1094,25 @@ delete it before (`upgrade-check`, step 0).
 
 **Losing the private key.** The workers go on with the rules that they have, and keep checking them with the public key; an API
 without the key file signs nothing and warns at its start, so a rule changed through it runs on no worker. Nothing can sign with
-the lost key again. Make a new pair, install the private key on the three machines and the public one on every machine with
-workers, and restart the APIs, then the workers, one machine after the other: each API writes every rule again, signed with the new
-key, at its start (above), and a worker that has only the new public key skips the records of the old one, which compaction removes.
-If the private key may have been seen by others rather than lost, follow "A new key pair" below at once.
+the lost key again, but its public key still checks what it signed. Make a new pair, install the private key on the three
+machines and the public one on every machine with workers and routers, keep the old public key next to the new private key for
+the APIs, and restart the APIs with both (step 3 of "A new key pair"), then the workers and routers, one machine after the other:
+each API writes every rule and route again, signed with the new key, at its start (above), and a worker that has only the new
+public key skips the records of the old one, which compaction removes. If the private key may have been seen by others rather than
+lost, follow "A new key pair" below at once.
 
 **A new key pair**, without stopping:
 
 1. Make the new pair and install it next to the old one, for instance as `rules-signing.next.key` and `rules-signing.next.pub`.
-2. Give every worker both public keys, one after the other: a second `--rules-public-key` and a bind mount of the new public
-   key, in a Compose file of your own that extends the services `worker` and `worker-extra`.
-3. Give the APIs the new private key, one after the other. Each one writes every rule again at its start, signed with the new key.
-   While both keys run, the workers take the records of either.
+2. Give every worker and every router both public keys, one after the other: a second `--rules-public-key` and a bind mount of
+   the new public key, in a Compose file of your own that extends the services `worker`, `worker-extra` and `router`. The routers
+   check the routes with them.
+3. Give the APIs the new private key and, as `PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE`, the old public key, one after
+   the other (a bind mount of both in a Compose file of your own that extends the service `api`). Each one writes every rule and
+   every route again at its start, signed with the new key. Without the old public key it signs none of them, and its log says
+   so with an error. While both keys run, the workers and routers take the records of either.
 4. Once every API runs with the new key, replace `rules-signing.pub` with the new public key everywhere and restart the workers
-   with one key again.
+   and routers with one key again. The APIs may drop the old public key at their next start.
 
 If the private key may have been seen by others, do this at once: until the workers drop the old public key, a record signed with
 it still runs.

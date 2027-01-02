@@ -212,8 +212,11 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
 - **Signed rules.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` (an Ed25519 private key in PEM, mode 600, the same
   file on every instance) the API signs every record that it writes into the rules topic, with or without
   `--config-topic`; workers with `--rules-public-key` run only those. At the start an instance writes again, signed and
-  as `ir_version` 3, every rule whose record in the rules topic is not signed with its key (the first start of 3.0, or
-  after a new key). Without the variable the records are not signed and the log says so at the start. The key
+  as `ir_version` 3, every rule whose record in the rules topic is not signed with its key but with the key before it,
+  `PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE` (a public key in PEM, for a new pair), and every rule once while no
+  record of the rules topic is signed at all (the first start of 3.0). A rule that only the config topic vouches for is
+  never signed: the log names it in an error. Without the variable the records are not signed and the log says so at
+  the start. The key
   pair, the rotation and what the workers do: [Signed rules](high-availability.md#signed-rules).
 - **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
   writes them into the topic, and they cannot be changed afterwards, with [one exception](#from-one-stream-to-a-shared-topic). One with other settings ends with code 1, and
@@ -792,7 +795,7 @@ key fields and it is not empty). A disabled rule needs none.
 - **Routed topics are never deleted** by the API, also when their route is gone. An instance asks for a topic once:
   one deleted by hand while it runs is made again only after a restart of that instance.
 - **Signed routes.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` the route records are signed as the rules are,
-  with the config topic as their topic.
+  with the config topic as their topic, and at the start signed again as the rules are (after a new key pair).
 - `POST /v2/rules/validate` warns that a rule is routed.
 
 ## Dry-run

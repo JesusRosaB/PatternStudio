@@ -15,9 +15,15 @@ that this release refuses, the record holds the document as it is stored: each w
 whether it can run it. A rule whose own record in the config topic cannot be read is left alone.
 
 **Signed records (R19).** With a writer that signs, a record is right only if it is signed with the
-key of this instance. At the start every other one is written again, signed and in the format of
-this release (``ir_version`` 3): so the first instance of 3.0 signs the rules that 2.1 wrote, and an
-instance with a new key the rules of the old one. They are counted apart from foreign records.
+key of this instance. The config topic is not signed, so what it holds is not proof enough to sign
+a rule (security review of 3.0, I1): a rule that would run is signed again, in the format of this
+release (``ir_version`` 3), only in place of a record that the config topic names, equal to it,
+and signed with a trusted key: this instance's or the one before it
+(``PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE``, for a new pair). Any other is left as it is,
+and named in an error. One exception: while no record of the rules topic carries a signature at
+all (2.1 signed nothing; a new rules topic), every rule is signed, so the first instance of 3.0
+signs the rules that 2.1 wrote. Route records are signed again in the same way
+(:func:`_resign_routes`). They are counted apart from foreign records.
 
 **What is compared must be of the same time.** The rules topic is read after the state was noted
 (``known``); a rule that was changed since then is skipped, as that change wrote both topics.
@@ -377,11 +383,15 @@ def _some(ids: Sequence[str]) -> str:
 class RepairReport:
     """Rule ids. ``published``: a record was written, for a rule that is off or gone a tombstone.
     ``foreign``: the record that was there did not come through the config topic. ``unsigned``: it
-    did, but it was not signed with the key of this instance (R19)."""
+    did, but it was not signed with the key of this instance (R19). ``untrusted``: rules that would
+    run and whose record no trusted key signed: they were not signed (security review of 3.0, I1).
+    ``routes``: routed topics whose route records were signed again."""
 
     published: list[str]
     foreign: list[str]
     unsigned: list[str] = dataclasses.field(default_factory=list)
+    untrusted: list[str] = dataclasses.field(default_factory=list)
+    routes: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -412,9 +422,33 @@ def repair(
     known = state.rule_stamps() if known is None else known
     signer = writer.signer
     signed: Callable[[str, int, bytes | None], bool] | None = None
+    trusted: Callable[[str, int, bytes | None], bool] | None = None
+    first = False
     if signer is not None and signatures is not None:
         signed = partial(_signed, signer, writer.rules_topic, signatures)
-    fixes, foreign, unsigned = _compare(state, newest_rules, known, end, signed)
+        # 2.1 signed nothing, and neither did an API without a key: the first start with a key
+        # signs what the config topic holds. Once a record carries a signature, only records that
+        # a trusted key signed are signed again
+        first = all(header is None for _, header in signatures.values())
+        if not first:
+            trusted = partial(_trusted, signer, writer.rules_topic, signatures)
+    fixes, foreign, unsigned, untrusted = _compare(state, newest_rules, known, end, signed, trusted)
+    if first and fixes:
+        log.warning(
+            "no record of rules topic %r is signed: this instance signs every rule of config topic "
+            "%r (once: at the first start with %s after 2.1, or with a new rules topic)",
+            *(writer.rules_topic, writer.config_topic, "PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"),
+        )
+    if untrusted:
+        log.error(
+            "config topic %r holds rules whose records in rules topic %r are not signed with a "
+            "key that this instance trusts; they are NOT signed, and workers with the public key "
+            "do not run them (%d): %s. Something without the key wrote them, or the key was "
+            "changed: "
+            "give the public key before it in PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE, "
+            "or change or delete the rules through an API with the key",
+            *(writer.config_topic, writer.rules_topic, len(untrusted), _some(untrusted)),
+        )
     if unsigned:
         log.warning(
             "rules topic %r holds records that are not signed with the key %s of this instance; "
@@ -446,7 +480,69 @@ def repair(
             "(%d): %s",
             *(writer.rules_topic, len(published), _some(published)),
         )
-    return RepairReport(published, foreign, unsigned)
+    routes = _resign_routes(writer, state, until, first) if signer is not None else []
+    return RepairReport(published, foreign, unsigned, untrusted, routes)
+
+
+def _resign_routes(
+    writer: ConfigWriter, state: ConfigState, until: float, first: bool
+) -> list[str]:
+    """Sign again every route record that is not signed with the key of the writer, but with a
+    trusted one (with every one at the first start with a key, as the rules): the routers and the
+    workers check routes with the same public keys as rules. One transaction. The routed topics."""
+    signer = writer.signer
+    assert signer is not None
+    topic = writer.config_topic
+    again: dict[str, Any] = {}
+    refused: list[str] = []
+    for routed, (key, value, header) in state.route_records().items():
+        if signer.signed(topic, key, value, header):
+            continue
+        if first or signer.verified(topic, key, value, header):
+            again[routed] = state.routes.get(routed)
+        else:
+            refused.append(routed)
+    if refused:
+        log.error(
+            "config topic %r holds routes that are not signed with a key that this instance "
+            "trusts; they are NOT signed, and routers and workers with the public key do not use "
+            "them (%d): %s",
+            *(topic, len(refused), _some(refused)),
+        )
+    if not again:
+        return []
+
+    def work(now: ConfigState, operation: str) -> tuple[list[str], Draft | None]:
+        check_no_import(topic, now)
+        routes = now.routes  # a route that changed since was signed by its change
+        records: list[tuple[Key, Any]] = [
+            (("route", t), r) for t, r in again.items() if r is not None and routes.get(t) == r
+        ]
+        draft = Draft([], lambda _: records) if records else None
+        return [str(key[1]) for key, _ in records], draft
+
+    written = _persist(writer, work, until)
+    if written:
+        log.warning(
+            "config topic %r held routes that were not signed with the key %s of this instance; "
+            "they are written again, signed (%d): %s",
+            *(topic, signer.key_id, len(written), _some(written)),
+        )
+    return written
+
+
+def _trusted(
+    signer: RuleSigner,
+    topic: str,
+    signatures: Signatures,
+    rule_id: str,
+    offset: int,
+    value: bytes | None,
+) -> bool:
+    """Whether the record of ``rule_id`` at ``offset`` is signed with a key that ``signer``
+    trusts: its own, or one before it."""
+    at, header = signatures.get(rule_id, (None, None))
+    return at == offset and signer.verified(topic, rule_id.encode(), value, header)
 
 
 def _signed(
@@ -468,12 +564,17 @@ def _compare(
     known: Mapping[str, RuleStamp],
     end: int | None,
     signed: Callable[[str, int, bytes | None], bool] | None = None,
-) -> tuple[list[_Fix], list[str], list[str]]:
+    trusted: Callable[[str, int, bytes | None], bool] | None = None,
+) -> tuple[list[_Fix], list[str], list[str], list[str]]:
+    """With ``trusted``, a rule that would run is written only in place of a record that
+    ``trusted`` accepts: one that the config topic names, equal to it. A tombstone can only stop a
+    rule, and is written as before."""
     now = state.rule_stamps()
     broken = {str(key[1]) for key in state.broken if key[0] == "rule"}
     fixes: list[_Fix] = []
     foreign: list[str] = []
     unsigned: list[str] = []
+    untrusted: list[str] = []
     for rule_id in sorted((now.keys() | newest_rules.keys()) - broken):
         stamp = now.get(rule_id)
         if stamp != known.get(rule_id):
@@ -489,6 +590,7 @@ def _compare(
             continue
         value, refused = _record_of(head)
         named = at == head.rules_offset
+        verified = False
         if at is None:
             right = value is None or (refused and named)  # named: it was never published
         else:
@@ -497,11 +599,16 @@ def _compare(
                 foreign.append(rule_id)
             elif signed is not None and not signed(rule_id, at, found):
                 right = False
-                unsigned.append(rule_id)
+                verified = trusted is not None and trusted(rule_id, at, found)
+                if trusted is None or verified:
+                    unsigned.append(rule_id)
         old_topic = end is not None and head.rules_offset is not None and head.rules_offset >= end
         if not right or old_topic:
+            if value is not None and trusted is not None and not verified:
+                untrusted.append(rule_id)
+                continue
             fixes.append(_Fix(rule_id, head, value))
-    return fixes, foreign, unsigned
+    return fixes, foreign, unsigned, untrusted
 
 
 def _record_of(head: RuleHead) -> tuple[bytes | None, bool]:

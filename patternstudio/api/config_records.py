@@ -55,6 +55,7 @@ from patternstudio.api.store import (
 from patternstudio.api.streams import StreamSchema
 from patternstudio.ir.models import Rule
 from patternstudio.runtime.contracts import Headers
+from patternstudio.runtime.rule_signing import HEADER as SIGNATURE_HEADER
 from patternstudio.runtime.topics import split_streams
 from patternstudio.runtime.webhook_signing import ROTATION_OVERLAP_MS, active_secrets
 
@@ -545,6 +546,8 @@ class ConfigState:
         self._plain: set[str] = set()  # webhooks whose records hold their secrets in plain text
         self._streams: dict[str, StreamSchema] = {}
         self._routes: dict[str, Route] = {}
+        # routed topic to the key, the value and the signature of its newest record
+        self._route_records: dict[str, tuple[bytes, bytes | None, bytes | None]] = {}
         self._broken: set[Key] = set()
         self._operations: dict[str, None] = {}  # an ordered set, oldest first
         self._unknown = 0
@@ -612,7 +615,8 @@ class ConfigState:
             self._position = max(self._position, position)
 
     def apply(self, offset: int, key: bytes, value: bytes | None, headers: Headers = ()) -> None:
-        """``headers`` are not used: the records of this topic are not signed."""
+        """Of ``headers`` only the signature of a route record is kept (:meth:`route_records`):
+        the other records of this topic are not signed."""
         found: Key | None = None
         decoded: Any = None
         error: ConfigRecordError | None = None
@@ -642,6 +646,13 @@ class ConfigState:
             if found[0] == "webhook":
                 plain = decoded is not None and value is not None and not _sealed(value)
                 (self._plain.add if plain else self._plain.discard)(str(found[1]))
+            if found[0] == "route":
+                signatures = [v for name, v in headers if name == SIGNATURE_HEADER]
+                if decoded is None:
+                    self._route_records.pop(str(found[1]), None)
+                else:
+                    one = signatures[0] if len(signatures) == 1 else None
+                    self._route_records[str(found[1])] = (key, value, one)
             self._put(offset, found, decoded)
 
     def _put(self, offset: int, key: Key, value: Any) -> None:
@@ -676,6 +687,12 @@ class ConfigState:
         """By routed topic (:func:`routed_topic`); one that cannot be read is in :attr:`broken`."""
         with self._lock:
             return dict(sorted(self._routes.items()))
+
+    def route_records(self) -> dict[str, tuple[bytes, bytes | None, bytes | None]]:
+        """By routed topic, the record of each route of :attr:`routes` as it was read: its key,
+        its value and its signature (``None``: none, or several), for the repair (R19)."""
+        with self._lock:
+            return {t: self._route_records[t] for t in self._routes if t in self._route_records}
 
     def rule(self, rule_id: str) -> RuleHead | None:
         """A copy; ``None`` also for a rule in :attr:`broken`."""

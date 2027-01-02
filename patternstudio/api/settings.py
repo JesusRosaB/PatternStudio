@@ -119,6 +119,9 @@ class Settings:
     # R19: the Ed25519 private key (PEM) that signs every record of the rules topic; workers with
     # --rules-public-key run only signed ones
     rules_signing_key_file: str = ""
+    # for a new pair: the public key (PEM) of the pair before; the records that it signed are
+    # signed again at the start, and no other record of a rule (docs "Signed rules")
+    rules_previous_public_key_file: str = ""
     cors_origins: tuple[str, ...] = ()
     allow_private_webhooks: bool = False  # let webhooks reach loopback and private addresses
     # True: webhooks go through http_proxy/https_proxy of the environment. This weakens the
@@ -332,6 +335,9 @@ class Settings:
             secret_key_file=env.get(p + "SECRET_KEY_FILE", "").strip(),
             previous_secret_key_file=env.get(p + "PREVIOUS_SECRET_KEY_FILE", "").strip(),
             rules_signing_key_file=env.get(p + "RULES_SIGNING_KEY_FILE", "").strip(),
+            rules_previous_public_key_file=env.get(
+                p + "RULES_PREVIOUS_PUBLIC_KEY_FILE", ""
+            ).strip(),
             cors_origins=_csv(env.get(p + "CORS", "")),
             allow_private_webhooks=flag("ALLOW_PRIVATE_WEBHOOKS"),
             webhook_use_env_proxy=flag("WEBHOOK_USE_ENV_PROXY"),

@@ -44,7 +44,7 @@ from patternstudio.runtime.rule_signing import (
 )
 
 from .conftest import TOKEN
-from .kafka_changes import CONFIG, META, Cluster, Instance
+from .kafka_changes import CONFIG, META, Cluster, Instance, replica
 from .live_rules import rule, threshold
 from .test_config_store import Overtaken
 from .test_startup import Instances, eventually
@@ -317,6 +317,51 @@ def test_route_records_are_signed(cluster: Cluster) -> None:
             with pytest.raises(SignatureInvalid):
                 verify_record(public, CONFIG, entry.key, entry.value, None)
     assert routes == 2  # the route and its tombstone
+
+
+def _newest_route(cluster: Cluster, topic: str) -> tuple[bytes, bytes | None, bytes | None]:
+    found = None
+    for _, entry in cluster.log.committed_entries(cluster.log.topics[CONFIG].logs[0]):
+        if (
+            entry.key is not None
+            and entry.marker is None
+            and json.loads(entry.key)
+            == [
+                "route",
+                topic,
+            ]
+        ):
+            found = (entry.key, entry.value, dict(entry.headers or ()).get(HEADER))
+    assert found is not None
+    return found
+
+
+def test_a_new_key_signs_the_routes_again(cluster: Cluster) -> None:
+    """A new pair of keys (docs/high-availability.md, "A new key pair"): the start of an API with
+    the new key and the public key before signs the routes again too, so a router or a worker that
+    has only the new public key still finds the route (review of 3.0, I1)."""
+    old, new = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    _with_meta(cluster.instance(signer=RuleSigner(old))).do(create(join("a")))
+    made = replica(cluster.log, signer=RuleSigner(new, trusted=[old.public_key()]))
+    made.start()
+    made.stop()
+    only_new = {public_key_id(new.public_key()): new.public_key()}
+    key, value, header = _newest_route(cluster, "patternstudio.routed.k")
+    verify_record(only_new, CONFIG, key, value, header)
+    assert json.loads(value or b"null")["rules"] == ["a"]
+
+
+def test_a_route_written_without_the_key_is_not_signed_later(cluster: Cluster) -> None:
+    key = Ed25519PrivateKey.generate()
+    _with_meta(cluster.instance(signer=RuleSigner(key))).do(create(join("a")))
+    cluster.instance().do(create(keyed("b", "user_id")))  # the password, not the key
+    made = replica(cluster.log, signer=RuleSigner(key))
+    made.start()
+    made.stop()
+    public = {public_key_id(key.public_key()): key.public_key()}
+    verify_record(public, CONFIG, *_newest_route(cluster, "patternstudio.routed.k"))
+    with pytest.raises(SignatureInvalid):
+        verify_record(public, CONFIG, *_newest_route(cluster, "patternstudio.routed.user_id"))
 
 
 # ------------------------------------------------------------------------------------ the API

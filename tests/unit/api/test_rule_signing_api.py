@@ -98,12 +98,68 @@ def test_head_rules_republished_signed(
     assert cluster_2_1.log.end_of(RULES) == end
 
 
+def _start(cluster: Cluster, signer: RuleSigner | None) -> set[str]:
+    """One start of an instance; the ids of its rules."""
+    made = replica(cluster.log, signer=signer)
+    made.start()
+    heads = set(made.state.rule_stamps())
+    made.stop()
+    return heads
+
+
+def test_a_rule_written_without_the_key_is_not_signed_later(
+    cluster_2_1: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Whoever holds the Kafka password of the APIs but not the key writes a rule into both topics,
+    as an API without the key would: the next start of an API does not sign it (security review
+    of 3.0, I1), and names it in an error."""
+    _start(cluster_2_1, SIGNER)  # the upgrade from 2.1: signs every rule once
+    intruder = cluster_2_1.instance()
+    intruder.do(lambda change: change.rules.create(rule(threshold("evil"))))
+    intruder.do(lambda change: change.rules.replace(rule(threshold("r-seq"))))
+    end = cluster_2_1.log.end_of(RULES)
+    with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
+        _start(cluster_2_1, SIGNER)
+    after = _newest(cluster_2_1)
+    assert not _signed("evil", after["evil"]) and not _signed("r-seq", after["r-seq"])
+    assert cluster_2_1.log.end_of(RULES) == end
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("evil" in m and "r-seq" in m for m in errors), errors
+
+
+def test_a_foreign_record_of_a_rule_written_without_the_key_is_not_replaced_signed(
+    cluster_2_1: Cluster,
+) -> None:
+    """The same, with another record of the rule after the one that the config topic names."""
+    _start(cluster_2_1, SIGNER)
+    intruder = cluster_2_1.instance()
+    intruder.do(lambda change: change.rules.create(rule(threshold("evil"))))
+    cluster_2_1.log.append(RULES, b"evil", json.dumps(threshold("evil")).encode())
+    end = cluster_2_1.log.end_of(RULES)
+    _start(cluster_2_1, SIGNER)
+    assert cluster_2_1.log.end_of(RULES) == end
+    assert not _signed("evil", _newest(cluster_2_1)["evil"])
+
+
+def test_a_new_key_without_the_old_public_key_signs_nothing(
+    cluster_2_1: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    _start(cluster_2_1, SIGNER)
+    end = cluster_2_1.log.end_of(RULES)
+    with caplog.at_level(logging.ERROR, logger="patternstudio.api"):
+        _start(cluster_2_1, RuleSigner(Ed25519PrivateKey.generate()))
+    log = cluster_2_1.log.topics[RULES].logs[0]
+    written = [e for at, e in cluster_2_1.log.committed_entries(log) if at >= end and e.key]
+    assert all(e.value is None for e in written)  # only tombstones: they stop rules, if anything
+    assert "PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE" in caplog.text
+
+
 def test_a_new_key_signs_the_rules_again(cluster_2_1: Cluster) -> None:
     first = replica(cluster_2_1.log, signer=SIGNER)
     first.start()
     first.stop()
     end = cluster_2_1.log.end_of(RULES)
-    other = RuleSigner(Ed25519PrivateKey.generate())
+    other = RuleSigner(Ed25519PrivateKey.generate(), trusted=[KEY.public_key()])
     second = replica(cluster_2_1.log, signer=other)
     second.start()
     heads = set(second.state.rule_stamps())
@@ -174,3 +230,23 @@ def test_the_signing_key_of_the_settings(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE") as caught:
         rule_signer(Settings(rules_signing_key_file=str(public)))
     assert "holds no private key" in str(caught.value) and "BEGIN" not in str(caught.value)
+    # the public key of the pair before, for a new pair: its records are signed again
+    old = Ed25519PrivateKey.generate()
+    record = (RULES, b"r", b"{}")
+    header = RuleSigner(old).headers(*record)[0][1]
+    assert not signer.verified(*record, header)
+    previous = tmp_path / "rules-signing.old.pub"
+    previous.write_bytes(
+        old.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    variable = "PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE"
+    env = {"PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE": file, variable: str(previous)}
+    both = rule_signer(Settings.from_env(env))
+    assert both is not None and both.key_id == SIGNER.key_id
+    assert both.verified(*record, header) and not both.signed(*record, header)
+    with pytest.raises(ValueError, match=variable):
+        rule_signer(Settings.from_env(env | {variable: file}))  # a private key
+    with pytest.raises(ValueError, match=variable):
+        rule_signer(Settings.from_env({variable: str(previous)}))  # without a key to sign

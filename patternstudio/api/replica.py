@@ -291,7 +291,8 @@ class Replica:
             timeout_s=limit,
             signatures=signatures,
         )
-        self._foreign.add(len(report.foreign))
+        # a rule that was not signed, as no trusted key had: counted with the foreign ones
+        self._foreign.add(len(set(report.foreign) | set(report.untrusted)))
 
     def _settle_after_import(self) -> None:
         if not self._settle_later or self._gave_up or self.importing:

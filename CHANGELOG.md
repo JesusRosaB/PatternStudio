@@ -57,7 +57,10 @@ events count once.
   `PATTERNSTUDIO_API_SECRET_KEY_FILE` (exit code 2 without it); the first instance of 3.0 moves the config topic to
   format 2, which instances of 2.1 refuse. One server without the variable makes `FILE.key` next to its database.
 - **Workers verify the signatures of rules** when they are given `--rules-public-key`, as in both Compose files, which
-  also need the key pair (`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` for the APIs).
+  also need the key pair (`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` for the APIs). At its start an API signs again
+  only rules and routes whose records a trusted key signed: its own, or for a new pair the one before it
+  (`PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE`); it never signs a rule that only the config topic vouches for,
+  except once, while nothing in the rules topic is signed (the first start after 2.1).
 - **Metrics and health of the workers need a token beyond loopback.** A worker with `--metrics-host` other than
   loopback needs `--metrics-token-file`, or `--metrics-insecure`. `/healthz` answers JSON, `{"status": ...}`, and its
   `reasons` and `warnings` only to a client with the token.
