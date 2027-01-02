@@ -32,6 +32,7 @@ person.
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import datetime
 import io
@@ -67,6 +68,9 @@ MODELS = {
 PREFIX = "ps3-lab-"
 PROJECT = PREFIX + "ha"  # the Compose project of the cluster (the guides name it patternstudio-ha)
 TRAFFIC = PREFIX + "traffic"
+RECEIVER = PREFIX + "receiver"  # of the webhooks, on node1
+RECEIVER_PORT = 18080
+RECEIVER_HEADER, RECEIVER_SECRET = "X-Lab", "header-secret-of-the-lab"
 IMAGE_RUNTIME = PREFIX + "runtime"
 IMAGE_API = PREFIX + "api"
 LABEL = "ps3-lab=1"
@@ -253,7 +257,7 @@ def _prelude(version: str) -> str:
 B="{BASE}"; E="{ETC}"
 shopt -s expand_aliases
 alias ha21='{compose.format("2.1")}'
-alias ha='{compose.format("3.0")}'
+alias ha='{compose.format(version)}'  # the guide of that version calls its own file ha
 K=$(sed -n 's/^x-kafka-image: &kafka-image //p' "$B/{version}/docker-compose.ha.yml")
 as_root() {{ docker run --rm --user 0 -v "$1:/d" --entrypoint sh "$K" -c "$2"; }}
 set -a; . "$E/node.env"; set +a
@@ -274,6 +278,11 @@ services:
     ports: !override
       - "${PATTERNSTUDIO_BIND_ADDRESS:?}:9094:9094"
       - "${PATTERNSTUDIO_BIND_ADDRESS:?}:19093:19093"
+  # the receiver of the webhooks is on node1, with http:// (as in test_upgrade_from_2_1.py)
+  api:
+    environment:
+      PATTERNSTUDIO_API_ALLOW_PRIVATE_WEBHOOKS: "1"
+      PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP: "true"
 """
 
 _WAIT_HEALTHY = f"""
@@ -501,8 +510,9 @@ class Programme:
 
     def check_sharedkeys(self, commit: str, **_: Any) -> bool:
         image = f"{IMAGE_RUNTIME}:{self._tag(commit)}"
-        command = "python scripts/lab/board/shared_keys.py"
-        answers = self.each(NODES, lambda n: self.shell(n, self._in_image(image, command), 1800.0))
+        tool = (BOARD / "shared_keys.py").read_bytes()
+        script = self._in_image(image, "python -", "-i")
+        answers = self.each(NODES, lambda n: self.shell(n, script, 1800.0, tool))
         self.record(
             "sharedkeys", {n: self._values(r.out) | {"code": r.code} for n, r in answers.items()}
         )
@@ -512,24 +522,32 @@ class Programme:
         """The default bound in a container of 512 MB, a save of one partition at that bound and
         at the bound the docs advise for one partition (195 MB), and the RSS data point."""
         image = f"{IMAGE_RUNTIME}:{self._tag(commit)}"
-        save = "python scripts/lab/board/state_save.py"
-        estimate = "python tests/benchmarks/memory_estimate_bench.py --keys 100000 --json"
+        save = "python -"
+        estimate = (
+            "pip install -q --disable-pip-version-check --target /bench/pylib psutil && "
+            "PYTHONPATH=/src:/bench/pylib python tests/benchmarks/memory_estimate_bench.py --keys 100000 --json"
+        )
 
         def one(node: str) -> dict[str, Any]:
             out: dict[str, Any] = {}
+            text = []
             for name, bound in (("default", "default"), ("advised_195MB", str(195 * 2**20))):
                 result = self.shell(
                     node,
-                    self._in_image(image, f"{save} {bound}", "--memory 512m --memory-swap 512m"),
+                    self._in_image(image, f"{save} {bound}", "-i --memory 512m --memory-swap 512m"),
                     1800.0,
+                    (BOARD / "state_save.py").read_bytes(),
                 )
+                text.append(f"--- {name}: exit {result.code}\n{result.out}")
                 out[name] = self._values(result.out) | {
                     "code": result.code,
                     "killed": result.code == 137,
                 }
             result = self.shell(node, self._in_image(image, estimate), 1800.0)
+            text.append(f"--- estimate: exit {result.code}\n{result.out}")
             line = next((x for x in result.out.splitlines() if x.startswith("{")), "{}")
             out["estimate_100k"] = json.loads(line) | {"code": result.code}
+            self.keep(f"state-{node}.txt", "\n".join(text))
             return out
 
         self.record("state", self.each(NODES, one))
@@ -750,6 +768,8 @@ $B/venv30/bin/python tests/benchmarks/compare_2_1.py --oracle-python $B/venv21/b
                 ),
             ),
             Step("try", ("node1",), self._try_21, parallel=False),
+            Step("rules", ("node1",), self._rules_21, parallel=False),
+            Step("hooks", ("node1",), self._hooks_21, parallel=False),
             Step("traffic", ("node1",), self._traffic_21, parallel=False),
         ]
         return steps
@@ -783,67 +803,103 @@ $B/venv30/bin/python tests/benchmarks/compare_2_1.py --oracle-python $B/venv21/b
         self.record("install-try", {"node2": self._values(result.out) | {"code": result.code}})
         return result
 
-    def _traffic_21(self, _: str) -> Result:
-        """Rules of three kinds and a webhook through the API of 2.1, then 10 events a second
-        into Kafka as a producer (the user ``producer``), from node1, for the rest of the run."""
+    def _rules_21(self, _: str) -> Result:
+        """Rules of three kinds through the API of 2.1; when they began goes to the judge."""
         posts = "".join(
             f'curl -X POST $api/rules -H "Authorization: Bearer $token" -H "Content-Type: application/json" '
             f"-d {shlex.quote(json.dumps(rule))}; echo\n"
             for rule in RULES_21
         )
+        body = self._api_lines("$E/certs/ca.pem") + 'echo "rules_at_ms=$(date +%s%3N)"\n' + posts
+        result = self._raise(self._bash("node1", "2.1", body))
+        at = int(self._values(result.out)["rules_at_ms"])
+        (self.out / "judge-rules-at.json").write_text(
+            json.dumps({"rules_at_ms": at}), encoding="utf-8"
+        )
+        return result
+
+    def _hooks_21(self, _: str) -> Result:
+        """A webhook of 2.1 with a secret header, to the receiver on node1. The judge gets the
+        rules (first-test of "Try it" lived before those of the lab began, and was deleted then)
+        and the offsets of the alerts topic from which the webhook gets alerts."""
+        at = json.loads((self.out / "judge-rules-at.json").read_text(encoding="utf-8"))[
+            "rules_at_ms"
+        ]
+        self.start_receiver()
         hook = json.dumps(
             {
-                "url": "http://" + self.lan("node1") + ":18080/hook",
-                "headers": {"X-Lab": "secret-of-2.1"},
+                "url": f"http://{self.lan('node1')}:{RECEIVER_PORT}/hook/lab1",
+                "headers": {RECEIVER_HEADER: RECEIVER_SECRET},
             }
         )
-        body = (
-            self._api_lines("$E/certs/ca.pem")
-            + posts
-            + (
-                f'curl -X POST $api/webhooks -H "Authorization: Bearer $token" -H "Content-Type: application/json" '
-                f"-d {shlex.quote(hook)}; echo\n"
-            )
+        post = (
+            f'curl -X POST $api/webhooks -H "Authorization: Bearer $token" -H "Content-Type: application/json" '
+            f"-d {shlex.quote(hook)}; echo\n"
         )
-        self._raise(self._bash("node1", "2.1", body))
+        result = self._raise(self._bash("node1", "2.1", self._api_lines("$E/certs/ca.pem") + post))
+        # from the end after the webhook exists: an alert before it is for no webhook
+        alerts_from = self.tool({"command": "ends", "topic": "patternstudio.alerts"})
+        first = {
+            "ir_version": 2, "id": "first-test", "name": "First test", "partition_by": ["sensor_id"],
+            "pattern": {"kind": "event", "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}},
+        }  # fmt: skip
+        changes = [{"rule_id": "first-test", "rule": first, "at_ms": 0}]
+        changes.append({"rule_id": "first-test", "rule": None, "at_ms": at})
+        changes += [{"rule_id": r["id"], "rule": r, "at_ms": at} for r in RULES_21]
+        hooks = [{"name": "lab1", "rule_ids": [], "from": alerts_from}]
+        (self.out / "judge-state.json").write_text(
+            json.dumps({"rules": changes, "webhooks": hooks}), encoding="utf-8"
+        )
+        return result
+
+    def _traffic_21(self, _: str) -> Result:
+        """10 events a second into Kafka as a producer (the user ``producer``), from node1, for
+        the rest of the run; after 90 s the judge."""
         self.start_traffic()
         time.sleep(90)
         return self.judge("install")
 
-    def start_traffic(self) -> None:
-        commit = self.commit
-        image = f"{IMAGE_RUNTIME}:{self._tag(commit)}"
+    def start_receiver(self) -> None:
+        """The receiver of ``test_upgrade_from_2_1.py`` (its ``RECEIVER``), on node1, published on
+        the LAN address of node1: it keeps what it gets, checks signatures once it has a secret."""
+        source = (self.repo / "tests" / "integration" / "test_upgrade_from_2_1.py").read_text(
+            encoding="utf-8"
+        )
+        code = next(
+            node.value.value
+            for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and getattr(node.targets[0], "id", None) == "RECEIVER"
+            and isinstance(node.value, ast.Constant)
+        )
+        self.shell(
+            "node1", f"mkdir -p {BASE}/tools && cat > {BASE}/tools/receiver.py", 60.0, code.encode()
+        )
+        image = f"{IMAGE_RUNTIME}:{self._tag(self.commit)}"
         body = (
-            f"docker rm -f {TRAFFIC} >/dev/null 2>&1 || true\n"
-            f"docker run -d --name {TRAFFIC} --label {LABEL} --network host --restart no "
-            "-e PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL=SASL_SSL -e PATTERNSTUDIO_KAFKA_SASL_MECHANISM=PLAIN "
-            "-e PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION=/certs/ca.pem -e PATTERNSTUDIO_KAFKA_SASL_USERNAME=producer "
-            '-e PATTERNSTUDIO_KAFKA_SASL_PASSWORD="$PATTERNSTUDIO_PRODUCER_PASSWORD" '
-            '-e BOOTSTRAP="$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094" '
-            f'-v "$E/certs/ca.pem:/certs/ca.pem:ro" -v "$B/3.0/scripts/lab/board:/tools:ro" --entrypoint python {image} /tools/traffic.py\n'
-            f"sleep 20; docker logs {TRAFFIC} 2>&1 | tail -n 5; docker inspect -f '{{{{.State.Status}}}}' {TRAFFIC}\n"
+            f"docker rm -f {RECEIVER} >/dev/null 2>&1 || true\n"
+            f"docker run -d --name {RECEIVER} --label {LABEL} --restart no "
+            f'-p "$PATTERNSTUDIO_HOST:{RECEIVER_PORT}:8080" -v "$B/tools:/tools:ro" '
+            f"--entrypoint python {image} /tools/receiver.py {RECEIVER_HEADER} {RECEIVER_SECRET}\n"
         )
         self._raise(self._bash("node1", "2.1", body))
 
-    def judge(self, name: str, limit_s: int = 300) -> Result:
-        """``upgrade_tools.py check`` of this commit on node1: the alerts topic against a replay of
-        the events topic with the rules of the install (none missing, none false, none different)."""
-        commit = self.commit
-        image = f"{IMAGE_RUNTIME}:{self._tag(commit)}"
-        request = json.dumps(
+    def tool(self, request: dict[str, Any], limit_s: float = 600.0) -> Any:
+        """A command of ``tests/integration/upgrade_tools.py`` of this commit, on node1, as the
+        user ``broker``; what it said."""
+        image = f"{IMAGE_RUNTIME}:{self._tag(self.commit)}"
+        text = json.dumps(
             {
-                "command": "check",
                 "bootstrap": "__BOOTSTRAP__",
                 "events": "patternstudio.events",
                 "alerts": "patternstudio.alerts",
-                "rules": RULES_21,
-                "limit_s": limit_s,
-                "overdue_settled_ms": 120000,
+                "receiver": f"http://__HOST__:{RECEIVER_PORT}/",
             }
+            | request
         )
         body = (
-            f"boot=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094\n"
-            f'echo {shlex.quote(request)} | sed "s/__BOOTSTRAP__/$boot/" | '
+            "boot=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094\n"
+            f'echo {shlex.quote(text)} | sed "s/__BOOTSTRAP__/$boot/; s/__HOST__/$PATTERNSTUDIO_HOST/" | '
             f"docker run --rm -i --label {LABEL} --network host -v $B/3.0:/tmp/tools:ro "
             f'-v "$E/certs/ca.pem:/certs/ca.pem:ro" '
             "-e PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL=SASL_SSL -e PATTERNSTUDIO_KAFKA_SASL_MECHANISM=PLAIN "
@@ -851,9 +907,51 @@ $B/venv30/bin/python tests/benchmarks/compare_2_1.py --oracle-python $B/venv21/b
             '-e PATTERNSTUDIO_KAFKA_SASL_PASSWORD="$PATTERNSTUDIO_BROKER_PASSWORD" '
             f"--entrypoint python {image} /tmp/tools/tests/integration/upgrade_tools.py\n"
         )
-        result = self._bash("node1", "3.0", body, limit_s + 600.0)
-        said = next((x for x in result.out.splitlines() if x.startswith("said: ")), "said: {}")
-        verdict = json.loads(said[len("said: ") :])
+        result = self._bash("node1", "3.0", body, limit_s)
+        said = next((x for x in result.out.splitlines() if x.startswith("said: ")), None)
+        if result.code or said is None:
+            raise ProgrammeError(f"upgrade_tools {request.get('command')}: {result.out[-500:]}")
+        return json.loads(said[len("said: ") :])
+
+    def start_traffic(self) -> None:
+        commit = self.commit
+        image = f"{IMAGE_RUNTIME}:{self._tag(commit)}"
+        self.shell(
+            "node1",
+            f"mkdir -p {BASE}/tools && cat > {BASE}/tools/traffic.py",
+            60.0,
+            (BOARD / "traffic.py").read_bytes(),
+        )
+        body = (
+            f"docker rm -f {TRAFFIC} >/dev/null 2>&1 || true\n"
+            f"docker run -d --name {TRAFFIC} --label {LABEL} --network host --restart no "
+            "-e PATTERNSTUDIO_KAFKA_SECURITY_PROTOCOL=SASL_SSL -e PATTERNSTUDIO_KAFKA_SASL_MECHANISM=PLAIN "
+            "-e PATTERNSTUDIO_KAFKA_SSL_CA_LOCATION=/certs/ca.pem -e PATTERNSTUDIO_KAFKA_SASL_USERNAME=producer "
+            '-e PATTERNSTUDIO_KAFKA_SASL_PASSWORD="$PATTERNSTUDIO_PRODUCER_PASSWORD" '
+            '-e BOOTSTRAP="$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094" '
+            f'-v "$E/certs/ca.pem:/certs/ca.pem:ro" -v "$B/tools:/tools:ro" --entrypoint python {image} /tools/traffic.py\n'
+            f"sleep 20; docker logs {TRAFFIC} 2>&1 | tail -n 5; docker inspect -f '{{{{.State.Status}}}}' {TRAFFIC}\n"
+        )
+        self._raise(self._bash("node1", "2.1", body))
+
+    def judge(self, name: str, limit_s: int = 300) -> Result:
+        """``upgrade_tools.py check`` of this commit on node1: the alerts topic against a replay of
+        the events topic with the rules of the install, and the receiver against the alerts of the
+        webhook (none missing, none false, none different)."""
+        state = json.loads((self.out / "judge-state.json").read_text(encoding="utf-8"))
+        request = {
+            "command": "check",
+            "rules": state["rules"],
+            "webhooks": state["webhooks"],
+            "limit_s": limit_s,
+            "overdue_settled_ms": 120000,
+        }
+        try:
+            verdict = self.tool(request, limit_s + 600.0)
+        except ProgrammeError as exc:
+            self.record(f"judge-{name}", {"node1": {"error": str(exc)}})
+            return Result(1, str(exc))
+        result = Result(0, "")
         summary = {
             k: verdict.get(k)
             for k in (
@@ -865,14 +963,17 @@ $B/venv30/bin/python tests/benchmarks/compare_2_1.py --oracle-python $B/venv21/b
                 "false",
                 "differs",
                 "repeated",
+                "webhooks",
                 "took_s",
             )
         }
         self.record(f"judge-{name}", {"node1": summary})
+        hooks = verdict.get("webhooks") or {}
         clean = (
             not verdict.get("missing_count")
             and not verdict.get("false")
             and not verdict.get("differs")
+            and all(not h["missing"] and not h["false"] for h in hooks.values())
         )
         return Result(0 if clean and result.code == 0 else 1, json.dumps(summary))
 
@@ -1035,7 +1136,7 @@ wait_healthy api 900
         compare_rules = api + (
             'curl "$api/rules" -H "Authorization: Bearer $token" | python3 -c '
             '\'import json,sys; d=json.load(sys.stdin); r=d.get("rules", d) if isinstance(d, dict) else d; '
-            'print("rules_now=" + ",".join(sorted(x["id"] for x in r)))\'\n'
+            'print("rules_now=" + ",".join(sorted(x.get("rule", x)["id"] for x in r)))\'\n'
             "docker run --rm -v $B/srv/backup:/backup:ro --entrypoint python patternstudio-api:dev -c "
             "\"import sqlite3; c = sqlite3.connect('file:/backup/rules-2.1.db?mode=ro', uri=True); "
             "print('rules_2_1=' + ','.join(sorted(r[0] for r in c.execute('SELECT id FROM rules'))))\"\n"
@@ -1045,9 +1146,12 @@ wait_healthy api 900
             'for id in $(curl "$api/webhooks" -H "Authorization: Bearer $token" | python3 -c '
             '\'import json,sys; d=json.load(sys.stdin); w=d.get("webhooks", d) if isinstance(d, dict) else d; '
             'print(" ".join(x["id"] for x in w))\'); do\n'
-            '  curl -o /dev/null -w "secret of $id: %{http_code}\\n" -X POST "$api/webhooks/$id/secret" '
-            '-H "Authorization: Bearer $token"\n'
+            '  curl -X POST "$api/webhooks/$id/secret" -H "Authorization: Bearer $token" '
+            "| python3 -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)[\"secret\"])' "
+            f'| curl -o /dev/null -w "secret of $id to the receiver: %{{http_code}}\\n" --data-binary @- '
+            f"http://$PATTERNSTUDIO_HOST:{RECEIVER_PORT}/secret/lab1\n"
             "done\n"
+            "sleep 20\n"
             'curl "$api/metrics" -H "Authorization: Bearer $token" | grep "^patternstudio_webhooks_unsigned"\n'
         )
         line5 = _guide_block("upgrade: the line of step 5", self.repo)

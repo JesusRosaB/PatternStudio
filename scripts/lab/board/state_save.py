@@ -12,11 +12,43 @@ import json
 import resource
 import sys
 import zlib
+from typing import Any
 
 from patternstudio.engine.engine import Engine, StateBudget
+from patternstudio.ir.models import Rule
 from patternstudio.runtime.process_memory import container_limit, default_state_limit
 from patternstudio.runtime.snapshot import _dumps
-from tests.benchmarks.memory_estimate_bench import START_MS, rules
+
+START_MS = 1_700_000_000_000
+
+
+def _where(t: str) -> dict[str, Any]:
+    return {"kind": "cmp", "field": "type", "op": "==", "value": t}
+
+
+def rules(window_ms: int) -> list[Rule]:
+    """Those of ``tests/benchmarks/memory_estimate_bench.py`` (which needs psutil): a sliding
+    window that counts, and a sequence a -> b that no event completes, by ``partition_by: k``."""
+    window = {
+        "kind": "window",
+        "window": {"type": "sliding", "size_ms": window_ms},
+        "field": "value",
+        "agg": "count",
+        "op": ">",
+        "value": 1_000_000,
+    }
+    sequence = {
+        "kind": "sequence",
+        "steps": [
+            {"event": {"kind": "event", "alias": "a", "where": _where("a")}},
+            {"event": {"kind": "event", "alias": "b", "where": _where("b")}},
+        ],
+        "within_ms": 600_000,
+    }
+    return [
+        Rule.model_validate({"id": rule_id, "name": rule_id, "pattern": p, "partition_by": ["k"]})
+        for rule_id, p in (("window", window), ("sequence", sequence))
+    ]
 
 
 def _peak() -> int:

@@ -104,6 +104,33 @@ finds them by their project), and a few short containers of other tests that sta
 and are removed by the test (`test_shared_topic.py`, `test_shared_writer.py`). After an
 interrupted run, `docker ps -a` on the machine shows whether any of those is left.
 
+## The programme of the boards (3.0)
+
+`programme.py` runs the board programme of 3.0 on node1-3 only (it checks the model each board reports first), with
+the inventory, connection and redaction of `remote.py`:
+
+```bash
+python scripts/lab/programme.py checks [--only facts,sd,images,native,regex,sharedkeys,state,snapshot,latency,compare]
+python scripts/lab/programme.py install [--from STEP | --only STEP]   # 2.1.0 HA by its own guide
+python scripts/lab/programme.py upgrade [--from STEP | --only STEP]   # to --commit (default HEAD) by the guide of 3.0
+python scripts/lab/programme.py loss NODE --by network [--times N] [--dry-run]
+python scripts/lab/programme.py report .superpowers/lab/<date>
+```
+
+- Code reaches a board as `git archive` of a commit (never the working tree), in `~/patternstudio-lab/ps3-lab/<dir>`
+  with `.ps3-lab-commit`; images are built there. What it makes carries the prefix `ps3-lab-` (the Compose project
+  `ps3-lab-ha`, the containers `ps3-lab-traffic` and `ps3-lab-receiver`, the images `ps3-lab-runtime` and `ps3-lab-api`)
+  or lives in that folder. The guides' `/etc/patternstudio` is `~/patternstudio-lab/ps3-lab/etc`, and files of user
+  10001 are made by a container instead of `sudo`. The controllers use port 19093 (`lab.yml`), as 9093 is taken on a
+  board.
+- The keys and env files of the cluster are made on this computer in `.superpowers/lab/ps3-lab/` (ignored by git), with
+  the guides' own scripts (Git Bash on Windows). Their secrets are hidden in every output, as those of the inventory.
+- Results go to `.superpowers/lab/<date>/`, one JSON file a check; `report` puts them together with the commit and the
+  SD storage of each board (fsync latency, bytes written per hour).
+- `loss --by network` is an `nft` table whose elements end after 5 minutes in the kernel and that holds only the
+  other two boards with the lab's ports: SSH and the other services of a board are never cut. `--by power` is refused
+  without `--owner-consent RUN_ID`, and the programme never cuts power itself.
+
 ## The arm64 checks
 
 `arm64_check.sh` proves on one machine the two assumptions V1 and V6 of the design of 2.1:
