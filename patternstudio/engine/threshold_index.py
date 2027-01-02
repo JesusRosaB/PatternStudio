@@ -56,6 +56,14 @@ def event_number(value: Any) -> float | None:
     Exceptions ``compare`` does not swallow propagate (the engine counts them as rule
     errors, as the predicate path does).
     """
+    kind = type(value)
+    if kind is float:  # the common cases first, one check each
+        return value  # type: ignore[no-any-return]
+    if kind is int:
+        try:
+            return float(value)
+        except OverflowError:
+            return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:

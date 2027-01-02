@@ -157,10 +157,10 @@ def test_a_snapshot_waits_while_the_alert_log_refuses(
     class Refusing(SqliteAlertLog):
         refuse = True
 
-        def append_many(self, alerts: Any) -> list[int]:
+        def append_many(self, alerts: Any, *args: Any, **kwargs: Any) -> list[int]:
             if self.refuse:
                 raise sqlite3.OperationalError("disk I/O error")
-            return super().append_many(alerts)
+            return super().append_many(alerts, *args, **kwargs)
 
     alert_log = Refusing(connect(str(db)))
     snapshots = Recording(connect(str(db)))
@@ -429,7 +429,7 @@ def test_alerts_that_flush_lost_block_the_snapshot(
     """Lost alerts are not settled: a snapshot after them would not raise them again."""
 
     class Refusing(SqliteAlertLog):
-        def append_many(self, alerts: Any) -> list[int]:
+        def append_many(self, alerts: Any, *args: Any, **kwargs: Any) -> list[int]:
             raise sqlite3.OperationalError("disk I/O error")
 
     alert_log = Refusing(connect(str(db)))

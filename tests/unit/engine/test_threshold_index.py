@@ -360,3 +360,29 @@ def test_add_rule_still_raises_at_add_time(monkeypatch: pytest.MonkeyPatch) -> N
     assert [m.rule_id for m in engine.on_event({"sensor_id": "s", "temp": 5}, 1)] == ["ok"]
     assert "bad" not in engine.snapshot()["partitions"]
     assert [r["id"] for r in engine.snapshot()["rules"]] == ["ok"]
+
+
+class _Float(float):
+    pass
+
+
+class _Int(int):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (2.5, 2.5),
+        (7, 7.0),
+        (10**400, None),  # float() overflows
+        (True, None),
+        (None, None),
+        ("5", None),
+        (_Float(1.5), 1.5),
+        (_Int(3), 3.0),
+    ],
+)
+def test_event_number_of_every_kind_of_value(value: Any, expected: float | None) -> None:
+    number = event_number(value)
+    assert number == expected and (number is None or type(number) is float)

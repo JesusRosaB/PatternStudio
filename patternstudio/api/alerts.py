@@ -134,7 +134,14 @@ class AlertBuffer:
     def _forgotten(self, alert: StoredAlert) -> None:
         """For a subclass: ``alert`` left the ring. The lock is held."""
 
-    def publish(self, alert: dict[str, Any], source: Any = None, *, seq: int | None = None) -> int:
+    def publish(
+        self,
+        alert: dict[str, Any],
+        source: Any = None,
+        *,
+        seq: int | None = None,
+        nbytes: int | None = None,
+    ) -> int:
         """Store a copy of ``alert`` with its ``seq``, hand it to subscribers, return ``seq``.
 
         The oldest alerts are dropped until both bounds hold. An alert bigger than
@@ -143,8 +150,10 @@ class AlertBuffer:
 
         ``seq``: the one that the alert has already (in the alert log of one server); it must be
         greater than ``latest_seq``. The next alert without one gets ``seq + 1``.
+        ``nbytes``: the size of ``alert`` if the caller measured it already, as ``_json_size``.
         """
-        nbytes = _json_size(alert)
+        if nbytes is None:
+            nbytes = _json_size(alert)
         stub: dict[str, Any] | None = None
         if nbytes > self.max_bytes:
             stub = {k: alert[k] for k in STUB_FIELDS if k in alert} | {"truncated": True}

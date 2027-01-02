@@ -275,13 +275,42 @@ def test_a_known_match_id_keeps_its_seq(db: Path) -> None:
     again.close()
 
 
+def test_an_alert_is_encoded_once_for_the_log_and_the_buffer(db: Path) -> None:
+    """The text in the log and the size that the buffer counts are those of the JSON that was
+    written before the one encoding; a repeat writes nothing and takes no seq."""
+    log = SqliteAlertLog(connect(str(db)), max_rows=5)
+    plain = alert(1) | {"events": {"a": [{"t": 1.5, "s": "é"}]}, "n": None}
+    shown = alert(2) | {"seq": 99, "cursor": "c"}  # what the buffer and the API add
+    sizes: list[int] = []
+    assert log.append_many([plain, shown, alert(1)], sizes=sizes) == [1, 2, 1]
+    assert log.append_many([alert(3)]) == [3]  # the repeat took no seq
+    compact = (",", ":")
+    written = [json.dumps(a, separators=compact) for a in (plain, alert(2), alert(3))]
+    assert [text for (text,) in rows(db, "alert_log", "alert_json")] == written
+    assert sizes == [len(json.dumps(a, separators=compact)) for a in (plain, shown, alert(1))]
+    given, measured = AlertBuffer(), AlertBuffer()  # the size from the log, or its own
+    for a, seq, nbytes in zip([plain, shown], [1, 2], sizes, strict=False):
+        given.publish(a, seq=seq, nbytes=nbytes)
+        measured.publish(a, seq=seq)
+    assert given._bytes == measured._bytes == sizes[0] + sizes[1]
+    log.close()
+
+
+def rows(db: Path, table: str, column: str) -> list[tuple[Any, ...]]:
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute(f"SELECT {column} FROM {table} ORDER BY rowid").fetchall()
+    finally:
+        conn.close()
+
+
 class RecordingLog(SqliteAlertLog):
     def __init__(self, conn: sqlite3.Connection, order: list[str]) -> None:
         super().__init__(conn)
         self.order = order
 
-    def append_many(self, alerts: Any) -> list[int]:
-        seqs = super().append_many(alerts)
+    def append_many(self, alerts: Any, *args: Any, **kwargs: Any) -> list[int]:
+        seqs = super().append_many(alerts, *args, **kwargs)
         self.order.append("log")  # committed
         return seqs
 

@@ -329,11 +329,9 @@ class AlertWriter:
                 return True
             alerts = [item for item in batch if isinstance(item, dict)]
             incidents = [item[0] for item in batch if isinstance(item, tuple)]
+            sizes: list[int] = []  # encoded once, for the log and the buffer
             try:
-                if incidents:
-                    seqs = self._log.append_many(alerts, incidents)
-                else:
-                    seqs = self._log.append_many(alerts)
+                seqs = self._log.append_many(alerts, incidents, sizes=sizes)
             except Exception as exc:  # noqa: BLE001 - kept and tried again
                 with self._cond:
                     self._pending.extendleft(reversed(batch))
@@ -344,9 +342,9 @@ class AlertWriter:
             with self._cond:
                 if not self.lost:  # after a loss, the alerts before are not all written
                     self._settled += count
-            for alert, seq in zip(alerts, seqs, strict=True):
+            for alert, seq, nbytes in zip(alerts, seqs, sizes, strict=True):
                 if seq > self._buffer.latest_seq:
-                    self._buffer.publish(alert, seq=seq)
+                    self._buffer.publish(alert, seq=seq, nbytes=nbytes)
                 else:  # its ``match_id`` is in the log already
                     self.repeats += 1
             return True
@@ -849,9 +847,10 @@ class EmbeddedBackend:
         """Offer up to ``INGEST_CHUNK`` events from ``first`` on; the index of the next one."""
         failed_before = len(rejected)
         index = first
-        while index < min(first + INGEST_CHUNK, len(events)) and self._monotonic() <= deadline:
-            event_id = None if event_ids is None else event_ids[index]
-            reason = self._offer(stream, events[index], event_id)
+        end = min(first + INGEST_CHUNK, len(events))
+        offer, monotonic = self._offer, self._monotonic  # per event: looked up once
+        while index < end and monotonic() <= deadline:
+            reason = offer(stream, events[index], None if event_ids is None else event_ids[index])
             if reason is not None:
                 rejected.append({"index": index, "reason": reason})
             index += 1
