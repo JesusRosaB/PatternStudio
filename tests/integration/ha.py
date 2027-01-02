@@ -281,8 +281,10 @@ class HaStack:
         settings = [f"--env={k}={v}" for k, v in self.connection(user, secret).items()]
         done = docker("exec", "-i", *settings, self.client, "python", "-", *args, stdin=code)
         # the client library writes its own lines too, and they can come after this one
-        [said] = re.findall(r"^said: (.*?)\r?$", done.stdout, re.MULTILINE)
-        return str(said)
+        found = re.findall(r"^said: (.*?)\r?$", done.stdout, re.MULTILINE)
+        # the whole output when the line is not there, as the test cannot tell why otherwise
+        assert len(found) == 1, f"docker exec ended with {done.returncode}: {done.stdout[-4000:]!r}"
+        return str(found[0])
 
     def connection(self, user: str, password: str) -> dict[str, str]:
         return {

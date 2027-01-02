@@ -479,12 +479,24 @@ def test_an_event_from_the_far_future_is_set_aside(run: _Run) -> None:
 
 
 @both_stores
-def test_a_worker_evicted_while_it_stood_still_does_not_alert(run: _Run) -> None:
+def test_a_worker_evicted_while_it_stood_still_does_not_alert(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The worker of this process blocks for longer than ``max.poll.interval.ms`` and ``within_ms``.
     Another one takes the partition over, reads the cancelling events and reports the real absence."""
-    from patternstudio.runtime import FileSnapshotStore, SystemClock, Worker, WorkerConfig
+    from patternstudio.runtime import (
+        FileSnapshotStore,
+        SystemClock,
+        Worker,
+        WorkerConfig,
+        tier_guard,
+    )
     from patternstudio.runtime.kafka import KafkaRuleFeed, KafkaSink, KafkaSource
     from patternstudio.runtime.kafka_state import KafkaSnapshotStore
+
+    # the client id of a worker of this version, as the command line gives it: without it the member of this
+    # process shows "rdkafka", and the other worker would refuse the group as one of a release before 3.0
+    monkeypatch.setattr(tier_guard, "_tier", tier_guard.WORKER)
 
     within = 10_000
     run.rule(_rule("absent", _pair(within, "not")))

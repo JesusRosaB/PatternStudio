@@ -16,6 +16,7 @@ INTEGRATION = ROOT / "tests" / "integration"
 # the jobs that own the files of tests/integration: each file runs in one of them
 OWNERS = (
     "integration",
+    "integration-2",
     "integration-tls",
     "renewal",
     "upgrade",
@@ -74,7 +75,10 @@ def test_every_integration_file_runs_in_exactly_one_job() -> None:
     counted = [f for files in owners.values() for f in files] + list(MANUAL_ONLY)
     assert sorted(counted) == sorted(every)
     # Kafka 4 repeats the job of three brokers; the producers of examples/ run a part of a file of it
-    assert _integration_files(jobs["integration-kafka4"]) == owners["integration"]
+    assert (
+        _integration_files(jobs["integration-kafka4"])
+        == owners["integration"] | owners["integration-2"]
+    )
     assert _integration_files(jobs["producer-examples"]) <= owners["integration"]
     others = set(jobs) - set(OWNERS) - {"integration-kafka4", "producer-examples"}
     assert [n for n in sorted(others) if _integration_files(jobs[n])] == []
@@ -128,6 +132,7 @@ def test_the_jobs_of_three_nodes_keep_their_logs_when_they_fail() -> None:
     jobs = _jobs()
     for name in (
         "integration",
+        "integration-2",
         "integration-tls",
         "integration-kafka4",
         "renewal",
@@ -296,6 +301,38 @@ def test_the_certificate_files_run_in_the_renewal_job_with_a_mount_inside_the_co
     )  # a runner of GitHub allows them: the job has no step of its own for that
 
 
+# the second half of the suite of the three brokers: with them the job integration took more than its 75 minutes
+SECOND_HALF = {
+    "test_one_server_crash.py",
+    "test_replicated_faults.py",
+    "test_routed_rules.py",
+    "test_shared_writer.py",
+}
+
+
+def test_the_suite_of_the_three_brokers_runs_in_two_jobs_alike() -> None:
+    """The job integration reached its limit of 75 minutes at 84 % of 3.0's files (run 53273005760; 63 min for
+    2.1's). integration-2 runs the files of SECOND_HALF on the same cluster, with the same variables, the same
+    events and the same logs; Kafka 4 runs both halves, one step each."""
+    jobs = _jobs()
+    first, second = jobs["integration"], jobs["integration-2"]
+    assert _integration_files(second) == SECOND_HALF
+    assert not _integration_files(first) & SECOND_HALF
+    assert second["env"] == first["env"] and second["if"] == first["if"]
+    assert second["timeout-minutes"] == first["timeout-minutes"]
+    up = [
+        "docker compose -f tests/integration/docker-compose.three.yml up -d",
+        "python tests/integration/cluster.py",
+    ]
+    for job in (first, second):
+        runs = _runs(job)
+        assert runs[runs.index(up[0]) : runs.index(up[0]) + 2] == up
+    # Kafka 4: the second half runs also when the first failed
+    steps = [s for s in jobs["integration-kafka4"]["steps"] if "pytest" in s.get("run", "")]
+    assert len(steps) == 2 and steps[1].get("if") == "success() || failure()"
+    assert _integration_files({"steps": [steps[1]]}) == SECOND_HALF
+
+
 def test_the_fault_tests_of_3_0_run_in_a_job_of_their_own() -> None:
     """test_v3_faults.py takes some 16 minutes: the job integration (and Kafka 4, which repeats it)
     leaves it out, like test_v3_facts.py, and the job faults runs it alone on the three brokers."""
@@ -349,7 +386,9 @@ def runs_on(job: dict[str, Any], event: str, ref: str) -> bool:
     return bool(value)
 
 
-@pytest.mark.parametrize("name", ["integration", "integration-tls", "stack", "images"])
+@pytest.mark.parametrize(
+    "name", ["integration", "integration-2", "integration-tls", "stack", "images"]
+)
 def test_the_jobs_of_the_release_criteria_run_on_each_push_of_3_0(name: str) -> None:
     """A push of v3.0 runs the Kafka integration suite, the TLS one, the stacks as shipped and
     both images (review of 3.0, I3), where they ran before too: at night, and on pushes of v2.1
