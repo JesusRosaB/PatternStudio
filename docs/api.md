@@ -510,9 +510,9 @@ from a copy). It lists, rule by rule (the newest version of each) and with the f
 | `regex_meaning` | Patterns with `\d` `\w` `\s` `\b` (ASCII only on RE2), POSIX classes such as `[[:alpha:]]`, or `$` without `(?m)` |
 | `windows_every_event` | Tumbling and session windows: they keep alerting at every event as in 2.1; new ones alert at close |
 | `run_bound_default` | Repeating steps without `max`: a run holds up to 1 000 events, 200 in 2.1 |
-| `bare_tokens` | Tokens without a name and scopes (they get `admin`), and tokens of 2.1 with `:` that 3.0 refuses or reads as `name:scopes:secret`; each named by its place, never by a piece of it |
+| `bare_tokens` | Tokens without a name and scopes (they get `admin`), tokens of 2.1 with `:` that 3.0 refuses or reads as `name:scopes:secret`, and `refused_together`: two tokens with one name or one secret, with which 3.0 does not start; each named by its place, never by a piece of it |
 | `http_webhooks` | Webhooks with `http://` beyond loopback, by host (only the records of a config topic hold the webhooks of 2.1) |
-| `settings_gone` | Variables that 3.0 no longer reads, such as `PATTERNSTUDIO_API_V1_KEY_FIELD` |
+| `settings_gone` | Variables that 3.0 no longer reads, such as `PATTERNSTUDIO_API_V1_KEY_FIELD`, or with which it does not start: `PATTERNSTUDIO_API_MAX_RUN_EVENTS` (each rule states `max_run_events`; `PATTERNSTUDIO_API_MAX_RUN_EVENTS_CAP` is the most that one may state) |
 
 Exit code 0 when every section is empty, 1 when one lists something, 2 when the file cannot be read.
 

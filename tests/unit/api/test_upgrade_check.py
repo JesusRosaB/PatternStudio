@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from patternstudio.api import __main__ as cli
+from patternstudio.api.settings import Settings
 from patternstudio.api.upgrade_check import SECTIONS, check_file, regex_classes
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "v2_1"
@@ -163,6 +164,15 @@ def test_the_records_of_a_config_topic(tmp_path: Path, capsys: pytest.CaptureFix
     assert report["broken"] == [{"rule": "r-text", "reason": "invalid_literal"}]
     code, out = run([str(records)], capsys)
     assert code == 1 and "T0PSECRET" not in out and "S3CRET" not in out
+    # the same records as kafka-console-consumer.sh prints them: KEY<TAB>VALUE, a tombstone as
+    # the key and "null" (the guide, step 0)
+    tabbed = tmp_path / "config-2.1.tsv"
+    rows = []
+    for line in lines:
+        record = json.loads(line)  # key and value as the texts of the records
+        rows.append(f"{record['key']}\t{record['value'] or 'null'}")
+    tabbed.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    assert report_of(tabbed, capsys) == report
 
 
 @pytest.mark.parametrize(
@@ -231,6 +241,11 @@ def test_tokens_of_2_1(
         {"token": "PATTERNSTUDIO_API_TOKENS item 4", "reasons": ["refused"]},
         {"token": "PATTERNSTUDIO_API_TOKENS item 5", "reasons": ["no_scopes", "short_secret"]},
         {"token": "PATTERNSTUDIO_API_TOKENS_FILE line 3", "reasons": ["no_scopes"]},
+        # console, feed and the bare one of the file have one secret: 3.0 does not start
+        {
+            "token": "PATTERNSTUDIO_API_TOKENS and PATTERNSTUDIO_API_TOKENS_FILE",
+            "reasons": ["refused_together"],
+        },
     ]
     _, out = run([str(store)], capsys)
     for secret in ("bare-token", "qzq9", long, "shrt7", "ghj7"):
@@ -243,6 +258,37 @@ def test_settings_that_are_gone(
     monkeypatch.setenv("PATTERNSTUDIO_API_V1_KEY_FIELD", "device")
     report = report_of(store, capsys)
     assert [s["setting"] for s in report["settings_gone"]] == ["PATTERNSTUDIO_API_V1_KEY_FIELD"]
+
+
+def test_tokens_that_3_0_refuses_together(
+    store: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two tokens with one name, each good alone: the API of 3.0 refuses to start with both."""
+    long = "x" * 32
+    monkeypatch.setenv("PATTERNSTUDIO_API_TOKENS", f"ops:admin:{long}1,ops:read:{long}2")
+    with pytest.raises(ValueError, match="two tokens are named"):
+        Settings.from_env({"PATTERNSTUDIO_API_TOKENS": f"ops:admin:{long}1,ops:read:{long}2"})
+    found = report_of(store, capsys)["bare_tokens"]
+    assert {"token": "PATTERNSTUDIO_API_TOKENS", "reasons": ["refused_together"]} in found
+    assert long not in json.dumps(found)
+
+
+@pytest.mark.parametrize(("name", "value"), [("PATTERNSTUDIO_API_MAX_RUN_EVENTS", "500")])
+def test_a_setting_that_stops_the_api_is_listed(
+    name: str,
+    value: str,
+    store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every variable of 2.x that makes the API of 3.0 refuse to start is a finding of step 0, with
+    its fix (review of 3.0, I4)."""
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env({name: value})
+    monkeypatch.setenv(name, value)
+    report = report_of(store, capsys)
+    [found] = [s for s in report["settings_gone"] if s["setting"] == name]
+    assert "refuses to start" in found["reason"] and "MAX_RUN_EVENTS_CAP" in found["reason"]
 
 
 # ------------------------------------------------------------------------------ the output

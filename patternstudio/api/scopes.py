@@ -252,6 +252,24 @@ def upgrade_notes(text: str, source: Literal["env", "file"]) -> list[tuple[str, 
     return out
 
 
+def refused_together(parts: Iterable[tuple[str, Literal["env", "file"]]]) -> bool:
+    """Whether the items of all ``parts`` that can be read, each one good alone, make the API refuse
+    to start together: two tokens with one name or one secret (:func:`check_tokens`). For
+    ``upgrade-check``; it names no token."""
+    tokens: list[Token] = []
+    for text, source in parts:
+        for where, item in _items(text, source):
+            try:
+                tokens.append(_parse_item(item, where))
+            except ValueError:
+                continue  # listed as refused, alone
+    try:
+        check_tokens(tokens)
+    except ValueError:
+        return True
+    return False
+
+
 def read_token_file(path: str, variable: str) -> str:
     """The text of a token file; a file that others can read gives a warning (POSIX)."""
     try:

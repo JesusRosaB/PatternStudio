@@ -41,14 +41,16 @@ and the settings (``PATTERNSTUDIO_API_*``) that the API of 3.0 would get.
     Repeating steps without ``max``: a run holds up to 1 000 events in 3.0, 200 in 2.1 (P6).
 ``bare_tokens``
     Tokens as 2.1 wrote them: without a name and scopes they get ``admin`` (D4); one with ``:``
-    now reads as ``name:scopes:secret`` and is refused, or gets a short secret and other rights.
-    Each is named by its place, never by a piece of it.
+    now reads as ``name:scopes:secret`` and is refused, or gets a short secret and other rights;
+    and ``refused_together``: tokens that are good alone, but two of them have one name or one
+    secret, so 3.0 does not start. Each is named by its place, never by a piece of it.
 ``http_webhooks``
     Webhooks with an ``http://`` URL beyond loopback, which 3.0 does not deliver unless
     ``PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP`` is set (D5). Only the host is shown: a path or a query
     can be a secret. A host name other than ``localhost`` is listed (nothing is resolved).
 ``settings_gone``
-    ``PATTERNSTUDIO_API_*`` variables that 3.0 no longer reads.
+    ``PATTERNSTUDIO_API_*`` variables that 3.0 no longer reads; with ``MAX_RUN_EVENTS`` it does
+    not start.
 
 Exit code ``0`` when every section is empty, ``1`` when one lists something, ``2`` when the file
 cannot be read.
@@ -67,10 +69,10 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 from urllib.parse import urlsplit
 
-from patternstudio.api.scopes import MIN_SECRET_CHARS, upgrade_notes
+from patternstudio.api.scopes import MIN_SECRET_CHARS, refused_together, upgrade_notes
 from patternstudio.ir.models import DEFAULT_MAX_RUN_EVENTS
 from patternstudio.ir.upgrade import UpgradeError, upgrade
 
@@ -117,8 +119,11 @@ FIXES = {
 }
 GONE = {
     "PATTERNSTUDIO_API_V1_KEY_FIELD": "rule format 1 and its API are gone",
+    "PATTERNSTUDIO_API_MAX_RUN_EVENTS": "the API of 3.0 refuses to start with it: each rule states "
+    "its max_run_events now (run_bound_default), and PATTERNSTUDIO_API_MAX_RUN_EVENTS_CAP is the "
+    "most that a rule may state",
 }
-"""Variables of 2.x that 3.0 does not read, and why."""
+"""Variables of 2.x that 3.0 does not read, and why; with some of them it refuses to start."""
 
 _SQLITE = b"SQLite format 3\x00"
 _TRUE = {"1", "true", "yes", "on"}
@@ -364,8 +369,10 @@ def regex_classes(pattern: str) -> list[str]:
 def _tokens(env: Mapping[str, str]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     variable = "PATTERNSTUDIO_API_TOKENS"
-    for where, reasons in upgrade_notes(env.get(variable, ""), "env"):
+    parts: list[tuple[str, Literal["env", "file"]]] = [(env.get(variable, ""), "env")]
+    for where, reasons in upgrade_notes(parts[0][0], "env"):
         out.append({"token": f"{variable} {where}", "reasons": reasons})
+    places = [variable]
     variable += "_FILE"
     path = env.get(variable, "").strip()
     if path:
@@ -374,8 +381,12 @@ def _tokens(env: Mapping[str, str]) -> list[dict[str, Any]]:
         except (OSError, UnicodeDecodeError):
             out.append({"token": variable, "reasons": ["unreadable"]})
             return out
+        parts.append((text, "file"))
+        places.append(variable)
         for where, reasons in upgrade_notes(text, "file"):
             out.append({"token": f"{variable} {where}", "reasons": reasons})
+    if refused_together(parts):  # two tokens with one name or one secret
+        out.append({"token": " and ".join(places), "reasons": ["refused_together"]})
     return out
 
 
