@@ -406,3 +406,15 @@ def test_a_push_of_3_0_does_not_cancel_the_long_jobs_of_the_one_before() -> None
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     cancel = yaml.safe_load(text)["concurrency"]["cancel-in-progress"]
     assert cancel == "${{ github.ref != 'refs/heads/v3.0' }}"
+
+
+def test_an_empty_array_of_the_image_script_is_no_error_in_old_bash() -> None:
+    """Under ``set -u`` bash before 4.4 (that of macOS) takes ``"${a[@]}"`` of an empty array for an unset
+    variable: an array that may stay empty is expanded as ``${a[@]+"${a[@]}"}``."""
+    script = (ROOT / "scripts" / "upgrade_images.sh").read_text(encoding="utf-8")
+    assert "set -euo pipefail" in script
+    may_be_empty = set(re.findall(r"^\s*(\w+)=\(\)", script, re.MULTILINE))
+    assert may_be_empty == {"isolation"}
+    for name in may_be_empty:
+        bare = re.findall(rf'(?<!\+)"\$\{{{name}\[@\]\}}"', script)
+        assert bare == [], name

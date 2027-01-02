@@ -63,7 +63,8 @@ for version in "${versions[@]}"; do
     python=${PYTHON:-python3}
     isolation=()  # offline when the build backend is there already
     "$python" -c "import hatchling" 2> /dev/null && isolation=(--no-build-isolation)
-    "$python" -m pip wheel -q --no-deps "${isolation[@]}" -w "$wheels" "$source" > /dev/null
+    # as written: in bash before 4.4 (macOS) "set -u" takes an empty array for an unset variable
+    "$python" -m pip wheel -q --no-deps ${isolation[@]+"${isolation[@]}"} -w "$wheels" "$source" > /dev/null
     echo "$wheels/patternstudio-$version-py3-none-any.whl"
   fi
 done
