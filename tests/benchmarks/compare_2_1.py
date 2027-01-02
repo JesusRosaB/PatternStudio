@@ -10,7 +10,10 @@ is this repository, run by ``--candidate-python`` (default: this Python; it need
 and ``psutil``). Every measure runs in a fresh process of its own, one side after the other, and
 the order changes with every round: 2.1.0 first in odd rounds, the candidate first in even ones
 (``.env.json`` records it). The table gives for each row the median of the rounds of each side,
-their ratio (candidate / 2.1.0) and whether it meets its target. The workloads are those of
+their ratio (candidate / 2.1.0) and whether it meets its target. It also gives the median of the
+ratios of the two runs of each round (``paired_ratio``), which is less moved by a drift of the
+machine during the run and by the order when the rounds are odd; the verdict stays on the ratio of
+the medians, the measure of design 13, and a row near its bound is read with both. The workloads are those of
 ``engine_bench.py`` and ``runtime_bench.py``, imported from this repository by both sides: a child
 of 2.1.0 imports ``patternstudio`` from its environment before this repository is on its path (and
 checks that it did).
@@ -27,7 +30,7 @@ Groups (``--groups``; ``kafka`` needs ``--kafka``):
               250 rules, b with 50, and ``quiet`` (``engine_bench.quiet_rules``: 250 rules, about
               one alert per 10 events); default configuration at least 0.95 of 2.1.0, and the
               candidate with the alert log and snapshots (``--db``) at least 0.95 of 2.1.0
-              without ``--db``. 2.1.0 keeps only its rules in the file of ``--db``, which an
+              without ``--db``. 2.1.0 keeps only its rules and streams in the file of ``--db``, which an
               ingestion never touches, so its run without the file is the same measure.
 ``latency``   one server, default configuration: one event per ``ingest``, ``LATENCY_RATE`` a
               second, 250 rules of a2 (each event alerts); from the call to the publication of the
@@ -705,6 +708,7 @@ def table(samples: dict[str, dict[str, list[float]]]) -> list[dict[str, Any]]:
             continue
         o, c = statistics.median(oracle), statistics.median(cand)
         ratio = c / o
+        paired = statistics.median(b / a for a, b in zip(oracle, cand, strict=False))
         rows.append(
             {
                 "row": key,
@@ -714,6 +718,7 @@ def table(samples: dict[str, dict[str, list[float]]]) -> list[dict[str, Any]]:
                 "oracle_median": round(o, 3),
                 "candidate_median": round(c, 3),
                 "ratio": round(ratio, 3),
+                "paired_ratio": round(paired, 3),
                 "pass": ("yes" if target.met(ratio) else "NO") if target else "",
                 "rounds": len(cand),
                 "oracle_values": " ".join(f"{v:.3f}" for v in oracle),
@@ -724,13 +729,13 @@ def table(samples: dict[str, dict[str, list[float]]]) -> list[dict[str, Any]]:
 
 
 def print_table(rows: list[dict[str, Any]]) -> None:
-    print("| Row | Against 2.1.0 | 2.1.0 | 3.0 | Ratio | Target | Met |")
-    print("|---|---|---:|---:|---:|---|---|")
+    print("| Row | Against 2.1.0 | 2.1.0 | 3.0 | Ratio | Paired | Target | Met |")
+    print("|---|---|---:|---:|---:|---:|---|---|")
     for r in rows:
         against = "" if r["against"] == r["row"] else r["against"]
         print(
             f"| {r['row']} | {against} | {r['oracle_median']} | {r['candidate_median']} | "
-            f"{r['ratio']:.3f} | {r['target']} | {r['pass']} |"
+            f"{r['ratio']:.3f} | {r['paired_ratio']:.3f} | {r['target']} | {r['pass']} |"
         )
 
 

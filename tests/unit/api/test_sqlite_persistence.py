@@ -296,6 +296,23 @@ def test_an_alert_is_encoded_once_for_the_log_and_the_buffer(db: Path) -> None:
     log.close()
 
 
+def test_a_batch_that_fails_leaves_nothing_behind(db: Path) -> None:
+    """An alert that cannot be encoded after others of its batch: nothing of the batch is
+    written, no seq is taken, and no size is given."""
+    log = SqliteAlertLog(connect(str(db)))
+    assert log.append_many([alert(1)]) == [1]
+    sizes: list[int] = []
+    bad = alert(3) | {"events": {"a": [{"v": {1, 2}}]}}  # a set is no JSON
+    with pytest.raises(TypeError):
+        log.append_many([alert(2), alert(4), bad], sizes=sizes)
+    assert sizes == [] and log.newest() == 1
+    assert [text for (text,) in rows(db, "alert_log", "alert_json")] == [
+        json.dumps(alert(1), separators=(",", ":"))
+    ]
+    assert log.append_many([alert(2)]) == [2]  # the next seq, as if the batch had never been
+    log.close()
+
+
 def rows(db: Path, table: str, column: str) -> list[tuple[Any, ...]]:
     conn = sqlite3.connect(str(db))
     try:

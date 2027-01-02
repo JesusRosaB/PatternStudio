@@ -912,32 +912,33 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
 
   With one trivial rule a worker still reads over 100 000 events a second on one core, so the engine is rarely the limit there.
 - **3.0 against 2.1.0.** `tests/benchmarks/compare_2_1.py --oracle-python PATH` runs each measure of design 13 of 3.0 in a fresh
-  process of each version, seven times, and compares the medians (`--kafka HOST:PORT` adds a worker on one broker). The order of
-  the two versions changes with every round. On one x86-64 development PC with Windows and Python 3.12, in January 2027 (not yet on
-  arm64):
+  process of each version, seven times, and compares the medians; it also shows the median of the ratios of each round
+  (`--kafka HOST:PORT` adds a worker on one broker). The order of the two versions changes with every round. On one x86-64
+  development PC with Windows and Python 3.12, in January 2027 (not yet on arm64):
 
   | Measure | 3.0 / 2.1.0 |
   |---|---|
   | Engine: the 18 rows of `engine_bench.py`, among them `r` (a regex rule in ten) | 0.96 to 1.08 |
-  | Worker: the 10 rows of `runtime_bench.py` | 0.95 to 1.00 |
+  | Worker: the 10 rows of `runtime_bench.py` | 0.95 to 1.00; 0.96 to 1.01 in a second run of eight rounds |
   | One server without `--db`: four workloads, from 141 alerts per event to one per 10 events | 0.98 to 0.99 |
   | p99 from an event to its alert: one server without `--db`; a worker on Kafka | 1.02; 1.03 (13 to 16 ms, 2.1.0 13 ms) |
   | Memory per key of a small window; per open sequence | 1.00; 1.00 |
   | Start-up of one server; of a worker | 1.00; 1.04 |
   | Memory of one server; of a worker | 1.05; 1.06 |
-  | Worker with an `Idempotency-Key` on every event, against 2.1.0 without | 0.83 to 0.85 with light rules; 0.97 to 0.98 with heavier ones |
+  | Worker with an `Idempotency-Key` on every event, against 2.1.0 without | 0.83 to 0.88 with light rules; 0.97 to 0.99 with heavier ones |
   | One server with `--db`, against 2.1.0 without | 0.53 to 0.77 |
 
   Two features cost time that 2.1.0 does not spend:
   - **With `--db` one server ingests at 0.53 to 0.77 of the speed of 2.1.0**, because it writes every alert to its alert log in
-    SQLite before it publishes it, so that no alert is lost over a restart (R23). That costs some 11 to 19 µs per alert on that PC, in
-    the process of the engine. What it takes depends on the alerts for the work of the rules: 0.77 with about one alert per 10
-    events, 0.53 with 141 alerts per event. For the same reason an alert reaches the stream and the webhooks later: with 250 light
-    rules and 500 events a second the p99 from an event to its alert is about 2.9 times that of 2.1.0 (13 ms instead of 4.5 ms),
+    SQLite before it publishes it, so that no alert is lost over a restart (R23). Over a whole run, with the snapshots and the
+    rest of `--db`, that comes to at most about 19 µs per alert on that PC, in the process of the engine. The share depends on how
+    many alerts the rules make for the work they do: 0.77 with about one alert per 10 events, 0.53 with 141 alerts per event. For
+    the same reason an alert reaches the stream and the webhooks later: with 250 light rules and 500 events a second the p99 from
+    an event to its alert is about 2.9 times that of 2.1.0 (13 ms instead of 4.5 ms),
     as alerts are published only once they are written. Without `--db` one server is as fast as 2.1.0.
   - **A worker checks every event with an id for a resend** (an event that the API took with an `Idempotency-Key`), which costs
     some 6 µs per event: it reads the id, checks it and notes it in the state of the partition, which the snapshots keep. This shows
-    when the rules do little: 0.83 to 0.85 with 250 light rules (some 38 µs an event), 0.97 to 0.98 with 250 heavier ones (some 700
+    when the rules do little: 0.83 to 0.88 with 250 light rules (some 38 µs an event), 0.97 to 0.99 with 250 heavier ones (some 700
     µs). Events without an id cost nothing more.
 
   The memory per key is counted with `tracemalloc`, in bytes that Python allocates; the growth of the RSS takes one of two values on
