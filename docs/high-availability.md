@@ -424,7 +424,7 @@ Workers and API of 2.0 change to 2.1 on the Kafka cluster that they use, without
 rules and snapshots of 2.0 stay valid. There are six steps, in this order, and each one can wait for days before the next. To go from
 the one broker of `docker-compose.runtime.yml` to the three machines of this guide is something else: a move to a new cluster, below.
 
-**What was tested.** `tests/integration/test_upgrade_from_2_0.py` (nightly in CI, job `upgrade`) starts the stack of 2.0.0, its own
+**What was tested.** `tests/integration/test_upgrade_from_2_0.py` (in CI, job `upgrade`, every night and at each push of the branch of 3.0) starts the stack of 2.0.0, its own
 `docker-compose.runtime.yml` with images built from the tags `v2.0.0` and `v2.1.0` by `scripts/upgrade_images.sh` (neither was
 published to a registry), makes 20 rules through the API of 2.0, some with several versions, three switched off and one more deleted, two streams
 and a webhook, and lets 20 events a second flow into Kafka the whole time. After each step it compares the alerts with a replay of the
@@ -597,7 +597,7 @@ API of 3.0 starts. A worker of 3.0 refuses a group that still has a member of 2.
 topic while an API or a worker of 2.1 is in its group; both end with code 1 and name the members (2.1 shows the client id
 `rdkafka`). For one machine, see [One server](api.md#one-server) and the stack of one broker ([From 2.1](runtime.md#docker-compose)).
 
-**What was tested.** `tests/integration/test_upgrade_from_2_1.py` (in CI, job `upgrade`) starts three nodes of the
+**What was tested.** `tests/integration/test_upgrade_from_2_1.py` (in CI, job `upgrade`, every night and at each push of the branch of 3.0) starts three nodes of the
 `docker-compose.ha.yml` of 2.1.0 on one computer (amd64), with its scripts, TLS, passwords and permissions and images built from
 the tag `v2.1.0` by `scripts/upgrade_images.sh` (2.1.0 was not published to a registry), two workers on node 1 and one on each other
 node. Through the API of 2.1 it makes rules of every kind (filters, sequences, a join of two streams of the shared events topic, an
@@ -606,7 +606,8 @@ streams and two webhooks with a secret header, and a producer writes 10 events a
 step it compares the alerts topic with a replay of the events topic: none missing, none false, none different. Copies of an alert can be
 in the topic; `GET /v2/alerts` of the APIs and the receiver of the webhooks get each alert once. Windows of 2.1 give the alerts of 2.1,
 before and after the upgrade. Sequences and windows that are open across each step end after it with their alert; after step 3 it
-goes back to 2.1 once, where they are lost, as said below, and forward again. The commands below are those of the test. What differs:
+goes back to 2.1 once, where they are lost, as said below, and forward again. The commands below are those of the test, which
+names the copy of the config topic `config.tsv`. What differs:
 one computer and one network of Docker, so the firewall, published ports and clocks are not under test; no machine without a broker
 runs 2.1 (the test starts one of 3.0 in step 6); and the steps follow each other within minutes. arm64 is still to be run.
 
@@ -642,7 +643,8 @@ docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOK
 as if they were valid. `patternstudio-api:dev` is the image of 3.0 (`ha build api`), and `PATTERNSTUDIO_API_TOKENS` is that of your
 env file (`set -a; . /etc/patternstudio/node.env; set +a`). Only the records of the config topic hold the webhooks; `rules-2.1.db` is
 also what you go back with (below). `upgrade-check` lists what 3.0 does otherwise, with the fix of each
-([Rules](api.md#rules), "Before the upgrade"); the test finds what a cluster of 2.1 usually has:
+([Rules](api.md#rules), "Before the upgrade"), and ends with exit code 1 when it lists anything (0 when nothing, 2 when it
+cannot read the file), so a script with `set -e` stops there. The test finds what a cluster of 2.1 usually has:
 
 - `windows_every_event`: tumbling and session windows of 2.1 keep alerting at every event, as in 2.1 (they get
   `emit: "every_event"`); a window made in 3.0 alerts once, at its close.
@@ -754,6 +756,11 @@ ha21 up -d --no-deps api                                   # on the three machin
 ha21 up -d --no-deps --scale worker=N worker               # on the three machines
 ```
 
+The `run` with `--import-db` is an API that stays in the foreground: end it with `Ctrl+C` once its log says
+`was imported into`, then start the others. A rule created with 3.0 is not in the export, and its record of
+`ir_version` 3 stays in the rules topic; what 2.1 does with it has not been tested, so delete such rules with 3.0 before
+you go back.
+
 Register the webhooks again (the export has none); they get new ids and secrets. The open sequences and windows are lost once, as at
 step 2 (tested: none of those open across the way back alerts). Forward again is steps 2 and 3 once more.
 
@@ -827,7 +834,7 @@ are a new cluster, and the rules go over as a file. There are two ways:
   (`within_ms`, `size_ms`), and then the old one stops. Nothing is lost, but the alerts of the events that went to both come
   twice, once from each cluster.
 
-**What was tested.** `tests/integration/test_move_to_three_brokers.py` (nightly in CI, job `move`) runs both ways on one computer
+**What was tested.** `tests/integration/test_move_to_three_brokers.py` (in CI, job `move`, every night and at each push of the branch of 3.0) runs both ways on one computer
 (amd64): the one broker is `docker-compose.runtime.yml` of this version, with its API and the rules in its SQLite file; the three are three
 nodes of `docker-compose.ha.yml` with TLS, passwords and permissions, as in `test_ha_stack.py`. It makes a stream, a rule that is
 switched off, a sequence, a sliding window and a filter, and sends the events through the APIs. After the move it checks that

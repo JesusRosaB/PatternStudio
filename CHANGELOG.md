@@ -1,22 +1,219 @@
 # Changelog
 
-## 3.0.0 (unreleased)
+## 3.0.0b1 (not released yet)
 
-This section is not complete yet. It lists the differences in matching from 2.1.0 that the upgrade allows.
+PatternStudio 3.0 secures every connection and every stored secret, keeps the state of one server over a restart, drops
+repeated alerts and resent events at every consumer, runs rules over several topics and with any key, runs regular
+expressions on RE2, and bounds the state of each worker. The engine compares values without converting their types,
+and rules are written in format 3. The [Guarantees](README.md#guarantees) of the README list what 3.0 promises, each
+with the tests that prove it. Delivery stays at least once: no alert is lost, each has a stable `match_id`, and the
+API, its alert stream, its webhooks and the Python client drop repeats; an `Idempotency-Key` makes a resent batch of
+events count once.
+
+### Breaking changes
+
+- **Version 1 is gone**: its rule format, `compile_v1`, `UnsupportedV1Rule`, the Flink stack, the v1 API and console,
+  and `PATTERNSTUDIO_API_V1_KEY_FIELD`, which is no longer read. A body in another format than 2 or 3 gets 422
+  `unknown_rule_format`; `POST /v2/rules/validate` answers 200 with `valid: false` and the same message. The tag
+  `v1.0.0` keeps that code.
+- **Rules are written as `ir_version: 3`.** The API, the SDK, the console, the templates and `export-db` write format
+  3. A body of format 2 is still taken and upgraded (the answer says `"upgraded_from": 2`), and the rules that 2.x
+  stored are read and upgraded each time, never rewritten.
+- **New tumbling and session windows alert once, when they close** (`"emit": "on_close"`, with the end of the window
+  as `ts_ms` and its last event bound). Sliding windows, and the windows of upgraded rules (`"emit": "every_event"`),
+  alert at every event as in 2.1. The `op` of a window is one of `>`, `>=`, `<`, `<=`, `==`, `!=` and `between`.
+- **No comparison converts a type.** The text `"75"` is not the number 75, `true` is not 1, `contains "7"` does not
+  match the number 75, and `in` compares the members of its list with `==`.
+- **Operators need literals that can match** (422 `invalid_literal`): numbers for `>`, `>=`, `<`, `<=` and `between`,
+  a text for `contains`, `starts_with`, `ends_with` and `regex`, a list or a text for `in`, a number for a window. A
+  stored rule of 2.x with another literal is kept as a broken version, listed and not deployed.
+- **`Rule.output` is removed**, and a window keeps numeric values only: `rate` spans the numeric entries.
+- **Each rule states its repeat bound.** A repeating step without `max` holds `quantifier.max_run_events` events,
+  1000 by default (2.1: 200 for every rule), at most the cap of the server. The worker option `--max-run-events` is
+  replaced by `--max-run-events-cap` (10 000), and `PATTERNSTUDIO_API_MAX_RUN_EVENTS` by
+  `PATTERNSTUDIO_API_MAX_RUN_EVENTS_CAP`: a server that finds the old variable refuses to start, and a rule above the
+  cap gets 422 `max_run_events_above_cap`. An overflow is reported (below).
+- **Regular expressions run on RE2.** Backreferences, lookahead, lookbehind, possessive repeats, atomic groups, `\Z`,
+  `(?x)`, comments and patterns that need more than 1 MiB are refused with 422 `regex_unsupported`, naming the
+  construct and its position; a rule may have at most 64 regex conditions and 16 000 characters of patterns. `\d`,
+  `\w`, `\s` and `\b` match ASCII only, `\s` does not match `\v`, `$` without `(?m)` matches only at the very end, and
+  `[[:alpha:]]` is a POSIX class. The code `unsafe_regex` and every limit of the old guard are gone, so patterns that
+  2.1 refused, such as the usual IPv4 pattern, are accepted. The rejection `regex field value too long` and
+  `info()["regex_fields"]` are gone. A stored rule of 2.x that RE2 refuses, or that is over the budget, is a broken
+  version (409 `stored_rule_invalid` when read alone).
+- **Tokens have scopes.** `PATTERNSTUDIO_API_TOKENS` and `PATTERNSTUDIO_API_TOKENS_FILE` take
+  `name:scope+scope:secret`, with the scopes `read`, `ingest`, `write`, `metrics` and `admin`. Changes need `write`,
+  `GET /v2/metrics` needs `metrics`, and a missing scope gets 403 `forbidden`. A token of 2.1 without `:` keeps full
+  access, and the start log warns once. **A token of 2.1 that holds `:` changes its meaning**: the start fails, or the
+  token silently becomes a named one whose secret is only the text after the second `:`.
+- **`serve` refuses an address that is not loopback without TLS** (exit code 2): give `--tls-cert` and `--tls-key`, or
+  `--tls-self-signed`, or `--insecure-http` behind a proxy that ends TLS. The API image serves HTTPS with a certificate
+  that it makes in its volume.
+- **Webhooks are signed**, and `http://` beyond loopback is refused. A new webhook gets a secret in the answer of its
+  creation; each delivery carries `PatternStudio-Signature`. Webhooks of 2.1 have no secret and are delivered unsigned
+  until `POST /v2/webhooks/{id}/secret` (scope `admin`) gives them one. An `http://` target beyond loopback gets 422
+  `webhook_http_refused`, and existing ones are not delivered, unless `PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true`.
+- **Secrets are encrypted at rest, with a key that you keep.** `--config-topic` needs
+  `PATTERNSTUDIO_API_SECRET_KEY_FILE` (exit code 2 without it); the first instance of 3.0 moves the config topic to
+  format 2, which instances of 2.1 refuse. One server without the variable makes `FILE.key` next to its database.
+- **Workers verify the signatures of rules** when they are given `--rules-public-key`, as in both Compose files, which
+  also need the key pair (`PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` for the APIs).
+- **Metrics and health of the workers need a token beyond loopback.** A worker with `--metrics-host` other than
+  loopback needs `--metrics-token-file`, or `--metrics-insecure`. `/healthz` answers JSON, `{"status": ...}`, and its
+  `reasons` and `warnings` only to a client with the token.
+- **The Compose files changed.** `docker-compose.cluster.yml` and `docker-compose.worker.yml` are removed: extra worker
+  machines use the profile `worker` of `docker-compose.ha.yml`. `docker-compose.runtime.yml` has TLS, passwords and
+  permissions like the three machines: its first start writes them into `secrets/`, and producers on the host log in
+  with `secrets/producer.properties`. `docker-compose.ha.yml` needs two new passwords in the env file,
+  `PATTERNSTUDIO_WORKER_EXTRA_PASSWORD` and `PATTERNSTUDIO_ROUTER_PASSWORD`, and runs a router on each machine. Docker
+  Engine 28 or later is required.
+- **The Python client sends batches of events again by default**, with an `Idempotency-Key` (`retry_events=True`):
+  after a timeout, a lost connection, 502, 503 or a 202 with `failed`, the whole batch goes again with the same key.
+  `retry_events=False` is the behaviour of 2.1. `IngestError.accepted` counts only what a 202 confirmed. Servers older
+  than 3.0 ignore the key: the client then sends only `failed` again after a 202, but the whole batch after a timeout, a
+  lost connection, 502 or 503, which such a server stores again.
+- **Engine snapshots have version 2.** 3.0 reads those of 2.1; 2.1 cannot read those of 3.0, so going back to 2.1
+  loses the open windows and sequences once.
+- **New dependencies**: `google-re2` in the core package, `cryptography` in the extras `api` and `kafka`.
+
+### Before you upgrade
+
+Read [Upgrade from 2.1](docs/high-availability.md#upgrade-from-21) (three machines) or the part "Upgrade from 2.1" of
+[One server](docs/api.md#one-server) first. A Kafka cluster of 2.0 goes through 2.1; a SQLite file of 2.0 can be opened
+by 3.0 directly.
+
+- **Run `python -m patternstudio.api upgrade-check` of 3.0 first**, on a copy of the SQLite file, on what `export-db`
+  wrote, or on the records of the config topic. It changes nothing and lists, with the fix of each, the rules that
+  become broken, numeric comparisons, regexes whose meaning changes, windows that keep alerting at every event, run
+  bounds, tokens without scopes or with `:`, `http://` webhooks and settings that are gone. Its exit code is 0 when it
+  lists nothing, 1 when it lists something and 2 when it cannot read the file.
+- **One tier at a time, never two versions in one tier.** All workers of 2.1 stop before the first of 3.0 starts, then
+  all APIs. A worker of 3.0 refuses a group with members of another major version (2.1 shows the client id `rdkafka`),
+  and an API of 3.0 does not move the config topic while an older API or worker is in its groups; both end with code 1
+  and name the members. Kafka keeps the events meanwhile: alerts are late by the length of the stop, not lost. Every
+  Kafka client of 3.0 sets its `client.id` to `patternstudio-worker/<version>` or `patternstudio-api/<version>`, in
+  place of one in your Kafka options. `deploy/ha/init.sh` gives the API Describe on the group `patternstudio-worker`,
+  Read on the dead-letter topic and Create on the routed topics: step 1 of the guide grants them by hand.
+- **Going back.** One server: start 2.1 with `FILE.2.1-backup`, the copy that 3.0 makes at its first start (a file of
+  2.0.0 gets that name as well, as both write the same schema; one of schema 1 gets `FILE.2.0-backup`). Kafka: before
+  step 3, start the workers of 2.1 again; after it, a new config topic imported from the export of step 0. Either way
+  the open windows and sequences are lost once, and changes made with 3.0 are not in the backup.
+- **Keys.** Keep `PATTERNSTUDIO_API_SECRET_KEY_FILE` (or `FILE.key`) and the key pair of the rules safe, and out of the
+  backups of the data. Without the secret key the secrets of the webhooks cannot be read: they must be entered again.
+  The plain records that 2.1 wrote stay in the config topic until Kafka compacts it; step 6 of the guide forces that.
+- **Webhooks.** Give each webhook of 2.1 a secret, and its receiver the secret, and check the signatures there;
+  `patternstudio_webhooks_unsigned` counts those left. Move `http://` receivers to `https://`.
+- **Tokens.** Give every token a name and scopes; replace those of 2.1 that hold `:` before the upgrade.
+- **Alerts keep their `ts_ms` as their Kafka time.** `retention.ms` of the alerts topic counts from `ts_ms`, so alerts
+  of a backfill or of an absence due long ago can be deleted sooner, and a broker with
+  `log.message.timestamp.before.max.ms` or `log.message.timestamp.after.max.ms` refuses alerts with a time further off.
+- **Monitoring.** `/healthz` of a worker answers JSON; Prometheus needs the token of the workers, of the routers and,
+  for `GET /v2/metrics`, a token with the scope `metrics`.
+- **Direct producers** may set `patternstudio-event-id` on events; its key has at most 128 characters, a longer one is
+  ignored.
+- **Memory.** Workers and one server in a container shed state above 60 % of its memory limit. With one or two
+  partitions per worker that leaves too little room for a save: set `--max-state-bytes` as
+  [The memory limit of the state](docs/runtime.md#the-memory-limit-of-the-state) says.
 
 ### Rules that match differently after the upgrade
 
+These are the differences from 2.1.0 that the upgrade allows. The parity tests (`tests/parity`) run the engine of 2.1.0
+and of 3.0 on random rules and events, and allow only differences with these labels.
+
 - **No coercion between types (R9).** A text is never read as a number, so `"75"` no longer equals `75`, and a
-  number is never searched as text, so `contains "7"` no longer matches `75`. A boolean is not a number: `true` does not equal `1`, and `true > 0` does not hold.
-  `in` compares the members of its list with `==`, not their text, so `5` is in `[5.0]`.
+  number is never searched as text, so `contains "7"` no longer matches `75`. A boolean is not a number: `true` does
+  not equal `1`, and `true > 0` does not hold. `in` compares the members of its list with `==`, not their text, so `5`
+  is in `[5.0]`.
 - **Comparisons need numbers (R10).** `>`, `>=`, `<`, `<=` and `between` need numeric values. A stored rule version
   with another value never matched anything in 2.1; after the upgrade it is kept and listed as broken, not deployed.
+  Rules that matched in 2.1 only because it converted values (`contains 7`, `regex 5.0`, `in 3`, a window `== "3"`)
+  become broken versions too.
 - **`rate` spans numbers only (R11).** A window no longer keeps an entry for a value that is not a number, so
   `rate` spans the time between its first and its last numeric entry.
 - **Run bound of upgraded rules (P6).** A repeating step of an upgraded rule without its own `max_run_events`
   holds up to 1000 events, the default of 3.0, where 2.1 held 200.
 
-## 2.1.0 (not released yet)
+### Added
+
+- **One server keeps its state** with `--db`: webhooks with their delivery progress, an alert log of the newest
+  `PATTERNSTUDIO_API_ALERT_LOG_MAX` alerts (10 000), written before anyone gets them, and a snapshot of the open
+  windows and sequences every `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S` (5 s) and at a graceful stop.
+- **Repeated alerts are dropped** by the API, its alert stream, its webhooks and the stream of the Python client: an
+  alert whose `match_id` came earlier with a `ts_ms` within `PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S` (900 s).
+  `patternstudio.runtime.dedup.AlertDedup` does the same for your own readers of the alerts topic. Metric
+  `patternstudio_alert_repeats_dropped_total`.
+- **`Idempotency-Key` on `POST /v2/events`** (1 to 128 characters of `A-Za-z0-9_.:-`, else 422
+  `invalid_idempotency_key`; echoed as `idempotency_key`). The API writes `patternstudio-event-id` on each record;
+  workers drop a copy seen in the same partition within `--event-dedup-window-ms` (10 minutes, by append time), up to
+  `--event-dedup-max-keys` (200 000) keys per worker, and one server does the same in front of its engine. Metrics
+  `event_repeats_dropped`, `event_dedup_keys_shed`, `event_ids_invalid`; log and health warning
+  `event_dedup_shedding`.
+- **Routes: rules over several topics and with any key.** With `--config-topic` a rule that 2.1 refused with
+  `partition_key_mismatch` or `streams_not_joinable` gets a route (`"routed": true`); the new command
+  `python -m patternstudio.runtime route` copies the events of its sources into `patternstudio.routed.<fields>` in
+  Kafka transactions, and workers with `--routed-events` run the rule there, in the order of the sources. New: 503
+  `route_topic_missing`, the `router` service and user of `docker-compose.ha.yml`, the router metrics `router_*`, and
+  the dead-letter reasons `route_key_missing`, `route_copy_failed` and `source_not_append_time`.
+- **Event time on one server**: `serve --embedded --event-time`, with `--max-out-of-orderness-ms` and
+  `--idle-timeout-ms` (or `PATTERNSTUDIO_API_EVENT_TIME`, `_MAX_OUT_OF_ORDERNESS_MS`, `_IDLE_TIMEOUT_MS`), the
+  watermark of a worker with `--event-time`. `--lateness-ms` is a deprecated name of `--max-out-of-orderness-ms`. A
+  dry-run answers `lint`, with `event_time_suggested` when the events carry a `timestamp`.
+- **Overflows are reported**: `patternstudio_run_overflow_total{rule}`, an `overflow` incident in the dead-letter topic
+  (one server: in its database), and `overflow: {count, last_ms}` on `GET /v2/rules/{id}` and in the console. The API
+  reads the incidents with `--dead-letter-topic`. Validate answers `memory_estimate_bytes`, and the explanation states
+  the bound.
+- **A memory limit for the state**: `--max-state-bytes` for workers, `PATTERNSTUDIO_API_MAX_STATE_BYTES` or
+  `serve --max-state-bytes` for one server, by default 60 % of the memory limit of the container. Above it the keys
+  updated longest ago are shed, each counted in `patternstudio_state_keys_shed_total{rule}` and written as a
+  `state_shed` incident; `/healthz` warns with `state_shedding`. Gauges `state_bytes` and `state_bytes_limit`.
+- **Signed deliveries** (`PatternStudio-Signature: t=...,sha256=...`, `PatternStudio-Match-Id`,
+  `PatternStudio-Delivery-Attempt`), rotation with 24 h of two signatures, and `verify_webhook` in the SDK.
+- **HTTPS for the API**: `--tls-self-signed` (ECDSA P-256, renewed 30 days before it expires), `--tls-dir`,
+  `--tls-name`, `--insecure-http`. `deploy/ha/make-certs.sh` makes a CA of its own for the APIs and the metrics.
+- **Secrets at rest**: AES-256-GCM for the URL, headers and signing secrets of webhooks, in the config topic and in
+  SQLite; `python -m patternstudio.api rotate-secret-key`, and `--previous-secret-key-file` during a rotation.
+- **Signed rules**: Ed25519 signatures on the records of the rules topic and on routes; a worker counts refused
+  records in `patternstudio_rule_records_invalid_total{reason="signature"}`.
+- **Worker metrics with a token and TLS**: `--metrics-token-file`, `--metrics-tls-cert`, `--metrics-tls-key`,
+  `--metrics-insecure`.
+- `GET /v2/whoami` and `Client.whoami()`; the console hides what the token may not do.
+- `python -m patternstudio.api upgrade-check FILE [--json]`.
+- `/healthz` of a worker gives `warnings` (`event_dedup_shedding`, `state_shedding`, `routed_waiting`) to a client
+  with the token.
+
+### Changed
+
+- The Kafka time of an alert record is its `ts_ms` (2.1: the time of sending).
+- `Engine.add_rule` keeps the state of a rule that is added again unchanged, and returns `"kept"`: remove the rule
+  first to clear its state.
+- Numbers compare with a tolerance of 1e-9, integers exactly, and `!=` holds whenever `==` does not.
+- One server and a worker that keep no secret do not load `cryptography`.
+
+### Fixed
+
+- A transaction held open on the events, routed, rules or config topic no longer makes a worker unhealthy or an API
+  instance not ready (2.1: after 30 s on the rules and config topics, 60 s on the events): health, readiness and the
+  readers of those topics judge progress by the last stable offsets.
+- With several events topics, a group that leaves some of their partitions without an owner for a minute, while the
+  worker has others, makes it unhealthy (`partial_assignment`), and the worker joins the group again with a new
+  consumer. 2.1 did not notice it.
+
+### Tests and CI
+
+- The upgrade from 2.1.0 is tested step by step on three nodes (`tests/integration/test_upgrade_from_2_1.py`, CI job
+  `upgrade`), and so is one server of 2.1.0 on the same `--db`; the fault tests of `tests/integration/test_v3_faults.py`
+  (CI job `faults`) kill, pause and cut off workers and routers, and cut the answers of the APIs to a client that
+  sends again, and find nothing missing, false or repeated at the consumers; the crash test of one server kills it 100 times.
+- The suite has no expected failures, and skips only for the platform or a missing Docker. The actions of CI are
+  pinned by commit, and Dependabot proposes updates of the actions, the base images, the Python packages and the npm
+  packages of the console.
+- `tests/benchmarks/compare_2_1.py` compares 3.0 with 2.1.0 on one machine ([Capacity](docs/runtime.md#capacity)).
+  Two features cost time that 2.1.0 does not spend: one server with `--db` ingests at 0.53 to 0.77 of the speed of
+  2.1.0, because it writes each alert to SQLite before it publishes it, and a worker checks every event that carries
+  an id for a resend (0.83 to 0.88 of 2.1.0 with light rules). The other measures of throughput are within 5 % of
+  2.1.0.
+
+## 2.1.0 (2026-12-31)
 
 PatternStudio for production: it keeps working, and loses nothing that it confirmed, when one of three machines
 fails. It stays as light as 2.0: the same two images and nothing besides Kafka. Four things are new:

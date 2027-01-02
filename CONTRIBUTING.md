@@ -8,7 +8,7 @@ For anything larger than a small fix, open an
 Python 3.12 or later.
 
 ```bash
-git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git
+git clone --branch v3.0.0b1 https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python -m venv .venv
 source .venv/bin/activate        # PowerShell: .venv\Scripts\Activate.ps1

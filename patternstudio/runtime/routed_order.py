@@ -69,7 +69,7 @@ __all__ = [
 SOURCE_HEADER = "patternstudio-source"
 PROGRESS_HEADER = "patternstudio-progress"
 DEFAULT_MAX_WAIT_S = 300.0
-DEFAULT_MAX_HELD = 20_000  # about 20 MB of copies of 1 KB in one partition (docs/runtime.md)
+DEFAULT_MAX_HELD = 20_000  # about 30 MB of copies of 1 KB in one partition (docs/runtime.md)
 
 Key = tuple[int, str, int, int]
 """``(time, source topic, source partition, source offset)``."""

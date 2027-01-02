@@ -1,7 +1,7 @@
 # PatternStudio v2 API guide
 
 The `/v2` API manages rules, takes events and serves alerts over HTTP. Status:
-2.1.0. This guide covers what the contract cannot say; the contract itself (every
+3.0.0b1. This guide covers what the contract cannot say; the contract itself (every
 route, body and status) is [api/openapi.json](api/openapi.json). The server does not publish it at a
 URL. The workers of the Kafka mode are described in [runtime.md](runtime.md).
 
@@ -24,7 +24,7 @@ see `examples/embedded_library.py`.
 | | Embedded (`--embedded`) | Kafka (`--bootstrap HOST:PORT`) |
 |---|---|---|
 | Matching | in the API process | separate workers, `python -m patternstudio.runtime worker` |
-| Engine state | in memory, lost on restart | worker snapshots |
+| Engine state | in memory; with `--db` also in the file, every 5 s and at a stop ([One server](#one-server)) | worker snapshots |
 | Extra | `api` | `api`, `kafka` |
 | Use for | tests, one node, trying things out | several workers, isolation from slow rules |
 
@@ -172,7 +172,8 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
   it writes `FILE.2.1-backup`, moves the file, makes `FILE.key` (unless `PATTERNSTUDIO_API_SECRET_KEY_FILE` names a
   key) and lists the rules and every version upgraded to `ir_version` 3. The tumbling and session windows of 2.1 get
   `"emit": "every_event"` and alert at every event as before; a window made in 3.0 alerts once, at its close. The
-  server of 2.1 kept open windows and sequences in memory only: they end at its stop, this one too. To go
+  server of 2.1 kept open windows and sequences in memory only: those open at its stop are gone, and 3.0 starts them
+  afresh; from then on 3.0 keeps them over its own restarts (above). To go
   back, stop 3.0 and start 2.1 with a copy of `FILE.2.1-backup` as `--db`: changes made with 3.0 are not in it. Tested
   by `tests/integration/test_upgrade_from_2_1.py` (`test_one_server_from_2_1_0`): the wheel of 2.1.0 makes rules, a
   session window and versions, 3.0 then serves the same file (the backup is the file of 2.1 byte for byte, the rules
@@ -691,7 +692,9 @@ and defaults. Processing time stays the default.
   accepted and counted in `late_dropped`, as a worker counts it. An absence, a `within_ms` or a window close fires when
   the watermark passes it, and never by the clock alone, unless `--idle-timeout-ms` is set.
 - **Every rule runs on the timestamps of the events**, rules in processing time too (one engine has one watermark), and
-  validation no longer warns about event-time rules. An event without `timestamp` gets the clock.
+  validation no longer warns about event-time rules. An event without `timestamp` gets the clock. **So do not mix
+  clients that send no `timestamp` with a backfill:** each of their events moves the watermark to now, and the old
+  events of the backfill that come after it are late and dropped.
 - **One watermark for all keys**, as for one partition of a worker: a key whose events are far ahead makes the old
   events of the other keys late. The same events in the same order give the same alerts as a worker with
   `--event-time` (a property test compares them).
@@ -817,7 +820,8 @@ stored rules nor live state. Give `rule` or `rule_id`, `events` and optionally `
   follows `Accept-Language`. `event_time_suggested`: the rule keeps state (a sequence, a window, `all_of`/`any_of` or a
   cooldown) in processing time, while an event carries a valid `timestamp`. With `"time_semantics": "event"` the rule
   follows the time written in the events; in processing time it follows the time at which they arrive. A rule of one
-  event without cooldown gets no suggestion: time does not change what it matches.
+  event without cooldown gets no suggestion: time does not change what it matches. The web console does not show
+  `lint`: it is in the answer of `POST /v2/dry-run` only.
 
 ## Alerts
 
@@ -860,7 +864,7 @@ same on every instance. Treat them as opaque text.
 - Partitions that are added to the alerts topic are read from their start, and cursors from before stay valid. Keep
   to 48 partitions at most: with more, a cursor can get longer than the 1000 characters that are accepted.
 
-**Repeated alerts are dropped** (R24). A worker that restarts raises the alerts since its last commit again, with the same
+**Repeated alerts are dropped.** A worker that restarts raises the alerts since its last commit again, with the same
 `match_id` and `ts_ms`. An alert is a repeat if an alert with the same `match_id` came earlier in the alerts topic with a
 `ts_ms` within `PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S` of its own (900 s, 15 min, by default; inclusive). The instance
 drops repeats as it reads the topic, before its memory, so `GET /v2/alerts`, the stream and the webhooks never get them;
@@ -1015,8 +1019,8 @@ be the previous: install the secret of the **last** answer in the receiver at on
 
 **Webhooks without a secret.** Webhooks registered with 2.1 have none: they are delivered unsigned until they are rotated.
 `patternstudio_webhooks_unsigned` counts them, `GET` shows `signed: false`, and the instance that delivers one logs a
-warning when it begins. Until 3.0 stores secrets encrypted (design R18), a secret is in the config topic as text, as the
-header values of a webhook are.
+warning when it begins. Their URL and headers are stored encrypted as those of a new webhook, once an instance of 3.0
+has moved the config topic or the SQLite file.
 
 ### Webhooks of several instances
 
@@ -1379,21 +1383,21 @@ The console in `/ui/` has one address, the one it was loaded from, normally a lo
 
 ## What is NOT verified
 
-**What ran for this guide** (2026-12-30, Windows 11, Python 3.12, no broker):
+**What ran for this guide** (2027-01-02, Windows 11, Python 3.12, no broker):
 
 | Command | Result |
 |---|---|
-| `pytest tests/unit` | `3913 passed, 8 skipped, 26 xfailed in 727.90s` |
-| `mypy patternstudio` | `Success: no issues found in 116 source files` |
-| `ruff check patternstudio scripts examples tests/unit tests/integration tests/conftest.py tests/benchmarks/runtime_bench.py` | `All checks passed!` |
-| `ruff format --check patternstudio scripts examples tests/unit` | `276 files already formatted` |
+| `pytest tests/unit` | `1 failed, 5464 passed, 12 skipped in 826.40s`, no test marked to fail; the failed one, `test_one_server_equals_a_worker_with_event_time`, passed alone |
+| `mypy patternstudio` | `Success: no issues found in 130 source files` |
+| `ruff check .` | `All checks passed!` |
+| `ruff format --check .` | `398 files already formatted` |
 
 The Kafka integration tests are not in this table, because they need a broker; what they cover, and what ran on three
 brokers, is in [runtime.md](runtime.md#what-is-not-verified). The suite includes `tests/unit/test_examples.py`, which runs
-both scripts of `examples/`, the API one against a real embedded server process. The quick start of the README ran in a
-new clone on 2026-12-30 (of the local repository: the tag is not published yet), with Python 3.14.6: the install,
-the four steps in the console, curl, PowerShell 5.1, the Python client, both examples, both demos, and the Compose
-stack with the alerts topic. In 2.1 the ruff commands left out other directories, which held the code of version 1;
+both scripts of `examples/`, the API one against a real embedded server process. The quick start of the README of 2.1.0
+ran in a new clone on 2026-12-30, with Python 3.14.6: the install, the four steps in the console, curl, PowerShell 5.1,
+the Python client, both examples, both demos, and the Compose stack with the alerts topic. The quick start of 3.0.0b1
+has not been run by hand in a new clone yet. In 2.1 the ruff commands left out other directories, which held the code of version 1;
 from 3.0 they run on the whole repository (`ruff check .`, `ruff format --check .`).
 
 **Not verified:**
@@ -1418,5 +1422,4 @@ from 3.0 they run on the whole repository (`ruff check .`, `ruff format --check 
 - The evaluation set for AI generation, the work on its prompt, and the step where the user confirms
   the explanation.
 - MQTT, and WebSocket ingestion.
-- Permissions per rule or per token, and tenants.
-- Without Kafka: storage for alerts and webhooks that survives a restart.
+- Permissions per rule, users and tenants (a token has scopes per route).

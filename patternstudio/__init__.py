@@ -31,6 +31,6 @@ of the runtime drops repeated alerts (the same ``match_id`` again after a worker
 from patternstudio.engine import Engine, Match
 from patternstudio.ir import Rule, RuleValidationError
 
-__version__ = "2.1.0"
+__version__ = "3.0.0b1"
 
 __all__ = ["Engine", "Match", "Rule", "RuleValidationError", "__version__"]

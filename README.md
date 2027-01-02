@@ -1,6 +1,6 @@
 # PatternStudio
 
-[Español](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/README.es.md) | English
+[Español](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/README.es.md) | English
 
 PatternStudio watches streams of events and raises an alert when a pattern appears: a value that is too
 high, an average over five minutes, "three failed logins and then a successful one", "an order that
@@ -10,15 +10,14 @@ over Kafka on three machines, of which any one can fail.
 
 ![From a sentence to a rule, its diagram and a test with example events, in the web console](docs/images/first-rule.gif)
 
-> **Status: 2.1.0, Beta.** The three-node setup, the upgrade from 2.0 and the loss of a broker are covered by automated
-> unit, integration and fault tests that run in CI. Version 3.0 adds the long runs on physical machines and will mark
-> PatternStudio as stable. What is checked and what is still to do:
-> [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#what-is-not-verified).
+> **Status: 3.0.0b1, Beta.** One server, the Kafka workers, the three machines and the upgrade from 2.1 are covered by
+> unit, integration and fault tests. What is verified and what is still to do:
+> [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/runtime.md#what-is-not-verified).
 
 **Contents:** [Quick start](#quick-start-in-60-seconds) · [The web console](#the-web-console) ·
 [What a rule can say](#what-a-rule-can-say) · [Modes of use](#modes-of-use) ·
 [Rules from natural language](#rules-from-natural-language) · [Configuration](#configuration) ·
-[Limits and safety](#limits-and-safety) · [Documentation](#documentation)
+[Guarantees](#guarantees) · [Documentation](#documentation)
 
 ## Quick start in 60 seconds
 
@@ -27,7 +26,7 @@ You need Python 3.12 or later and Git. The package is not on PyPI yet, so instal
 **1. Install.** On Linux or macOS:
 
 ```bash
-git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git
+git clone --branch v3.0.0b1 https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python3 -m venv .venv
 source .venv/bin/activate
@@ -38,14 +37,15 @@ On Windows, with PowerShell. With Python 3.12, `pip install -e` does not work in
 `ú`; use Python 3.13 or later there, or another folder:
 
 ```powershell
-git clone --branch v2.1.0 https://github.com/JesusRosaB/PatternStudio.git
+git clone --branch v3.0.0b1 https://github.com/JesusRosaB/PatternStudio.git
 cd PatternStudio
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e ".[api,sdk]"
 ```
 
-**2. Start the server.** The token is a password that you choose. The rules are kept in the file `rules.db`.
+**2. Start the server.** The token is a password that you choose. The file `rules.db` keeps the rules, the webhooks, the
+recent alerts and the open windows and sequences.
 
 ```bash
 export PATTERNSTUDIO_API_TOKENS=dev-token
@@ -247,7 +247,7 @@ for n, (ts_ms, event) in enumerate(events):
 
 It prints `Two hot readings within a minute ('s1',)`. Rules that wait for something that does not happen also
 need `engine.on_watermark(ts_ms)`, which says how far time has moved on.
-[examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/examples/embedded_library.py) shows it:
+[examples/embedded_library.py](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/examples/embedded_library.py) shows it:
 
 ```
 python examples/embedded_library.py
@@ -333,7 +333,7 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
         print(alert["rule_name"], alert["partition_key"], alert["details"])
 ```
 
-[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/examples/api_quickstart.py) is a longer tour.
+[examples/api_quickstart.py](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/examples/api_quickstart.py) is a longer tour.
 
 **To receive alerts** in your own programs, ask for them (`GET /v2/alerts`), register a webhook (in **Settings**
 or with `POST /v2/webhooks`), or keep the live stream open:
@@ -346,7 +346,8 @@ curl -N http://127.0.0.1:8000/v2/alerts/stream -H "Authorization: Bearer dev-tok
 
 The API writes rules and events to Kafka. Workers read them, share the partitions among themselves and write
 the alerts to a topic. If a worker stops, another one continues with its saved state. Rules change while events
-flow: in our test every worker had a change in about 0.2 s. An alert can arrive twice after a failure, with the same `match_id`.
+flow: in a test every worker had a change in about 0.2 s. After a failure the alerts topic can hold an alert twice, with
+the same `match_id`; the API, its stream and its webhooks pass it on once.
 In processing time a rule counts by the moment at which Kafka stored an event, so events that wait while a worker is
 down count when they were stored, not when they are read.
 
@@ -403,7 +404,7 @@ docker compose -f docker-compose.runtime.yml run --rm kafka-init kafka-console-c
 
 Your programs on this computer reach Kafka at `127.0.0.1:29092` as the user `producer`, which may only write events:
 `secrets/producer.properties` holds its login, for `PATTERNSTUDIO_KAFKA_CONFIG_FILE` or any client based on librdkafka.
-[Docker compose](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#docker-compose) gives the settings of a Java client.
+[Docker compose](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/runtime.md#docker-compose) gives the settings of a Java client.
 
 Stop it with the first command, or with the second one to delete its data as well. Both keep `secrets`:
 
@@ -456,7 +457,7 @@ python -m patternstudio.api serve --bootstrap 127.0.0.1:29092 --db rules-kafka.d
 ```
 
 Your producers can write to the events topic directly: one JSON object per message, with the same key for all
-events that a rule groups together. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md) explains keys, time, TLS and
+events that a rule groups together. [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/runtime.md) explains keys, time, TLS and
 SASL, metrics and what happens when something fails.
 
 ### 4. Three machines
@@ -476,7 +477,7 @@ with Client(["https://node1:8000", "https://node2:8000", "https://node3:8000"], 
 default of 15 s the client could give up before it learns which events were stored.
 
 The guide, from the certificates to a lost machine, is
-[Three machines](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/high-availability.md). It also explains
+[Three machines](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/high-availability.md). It also explains
 the upgrade from 2.0, and the move from the one broker of `docker-compose.runtime.yml` to three.
 
 ## Rules from natural language
@@ -521,7 +522,7 @@ with Client("http://127.0.0.1:8000", "dev-token") as client:
 
 The default model, `gemini-3.5-flash-lite`, was tried by hand with a few sentences in English and Spanish. How
 often it is right has not been measured. Other providers can be added in code; see
-[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md#ai-generation).
+[AI generation](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/api.md#ai-generation).
 
 ## Configuration
 
@@ -550,47 +551,44 @@ python -m patternstudio.api serve --help
 python -m patternstudio.runtime worker --help
 ```
 
-All variables and limits are in [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md#limits). For real use, take a long random token:
+All variables and limits are in [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/api.md#limits). For real use, take a long random token:
 
 ```
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-## Limits and safety
+## Guarantees
 
-- **Access.** A token has scopes, per route (`read`, `ingest`, `write`, `metrics`, `admin`); there are no users or
-  per-rule rights. The server listens on `127.0.0.1` with plain HTTP. On another address it needs a certificate
-  (`--tls-cert` or `--tls-self-signed`), or `--insecure-http` behind a reverse proxy with TLS. Every Kafka listener of `docker-compose.runtime.yml` and of the three machines has TLS,
-  passwords and permissions.
-- **Memory.** With one server, recent alerts, webhooks and open windows and sequences are lost when it stops. With
-  Kafka, alerts stay in their topic and workers save their state; with `--config-topic` webhooks survive a restart too.
-- **At least once.** After a failure an alert can arrive twice, with the same `match_id`, and a client that sends
-  events again after an unknown result can store them twice.
-- **Time.** Unless a rule says otherwise, it goes by the moment when an event arrives, not by its `timestamp`: with
-  Kafka the time at which the broker stored it, with one server the clock of the server. Old events sent now count as
-  now. To try a rule on past events, use the test page or a dry-run. With Kafka the clocks of the brokers count:
-  keep them right with NTP.
-- **Kafka.** A rule cannot combine two topics, and its `partition_by` must include the fields of the message key. To join
-  streams, put them in one shared events topic. The API refuses rules that cannot work.
-- **Sequences.** One with a step that repeats without a maximum holds up to 200 events (a setting). A longer one is
-  lost, and the log says so.
-- **Regular expressions** run on RE2: backreferences, lookarounds, possessive repeats and atomic groups are refused, and
-  `\d`, `\w`, `\s` and `\b` match ASCII only.
-- **State.** A worker holds what is open at the same time: about 1 KB for each key in a small window, 2.5 KB for each open
-  sequence. [Capacity](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md#capacity) tells how much fits.
-- **Speed.** On one Windows machine, which also made the load, each server mode accepted about 20 000 events per
-  second with five simple rules. [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/load-test.md) has the method and what it does not
-  prove.
+Each guarantee names the tests that prove it.
+
+- **Scopes.** Tokens carry scopes (`read`, `ingest`, `write`, `metrics`, `admin`): a token for ingestion cannot change rules. Proof: [`test_one_scope_allows_nothing_else`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_scopes.py), [`test_every_route_has_a_scope`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_scopes.py).
+- **HTTPS.** The server never speaks plain HTTP beyond localhost unless you ask for it with `--insecure-http`. Proof: [`test_option_matrix`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_tls_options.py).
+- **Kafka.** Every Kafka listener of the Compose files has TLS and passwords, and each user may do only its own part. Proof: [`test_every_published_port_refuses_strangers`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_stack_ports.py), [`test_runtime_acls_deny_by_default`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/test_compose_files.py), [`test_acls`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_ha_stack.py).
+- **One server keeps its state.** With `--db` a graceful restart loses nothing. After a crash, rules, webhooks and every alert that anybody received are kept, and open windows and sequences go back at most 5 s. Proof: [`test_crash_keeps_what_was_promised`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_one_server_crash.py).
+- **No alert is lost.** Each alert has a stable `match_id`. The API, its alert stream and its webhooks drop repeats, and a receiver gets the `match_id` as `Idempotency-Key`. Proof: [`test_worker_killed`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_v3_faults.py), [`test_network_cut_between_save_and_commit`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_v3_faults.py), [`test_streaming_equals_the_reference_rule`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/runtime/test_alert_dedup.py).
+- **Resent events count once.** A batch sent again with the same `Idempotency-Key` within 10 minutes counts once (up to 200 000 keys per worker or server); the Python client sends batches again by itself. Events without a key are delivered at least once. Proof: [`test_api_cut_during_ingestion_with_sdk_retries`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_v3_faults.py), [`test_one_server_counts_a_resent_batch_once`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_ingest_api.py), [`test_repeat_within_the_window_by_append_time_is_dropped`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/runtime/test_worker_event_dedup.py).
+- **Time.** Processing time and event time work in every mode, one server included. With Kafka the clocks of the brokers count: keep them on NTP. Proof: [`test_one_server_equals_a_worker_with_event_time`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_embedded_event_time.py).
+- **Any key, several topics.** With several API instances (`--config-topic`) a rule can read several topics and key its events by any field: routers copy them into a topic keyed for the rule, at the cost of one extra hop. Proof: [`test_routed_rules_through_a_failing_router`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_routed_rules.py), [`test_router_killed`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/integration/test_v3_faults.py).
+- **Bounds.** Each rule states how many events a repeating step may hold. An overflow is reported in a metric, in the dead-letter topic and on the rule, never in silence. Proof: [`test_overflow_is_reported`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_run_event_cap.py).
+- **Regular expressions.** Every pattern that RE2 supports is accepted, and a search takes time at most proportional to the length of the text times the size of the pattern. Backreferences and lookaround are refused, with the construct and its position. Proof: [`test_every_pattern_re2_supports_is_accepted`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_re2.py), [`test_unsupported_constructs`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_re2.py), [`test_corpus_under_10_ms_per_event`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_re2.py).
+- **State.** The memory of the open state is measured per key. A memory limit per worker, and per server, sheds the keys updated longest ago, and says so in metrics, the dead-letter topic and the health check. Proof: [`test_estimate_within_20_percent_of_rss`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_state_shedding.py), [`test_each_shed_key_is_counted_and_recorded`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_state_shedding.py), [`test_health_warns_while_shedding`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/engine/test_state_shedding.py).
+- **Signed webhooks.** Each delivery is signed and time-stamped, every attempt anew. A webhook registered with 2.1 is signed once it has a secret. Proof: [`test_every_attempt_signed_with_a_new_t`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_webhook_delivery.py), [`test_vector_in_docs_matches`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/runtime/test_webhook_signing.py).
+- **Secrets at rest.** The secrets of webhooks are encrypted in the config topic and in the SQLite file: whoever holds the key file and the data has them. Proof: [`test_dump_has_no_secret`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_config_secrets.py), [`test_secret_not_in_the_file`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/api/test_sqlite_persistence.py).
+- **Signed rules.** Workers with the public key of the APIs, as in both Compose files, run only rules that an API signed. Proof: [`test_refused`](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/tests/unit/runtime/test_rule_feed.py).
+
+What stays limited, with the numbers: [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/runtime.md) (workers, time, [Capacity](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/runtime.md#capacity)),
+[docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/api.md#limits) (the limits of the API) and [docs/high-availability.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/high-availability.md)
+(three machines). [docs/load-test.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/load-test.md) has the method of the load test.
 
 ## Documentation
 
-- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api.md): the API, its limits, security and the Python client
-- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/api/openapi.json): every route and body
-- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/runtime.md): the Kafka workers, time, and what is not verified
-- [docs/high-availability.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/docs/high-availability.md): three machines, the upgrade from 2.0 and the move to three brokers
-- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CHANGELOG.md): what changed, and what to do before an upgrade
-- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/CONTRIBUTING.md): setup, tests and the console's source
-- [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/SECURITY.md): how to report a problem, and what is not protected
+- [docs/api.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/api.md): the API, its limits, security and the Python client
+- [docs/api/openapi.json](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/api/openapi.json): every route and body
+- [docs/runtime.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/runtime.md): the Kafka workers, time, and what is not verified
+- [docs/high-availability.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/docs/high-availability.md): three machines, the upgrades from 2.0 and 2.1 and the move to three brokers
+- [CHANGELOG.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/CHANGELOG.md): what changed, and what to do before an upgrade
+- [CONTRIBUTING.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/CONTRIBUTING.md): setup, tests and the console's source
+- [SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/SECURITY.md): how to report a problem, and what is not protected
 
 ## Version 1
 
@@ -601,8 +599,8 @@ Since 3.0 this repository holds no code of version 1, and the server does not re
 
 Questions and ideas: [Discussions](https://github.com/JesusRosaB/PatternStudio/discussions). Bugs:
 [Issues](https://github.com/JesusRosaB/PatternStudio/issues). Security problems:
-[SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/SECURITY.md).
+[SECURITY.md](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/v2.1.0/LICENSE).
+MIT. See [LICENSE](https://github.com/JesusRosaB/PatternStudio/blob/v3.0.0b1/LICENSE).

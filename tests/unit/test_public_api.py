@@ -5,7 +5,7 @@ from patternstudio.ir import Cmp, EventNode
 
 
 def test_top_level_exports() -> None:
-    assert patternstudio.__version__ == "2.1.0"
+    assert patternstudio.__version__ == "3.0.0b1"
     assert patternstudio.__all__ == [
         "Engine",
         "Match",

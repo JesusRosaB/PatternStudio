@@ -15,9 +15,13 @@ that show the problem. There is no guaranteed response time.
 
 | Version | Fixes |
 |---|---|
-| 2.1.x | yes |
-| 2.0.x | no: update to 2.1 ([Upgrade from 2.0](docs/high-availability.md#upgrade-from-20)) |
+| 3.0.x | yes |
+| 2.1.x | security fixes until 6 months after 3.0.0 |
+| 2.0.x | no |
 | 1.x | no |
+
+From 2.1, see [Upgrade from 2.1](docs/high-availability.md#upgrade-from-21); from 2.0, go through 2.1
+([Upgrade from 2.0](docs/high-availability.md#upgrade-from-20)).
 
 ## Before you expose a server
 
@@ -43,13 +47,19 @@ that show the problem. There is no guaranteed response time.
   `worker-extra`, which may do only what the workers may do. Whoever may use Docker on one of those machines can read
   its password (`docker inspect`).
 - Use Docker 28 or newer. With older releases, computers in the same network segment can reach ports that are published
-  on `127.0.0.1`.
-- The Kafka workers trust the rules topic: whoever can write to it skips the checks of the API.
-- With `--config-topic` the config topic holds the rules and the webhooks, their secrets and headers included, without
-  encryption. TLS and the permissions of Kafka protect it: in `docker-compose.ha.yml` only the brokers and the user of the
-  APIs may read it, and, for its routes (R28), the users of the workers and of the routers; of format 2 these read the
-  secrets of the webhooks sealed with the secret key of the APIs, which they do not hold, but the records that a release
-  before it wrote stay in the log until Kafka compacts them. Whoever can read the topic, or a copy of it, has the secrets
+  on `127.0.0.1`. The `init` of both compose files, and Kafka of the three machines, refuse an older engine when Compose passes its version in
+  `PATTERNSTUDIO_DOCKER_ENGINE` ([What you need](docs/high-availability.md#what-you-need)); without it nothing checks.
+- The API signs the records of the rules topic with an Ed25519 key, and workers started with `--rules-public-key`, as in
+  both compose files, run only rules with a valid signature ([Signed rules](docs/high-availability.md#signed-rules)).
+  A worker without the public key trusts the rules topic: whoever can write to it skips the checks of the API, and the
+  start log says so. A signed record written again later, an older one for instance, is valid again; the `["meta"]`
+  record of the config topic is not signed.
+- The URL, the headers and the signing secrets of each webhook are stored encrypted with AES-256-GCM, in the config topic
+  and in the SQLite file, with the key of `PATTERNSTUDIO_API_SECRET_KEY_FILE` (one server without it: `FILE.key` next to
+  the database). Whoever has the key file and the data has the secrets: keep the key out of the backups of the data. TLS
+  and the permissions of Kafka protect the config topic too: in `docker-compose.ha.yml` only the brokers and the user of
+  the APIs may read it, and, for its routes, the users of the workers and of the routers, which do not hold the secret
+  key. The plain records that 2.1 wrote stay in the log until Kafka compacts them. Whoever can read the topic, or a copy of it, has the secrets
   that are not sealed. So an upgrade from 2.1 first starts only the APIs of 3.0, which write every webhook record again,
   sealed, then forces the compaction of the config topic (a short `segment.ms` and `min.compaction.lag.ms` while it runs)
   and waits until it is done; only then does it give the users of the routers and of the workers `Read` on the config
@@ -59,6 +69,9 @@ that show the problem. There is no guaranteed response time.
   before cannot be fooled by a captured request. Webhooks registered with 2.1 have no secret and are delivered unsigned
   until `POST /v2/webhooks/{id}/secret` gives them one. `http://` is refused beyond loopback unless
   `PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true`; then the alerts and header values travel unencrypted.
+- The actions of CI are pinned by commit. Dependabot proposes updates once a week for four ecosystems: the actions,
+  the base images of the Dockerfiles, the Python packages and the npm packages of the console. The images named in the
+  compose files (Kafka) are pinned by digest and updated by hand.
 - `docker-compose.ha.yml` gives each kind of client its own user and only the permissions that it needs
   ([Permissions](docs/runtime.md#permissions)). The env file of each machine holds the passwords; the guide installs it
   with mode 600.

@@ -3,6 +3,10 @@
 One run per mode on 2026-12-24 with `scripts/load_test.py`. The figures are **relative and conservative**:
 the load generator, the API, the workers and the broker all shared one machine.
 
+These runs were made with 2.0. The script writes rules of format 3 (its tumbling window alerts at every event, as 2.x
+did) and has not been run again for 3.0; [Capacity](runtime.md#capacity) compares 3.0 with 2.1.0 on one machine, and
+the numbers of the boards of the lab come with 3.0.0.
+
 | | |
 |---|---|
 | Machine | Windows 11 Pro, Intel (family 6 model 186, 10 physical cores), 16 logical cores, 15.7 GiB RAM |
@@ -22,7 +26,7 @@ The other flags (`--soak-s`, `--ramp-steps`, `--threads`, `--batch`, `--users`, 
 `--skip-ramp`, `--no-fault`, `--session-timeout-ms`, ...) are in `--help`. The token is random per run.
 The Kafka run creates its own topics (`ps-load-<run>-events|rules|alerts`: 4, 1 compacted and 3
 partitions) and deletes them; two workers (`session.timeout.ms=6000`, `heartbeat.interval.ms=1000`,
-default snapshot settings, shared state directory: today that needs `--state directory`) and the API (`PATTERNSTUDIO_API_EVENT_KEY_FIELDS=user`).
+default snapshot settings, a shared state directory) and the API (`PATTERNSTUDIO_API_EVENT_KEY_FIELDS=user`).
 
 ## Workload and how the alerts are counted
 

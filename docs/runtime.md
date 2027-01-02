@@ -1,6 +1,6 @@
 # PatternStudio v2 runtime guide
 
-Status: 2.1.0.
+Status: 3.0.0b1.
 
 The runtime (`patternstudio/runtime/`) runs the v2 engine over a partitioned event log: a
 `worker` consumes events, applies rules deployed through a compacted topic, snapshots its state,
@@ -13,6 +13,34 @@ commits offsets after the snapshot and emits matches to a sink. Design backgroun
 first, where nothing listens: connections then time out, not every time.
 
 ## What is NOT verified
+
+### 3.0.0b1
+
+Ran by hand on the development PC (Windows 11, Docker Desktop, amd64) between 2026-12-31 and 2027-01-02, each test file on
+the change that it tests and again where a later change touched it:
+
+- **One server killed 100 times** (`test_one_server_crash.py`) under 200 events a second: rules and webhooks were kept, no
+  alert that the webhook or a reader got was missing from the alert log, and the oldest snapshot at a kill was 4.8 s old.
+- **Faults on three brokers** (`test_v3_faults.py`): a worker killed five times, paused for 60 s, cut off between its save and
+  its commit (20 rounds, all inside that window), the answers of the APIs cut 12 times while the Python client sent again, and
+  the router killed five times. Nothing was missing, false or repeated at the consumers; each test passed twice.
+- **The upgrade from 2.1.0** (`test_upgrade_from_2_1.py`) with images built from the tag: the seven steps and the way back,
+  three runs in a row; one server of 2.1.0 on the same `--db`, and the SQLite files of 2.0.0 and 2.1.0
+  (`test_open_2_x_files.py`). The upgrade from 2.0.0 (`test_upgrade_from_2_0.py`) with the images of 2.1.0.
+- **Routes** (`test_routed_rules.py`, the router killed and paused), the ports of both stacks (`test_stack_ports.py`), the
+  three nodes (`test_ha_stack.py`), the replicated API (`test_replicated_api.py`), an open transaction
+  (`test_open_transaction.py`) and a batch sent again across a worker kill (`test_hot_deploy.py`).
+- **Against 2.1.0** on the same PC ([Capacity](#capacity)).
+
+**Not verified yet:**
+
+- **Real machines and arm64**: the soak of 24 hours, the loss of a machine, the upgrade and the capacity of the boards of
+  the lab, the extra latency of a routed rule on them, and the memory limits of `docker-compose.ha.yml`.
+- **CI on GitHub** has not run the workflow of 3.0. What needs Linux to be proven waits for it: the owners and modes of the
+  files in `secrets/` (skipped on Windows), the quick start with the curl of OpenSSL, and the volumes of the runtime stack
+  after an upgrade from 2.1.
+- Not run for 3.0: `test_ha_faults.py`, `test_certificate_renewal.py`, `test_move_to_three_brokers.py`, and the checks of
+  `test_v3_facts.py` (client ids, the Kafka time of alerts).
 
 ### 2.1.0
 
@@ -273,6 +301,10 @@ producer that writes to the events topic itself may set it to any text that is u
   topic without append times, never the clock of the worker. So a worker that takes a partition over, or reads it again from a
   snapshot, decides as the first one did. A copy that was appended more than the window after the last copy of its key counts
   again. The dropped record is consumed and counted in `event_repeats_dropped`; the raw events topic still holds both copies.
+  In a topic without append times the time is that of the producer, and the newest record counts: one record dated up to
+  `--max-future-skew-ms` (an hour) ahead makes the worker forget every key of that partition whose last copy is more than the
+  window older than that time, so a resend of those keys counts again. With append times, the default of the compose files,
+  this cannot happen.
 - An id is noted once the engine has processed its event: a record that went to the dead letter, or whose processing failed,
   is not seen, and a good copy after it is processed.
 - **Never dropped:** a record without the header, and one whose id has an empty key or a key longer than 128 characters (the
@@ -556,6 +588,13 @@ can still complete when an earlier run has expired. Steps `action == A`, `action
 timestamp 0. Tests: `test_start_ts_per_run`, `test_a_run_from_time_zero_expires_like_any_other` and
 `test_sequence_equals_the_model` in `tests/unit/engine/test_sequence.py`.
 
+### Give every child of an `all_of` an alias
+
+The events of an alert are named by the aliases of the steps that bound them. Two children of an `all_of` without an alias
+both bind under `_`, so the later one replaces the earlier: the alert holds the id of one of the two events in `event_ids`,
+and its `match_id` derives from that one. Matching is not affected. With an alias for each child (`login`, `pay`) the
+alert names both.
+
 ### Windows count finite numbers only
 
 A window records the field of an event only if it holds a JSON number (not a boolean) that is finite as a
@@ -626,7 +665,7 @@ is a mistake that the author should hear about. Tests: `test_unusable_comparison
 
 ### An invalid regular expression is refused
 
-Regular expressions run on RE2 (design R29). A rule with a pattern that RE2 refuses (invalid, a backreference, a
+Regular expressions run on RE2. A rule with a pattern that RE2 refuses (invalid, a backreference, a
 lookaround, a possessive repeat, an atomic group, or more than 1 MiB in RE2) is refused as `regex_unsupported`: the API
 answers 422, a worker rejects the rule, and the engine raises `RuleValidationError` if such a condition reaches it
 anyway. As a condition that is always false, it would also match every event under `not`. Tests:
@@ -657,6 +696,9 @@ event (`ref`).
   silently never matching. A stored 2.x rule with such a literal is a broken version after the upgrade (kept,
   listed, not deployed). Tests: the "literals that can never match" section of `tests/unit/ir/test_format_3.py`,
   `test_upgrade_refuses_a_2_rule_that_matched_only_by_conversion` in `tests/unit/ir/test_upgrade.py`.
+
+The values of `partition_by` are the exception, as in 2.1: `true`, `1` and `1.0` in a key field make one key, and a list
+`[1]` the key of the text `"[1]"`.
 
 There is no setting that converts fields, not even for a stream whose producer sends numbers as text: that producer
 must send numbers. A dry-run lists in `type_mismatches` the fields of the events whose type differs from what a
@@ -898,7 +940,7 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
   here), and then more: a third at 10 s.
 - **Events.** How many a second depends on the rules: [load-test.md](load-test.md) has figures for five simple ones, on a fast computer.
 - **Broker time costs about 1 µs per event.** Before each event whose append time is new, the worker moves the time of the partition and
-  asks the engine what is due (design 4.2 of 2.1). This cost is the same for every event, so it shows only when the rules do almost nothing.
+  asks the engine what is due. This cost is the same for every event, so it shows only when the rules do almost nothing.
   `tests/benchmarks/runtime_bench.py` measures it with `--time append`. Two more options change the input: `--append-batch N` gives N records one
   append time, as a Kafka batch does, and `--shared` puts the events in a shared topic. It was measured on one x86-64 laptop (i7-13620H,
   Python 3.12) against 2.0.0, with the in-memory broker, and the runs varied by 7 to 10 %. It was not measured on arm64.
@@ -930,7 +972,7 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
 
   Two features cost time that 2.1.0 does not spend:
   - **With `--db` one server ingests at 0.53 to 0.77 of the speed of 2.1.0**, because it writes every alert to its alert log in
-    SQLite before it publishes it, so that no alert is lost over a restart (R23). Over a whole run, with the snapshots and the
+    SQLite before it publishes it, so that no alert is lost over a restart. Over a whole run, with the snapshots and the
     rest of `--db`, that comes to at most about 19 µs per alert on that PC, in the process of the engine. The share depends on how
     many alerts the rules make for the work they do: 0.77 with about one alert per 10 events, 0.53 with 141 alerts per event. For
     the same reason an alert reaches the stream and the webhooks later: with 250 light rules and 500 events a second the p99 from
@@ -949,7 +991,7 @@ A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) 
 
 #### The memory limit of the state
 
-A worker does not wait for the system to stop it when its state outgrows its memory: it **sheds** state (R30 of 3.0).
+A worker does not wait for the system to stop it when its state outgrows its memory: it **sheds** state.
 `--max-state-bytes N` bounds the engine state of all its partitions together. Without the option the bound is **60 % of the memory
 limit of the container** (`memory.max` of cgroups version 2, else `memory/memory.limit_in_bytes` of version 1); without a limit (or
 outside Linux) there is none. One server with `--embedded` has the same bound: `PATTERNSTUDIO_API_MAX_STATE_BYTES` or
@@ -961,7 +1003,7 @@ the state of the partition it saves on top (above). The bound fits only if **sta
 the limit**. With 60 % that holds from about three partitions per worker of equal size; **with one or two partitions per worker it
 does not**: a worker of 512 MB with one partition can reach 0.6 × 512 × 2.3 + 60 ≈ 770 MB while it saves, and be stopped. There, set
 `--max-state-bytes` lower: (limit − 60 MB) / (1 + 1.3 / partitions), for instance 195 MB for one partition in 512 MB, 270 MB for two.
-The default has not yet been checked on the boards.
+The default has not been checked yet on machines with little memory.
 
 - **What is counted** is an estimate, taken after every change of a state: a constant for each key, each open sequence, each window
   entry and each container, plus the events that a sequence or a window that alerts at its close keeps (their fields and values).
@@ -980,7 +1022,8 @@ The default has not yet been checked on the boards.
 - **Every key that goes is told.** It counts in `state_keys_shed{rule}`, and goes to the dead-letter topic as
   `{"kind": "state_shed", "rule_id", "key", "ts_ms"}` (with the header `patternstudio-incident: state_shed`; written with the other dead
   letters, before the offset is committed). At most 1 000 such records a minute: the rest count in `state_shed_records_omitted`, and
-  still in `state_keys_shed`. One server with `--db` writes them to its alert log instead (table `incident_log`). The first shed is a `WARNING` in
+  still in `state_keys_shed`. If the save of the partition after that fails, the record is in the dead-letter topic while the
+  last saved snapshot still holds the key: a restart from that snapshot brings the key back. One server with `--db` writes them to its alert log instead (table `incident_log`). The first shed is a `WARNING` in
   the log, and `/healthz` has the warning `state_shedding` for a minute after the last one ([Is a worker healthy?](#is-a-worker-healthy)).
 - **What shedding costs.** Shedding keeps the worker alive, but the alerts change for the keys that went. Their open windows and
   sequences are gone, so those alerts are lost. And some alerts can come **again**, because nothing is kept of a key that went: its
@@ -1254,7 +1297,7 @@ once needs them as they are), `--progress-margin-ms` (1000, below),
 [Metrics](#metrics)), `--watchdog-s` (120; exit code 6, [The watchdog](#the-watchdog)) and `--log-level`. Exit codes: 0 after
 SIGINT or SIGTERM, 1 when it cannot go on (see the log), 2 for invalid options, 3 without the `kafka` extra.
 
-**Exactly once.** The routers of one group share the partitions of the source topics; run any number, for example one per
+**Copies in transactions.** The routers of one group share the partitions of the source topics; run any number, for example one per
 machine. A router reads `read_committed` and copies each batch in one Kafka transaction, together with the offsets of its
 group: `begin_transaction`, the copies, `send_offsets_to_transaction`, `commit_transaction`. It never commits offsets
 otherwise. If a transaction fails it is aborted, or, if the producer cannot go on (fenced, for instance), a new producer
@@ -1391,8 +1434,8 @@ it changes: disable one of its rules and enable it again (each change writes the
 `process_memory_bytes`. `/healthz` is `starting` until the config topic is read, and `unhealthy` when the config topic cannot be
 followed, when its transactions have failed for a minute without one committed (the reason names the last error), or when there
 are records to copy and no transaction was committed for a minute. **Alert on** a growing `router_lag`,
-`router_aborts` or `router_producers_replaced` that keeps growing, `router_dead_letter_failures`, `router_dead_letter_undelivered`, and
-`router_route_records_invalid_total` that grows.
+`router_aborts` or `router_producers_replaced` that keeps growing, `router_dead_letter_failures`, `router_dead_letter_undelivered`,
+`router_not_append_time` (a source topic without append times) and `router_route_records_invalid_total` that grows.
 
 ## CLI
 
@@ -1551,6 +1594,7 @@ worker unhealthy, with the status code unchanged:
   again may count twice ([Resent events](#resent-events)). Raise the option, or lower `--event-dedup-window-ms`.
 - `state_shedding`: in the last minute the engine state went over `--max-state-bytes` and the keys updated longest ago were dropped
   ([The memory limit of the state](#the-memory-limit-of-the-state)). It goes away a minute after the last shed.
+- `routed_waiting`: a copy of a routed partition has waited for a minute for the other sources ([The router](#the-router)).
 
 **An outage of Kafka makes every worker unhealthy** after 30 s to a minute. So use `/healthz` for alarms and as a readiness check, not
 to restart workers (a liveness probe of Kubernetes): the watchdog ends a worker that has to be restarted. The compose files use it as health check:
