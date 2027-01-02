@@ -160,12 +160,16 @@ print("\\nMARKED " + json.dumps({"code": int(code), "items": marks.found}))
 """
 
 
-def collect() -> dict[str, object]:
-    """The whole suite collected in a process of its own: the tests that carry the banned marker."""
+def collect(warnings: list[str]) -> dict[str, object]:
+    """The whole suite collected in a process of its own: the tests that carry the banned marker.
+
+    ``warnings``: the options -W of this run, which the collection keeps (the job lower-bounds runs with
+    -W default, as old versions of the dependencies warn when they are imported)."""
     # without PATTERNSTUDIO_NO_SKIPS: the modules that skip themselves would be errors of collection
     env = {k: v for k, v in os.environ.items() if k != "PATTERNSTUDIO_NO_SKIPS"}
+    options = [f"-W{w}" for w in warnings]
     done = subprocess.run(
-        [sys.executable, "-c", COLLECT, "xfail", "tests/unit", "tests/integration", "tests/parity"],
+        [sys.executable, "-c", COLLECT, "xfail", *options, "tests/unit", "tests/integration", "tests/parity"],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=600, check=False, env=env,
     )  # fmt: skip
     line = next((x for x in done.stdout.splitlines() if x.startswith("MARKED ")), None)
@@ -181,9 +185,9 @@ def xfail_items(collected: dict[str, object]) -> list[str]:
     return [str(i) for i in items]
 
 
-def test_no_xfail_anywhere() -> None:
+def test_no_xfail_anywhere(pytestconfig: pytest.Config) -> None:
     assert grep_tracked(r"xfail", paths=["tests"]) == {}
-    assert xfail_items(collect()) == []
+    assert xfail_items(collect(pytestconfig.getoption("pythonwarnings") or [])) == []
 
 
 def test_skips_only_for_allowed_reasons() -> None:
