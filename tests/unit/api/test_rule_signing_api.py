@@ -1,5 +1,6 @@
-"""The API signs every record of the rules topic (R19), and its first start signs the rules that
-2.1 wrote, as ``ir_version`` 3."""
+"""The API signs every record of the rules topic (R19), and the start that the operator asks for
+in the upgrade (``PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once``) signs the rules that 2.1 wrote, as
+``ir_version`` 3."""
 
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from .test_kafka_backend import mk
 
 KEY = Ed25519PrivateKey.generate()
 SIGNER = RuleSigner(KEY)
+ONCE = RuleSigner(KEY, sign_unsigned=True)  # step 3 of the upgrade from 2.1
 PUBLIC = {public_key_id(KEY.public_key()): KEY.public_key()}
 
 
@@ -73,7 +75,7 @@ def test_head_rules_republished_signed(
     before = _newest(cluster_2_1)
     assert not any(_signed(r, e) for r, e in before.items())
     with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
-        first = replica(cluster_2_1.log, signer=SIGNER)
+        first = replica(cluster_2_1.log, signer=ONCE)
         first.start()
         heads = set(first.state.rule_stamps())
         first.stop()
@@ -90,12 +92,25 @@ def test_head_rules_republished_signed(
             assert json.loads(entry.value)["ir_version"] == 3, rule_id
     assert "not signed with the key" in caplog.text
     assert "did not come through the config topic" not in caplog.text
-    # the next start finds every rule signed, and writes nothing
+    # the next start finds every rule signed, and writes nothing, with the setting left on too
     end = cluster_2_1.log.end_of(RULES)
-    again = replica(cluster_2_1.log, signer=SIGNER)
-    again.start()
-    again.stop()
-    assert cluster_2_1.log.end_of(RULES) == end
+    for signer in (SIGNER, ONCE):
+        again = replica(cluster_2_1.log, signer=signer)
+        again.start()
+        again.stop()
+        assert cluster_2_1.log.end_of(RULES) == end
+
+
+def test_without_the_setting_the_rules_of_2_1_are_not_signed(
+    cluster_2_1: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nothing but the operator says that this is the upgrade from 2.1: without the setting, no rule
+    that only the config topic vouches for is signed, and the error names the setting."""
+    with caplog.at_level(logging.ERROR, logger="patternstudio.api"):
+        _start(cluster_2_1, SIGNER)
+    after = _newest(cluster_2_1)
+    assert not any(_signed(r, e) for r, e in after.items() if e.value is not None)
+    assert "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once" in caplog.text
 
 
 def _start(cluster: Cluster, signer: RuleSigner | None) -> set[str]:
@@ -113,7 +128,7 @@ def test_a_rule_written_without_the_key_is_not_signed_later(
     """Whoever holds the Kafka password of the APIs but not the key writes a rule into both topics,
     as an API without the key would: the next start of an API does not sign it (security review
     of 3.0, I1), and names it in an error."""
-    _start(cluster_2_1, SIGNER)  # the upgrade from 2.1: signs every rule once
+    _start(cluster_2_1, ONCE)  # the upgrade from 2.1: signs every rule once
     intruder = cluster_2_1.instance()
     intruder.do(lambda change: change.rules.create(rule(threshold("evil"))))
     intruder.do(lambda change: change.rules.replace(rule(threshold("r-seq"))))
@@ -127,11 +142,49 @@ def test_a_rule_written_without_the_key_is_not_signed_later(
     assert any("evil" in m and "r-seq" in m for m in errors), errors
 
 
+def test_unsigned_copies_of_every_rule_do_not_make_a_start_sign_them(
+    cluster_2_1: Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The intruder of the test before also writes an unsigned copy of the newest record of every
+    other rule, so that no newest record is signed, as after the upgrade from 2.1: a start still
+    signs nothing that no trusted key signed (final review of 3.0, the bypass of I1); nor does one
+    with the setting of the upgrade left on, as older records are signed: it says so."""
+    _start(cluster_2_1, ONCE)
+    intruder = cluster_2_1.instance()
+    intruder.do(lambda change: change.rules.create(rule(threshold("evil"))))
+    for rule_id, entry in _newest(cluster_2_1).items():
+        if rule_id != "evil":
+            cluster_2_1.log.append(RULES, rule_id.encode(), entry.value)
+    for signer in (SIGNER, ONCE):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
+            _start(cluster_2_1, signer)
+        assert not _signed("evil", _newest(cluster_2_1)["evil"])
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("evil" in m for m in errors), errors
+    assert "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once is ignored" in caplog.text
+
+
+def test_a_new_cluster_needs_no_setting(caplog: pytest.LogCaptureFixture) -> None:
+    """Each rule is signed when it is created; a start finds nothing to sign or to refuse."""
+    cluster = Cluster()
+    try:
+        _start(cluster, SIGNER)
+        cluster.instance(signer=SIGNER).do(lambda change: change.rules.create(rule(threshold("a"))))
+        end = cluster.log.end_of(RULES)
+        with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
+            assert _start(cluster, SIGNER) == {"a"}
+        assert cluster.log.end_of(RULES) == end and _signed("a", _newest(cluster)["a"])
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    finally:
+        cluster.close()
+
+
 def test_a_foreign_record_of_a_rule_written_without_the_key_is_not_replaced_signed(
     cluster_2_1: Cluster,
 ) -> None:
     """The same, with another record of the rule after the one that the config topic names."""
-    _start(cluster_2_1, SIGNER)
+    _start(cluster_2_1, ONCE)
     intruder = cluster_2_1.instance()
     intruder.do(lambda change: change.rules.create(rule(threshold("evil"))))
     cluster_2_1.log.append(RULES, b"evil", json.dumps(threshold("evil")).encode())
@@ -144,7 +197,7 @@ def test_a_foreign_record_of_a_rule_written_without_the_key_is_not_replaced_sign
 def test_a_new_key_without_the_old_public_key_signs_nothing(
     cluster_2_1: Cluster, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _start(cluster_2_1, SIGNER)
+    _start(cluster_2_1, ONCE)
     end = cluster_2_1.log.end_of(RULES)
     with caplog.at_level(logging.ERROR, logger="patternstudio.api"):
         _start(cluster_2_1, RuleSigner(Ed25519PrivateKey.generate()))
@@ -155,7 +208,7 @@ def test_a_new_key_without_the_old_public_key_signs_nothing(
 
 
 def test_a_new_key_signs_the_rules_again(cluster_2_1: Cluster) -> None:
-    first = replica(cluster_2_1.log, signer=SIGNER)
+    first = replica(cluster_2_1.log, signer=ONCE)
     first.start()
     first.stop()
     end = cluster_2_1.log.end_of(RULES)
@@ -250,3 +303,22 @@ def test_the_signing_key_of_the_settings(tmp_path: Path) -> None:
         rule_signer(Settings.from_env(env | {variable: file}))  # a private key
     with pytest.raises(ValueError, match=variable):
         rule_signer(Settings.from_env({variable: str(previous)}))  # without a key to sign
+
+
+def test_the_setting_that_signs_unsigned_rules_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    variable = "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED"
+    file = _key_file(tmp_path / "rules-signing.key")
+    key = {"PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE": file}
+    plain = rule_signer(Settings.from_env(key))
+    assert plain is not None and not plain.sign_unsigned
+    with caplog.at_level(logging.WARNING, logger="patternstudio.api"):
+        once = rule_signer(Settings.from_env(key | {variable: "once"}))
+    assert once is not None and once.sign_unsigned
+    assert "Remove the setting after this start" in caplog.text
+    for wrong in ("true", "1", "yes"):  # a switch that reads as "on" is easy to leave on
+        with pytest.raises(ValueError, match=variable):
+            Settings.from_env(key | {variable: wrong})
+    with pytest.raises(ValueError, match=variable):
+        rule_signer(Settings.from_env({variable: "once"}))  # without a key to sign

@@ -20,9 +20,12 @@ a rule (security review of 3.0, I1): a rule that would run is signed again, in t
 release (``ir_version`` 3), only in place of a record that the config topic names, equal to it,
 and signed with a trusted key: this instance's or the one before it
 (``PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE``, for a new pair). Any other is left as it is,
-and named in an error. One exception: while no record of the rules topic carries a signature at
-all (2.1 signed nothing; a new rules topic), every rule is signed, so the first instance of 3.0
-signs the rules that 2.1 wrote. Route records are signed again in the same way
+and named in an error. One exception, asked for by hand once, in step 3 of the upgrade from 2.1:
+with ``PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`` (:attr:`RuleSigner.sign_unsigned`) every rule
+is signed while no record that this instance has read of the rules topic, and no route record,
+carries a signature at all (2.1 signed nothing). If one does, nothing is signed that way, and an
+error says so. There is no such exception without the setting: unsigned records that the config
+topic alone vouches for could be anybody's. Route records are signed again in the same way
 (:func:`_resign_routes`). They are counted apart from foreign records.
 
 **What is compared must be of the same time.** The rules topic is read after the state was noted
@@ -124,6 +127,7 @@ class RulesTopic:
         self._position = 0
         self._newest: dict[str, tuple[int, bytes | None]] = {}
         self._signatures: dict[str, tuple[int, bytes | None]] = {}
+        self._any_signed = False
 
     @property
     def position(self) -> int:
@@ -143,6 +147,7 @@ class RulesTopic:
             if rule_id:
                 self._newest[rule_id] = (offset, value or None)
                 found = [v for name, v in headers if name == HEADER]
+                self._any_signed = self._any_signed or bool(found)
                 # several are as good as none: the workers refuse such a record
                 self._signatures[rule_id] = (offset, found[0] if len(found) == 1 else None)
             else:  # the workers skip it as well
@@ -157,6 +162,11 @@ class RulesTopic:
         records: :func:`repair` takes a signature only of the record that it compares."""
         with self._lock:
             return dict(self._signatures)
+
+    def any_signed(self) -> bool:
+        """Whether any record read so far, not only a newest one, carries a signature."""
+        with self._lock:
+            return self._any_signed
 
     def offsets(self) -> dict[str, int]:
         """Of the newest records; those of tombstones negative, as ``-1 - offset``."""
@@ -410,12 +420,14 @@ def repair(
     end: int | None = None,
     timeout_s: float = 60.0,
     signatures: Signatures | None = None,
+    any_signed: bool = True,
 ) -> RepairReport:
     """Write every rule again whose newest record is wrong. ``newest_rules`` was read after
     ``known`` was noted (by default: the state now); ``end`` is the end of the rules topic at that
     time, which tells a topic that was made again. With ``signatures`` of the same records and a
-    writer that signs, a record that is not signed with its key is wrong too. Nothing is written if
-    nothing is wrong.
+    writer that signs, a record that is not signed with its key is wrong too. ``any_signed``:
+    whether any record read of the rules topic carries a signature. Nothing is written if nothing
+    is wrong.
 
     Raises what :meth:`ConfigWriter.run` raises if that does not work for ``timeout_s``."""
     state = reader.state
@@ -426,27 +438,35 @@ def repair(
     first = False
     if signer is not None and signatures is not None:
         signed = partial(_signed, signer, writer.rules_topic, signatures)
-        # 2.1 signed nothing, and neither did an API without a key: the first start with a key
-        # signs what the config topic holds. Once a record carries a signature, only records that
-        # a trusted key signed are signed again
-        first = all(header is None for _, header in signatures.values())
+        # 2.1 signed nothing: the start that the operator asks for (once) signs what the config
+        # topic holds, if nothing carries a signature yet. Else only records that a trusted key
+        # signed are signed again
+        first = signer.sign_unsigned and _nothing_signed(state, signatures, any_signed)
+        if signer.sign_unsigned and not first:
+            log.error(
+                "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once is ignored: rules topic %r or config "
+                "topic %r already holds a signed record, so this is not the upgrade from 2.1, and "
+                "unsigned rules are NOT signed. Remove the setting",
+                *(writer.rules_topic, writer.config_topic),
+            )
         if not first:
             trusted = partial(_trusted, signer, writer.rules_topic, signatures)
     fixes, foreign, unsigned, untrusted = _compare(state, newest_rules, known, end, signed, trusted)
-    if first and fixes:
+    if first:
         log.warning(
-            "no record of rules topic %r is signed: this instance signs every rule of config topic "
-            "%r (once: at the first start with %s after 2.1, or with a new rules topic)",
-            *(writer.rules_topic, writer.config_topic, "PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"),
+            "no record of rules topic %r is signed: as PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once "
+            "asks, this instance signs every rule of config topic %r. Remove the setting now",
+            *(writer.rules_topic, writer.config_topic),
         )
     if untrusted:
         log.error(
             "config topic %r holds rules whose records in rules topic %r are not signed with a "
             "key that this instance trusts; they are NOT signed, and workers with the public key "
             "do not run them (%d): %s. Something without the key wrote them, or the key was "
-            "changed: "
+            "changed, or these are the rules of 2.1: "
             "give the public key before it in PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE, "
-            "or change or delete the rules through an API with the key",
+            "or change or delete the rules through an API with the key; after 2.1, see step 3 "
+            "of the upgrade (PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once)",
             *(writer.config_topic, writer.rules_topic, len(untrusted), _some(untrusted)),
         )
     if unsigned:
@@ -484,12 +504,19 @@ def repair(
     return RepairReport(published, foreign, unsigned, untrusted, routes)
 
 
+def _nothing_signed(state: ConfigState, signatures: Signatures, any_signed: bool) -> bool:
+    if any_signed or any(header is not None for _, header in signatures.values()):
+        return False
+    return all(header is None for _, _, header in state.route_records().values())
+
+
 def _resign_routes(
     writer: ConfigWriter, state: ConfigState, until: float, first: bool
 ) -> list[str]:
     """Sign again every route record that is not signed with the key of the writer, but with a
-    trusted one (with every one at the first start with a key, as the rules): the routers and the
-    workers check routes with the same public keys as rules. One transaction. The routed topics."""
+    trusted one (with every one at the start that signs unsigned rules once, as the rules): the
+    routers and the workers check routes with the same public keys as rules. One transaction. The
+    routed topics."""
     signer = writer.signer
     assert signer is not None
     topic = writer.config_topic

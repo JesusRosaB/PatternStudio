@@ -56,10 +56,11 @@ From 2.1, see [Upgrade from 2.1](docs/high-availability.md#upgrade-from-21); fro
   record of the config topic is not signed. The records of rules in the config topic are not signed either, so an API
   never signs a rule only because the config topic holds it: a rule that someone wrote there with the Kafka password of
   the APIs, without `rules-signing.key`, stays unsigned and runs on no worker with the public key, and the start log of the
-  APIs names it in an error. One exception: while no record of the rules topic carries any signature (the first start
-  after 2.1, or a new rules topic), an API signs every rule of the config topic once. So the Kafka password of the APIs
-  must be kept as carefully as the key: with it, someone who can also wait for the compaction of the rules topic after
-  deleting every rule in it could reach that state.
+  APIs names it in an error. The one exception is asked for by hand: `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`, for
+  one start of one API in step 3 of the upgrade from 2.1, signs every rule and route of the config topic if no record
+  of the rules topic, and no route, carries any signature; otherwise it signs nothing that way and logs an error.
+  Remove the setting right after that start: while it is set, whoever has the Kafka password of the APIs and can wait
+  until compaction has removed every signed record could have their own rules signed at the next start.
 - Whoever may use Docker on one of the three machines of `docker-compose.ha.yml` holds every secret of the cluster:
   `docker inspect` shows the environment of each container, and the one of Kafka holds the password of every Kafka user,
   the one of the API every API token and the Kafka password of the APIs. Give the group `docker` to nobody else.

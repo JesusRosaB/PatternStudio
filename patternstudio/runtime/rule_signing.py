@@ -206,10 +206,19 @@ def load_public_key(path: Path) -> Ed25519PublicKey:
 class RuleSigner:
     """What the API signs the records of the rules topic with. ``trusted``: public keys of pairs
     before this one, for a new pair; a record that one of them signed is :meth:`verified`, and the
-    API may sign it again with its own key."""
+    API may sign it again with its own key. ``sign_unsigned``: the operator asked, for one start
+    in the upgrade from 2.1, to sign the unsigned rules of the config topic while nothing is signed
+    yet (``PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once``, :mod:`patternstudio.api.config_repair`)."""
 
-    def __init__(self, key: Ed25519PrivateKey, trusted: Iterable[Ed25519PublicKey] = ()) -> None:
+    def __init__(
+        self,
+        key: Ed25519PrivateKey,
+        trusted: Iterable[Ed25519PublicKey] = (),
+        *,
+        sign_unsigned: bool = False,
+    ) -> None:
         self._key = key
+        self.sign_unsigned = sign_unsigned
         self._public = {public_key_id(key.public_key()): key.public_key()}
         [self.key_id] = self._public
         self._trusted = {public_key_id(k): k for k in trusted} | self._public

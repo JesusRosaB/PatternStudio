@@ -273,6 +273,7 @@ class Replica:
                 raise StartRefused(self._not_read(self._rules_reader))
             end, newest = self._rules_reader.state.position, self._rules_reader.state.newest()
             signatures = self._rules_reader.state.signatures()
+            any_signed = self._rules_reader.state.any_signed()
             try:
                 settle_meta(
                     self._writer, self.expected, newest, rules_changed=changed, timeout_s=limit
@@ -290,6 +291,7 @@ class Replica:
             end=end,
             timeout_s=limit,
             signatures=signatures,
+            any_signed=any_signed,
         )
         # a rule that was not signed, as no trusted key had: counted with the foreign ones
         self._foreign.add(len(set(report.foreign) | set(report.untrusted)))

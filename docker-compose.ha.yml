@@ -390,6 +390,7 @@ services:
       PATTERNSTUDIO_API_AI_PROVIDER:  # passed through; unset means no AI generation
       GEMINI_API_KEY:
       PATTERNSTUDIO_API_CONSOLE:  # passed through as well; false turns the web console off
+      PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED:  # passed through: "once" only in step 3 of the upgrade from 2.1
     command:
       - serve
       - --host=0.0.0.0

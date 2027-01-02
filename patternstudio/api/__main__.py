@@ -105,6 +105,8 @@ start the rules whose records are signed with the key before it
 (``PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE``) are written again, signed
 (:mod:`patternstudio.api.config_repair`); a file that holds no such key is exit code 2. Without
 it the log warns at the start that the records are not signed.
+``PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once``, for one start in step 3 of the upgrade from 2.1,
+signs the unsigned rules of the config topic while no record is signed yet.
 
 **Before an upgrade.** ``upgrade-check FILE [--json]`` reads a SQLite file of 2.x (a database, or
 what ``export-db`` wrote) or the records of a config topic, one JSON object ``{"key", "value"}``
@@ -644,6 +646,7 @@ def secret_box(settings: Settings) -> SecretBox:
 
 RULES_KEY_VARIABLE = "PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE"
 RULES_PREVIOUS_VARIABLE = "PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE"
+RULES_SIGN_UNSIGNED_VARIABLE = "PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED"
 
 
 def rule_signer(settings: Settings) -> RuleSigner | None:
@@ -652,6 +655,8 @@ def rule_signer(settings: Settings) -> RuleSigner | None:
     if not settings.rules_signing_key_file:
         if settings.rules_previous_public_key_file:
             raise ValueError(f"{RULES_PREVIOUS_VARIABLE} needs {RULES_KEY_VARIABLE}")
+        if settings.rules_sign_unsigned:
+            raise ValueError(f"{RULES_SIGN_UNSIGNED_VARIABLE} needs {RULES_KEY_VARIABLE}")
         return None
     from patternstudio.runtime.rule_signing import (
         KeyFileError,
@@ -671,7 +676,13 @@ def rule_signer(settings: Settings) -> RuleSigner | None:
             trusted.append(load_public_key(Path(settings.rules_previous_public_key_file)))
         except KeyFileError as exc:
             raise ValueError(f"{RULES_PREVIOUS_VARIABLE}: {exc}") from None
-    signer = RuleSigner(private, trusted)
+    signer = RuleSigner(private, trusted, sign_unsigned=settings.rules_sign_unsigned)
+    if settings.rules_sign_unsigned:
+        log.warning(
+            "%s=once: this start signs the unsigned rules of the config topic if no record is "
+            "signed yet (step 3 of the upgrade from 2.1). Remove the setting after this start",
+            RULES_SIGN_UNSIGNED_VARIABLE,
+        )
     try:
         mode = path.stat().st_mode
     except OSError:

@@ -44,6 +44,14 @@ def _csv(value: str) -> tuple[str, ...]:
     return tuple(p.strip() for p in value.split(",") if p.strip())
 
 
+def _once(value: str, p: str) -> bool:
+    """Only the word ``once``: a flag that reads as "on" would be easy to leave on."""
+    value = value.strip().lower()
+    if value not in ("", "once"):
+        raise ValueError(f"{p}RULES_SIGN_UNSIGNED must be 'once' or empty, not {value!r}")
+    return value == "once"
+
+
 def _tokens(env: Mapping[str, str], p: str) -> tuple[str, ...]:
     """The token items of the variable and of the file, checked one source at a time so that an
     error names where the item is (never its secret)."""
@@ -126,6 +134,9 @@ class Settings:
     # for a new pair: the public key (PEM) of the pair before; the records that it signed are
     # signed again at the start, and no other record of a rule (docs "Signed rules")
     rules_previous_public_key_file: str = ""
+    # step 3 of the upgrade from 2.1, one start: sign the unsigned rules of the config topic while
+    # no record is signed yet ("once"; docs "Signed rules")
+    rules_sign_unsigned: bool = False
     cors_origins: tuple[str, ...] = ()
     allow_private_webhooks: bool = False  # let webhooks reach loopback and private addresses
     # True: webhooks go through http_proxy/https_proxy of the environment. This weakens the
@@ -343,6 +354,7 @@ class Settings:
             rules_previous_public_key_file=env.get(
                 p + "RULES_PREVIOUS_PUBLIC_KEY_FILE", ""
             ).strip(),
+            rules_sign_unsigned=_once(env.get(p + "RULES_SIGN_UNSIGNED", ""), p),
             cors_origins=_csv(env.get(p + "CORS", "")),
             allow_private_webhooks=flag("ALLOW_PRIVATE_WEBHOOKS"),
             webhook_use_env_proxy=flag("WEBHOOK_USE_ENV_PROXY"),

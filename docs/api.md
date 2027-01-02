@@ -215,9 +215,10 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   file on every instance) the API signs every record that it writes into the rules topic, with or without
   `--config-topic`; workers with `--rules-public-key` run only those. At the start an instance writes again, signed and
   as `ir_version` 3, every rule whose record in the rules topic is not signed with its key but with the key before it,
-  `PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE` (a public key in PEM, for a new pair), and every rule once while no
-  record of the rules topic is signed at all (the first start of 3.0). A rule that only the config topic vouches for is
-  never signed: the log names it in an error. Without the variable the records are not signed and the log says so at
+  `PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE` (a public key in PEM, for a new pair). A rule that only the config
+  topic vouches for is never signed (the log names it in an error), with one exception that you ask for:
+  `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` (the only value; step 3 of the upgrade from 2.1) signs every rule once if
+  no record of the rules topic is signed at all, and else is ignored with an error. Remove it after that start. Without the variable the records are not signed and the log says so at
   the start. The key
   pair, the rotation and what the workers do: [Signed rules](high-availability.md#signed-rules).
 - **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one

@@ -725,25 +725,30 @@ joins later is not refused, and the partitions that it takes lose their open sta
 **3. Every API of 2.1 stops; the APIs of 3.0 start.** `ha21 stop api` on the three machines. Ingestion through the API stops until
 the first API of 3.0 is ready; producers that write to Kafka do not notice. Then, on one machine:
 
+<!-- upgrade: step 3 -->
 ```bash
-ha up -d --build --no-deps api
+PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once ha up -d --build --no-deps api
 ha logs api | grep -E 'they are written again, signed|config topic'
+ha up -d --no-deps --force-recreate api
 ```
 
 The first API of 3.0 moves the config topic to format 2 in one transaction ([Secret key](#secret-key), From 2.1), and writes every
 rule again, signed and as `ir_version` 3: `rules topic 'patternstudio.rules' holds records that are not signed with the key ...; they
-are written again, signed`. The workers find each rule equal to the one that they run, and keep its state. Then `ha up -d --build
---no-deps api` on the other two machines. From now on an API of 2.1 does not start: `the config topic has format 2, this release
+are written again, signed`. The workers find each rule equal to the one that they run, and keep its state. It does so only because
+`PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` asks for it, and only while no record of the rules topic is signed
+([Signed rules](#signed-rules)). The last line starts the same API again without the setting: never leave it set. Then `ha up -d
+--build --no-deps api` on the other two machines, without the setting. From now on an API of 2.1 does not start: `the config topic has format 2, this release
 knows up to 1`. The windows of 2.1 are listed with `"emit": "every_event"`, and the webhooks with `"signed": false`.
 
 **Going back after step 3, once, with the open state lost.** Only with the export of step 0: changes of rules and webhooks made since
 are not in it. On every machine stop the workers of 3.0 first, `ha stop worker`; wait until `patternstudio_webhook_queue_depth` of the
-APIs is 0, so that the webhooks have what the workers wrote; then `ha stop api`. Then a new, empty config topic, on one machine (wait
-between the two lines until `kafka-topics.sh --list` no longer shows `patternstudio.config`):
+APIs is 0, so that the webhooks have what the workers wrote; then `ha stop api`. Then a new, empty config topic and rules topic, on one
+machine (after each of the first two lines, wait until `kafka-topics.sh --list` no longer shows the topic):
 
 <!-- upgrade: a new config topic -->
 ```bash
 ha --profile init run --rm init kafka-topics.sh --delete --topic patternstudio.config
+ha --profile init run --rm init kafka-topics.sh --delete --topic patternstudio.rules
 ha21 --profile init run --rm init
 ```
 
@@ -761,9 +766,9 @@ ha21 up -d --no-deps --scale worker=N worker               # on the three machin
 ```
 
 The `run` with `--import-db` is an API that stays in the foreground: end it with `Ctrl+C` once its log says
-`was imported into`, then start the others. A rule created with 3.0 is not in the export, and its record of
-`ir_version` 3 stays in the rules topic; what 2.1 does with it has not been tested, so delete such rules with 3.0 before
-you go back.
+`was imported into`, then start the others. The import writes the rules of the export into the new rules topic; a rule
+created with 3.0 is not in the export, and is gone. The rules topic is new so that step 3 can sign the rules again when you
+go forward: it signs nothing while any record of the rules topic is signed, and those of 3.0 would be.
 
 Register the webhooks again (the export has none); they get new ids and secrets. The open sequences and windows are lost once, as at
 step 2 (tested: none of those open across the way back alerts). Forward again is steps 2 and 3 once more.
@@ -1090,14 +1095,20 @@ topic, which routers and workers check with the same public keys. **The config t
 rule only because the config topic holds it: whoever has the Kafka password of the APIs but not `rules-signing.key` can write a
 rule into both topics, and no worker with the public key runs it, before or after the next start of an API, whose log says
 `... they are NOT signed, and workers with the public key do not run them` with the ids. Change or delete such rules through an API.
-One exception: while no record of the rules topic carries any signature (the first start of 3.0 after 2.1, or a new rules topic),
-the API signs every rule of the config topic once, and says so: `no record of rules topic ... is signed: this instance signs every
-rule`. A deletion or a switched-off rule is signed in any case: it can only stop a rule. An API without the key file signs nothing,
-and warns at its start.
+One exception, which only you can ask for: `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`, for one start of one API in step 3 of
+[Upgrade from 2.1](#upgrade-from-21). With it, if no record that the API reads of the rules topic, and no route, carries any
+signature, the API signs every rule and route of the config topic, and says so: `no record of rules topic ... is signed: as
+PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once asks, this instance signs every rule`. If any record is signed, it signs none of them
+that way and says `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once is ignored`. Remove the setting right after that start: while it is
+set, whoever has the Kafka password of the APIs and can wait until compaction has removed every signed record could have their
+own rules signed at the next start. The only other value is empty; `true` or `1` stop the start. The same holds for an API that
+ran without a key file and gets one: its rules are not signed, and this setting signs them once. A new cluster needs nothing of
+this: each rule is signed when it is created through an API. A deletion or a switched-off rule is signed in any case: it can only
+stop a rule. An API without the key file signs nothing, and warns at its start.
 
 **From 2.1.** The rules that 2.1 wrote are not signed, and a worker with the public key would skip all of them. So the workers of
 3.0 start without `--rules-public-key` (step 2 of [Upgrade from 2.1](#upgrade-from-21), with `upgrade.yml`), the first API of 3.0
-writes every rule again, signed (step 3), and the workers find each one equal to the one that they run and keep its state; only
+writes every rule again, signed, as `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` asks (step 3), and the workers find each one equal to the one that they run and keep its state; only
 then do they get the public key, one machine after the other (step 5). Each one counts the unsigned records of 2.1 that are still
 in the topic once, at its start (above); check that `reason="signature"` does not rise after that. A rule whose record in the
 config topic is broken is not written again in step 3. It stays unsigned, and the workers stop running it in step 5: fix or

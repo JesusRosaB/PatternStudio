@@ -147,9 +147,17 @@ c.close()
 """.replace("BOOTSTRAP", BOOTSTRAP)
 
 
-def docker(*args: str, stdin: str | None = None, check: bool = True, limit_s: float = 300) -> Any:
+def docker(
+    *args: str,
+    stdin: str | None = None,
+    check: bool = True,
+    limit_s: float = 300,
+    env: dict[str, str] | None = None,
+) -> Any:
+    """``env``: variables added to those of this process."""
     done = subprocess.run(
         ["docker", *with_label(args)],  # labelled only under the lab runner
+        env=None if env is None else {**os.environ, **env},
         input=stdin,
         stdin=subprocess.DEVNULL if stdin is None else None,
         stdout=subprocess.PIPE,

@@ -25,7 +25,7 @@ judged by one replay (D2). Pins (:class:`Pins`) are sequences and windows that a
 after it: they must alert (R37), but across the way back.
 
 Steps 0 to 6 of the guide, with its commands (the code blocks of the guide that the test reads are marked there);
-after step 3 the way back to 2.1 once (a new config topic, imported from the export of step 0, and the workers of
+after step 3 the way back to 2.1 once (a new config topic and rules topic, imported from the export of step 0, and the workers of
 2.1), then steps 2 and 3 again. 2.1 cannot read the snapshots of 3.0: the workers of 2.1 log that the open runs are
 lost, the pins across the way back give no alert, and the replay starts each partition afresh where they began. What differs
 from three machines: one computer and one Docker network, so the firewall, the published ports and the clocks are not
@@ -612,6 +612,7 @@ class Cluster:
         check: bool = True,
         upgrade: bool = False,
         limit_s: float = 600,
+        env: dict[str, str] | None = None,
     ) -> Any:
         """``ha21 ...`` or ``ha ...`` of the guide on node ``node``; ``upgrade``: with ``upgrade.yml`` too."""
         base = (
@@ -632,6 +633,7 @@ class Cluster:
             *args,
             check=check,
             limit_s=limit_s,
+            env=env,
         )
 
     def extra(self, *args: str, check: bool = True) -> Any:
@@ -1287,15 +1289,33 @@ def _run_steps(cluster: Cluster, report: Report) -> None:
 
     step("step 2", step2)
 
-    # 3. every API of 2.1 stops; one of 3.0 moves the config topic to format 2 and signs the rules; then the others
+    # 3. every API of 2.1 stops; one of 3.0 moves the config topic to format 2 and signs the rules, as the setting of
+    # the guide asks, and starts again without it; then the others
+    lines = guide_block("<!-- upgrade: step 3 -->", "bash").strip().splitlines()
+    assert [line.split()[:4] for line in lines] == [
+        ["PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once", "ha", "up", "-d"],
+        ["ha", "logs", "api", "|"],
+        ["ha", "up", "-d", "--no-deps"],
+    ], lines
+    once = dict([lines[0].split()[0].split("=", 1)])
+    again = [w for w in lines[2].split()[1:] if w != "--build"]
+
     def step3() -> None:
         for node in NODES:
             cluster.compose(node, "2.1", "stop", "api")
+        first = NODES[0]
+        cluster.compose(first, "3.0", "up", "-d", "--no-deps", "api", env=once)
+        _wait(lambda: cluster.serves(first), "the first API of 3.0 is ready", 240)
+        said = cluster.logs(cluster.container(first, "api"))
+        assert "they are written again, signed" in said, said[-3000:]
+        cluster.compose(first, "3.0", *again)
         for node in NODES:
-            cluster.compose(node, "3.0", "up", "-d", "--no-deps", "api")
+            if node != first:
+                cluster.compose(node, "3.0", "up", "-d", "--no-deps", "api")
             _wait(lambda n=node: cluster.serves(n), f"the API of 3.0 on node {node} is ready", 240)
         said = "".join(cluster.logs(cluster.container(node, "api")) for node in NODES)
-        assert "they are written again, signed" in said, said[-3000:]
+        assert "SIGN_UNSIGNED=once is ignored" not in said, said[-3000:]
+        assert "NOT signed" not in said, said[-3000:]
 
     step("step 3", step3)
     with cluster.http(2) as api:
@@ -1426,7 +1446,7 @@ def _old_api_is_refused(cluster: Cluster) -> None:
 
 def _way_back(cluster: Cluster, judge: Judge) -> None:
     """The guide, "Going back after step 3": the workers of 3.0 stop, the webhooks deliver what is left, the APIs
-    stop; a new config topic; an API of 2.1 imports the export of step 0; the webhooks again; 2.1 everywhere."""
+    stop; a new config topic and rules topic; an API of 2.1 imports the export of step 0; the webhooks again; 2.1 everywhere."""
     for node in NODES:
         cluster.compose(node, "3.0", "stop", "worker")
     _wait(
@@ -1443,12 +1463,11 @@ def _way_back(cluster: Cluster, judge: Judge) -> None:
         judge.resets.setdefault(partition, []).append(offset)
 
     def gone(line: int) -> None:
-        if line == 0:
+        topic = {0: CONFIG, 1: "patternstudio.rules"}.get(line)
+        if topic is not None:
             _wait(
-                lambda: (
-                    CONFIG not in cluster.kafka_tool("3.0", "kafka-topics.sh", "--list").split()
-                ),
-                "the config topic is deleted",
+                lambda: topic not in cluster.kafka_tool("3.0", "kafka-topics.sh", "--list").split(),
+                f"topic {topic} is deleted",
                 120,
             )
 
