@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from patternstudio.api.app import create_app
-from patternstudio.api.backend import RouteTopicCollides, RouteTopicMissing
+from patternstudio.api.backend import RouteTopicCollides, RouteTopicLimit, RouteTopicMissing
 from patternstudio.api.changes import Change
 from patternstudio.api.config_records import (
     ConfigState,
@@ -371,10 +371,14 @@ class Topics:
     def __init__(self) -> None:
         self.made: list[tuple[str, str]] = []
         self.refused = False
+        self.limit: int | None = None
 
     def ensure(self, topic: str, like: str) -> None:
         if self.refused:
             raise RouteTopicMissing(topic)
+        known = {t for t, _ in self.made}
+        if self.limit is not None and topic not in known and len(known) >= self.limit:
+            raise RouteTopicLimit(topic, self.limit)
         self.made.append((topic, like))
 
 
@@ -382,6 +386,7 @@ class Api(Instances):
     def __init__(self) -> None:
         super().__init__()
         self.topics = Topics()
+        self.max_rules = Settings().max_rules
 
     def app(self, made: Replica) -> TestClient:
         backend = KafkaBackend(
@@ -397,7 +402,7 @@ class Api(Instances):
             rules_from=made.state,
             route_topics=self.topics,
         )
-        settings = Settings(tokens=(TOKEN,), event_key_fields=("k",))
+        settings = Settings(tokens=(TOKEN,), event_key_fields=("k",), max_rules=self.max_rules)
         app = create_app(settings, backend=backend, replica=made)
         return TestClient(app, raise_server_exceptions=False, headers=H)
 
@@ -469,6 +474,37 @@ def test_enable_replace_and_restore_answer_routed(api: Api) -> None:
     assert (r.status_code, r.json()["routed"]) == (200, True)
     assert list(api.state().routes) == ["patternstudio.routed.user_id"]
     assert c.post("/v2/rules/a/disable").json()["routed"] is False
+
+
+def test_no_routed_topic_for_a_change_that_is_refused(api: Api) -> None:
+    """The checks of a change come before its routed topic is made (security review of 3.0,
+    I2): a refused change leaves no topic behind."""
+    api.max_rules = 1
+    c = api.start()
+    assert c.post("/v2/rules", json=keyed("a", "k")).status_code == 201
+    r = c.post("/v2/rules", json=keyed("b", "user_id"))
+    assert (r.status_code, r.json()["error"]["code"]) == (409, "rule_limit")
+    r = c.post("/v2/rules", json=keyed("a", "user_id"))
+    assert r.status_code == 409, r.text
+    r = c.put("/v2/rules/a", params={"expected_version": 7}, json=keyed("a", "user_id"))
+    assert (r.status_code, r.json()["error"]["code"]) == (409, "version_conflict")
+    assert api.topics.made == []
+
+
+def test_routed_topics_stop_at_their_limit(api: Api) -> None:
+    """A ``write`` token that changes ``partition_by`` again and again makes at most the limit of
+    routed topics; then 409 ``route_limit``, and nothing is changed."""
+    api.topics.limit = 2
+    c = api.start()
+    assert c.post("/v2/rules", json=keyed("a", "f0")).status_code == 201
+    assert c.put("/v2/rules/a", json=keyed("a", "f1")).status_code == 200
+    r = c.put("/v2/rules/a", json=keyed("a", "f2"))
+    error = r.json()["error"]
+    assert (r.status_code, error["code"]) == (409, "route_limit"), r.text
+    assert error["details"] == {"topic": "patternstudio.routed.f2", "limit": 2}
+    assert list(api.state().routes) == ["patternstudio.routed.f1"]
+    assert c.put("/v2/rules/a", json=keyed("a", "f0")).status_code == 200  # exists: no new one
+    assert len(api.topics.made) == 3
 
 
 def test_missing_topic_without_permission(api: Api) -> None:

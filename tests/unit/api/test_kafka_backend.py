@@ -22,6 +22,7 @@ from patternstudio.api.backend import (
     InvalidStreamName,
     PartitionKeyMismatch,
     RouteTopicCollides,
+    RouteTopicLimit,
     RouteTopicMissing,
     SplitStreams,
 )
@@ -1266,3 +1267,20 @@ def test_the_routed_topic_is_made_before_the_change(cluster: Cluster) -> None:
     assert b.ensure_route_topic(rule(threshold(partition_by=["user_id"]))) == ROUTED
     assert made == [(ROUTED, "ev")]
     assert mk(cluster).ensure_route_topic(rule(threshold(partition_by=["user_id"]))) is None
+
+
+def test_routed_topics_are_made_up_to_a_limit() -> None:
+    """A ``write`` token must not make topics without end (security review of 3.0, I2): past the
+    limit no topic is made, and one that exists is still used."""
+    admin = Admin({"ev": (6, 3)})
+    made = kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin, max_topics=3)
+    for n in range(3):
+        made.ensure(f"patternstudio.routed.a{n}", "ev")
+    with pytest.raises(RouteTopicLimit) as found:
+        made.ensure("patternstudio.routed.a3", "ev")
+    assert (found.value.topic, found.value.limit) == ("patternstudio.routed.a3", 3)
+    assert len(admin.created) == 3
+    made.ensure("patternstudio.routed.a1", "ev")
+    again = kafka_backend.AdminRouteTopics("b:9092", admin=lambda: admin, max_topics=3)
+    again.ensure("patternstudio.routed.a2", "ev")  # exists: no new topic
+    assert len(admin.created) == 3

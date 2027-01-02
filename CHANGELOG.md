@@ -154,7 +154,8 @@ and of 3.0 on random rules and events, and allow only differences with these lab
 - **Routes: rules over several topics and with any key.** With `--config-topic` a rule that 2.1 refused with
   `partition_key_mismatch` or `streams_not_joinable` gets a route (`"routed": true`); the new command
   `python -m patternstudio.runtime route` copies the events of its sources into `patternstudio.routed.<fields>` in
-  Kafka transactions, and workers with `--routed-events` run the rule there, in the order of the sources. New: 503
+  Kafka transactions, and workers with `--routed-events` run the rule there, in the order of the sources. The API makes
+  at most `PATTERNSTUDIO_API_MAX_ROUTED_TOPICS` (20) routed topics, then 409 `route_limit`. New: 503
   `route_topic_missing`, the `router` service and user of `docker-compose.ha.yml`, the router metrics `router_*`, and
   the dead-letter reasons `route_key_missing`, `route_copy_failed` and `source_not_append_time`.
 - **Event time on one server**: `serve --embedded --event-time`, with `--max-out-of-orderness-ms` and

@@ -35,6 +35,7 @@ from patternstudio.api.schemas import (
 )
 from patternstudio.api.store import (
     InvalidVersion,
+    RuleExists,
     RuleNotFound,
     RuleStore,
     RuleVersion,
@@ -109,6 +110,26 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
     router = APIRouter(prefix="/v2", tags=["rules"])
     reads = [config_read(ctx)]
 
+    def _limit(rules: RuleStore) -> None:
+        if rules.count() >= ctx.settings.max_rules:
+            raise ApiError(
+                409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
+            )
+
+    def _before_create(rule: Rule) -> None:
+        """The checks of the change, once before a routed topic is made for it, so that a
+        change that they refuse makes none (security review of 3.0, I2). The change checks again,
+        on the state that it finds."""
+        if not rule.enabled or not isinstance(ctx.backend, Routes):
+            return
+        with store_errors():
+            _limit(ctx.store)
+            try:
+                ctx.store.stamp(rule.id)
+            except RuleNotFound:
+                return
+            raise RuleExists("rule id or name already exists")
+
     @router.post("/rules", status_code=201, response_model=RuleChangeOut)
     def create_rule(payload: Payload, response: Response) -> RuleChangeOut:
         """Store a rule of format 3, or of format 2, which is upgraded: the answer then says
@@ -116,14 +137,12 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         rule, upgraded = parse_rule_body(payload, ctx.settings)
         if rule.enabled:
             ensure_runnable(ctx, rule)
+        _before_create(rule)
         ensure_route_topic(ctx, rule)
 
         def work(change: Change) -> tuple[StoredRule, bool]:
             with store_errors():
-                if change.rules.count() >= ctx.settings.max_rules:
-                    raise ApiError(
-                        409, "rule_limit", f"at most {ctx.settings.max_rules} rules can be stored"
-                    )
+                _limit(change.rules)
                 stored = change.rules.create(rule)
             return change.publish(stored), change.routed(stored.rule.id)
 
@@ -214,11 +233,15 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
             raise ApiError(422, "id_mismatch", "rule id in the body must equal the path id")
         if rule.enabled:
             ensure_runnable(ctx, rule)
+        expected = expected_version is not None or expected_updated_at_ms is not None
+        if expected and rule.enabled and isinstance(ctx.backend, Routes):
+            with store_errors():  # before a routed topic is made, as on create
+                _ensure_unchanged(ctx.store, rule, expected_version, expected_updated_at_ms)
         ensure_route_topic(ctx, rule)
 
         def work(change: Change) -> tuple[StoredRule, bool]:
             with store_errors():
-                if expected_version is not None or expected_updated_at_ms is not None:
+                if expected:
                     _ensure_unchanged(change.rules, rule, expected_version, expected_updated_at_ms)
                 stored = change.rules.replace(rule)
             return change.publish(stored), change.routed(stored.rule.id)

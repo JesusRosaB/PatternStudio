@@ -65,6 +65,16 @@ class RouteTopicCollides(RouteTopicMissing):
         self.other = other
 
 
+class RouteTopicLimit(BackendError):
+    """The routed topic of a rule does not exist, and ``limit`` routed topics do: no other one is
+    made (``PATTERNSTUDIO_API_MAX_ROUTED_TOPICS``)."""
+
+    def __init__(self, topic: str, limit: int) -> None:
+        super().__init__(f"routed topic {topic!r} is not made: {limit} routed topics exist")
+        self.topic = topic
+        self.limit = limit
+
+
 class Rejection(TypedDict):
     index: int
     reason: str

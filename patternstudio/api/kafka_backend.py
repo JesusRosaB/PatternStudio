@@ -117,10 +117,16 @@ from patternstudio.api.backend import (
     PartitionKeyMismatch,
     Rejection,
     RouteTopicCollides,
+    RouteTopicLimit,
     RouteTopicMissing,
     SplitStreams,
 )
-from patternstudio.api.config_records import ConfigState, route_need, routed_topic
+from patternstudio.api.config_records import (
+    ROUTED_PREFIX,
+    ConfigState,
+    route_need,
+    routed_topic,
+)
 from patternstudio.api.lint import MAX_WARNING_LEN, rule_streams, shortest_within_ms
 from patternstudio.engine.engine import normalize_key_part
 from patternstudio.ir.models import Rule
@@ -206,6 +212,8 @@ ROUTED_WARNING = (
     "run it there with --routed-events (one extra hop)"
 )
 ROUTE_TOPIC_TIMEOUT_S = 5.0
+MAX_ROUTED_TOPICS = 20
+"""Routed topics that the APIs make at most (``PATTERNSTUDIO_API_MAX_ROUTED_TOPICS``)."""
 TOPIC_ALREADY_EXISTS = 36  # confluent_kafka.KafkaError.TOPIC_ALREADY_EXISTS (2.15.1)
 
 
@@ -295,7 +303,9 @@ class AdminRouteTopics:
 
     No routed topic is ever deleted here, also when its route is gone. A topic that was found or
     made is not asked for again while the process runs: one deleted by hand meanwhile is made again
-    only after a restart."""
+    only after a restart. No topic is made while ``max_topics`` topics with the prefix exist
+    (:class:`RouteTopicLimit`): each one has the partitions and replicas of the events topic, and a
+    ``write`` token must not be able to fill the brokers (security review of 3.0, I2)."""
 
     def __init__(
         self,
@@ -304,8 +314,10 @@ class AdminRouteTopics:
         *,
         timeout_s: float = ROUTE_TOPIC_TIMEOUT_S,
         admin: Callable[[], TopicAdmin] | None = None,
+        max_topics: int = MAX_ROUTED_TOPICS,
     ) -> None:
         config = dict(client_config or {})
+        self._max_topics = max_topics
         self._new_admin = admin or (lambda: _ConfluentAdmin(bootstrap, config, timeout_s))
         self._admin: TopicAdmin | None = None
         self._known: set[str] = set()  # topics that exist: asked once per process
@@ -341,9 +353,12 @@ class AdminRouteTopics:
         if shape is None or not shape[0]:
             raise BackendError(f"events topic {like!r} is missing: a routed topic copies its shape")
         same = topic.replace(".", "_")
-        other = next((n for n in admin.names() if n != topic and n.replace(".", "_") == same), None)
+        names = admin.names()
+        other = next((n for n in names if n != topic and n.replace(".", "_") == same), None)
         if other is not None:
             raise RouteTopicCollides(topic, other)
+        if sum(n.startswith(ROUTED_PREFIX) for n in names) >= self._max_topics:
+            raise RouteTopicLimit(topic, self._max_topics)
         config = {"message.timestamp.type": "LogAppendTime"}
         insync = admin.min_insync(like)
         if insync is not None:
@@ -932,6 +947,7 @@ class KafkaBackend:
         signer: RuleSigner | None = None,
         alert_dedup_window_ms: int = DEFAULT_WINDOW_MS,
         route_topics: RouteTopics | None = None,
+        max_routed_topics: int = MAX_ROUTED_TOPICS,
     ) -> None:
         if not math.isfinite(delivery_timeout_s) or delivery_timeout_s <= 0:
             raise ValueError("delivery_timeout_s must be a finite number > 0")
@@ -948,7 +964,7 @@ class KafkaBackend:
         self._key_fields = tuple(event_key_fields)
         self._events_topic = events_topic
         if route_topics is None and rules_from is not None:  # routes are in the config topic
-            route_topics = AdminRouteTopics(bootstrap, client_config)
+            route_topics = AdminRouteTopics(bootstrap, client_config, max_topics=max_routed_topics)
         self._route_topics = route_topics
         self._start_timeout_s = start_timeout_s
         self._retry_s = retry_s

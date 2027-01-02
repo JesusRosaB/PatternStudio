@@ -366,6 +366,7 @@ allowed. A 413 for an oversize body has no CORS headers, so a browser reports it
 | Rule JSON | 262 144 bytes | `MAX_RULE_BYTES` | 413 `rule_too_large` |
 | One record in Kafka (`--config-topic`) | the limit of the topic, 1 MiB by default | `max.message.bytes` of the topic | 413 `rule_too_large`; for a stream or webhook 413 `payload_too_large`. Nothing was changed |
 | Stored rules | 1 000 | `MAX_RULES` | 409 `rule_limit` |
+| Routed topics in Kafka (`--config-topic`) | 20 | `MAX_ROUTED_TOPICS` | 409 `route_limit`, nothing was changed |
 | Versions kept per rule | 100, the current one included | `MAX_RULE_VERSIONS` | the oldest are deleted |
 | Time for one batch (embedded) | 5 s | `INGEST_BATCH_BUDGET_S` | the rest is rejected by index |
 | Time for the broker to confirm the events of a request (Kafka) | 10 s, at most 120 s | `INGEST_TIMEOUT_S` | the events not confirmed are rejected by index; 503 `backend_unavailable` if none was confirmed |
@@ -445,7 +446,7 @@ itself.
 | 401 | `unauthorized` |
 | 404 | `rule_not_found`, `version_not_found`, `stream_not_found`, `webhook_not_found`, `not_found` (no such path) |
 | 405 | `method_not_allowed` |
-| 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
+| 409 | `rule_exists` (id **or** name taken), `version_conflict`, `rule_limit`, `route_limit`, `stored_rule_invalid`, `partition_key_mismatch`, `streams_not_joinable`, `stream_name_invalid`, `stream_limit`, `webhook_limit` |
 | 413 | `payload_too_large`, `rule_too_large`, `batch_too_large`, `too_many_events` |
 | 422 | `validation_error` (malformed JSON, wrong body or parameter), `invalid_idempotency_key` (see [Sending a batch again](#sending-a-batch-again-idempotency-key)), `invalid_rule`, `invalid_literal`, `regex_unsupported` (see [Regular expressions](#regular-expressions)), `unknown_rule_format`, `id_mismatch`, `invalid_webhook`, `webhook_http_refused`, `dryrun_timeout` |
 | 429 | `rate_limited`, `busy`; both with `Retry-After` |
@@ -793,7 +794,13 @@ key fields and it is not empty). A disabled rule needs none.
   (`["user", "id"]`) cannot both exist: the second answers the same 503 with `details.collides_with`, and sending it
   again does not help; use other field names for one of the two.
 - **Routed topics are never deleted** by the API, also when their route is gone. An instance asks for a topic once:
-  one deleted by hand while it runs is made again only after a restart of that instance.
+  one deleted by hand while it runs is made again only after a restart of that instance. Each one has the partitions
+  and replicas of the events topic, so the API makes no new one while `PATTERNSTUDIO_API_MAX_ROUTED_TOPICS` (20) topics
+  with the prefix exist, whatever made them: the change answers 409 `route_limit`, whose `details` name the topic and
+  the limit, and nothing is changed. A change that the checks refuse (`rule_limit`, `rule_exists`,
+  `version_conflict`) is refused before its topic is made; one that fails later, rarely, leaves its topic, which counts.
+  To make room, delete routed topics that no route names any more (`GET /v2/rules` answers `routed`; the config
+  topic holds the routes) with `kafka-topics.sh --delete`, while no rule needs them.
 - **Signed routes.** With `PATTERNSTUDIO_API_RULES_SIGNING_KEY_FILE` the route records are signed as the rules are,
   with the config topic as their topic, and at the start signed again as the rules are (after a new key pair).
 - `POST /v2/rules/validate` warns that a rule is routed.

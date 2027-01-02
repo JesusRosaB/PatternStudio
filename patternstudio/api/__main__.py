@@ -709,6 +709,7 @@ def build_backend(
         rules_from=None if replica is None else replica.state,
         signer=signer,
         alert_dedup_window_ms=settings.alert_dedup_window_ms,
+        max_routed_topics=settings.max_routed_topics,
     )
 
 

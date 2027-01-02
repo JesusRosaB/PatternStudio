@@ -17,6 +17,7 @@ from patternstudio.api.backend import (
     PartitionKeyMismatch,
     Routes,
     RouteTopicCollides,
+    RouteTopicLimit,
     RouteTopicMissing,
     SplitStreams,
 )
@@ -134,12 +135,22 @@ def ensure_runnable(ctx: ApiContext, rule: Rule) -> None:
 
 def ensure_route_topic(ctx: ApiContext, rule: Rule) -> None:
     """Before a change that leaves ``rule`` enabled: make the topic of its route if it needs one
-    that is missing (R28, P15). 503 ``route_topic_missing`` when this API may not make it."""
+    that is missing (R28, P15). 503 ``route_topic_missing`` when this API may not make it, 409
+    ``route_limit`` when as many routed topics exist as it may make."""
     backend = ctx.backend
     if not rule.enabled or not isinstance(backend, Routes):
         return
     try:
         backend.ensure_route_topic(rule)
+    except RouteTopicLimit as exc:
+        log.error("routed topic %r is not made: %d routed topics exist", exc.topic, exc.limit)
+        raise ApiError(
+            409,
+            "route_limit",
+            f"at most {exc.limit} routed topics can be made, and topic {exc.topic} of this route "
+            "is not one of them",
+            {"topic": exc.topic, "limit": exc.limit},
+        ) from None
     except RouteTopicCollides as exc:
         log.error("routed topic %r cannot be made: topic %r collides with it", exc.topic, exc.other)
         raise ApiError(
