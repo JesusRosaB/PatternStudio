@@ -134,7 +134,10 @@ and of 3.0 on random rules and events, and allow only differences with these lab
 - **`rate` spans numbers only (R11).** A window no longer keeps an entry for a value that is not a number, so
   `rate` spans the time between its first and its last numeric entry.
 - **Run bound of upgraded rules (P6).** A repeating step of an upgraded rule without its own `max_run_events`
-  holds up to 1000 events, the default of 3.0, where 2.1 held 200.
+  holds up to 1000 events, the default of 3.0, where 2.1 held 200. The bound also counts otherwise: 3.0 counts the
+  events of one repeating step, up to and including `max_run_events`, where 2.1 dropped a run once all its steps
+  together held 200 events. So `max_run_events: 200` on `a+` followed by `b` matches 200 events of `a` and `b`, where
+  2.1 matched 199 and `b`.
 
 ### Added
 

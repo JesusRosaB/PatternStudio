@@ -238,11 +238,24 @@ def _unbounded_steps(rule: Json) -> bool:
 
 
 def _with_2_1_run_bound(rule: Json) -> Rule:
-    """The upgraded rule with the run bound of 2.1 on each unbounded step (the input of P6)."""
+    """The upgraded rule with the run bound of 2.1 on each unbounded step (the input of P6).
+
+    2.1 dropped a run that held 200 events in all its steps; 3.0 bounds the events of each
+    repeating step, up to and including its ``max_run_events`` (R26, CHANGELOG "Run bound of
+    upgraded rules"). So the bound of 2.1 on one step is 200 less the events that the other
+    steps hold: each its ``max``, or its ``min`` without one, or 1."""
     doc = upgrade(rule).model_dump(mode="json")
-    for step in doc["pattern"].get("steps") or []:
-        if (step.get("quantifier") or {}).get("max", 1) is None:
-            step["quantifier"]["max_run_events"] = TWO_1_RUN_BOUND
+    steps = doc["pattern"].get("steps") or []
+
+    def held(step: Json) -> int:
+        q = step.get("quantifier") or {}
+        return 1 if not q else int(q["max"] if q.get("max") is not None else q.get("min", 1))
+
+    for n, step in enumerate(steps):
+        q = step.get("quantifier") or {}
+        if q and q.get("max", 1) is None:
+            others = sum(held(s) for i, s in enumerate(steps) if i != n)
+            q["max_run_events"] = max(int(q.get("min", 1)), TWO_1_RUN_BOUND - others)
     return Rule.model_validate(doc)
 
 
@@ -380,7 +393,8 @@ def test_a_literal_that_3_0_refuses_is_named() -> None:
 
 def test_the_run_bound_of_2_1_is_the_input_of_p6() -> None:
     """A run of 250 events: with the bound of 2.1 on the upgraded rule both engines agree, and
-    with the bound of 3.0 any difference is P6."""
+    with the bound of 3.0 any difference is P6. 2.1 bounded the run, b included (199 events of
+    ``a`` and ``b``); 3.0 bounds the step, so ``max_run_events: 200`` holds 200 of ``a``."""
     a = {
         "event": {"kind": "event", "alias": "a", "where": _cmp("value", ">", 0)["where"]},
         "quantifier": {"min": 1, "max": None},
@@ -392,6 +406,12 @@ def test_the_run_bound_of_2_1_is_the_input_of_p6() -> None:
     expected = oracle(case.rule, case.events).match_ids
     assert engine3(_with_2_1_run_bound(case.rule), case.steps) == expected
     assert explain_diff(case, expected, engine3(case.rule, case.steps)) <= {"P6_run_bound"}
+    # the bound counts the events of the step, not of the run: 200 on the step is not 2.1
+    per_step = upgrade(case.rule).model_dump(mode="json")
+    per_step["pattern"]["steps"][0]["quantifier"]["max_run_events"] = TWO_1_RUN_BOUND
+    got = engine3(Rule.model_validate(per_step), case.steps)
+    assert len(got) == len(expected) == 1 and got != expected
+    assert explain_diff(case, expected, got) == {"P6_run_bound"}
 
 
 def test_a_difference_without_a_named_input_is_unexplained() -> None:
