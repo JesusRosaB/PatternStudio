@@ -1132,7 +1132,13 @@ lost, follow "A new key pair" below at once.
 3. Give the APIs the new private key and, as `PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE`, the old public key, one after
    the other (a bind mount of both in a Compose file of your own that extends the service `api`). Each one writes every rule and
    every route again at its start, signed with the new key. Without the old public key it signs none of them, and its log says
-   so with an error. While both keys run, the workers and routers take the records of either.
+   so with an error. While both keys run, the workers and routers take the records of either. If the old private key may have
+   been seen by others, do not give the old public key: the APIs would sign again whatever the thief signed with it. Start the
+   APIs with the new key only, look at every rule (`GET /v2/rules`) and delete what you do not know, then write each rule that you
+   keep once more through an API, so that the new key signs it: switch it off and on (`POST /v2/rules/ID/disable`, then
+   `/enable`; its open sequences and windows are lost), or `PUT` it with a changed `description` (a `PUT` of the same body
+   writes nothing). The start log names the routes that
+   stay unsigned: delete the routed rules of such a route and create them again.
 4. Once every API runs with the new key, replace `rules-signing.pub` with the new public key everywhere and restart the workers
    and routers with one key again. The APIs may drop the old public key at their next start.
 

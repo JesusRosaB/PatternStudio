@@ -507,6 +507,16 @@ def test_the_plain_copy_of_the_config_topic_is_kept_private_and_removed() -> Non
     assert "sudo shred -u /srv/patternstudio/backup/config-2.1.tsv" in step_6
 
 
+def test_a_stolen_key_is_not_given_as_the_key_before() -> None:
+    """docs/high-availability.md, "A new key pair": an API signs again what the key before signed,
+    so after a theft that key must not be given; the rules are looked at and saved again instead."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    new_pair = " ".join(guide.partition("**A new key pair**")[2].partition("\n## ")[0].split())
+    step_3 = new_pair.partition("3. ")[2].partition(" 4. ")[0]
+    assert "do not give the old public key" in step_3
+    assert "GET /v2/rules" in step_3 and "/disable" in step_3 and "/enable" in step_3
+
+
 def test_the_permissions_of_step_1_of_the_upgrade_are_those_of_init() -> None:
     """docs/high-availability.md, "Upgrade from 2.1", step 1: the new permissions of the API, by hand, before init."""
     guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
