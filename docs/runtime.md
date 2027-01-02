@@ -987,16 +987,17 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
   | Start-up of one server; of a worker | 1.00; 1.04 |
   | Memory of one server; of a worker | 1.05; 1.06 |
   | Worker with an `Idempotency-Key` on every event, against 2.1.0 without | 0.83 to 0.88 with light rules; 0.97 to 0.99 with heavier ones |
-  | One server with `--db`, against 2.1.0 without | 0.53 to 0.77 |
+  | One server with `--db`, against 2.1.0 without | 0.57 to 0.78 (three rounds) |
 
   Two features cost time that 2.1.0 does not spend:
-  - **With `--db` one server ingests at 0.53 to 0.77 of the speed of 2.1.0**, because it writes every alert to its alert log in
+  - **With `--db` one server ingests at 0.57 to 0.78 of the speed of 2.1.0**, because it writes every alert to its alert log in
     SQLite before it publishes it, so that no alert is lost over a restart. Over a whole run, with the snapshots and the
-    rest of `--db`, that comes to at most about 19 µs per alert on that PC, in the process of the engine. The share depends on how
-    many alerts the rules make for the work they do: 0.77 with about one alert per 10 events, 0.53 with 141 alerts per event. For
-    the same reason an alert reaches the stream and the webhooks later: with 250 light rules and 500 events a second the p99 from
-    an event to its alert is about 2.9 times that of 2.1.0 (13 ms instead of 4.5 ms),
-    as alerts are published only once they are written. Without `--db` one server is as fast as 2.1.0.
+    rest of `--db`, that comes to about 13 µs per alert on that PC, in the process of the engine. The share depends on how
+    many alerts the rules make for the work they do: 0.78 with about one alert per 10 events, 0.57 with 141 alerts per event.
+    For the same reason an alert reaches the stream and the webhooks later. While alerts keep coming, the log writes one
+    transaction at most every 100 ms, which an SD card can keep up with (below), so an alert waits up to that long: with
+    250 light rules and 500 events a second the p99 from an event to its alert is 115 ms instead of the 4.3 ms of 2.1.0. The
+    first alert after a quiet time is written at once. Without `--db` one server is as fast as 2.1.0.
   - **A worker checks every event with an id for a resend** (an event that the API took with an `Idempotency-Key`), which costs
     some 6 µs per event: it reads the id, checks it and notes it in the state of the partition, which the snapshots keep. This shows
     when the rules do little: 0.83 to 0.88 with 250 light rules (some 38 µs an event), 0.97 to 0.99 with 250 heavier ones (some 700
@@ -1023,12 +1024,18 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
   | Memory per key of a small window; per open sequence | 1.00; 1.00 |
   | Start-up of one server; of a worker | 0.99; 1.07 (median of the rounds 1.00) |
   | Memory of one server; of a worker | 1.07; 1.08 |
-  | One server with `--db`, against 2.1.0 without | 0.11 to 0.27; 0.72 for `quiet` |
+  | One server with `--db`, against 2.1.0 without | 0.21 to 0.63; 0.76 for `quiet` (three rounds) |
 
-  **One server with `--db` on an SD card** spends most of its time in the commits of the alert log: 70 % of a run of 250 rules
-  that alert often (`a`), 0.13 s a commit. The same run with the file on tmpfs is five times faster (108 events a second instead
-  of 21), which is 0.55 of 2.1.0, as on the PC. The p99 from an event to its alert is 0.47 s there, against 4 ms without `--db`.
-  Put the database of one server on a disk, not on an SD card, when the rules alert often.
+  **One server with `--db` on an SD card** is bound by what the alert log writes to the card. Each commit writes again the
+  pages it touches, above all those of the index of `match_id`, and SQLite waits for the card each time it copies its
+  write-ahead log into the file. So the log writes few large transactions: at most one every 100 ms while alerts keep
+  coming, up to 5000 alerts each, and it copies its log into the file every 40 MB instead of every 4 MB. On that board
+  this took the rows from 0.11 to 0.27 of 2.1.0 to 0.21 to 0.63, and the p99 from an event to its alert at 500 events a
+  second from 0.47 s to 0.13 s (4 ms without `--db`). The rows that write the most alerts gain the least: `a` (250 rules,
+  176 alerts per event) writes about 1.4 KB to the card for each alert of some 290 bytes; on an Orange Pi 5 Plus of the lab,
+  whose card writes faster, it reaches 0.44. With the file on tmpfs it reaches 0.55 of 2.1.0, as on the PC, so a faster disk
+  gains up to that. Put the database of one server on a disk, not
+  on an SD card, when the rules alert often.
 
 A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
 `process_memory_bytes`, `engine_state_size` (open keys, over all rules), `checkpoint_ms` and `partition_lag` in the metrics.

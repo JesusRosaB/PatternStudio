@@ -129,15 +129,22 @@ With `--db FILE` (or `PATTERNSTUDIO_API_DB`) the SQLite file keeps the rules and
 webhooks, with how far each webhook was delivered. With `--embedded` it also keeps an **alert log**: the newest
 `PATTERNSTUDIO_API_ALERT_LOG_MAX` alerts (10 000 by default; a write deletes the older ones).
 
-- **The log first.** The engine's alerts are written to the log in batches, at most 50 ms or 500 alerts, in one
-  transaction, and only then does anyone get them: `GET /v2/alerts`, the stream and the webhooks. An alert that a
-  client or a receiver got is in the file. `seq` comes from the log, so it goes on after a restart, and after a start
-  `GET /v2/alerts` and the stream begin with the newest alerts of the log (up to `ALERT_BUFFER`). `match_id` is unique
-  in the log: an alert whose `match_id` is there already is not given out again (counted in
-  `patternstudio_alert_repeats_dropped_total`). `patternstudio_alert_log_pending` shows the alerts that wait for the log
-  and `patternstudio_alert_log_write_failures_total` the batches that it refused (they are tried again). The file is
+- **The log first.** The engine's alerts are written to the log in batches, in one transaction each, and only then
+  does anyone get them: `GET /v2/alerts`, the stream and the webhooks. An alert that a client or a receiver got is in
+  the file. The first alert after a quiet time is written at once (within 50 ms); while alerts keep coming, a
+  transaction begins at most every 100 ms and holds up to 5000 alerts, so an alert then waits up to about 100 ms plus
+  one commit before anyone gets it. Few large transactions write far less to the disk than one for each request.
+  `seq` comes from the log, so it goes on after a restart, and after a start `GET /v2/alerts` and the stream begin
+  with the newest alerts of the log (up to `ALERT_BUFFER`). `match_id` is unique in the log: an alert whose
+  `match_id` is there already is not given out again (counted in `patternstudio_alert_repeats_dropped_total`).
+  `patternstudio_alert_log_pending` shows the alerts that wait for the log and
+  `patternstudio_alert_log_write_failures_total` the batches that it refused (they are tried again). The file is
   written with `synchronous=NORMAL`: a crash of the process loses no commit, but a power loss or a crash of the
-  operating system can roll back the last commits, whose alerts may have been given out already.
+  operating system can roll back the last commits, whose alerts may have been given out already. SQLite waits for
+  the disk when it copies its write-ahead log into the file, which the server does every 40 MB of the log (10 000
+  pages, not the default of 1000, which on an SD card costs most of the time of a busy log), and Linux writes the
+  rest within about half a minute by default: that is what a power loss can take. The `-wal` file next to the
+  database keeps the size that it reached, about 40 MB.
 - **Open windows and sequences survive a restart.** Every `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S` (5 s by default),
   and only when something changed, the engine state is written to the file in one transaction, after the alerts it
   already raised are in the log; a graceful stop writes it too. The start restores it after the stored rules were

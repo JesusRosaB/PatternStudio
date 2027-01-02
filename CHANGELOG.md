@@ -148,8 +148,9 @@ and of 3.0 on random rules and events, and allow only differences with these lab
 ### Added
 
 - **One server keeps its state** with `--db`: webhooks with their delivery progress, an alert log of the newest
-  `PATTERNSTUDIO_API_ALERT_LOG_MAX` alerts (10 000), written before anyone gets them, and a snapshot of the open
-  windows and sequences every `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S` (5 s) and at a graceful stop.
+  `PATTERNSTUDIO_API_ALERT_LOG_MAX` alerts (10 000), written before anyone gets them (in one transaction at most
+  every 100 ms while alerts keep coming, so an alert may wait that long), and a snapshot of the open windows and
+  sequences every `PATTERNSTUDIO_API_SNAPSHOT_INTERVAL_S` (5 s) and at a graceful stop.
 - **Repeated alerts are dropped** by the API, its alert stream, its webhooks and the stream of the Python client: an
   alert whose `match_id` came earlier with a `ts_ms` within `PATTERNSTUDIO_API_ALERT_DEDUP_WINDOW_S` (900 s).
   `patternstudio.runtime.dedup.AlertDedup` does the same for your own readers of the alerts topic. Metric
@@ -223,10 +224,10 @@ and of 3.0 on random rules and events, and allow only differences with these lab
   pinned by commit, and Dependabot proposes updates of the actions, the base images, the Python packages and the npm
   packages of the console.
 - `tests/benchmarks/compare_2_1.py` compares 3.0 with 2.1.0 on one machine ([Capacity](docs/runtime.md#capacity)).
-  Two features cost time that 2.1.0 does not spend: one server with `--db` ingests at 0.53 to 0.77 of the speed of
-  2.1.0, because it writes each alert to SQLite before it publishes it, and a worker checks every event that carries
-  an id for a resend (0.83 to 0.88 of 2.1.0 with light rules). The other measures of throughput are within 5 % of
-  2.1.0.
+  Two features cost time that 2.1.0 does not spend: one server with `--db` ingests at 0.57 to 0.78 of the speed of
+  2.1.0 on a PC and at 0.21 to 0.63 on a Raspberry Pi 5 with its SD card, because it writes each alert to SQLite
+  before it publishes it, and a worker checks every event that carries an id for a resend (0.83 to 0.88 of 2.1.0 with
+  light rules). The other measures of throughput are within 5 % of 2.1.0.
 
 ## 2.1.0 (2026-12-31)
 
