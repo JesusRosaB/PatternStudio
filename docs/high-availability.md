@@ -71,6 +71,25 @@ These ports must be open between the machines, and only for them and for your cl
 | 9093 | the controllers of Kafka | the three machines |
 | 8000 | the API, HTTPS only | your clients, or your [load balancers](#load-balancers) |
 
+They must also be free on each machine: Compose stops with `address already in use` when another program listens on one of
+them, also on `0.0.0.0` (look with `ss -ltn`). The Compose file has no setting for the ports. If, for example, a Kafka of
+your own holds 9093, let the controllers use another port on **all three** machines with a file of your own,
+`/etc/patternstudio/ports.yml`, and add `-f /etc/patternstudio/ports.yml` at the end of the alias `ha` (and of `ha21` in
+[Upgrade from 2.1](#upgrade-from-21)); open that port instead of 9093 in [the firewall](#the-firewall):
+
+```yaml
+services:
+  kafka:
+    environment:
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@${PATTERNSTUDIO_HOST_1:?}:19093,2@${PATTERNSTUDIO_HOST_2:?}:19093,3@${PATTERNSTUDIO_HOST_3:?}:19093
+      KAFKA_LISTENERS: CLIENTS://:9094,CONTROLLER://:19093
+    ports: !override
+      - "${PATTERNSTUDIO_BIND_ADDRESS:?}:9094:9094"
+      - "${PATTERNSTUDIO_BIND_ADDRESS:?}:19093:19093"
+```
+
+This was done on the boards of the lab, where 9093 was taken, for the install of 2.1 and the upgrade to 3.0.
+
 **The API serves HTTPS** with a certificate of its own (`api.crt`, `api.key`), TLS 1.2 at least, on
 `PATTERNSTUDIO_BIND_ADDRESS`, or on `PATTERNSTUDIO_API_BIND_ADDRESS` if you set that (`127.0.0.1` keeps it to this machine). Clients
 trust the CA of that certificate and use an address that it names. Inside its container the API listens on `0.0.0.0`, where `serve`
@@ -626,6 +645,7 @@ does not read them. Then a copy of the rules and of the config topic, where the 
 ```bash
 echo PATTERNSTUDIO_WORKER_EXTRA_PASSWORD=<openssl rand -hex 24> | sudo tee -a /etc/patternstudio/node.env    # both: the same on the three machines
 echo PATTERNSTUDIO_ROUTER_PASSWORD=<openssl rand -hex 24> | sudo tee -a /etc/patternstudio/node.env
+set -a; . /etc/patternstudio/node.env; set +a    # the addresses and the token of the lines below
 sudo install -d -m 750 -o 10001 /srv/patternstudio/backup
 ha21 run --rm --no-deps -v /srv/patternstudio/backup:/backup api export-db \
   --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
@@ -634,6 +654,7 @@ sudo install -m 600 -o 10001 /dev/null /srv/patternstudio/backup/config-2.1.tsv 
 ha --profile init run --rm -T init kafka-console-consumer.sh --topic patternstudio.config --from-beginning \
   --isolation-level read_committed --property print.key=true --property key.separator=$'\t' --timeout-ms 20000 \
   | sudo tee /srv/patternstudio/backup/config-2.1.tsv > /dev/null
+ha build api                                     # patternstudio-api:dev is now the image of 3.0
 docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOKENS patternstudio-api:dev \
   upgrade-check /backup/rules-2.1.db
 docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOKENS patternstudio-api:dev \
@@ -642,14 +663,16 @@ docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOK
 
 The copy of the config topic holds the URLs and headers of the webhooks in plain text: only the user of the API (10001)
 may read it, and step 6 removes it. `--isolation-level read_committed` matters: without it the console shows the records of transactions that the APIs aborted too,
-as if they were valid. `patternstudio-api:dev` is the image of 3.0 (`ha build api`), and `PATTERNSTUDIO_API_TOKENS` is that of your
-env file (`set -a; . /etc/patternstudio/node.env; set +a`). Only the records of the config topic hold the webhooks; `rules-2.1.db` is
+as if they were valid. `patternstudio-api:dev` is the image of 3.0 (`ha build api`; the containers of 2.1 that run keep their
+image), and `PATTERNSTUDIO_API_TOKENS` is that of your env file, which `set -a` exports. Only the records of the config topic hold the webhooks; `rules-2.1.db` is
 also what you go back with (below). `upgrade-check` lists what 3.0 does otherwise, with the fix of each
 ([Rules](api.md#rules), "Before the upgrade"), and ends with exit code 1 when it lists anything (0 when nothing, 2 when it
 cannot read the file), so a script with `set -e` stops there. The test finds what a cluster of 2.1 usually has:
 
 - `windows_every_event`: tumbling and session windows of 2.1 keep alerting at every event, as in 2.1 (they get
   `emit: "every_event"`); a window made in 3.0 alerts once, at its close.
+- `numeric_comparisons`: a rule that compares a field with a number or a boolean, such as `"temp" > 80`. 3.0 never converts
+  text: an event with `"temp": "95"` no longer matches. Nothing to do when the producers send numbers as JSON numbers.
 - `bare_tokens`: the token of `new-cluster.sh` of 2.1 has no name and no scopes, so it gets `admin`. Replace it after the upgrade.
 - `http_webhooks`: webhooks with `http://` to another machine. 3.0 delivers them only with `PATTERNSTUDIO_API_WEBHOOK_ALLOW_HTTP=true`
   in the environment of the APIs (a Compose file of your own that extends the service `api`); better, move them to `https://`.
