@@ -3,12 +3,14 @@
     python tests/benchmarks/compare_2_1.py --oracle-python PATH --rounds 7 \
         [--kafka 127.0.0.1:19092] [--out tests/benchmarks/results/compare_2_1.csv]
 
-``--oracle-python`` is the Python of an environment with the 2.1.0 wheel installed (with the
-extras ``kafka`` and ``api``, and ``psutil``); the candidate is this repository, run by
-``--candidate-python`` (default: this Python; it needs ``google-re2`` and ``psutil``). Every
-measure runs in a fresh process of its own, first 2.1.0 (A) and then the candidate (B), and the
-rounds repeat that: A, B, A, B... The table gives for each row the median of the rounds of each
-side, their ratio (candidate / 2.1.0) and whether it meets its target. The workloads are those of
+``--oracle-python`` is the Python of an environment with 2.1.0 installed (with the extras
+``kafka`` and ``api``, and ``psutil``): the wheel of the release, or a package built from the
+source of the tag ``v2.1.0``, which is the same code (the package is pure Python). The candidate
+is this repository, run by ``--candidate-python`` (default: this Python; it needs ``google-re2``
+and ``psutil``). Every measure runs in a fresh process of its own, one side after the other, and
+the order changes with every round: 2.1.0 first in odd rounds, the candidate first in even ones
+(``.env.json`` records it). The table gives for each row the median of the rounds of each side,
+their ratio (candidate / 2.1.0) and whether it meets its target. The workloads are those of
 ``engine_bench.py`` and ``runtime_bench.py``, imported from this repository by both sides: a child
 of 2.1.0 imports ``patternstudio`` from its environment before this repository is on its path (and
 checks that it did).
@@ -22,9 +24,11 @@ Groups (``--groups``; ``kafka`` needs ``--kafka``):
               ``nodedup_mem`` again with ``--event-ids`` (an ``Idempotency-Key`` on every event):
               at least 0.90 of 2.1.0 without them.
 ``server``    one server (``EmbeddedBackend``, ``engine_bench --embedded``/``--db``): a2 and a with
-              250 rules, b with 50; default configuration at least 0.95 of 2.1.0, and the candidate
-              with the alert log and snapshots (``--db``) at least 0.95 of 2.1.0 (which has
-              neither).
+              250 rules, b with 50, and ``quiet`` (``engine_bench.quiet_rules``: 250 rules, about
+              one alert per 10 events); default configuration at least 0.95 of 2.1.0, and the
+              candidate with the alert log and snapshots (``--db``) at least 0.95 of 2.1.0
+              without ``--db``. 2.1.0 keeps only its rules in the file of ``--db``, which an
+              ingestion never touches, so its run without the file is the same measure.
 ``latency``   one server, default configuration: one event per ``ingest``, ``LATENCY_RATE`` a
               second, 250 rules of a2 (each event alerts); from the call to the publication of the
               last alert of the event, p99 at most 1.10. The candidate with ``--db`` is shown too
@@ -76,7 +80,7 @@ LATENCY_EVENTS = 3000
 MEMORY_KEYS = 50_000
 KAFKA_RATE = 200
 KAFKA_EVENTS = 6000
-SERVER_WORKLOADS = (("a2", 250), ("a", 250), ("b", 50))
+SERVER_WORKLOADS = (("a2", 250), ("a", 250), ("b", 50), ("quiet", 250))
 STARTUP_TIMEOUT_S = 60.0
 KAFKA_TIMEOUT_S = 120.0
 API_TOKEN = "bench-token-" + "x" * 40  # a bare token: admin in 3.0, a token in 2.1
@@ -145,6 +149,8 @@ def child_server(events: int, side: str, scratch: Path) -> dict[str, float]:
             rules, evs = eb.calibrated_rules(n_rules, "a2"), paper
         elif scenario == "a":
             rules, evs = eb.load_static_rules(n_rules), paper
+        elif scenario == "quiet":
+            rules, evs = eb.quiet_rules(n_rules, "quiet"), paper
         else:
             rules, evs = eb.mixed_rules(n_rules), mixed
         name = f"server {scenario} {n_rules}"
@@ -670,7 +676,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for group in groups:
             children = ["memory_window", "memory_sequence"] if group == "memory" else [group]
             for child in children:
-                for side in sides:  # A, then B
+                for side in sides if rnd % 2 else sides[::-1]:  # A, B in odd rounds; B, A else
                     t0 = time.perf_counter()
                     if child == "startup":
                         values = measure_startup(side, scratch)
@@ -749,7 +755,9 @@ def write_csv(
         "groups": groups,
         "events": args.events,
         "server_events": args.server_events,
-        "order": "each round: 2.1.0 then the candidate, a fresh process each",
+        "order": "odd rounds: 2.1.0 then the candidate; even rounds: the candidate then 2.1.0; "
+        "a fresh process each",
+        "first_by_round": ["oracle" if r % 2 else "candidate" for r in range(1, args.rounds + 1)],
     }
     out.with_suffix(".env.json").write_text(json.dumps(env, indent=2) + "\n", encoding="utf-8")
 

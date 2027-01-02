@@ -212,6 +212,19 @@ def distinct_threshold_rules(n: int, prefix: str) -> list[Rule]:
     return [_simple(prefix, i, ">", 58 + i / n, f"Distinct threshold rule {i}") for i in range(n)]
 
 
+QUIET_FIRING = 5
+
+
+def quiet_rules(n: int, prefix: str) -> list[Rule]:
+    """``n`` threshold rules of which only the first ``QUIET_FIRING`` fire, each on the paper value
+    59 (2%): about one alert per 10 events, as a server with many rules and few alerts. The others
+    have thresholds above every value. Deterministic."""
+    return [
+        _simple(prefix, i, ">", 58 if i < QUIET_FIRING else 100 + i, f"Quiet rule {i}")
+        for i in range(n)
+    ]
+
+
 def regex_rules(n: int, prefix: str) -> list[Rule]:
     """``calibrated_rules`` with every tenth rule a ``regex`` on ``sensor_id`` instead: rule ``i``
     matches the events of ``sensor-<i % 20>`` (5% of them with 20 sensors)."""
