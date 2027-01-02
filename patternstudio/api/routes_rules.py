@@ -234,9 +234,12 @@ def build_rules_router(ctx: ApiContext) -> APIRouter:
         if rule.enabled:
             ensure_runnable(ctx, rule)
         expected = expected_version is not None or expected_updated_at_ms is not None
-        if expected and rule.enabled and isinstance(ctx.backend, Routes):
+        if rule.enabled and isinstance(ctx.backend, Routes):
             with store_errors():  # before a routed topic is made, as on create
-                _ensure_unchanged(ctx.store, rule, expected_version, expected_updated_at_ms)
+                if expected:
+                    _ensure_unchanged(ctx.store, rule, expected_version, expected_updated_at_ms)
+                else:
+                    ctx.store.stamp(rule.id)  # 404 for a rule that does not exist
         ensure_route_topic(ctx, rule)
 
         def work(change: Change) -> tuple[StoredRule, bool]:

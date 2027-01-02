@@ -488,6 +488,8 @@ def test_no_routed_topic_for_a_change_that_is_refused(api: Api) -> None:
     assert r.status_code == 409, r.text
     r = c.put("/v2/rules/a", params={"expected_version": 7}, json=keyed("a", "user_id"))
     assert (r.status_code, r.json()["error"]["code"]) == (409, "version_conflict")
+    r = c.put("/v2/rules/nobody", json=keyed("nobody", "user_id"))  # no such rule
+    assert r.status_code == 404, r.text
     assert api.topics.made == []
 
 
