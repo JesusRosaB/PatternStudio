@@ -1447,7 +1447,14 @@ def _old_api_is_refused(cluster: Cluster) -> None:
         if running:
             done = docker("exec", name, "python", "-c", OLD_API_WRITE, check=False)
             status = re.findall(r"^said: (\S+)", done.stdout, re.MULTILINE)
-            assert status and status[-1] != "201", done.stdout
+            if status:
+                assert status[-1] != "201", done.stdout
+            else:
+                # it was ending when the exec began, and the exec ended with it (run 53291690386: no output
+                # at all): then it ends, with the code of an error. "docker wait" gives that code; a container
+                # that goes on running makes it time out, and the test fails
+                code = docker("wait", name, limit_s=60).stdout.strip()
+                assert code not in ("", "0"), (code, done.returncode, done.stdout)
     finally:
         docker("rm", "-f", name, check=False)
     after = cluster.tool("broker", command="config", topic=CONFIG, text="/hook/late")
