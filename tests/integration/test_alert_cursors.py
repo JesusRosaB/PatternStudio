@@ -43,6 +43,7 @@ class Alerts:
         conf = {"bootstrap.servers": BOOTSTRAP, "acks": "all", "linger.ms": 5}
         if transactions:
             conf["transactional.id"] = f"{topics['alerts']}-writer"
+        self.conf = conf
         self.producer: Any = Producer(conf)
         if transactions:
             self.producer.init_transactions(30)
@@ -82,7 +83,13 @@ class Alerts:
 
     def write_new(self, partition: int) -> str:
         """One alert to a partition that was just added. A producer can learn the partitions from a
-        broker that does not know it yet: then the record fails, and is written again."""
+        broker that does not know it yet: then the record fails, and is written again by a new
+        producer. The same one would fail it again: it keeps the partitions it learnt for
+        ``topic.metadata.refresh.interval.ms`` (5 min), and a record to a partition it does not know
+        asks nothing of the brokers."""
+        from confluent_kafka import Producer
+
+        assert not self.transactions
         until = time.monotonic() + DEADLINE_S
         while True:
             try:
@@ -92,6 +99,7 @@ class Alerts:
                 if "_UNKNOWN_PARTITION" not in str(exc) or time.monotonic() >= until:
                     raise
             time.sleep(0.5)
+            self.producer = Producer(self.conf)
 
 
 class Stream:
