@@ -29,7 +29,11 @@ after itself, so its routed topic (``patternstudio.routed.<field>``) is its own 
   absence due, and it must not fire before its time.
 * **Latency** (``test_extra_latency_of_a_routed_rule``): from the delivery report of an event to the
   alert, for a rule on the events topic and for a routed one, at 200 events per second. Printed,
-  not judged: the target (50 ms more at p99) is for the boards (Task 43). Every join must come.
+  not judged: the target (50 ms more at p99) is for the boards (Task 43). Every join must come
+  whose payment was appended after its order. On a board the orders of the busiest partition (half
+  of them go to one) can be appended up to 5 s after they were sent, so after their payment (600
+  to 850 of 5400 on an Orange Pi 5 Plus); a routed rule runs in the order of the append times, as
+  the oracle of the test before does, so those have no join.
 """
 
 from __future__ import annotations
@@ -499,6 +503,19 @@ def test_absence_on_a_quiet_routed_partition_fires(run: _Routed) -> None:
     assert took >= 5.0, "the absence fired before its time"
 
 
+def _joins_due(run: _Routed, pairs: int) -> tuple[int, int]:
+    """The joins of the load that must come, and the payments appended before their orders: in
+    the order of the append times (then topic: the events topic comes first) those have none."""
+    orders: dict[str, int] = {}
+    payments: dict[str, int] = {}
+    for record in run.sources():
+        event = json.loads(record.value)
+        (orders if record.topic == run.events else payments)[event["n"][1:]] = record.ts_ms
+    paying = [str(m) for m in range(pairs) if m % NEVER_PAYS]
+    first = sum(1 for m in paying if payments[m] < orders[m])
+    return len(paying) - first, first
+
+
 def _cut(values: list[float], q: int) -> float:
     return statistics.quantiles(values, n=100)[q - 1]
 
@@ -519,6 +536,7 @@ def test_extra_latency_of_a_routed_rule(run: _Routed) -> None:
     count = RATE * 60 // 2
     try:
         run.order(-1, "warm")
+        run.flush()  # appended before its payment, which a busy broker of the orders may not do
         run.payment(-1, "warm")
         run.flush()
         seen: set[str] = set()
@@ -550,7 +568,7 @@ def test_extra_latency_of_a_routed_rule(run: _Routed) -> None:
         read(lambda: load.pairs >= count, 90)
         load.done()
         read(lambda: len(took["direct"]) >= count, 120)
-        paid = sum(1 for m in range(load.pairs) if m % NEVER_PAYS)
+        paid, first = _joins_due(run, load.pairs)
         read(lambda: len(took["join"]) >= paid, 120)  # every join: the order is the sources'
     finally:
         reader.close()
@@ -562,4 +580,5 @@ def test_extra_latency_of_a_routed_rule(run: _Routed) -> None:
         f" p99 {report['direct'][1]:.1f} ms, max {report['direct'][2]:.1f} ms; routed p50"
         f" {report['join'][0]:.1f} ms, p99 {report['join'][1]:.1f} ms, max"
         f" {report['join'][2]:.1f} ms; extra p99 {extra:.1f} ms; {len(took['join'])} joins"
+        f" ({first} payments appended before their orders, without a join)"
     )
