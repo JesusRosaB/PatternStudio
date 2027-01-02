@@ -90,6 +90,13 @@ def test_an_unknown_key_id_names_both_ids() -> None:
     assert key_id(KEY) in str(caught.value)
 
 
+def test_a_key_id_read_from_a_record_is_shown_on_one_line() -> None:
+    sealed = SecretBox(OTHER).seal("s3cret value", AAD) | {"kid": "k1\nERROR forged line"}
+    with pytest.raises(SecretKeyMismatch) as caught:
+        SecretBox(KEY).open(sealed, AAD)
+    assert "\n" not in str(caught.value) and "'k1\\nERROR forged line'" in str(caught.value)
+
+
 def test_10000_seals_have_10000_nonces() -> None:
     box = SecretBox(KEY)
     nonces = {box.seal("x", AAD)["n"] for _ in range(10_000)}

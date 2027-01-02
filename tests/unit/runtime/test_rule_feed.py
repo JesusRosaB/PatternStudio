@@ -267,6 +267,20 @@ def _first(cluster: FakeCluster, key: Ed25519PrivateKey = API_KEY) -> None:
     cluster.produce("rules", 0, b"r1", value, headers=_signed(key, b"r1", value))
 
 
+def test_a_key_read_from_the_topic_cannot_write_log_lines(caplog: pytest.LogCaptureFixture) -> None:
+    """Whoever writes the topic does not choose what the log of a worker says."""
+    cluster = FakeCluster()
+    _first(cluster)
+    worker = _signed_worker(cluster)
+    worker.step()
+    forged = b"r2\nrule record invalid: rule=r1 offset=0 reason=forged"
+    cluster.produce("rules", 0, forged, _bytes(_doc(3, 1)), headers=None)
+    with caplog.at_level(logging.WARNING, logger="patternstudio.runtime.kafka"):
+        worker.step()
+    assert _invalid(worker)["signature"] == 1
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+
+
 def test_signed_record_is_accepted() -> None:
     cluster = FakeCluster()
     _first(cluster)

@@ -25,6 +25,15 @@ TIME_HEADER = "patternstudio-time"
 """Header of a time marker: a record without a value that states only the broker's time."""
 
 
+def shown(text: str, limit: int = 100) -> str:
+    """An id read from a record, as a log line or an answer shows it: as it is when it is printable
+    and at most ``limit`` characters long, else quoted, with escapes, and cut. Whoever writes a
+    topic must not write lines into the log of those who read it."""
+    if text.isprintable() and len(text) <= limit:
+        return text
+    return repr(text[:limit]) + ("..." if len(text) > limit else "")
+
+
 class SourceError(RuntimeError):
     """The source cannot deliver records (a non-transient consumer error, e.g. Kafka's
     ``UNKNOWN_TOPIC_OR_PART`` or a fatal client error). Raised from ``Source.poll``; the worker

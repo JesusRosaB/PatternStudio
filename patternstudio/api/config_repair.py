@@ -62,7 +62,7 @@ from patternstudio.api.config_writer import (
 from patternstudio.api.secret_box import SecretBox, key_id
 from patternstudio.api.store import UnreadableRule
 from patternstudio.ir.upgrade import upgrade
-from patternstudio.runtime.contracts import Headers
+from patternstudio.runtime.contracts import Headers, shown
 from patternstudio.runtime.kafka_logs import LogLimit, left_out
 from patternstudio.runtime.rule_signing import HEADER, RuleSigner
 
@@ -373,7 +373,7 @@ def _shown(value: object) -> str:
 
 def _some(ids: Sequence[str]) -> str:
     more = len(ids) - NAMED
-    return ", ".join(ids[:NAMED]) + (f" and {more} more" if more > 0 else "")
+    return ", ".join(map(shown, ids[:NAMED])) + (f" and {more} more" if more > 0 else "")
 
 
 # -- the repair -----------------------------------------------------------------------------------

@@ -239,6 +239,7 @@ from patternstudio.runtime.contracts import (
     SourceError,
     TopicPartition,
     TransientSinkError,
+    shown,
 )
 from patternstudio.runtime.deadletter import encode_incident
 from patternstudio.runtime.kafka_config import connection_options, refused_config
@@ -1535,7 +1536,7 @@ class KafkaRuleFeed:
         self.invalid_reasons[reason] += 1
         logger.warning(
             "rule record invalid: rule=%s offset=%s reason=%s (rules topic %r partition %s: %s)",
-            rule_id,
+            shown(rule_id),
             msg.offset(),
             reason,
             self.topic,

@@ -170,7 +170,9 @@ class SecretBox:
         kid = sealed.get("kid")
         key = keys.get(kid) if isinstance(kid, str) else None
         if key is None:
-            raise SecretKeyMismatch(str(kid), tuple(keys))
+            # the id comes from a record: quoted unless plain, as it goes into logs and answers
+            plain = isinstance(kid, str) and kid.isprintable() and len(kid) <= 64
+            raise SecretKeyMismatch(str(kid) if plain else repr(kid)[:66], tuple(keys))
         try:
             nonce = base64.b64decode(sealed["n"], validate=True)
             ciphertext = base64.b64decode(sealed["ct"], validate=True)
