@@ -350,7 +350,9 @@ GET. The open routes are matched on the path the server receives: a proxy that a
 (`/ps/v2/health`) must strip it, otherwise they answer 401 too.
 
 CORS is off until `PATTERNSTUDIO_API_CORS` lists the exact origins. Credentials (cookies) are never
-allowed. A 413 for an oversize body has no CORS headers, so a browser reports it as a CORS failure.
+allowed. A page may send `Authorization`, `Content-Type`, `Last-Event-ID`, `Idempotency-Key`,
+`Accept-Language` and `PatternStudio-Config-Position`. A 413 for an oversize body has no CORS headers, so a
+browser reports it as a CORS failure.
 
 ## Limits
 

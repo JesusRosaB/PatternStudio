@@ -699,7 +699,14 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Last-Event-ID", CONFIG_POSITION],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "Last-Event-ID",
+                "Idempotency-Key",
+                "Accept-Language",
+                CONFIG_POSITION,
+            ],
             expose_headers=list(POSITION_HEADERS),
             allow_credentials=False,
         )

@@ -302,6 +302,22 @@ def test_the_text_limit_does_not_change_which_regexes_are_accepted() -> None:
         assert c.post("/v2/dry-run", json={"rule": doc, "events": events}).status_code == 200
 
 
+def test_a_browser_may_send_an_idempotency_key() -> None:
+    """Else the retries of a console or page on an allowed origin would count their events twice."""
+    origin = "https://ui.example.com"
+    c = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
+    asked = c.options(
+        "/v2/events",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization, content-type, idempotency-key",
+        },
+    )
+    assert asked.status_code == 200, asked.text
+    assert "idempotency-key" in asked.headers["access-control-allow-headers"].lower()
+
+
 def test_the_position_headers_pass_cors() -> None:
     origin = "https://ui.example.com"
     c = TestClient(create_app(Settings(tokens=(TOKEN,), cors_origins=(origin,))))
