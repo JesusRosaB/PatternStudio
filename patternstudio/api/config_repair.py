@@ -511,7 +511,7 @@ def repair(
 def _nothing_signed(state: ConfigState, signatures: Signatures, any_signed: bool) -> bool:
     if any_signed or any(header is not None for _, header in signatures.values()):
         return False
-    return all(header is None for _, _, header in state.route_records().values())
+    return not state.any_route_signed()
 
 
 def _resign_routes(

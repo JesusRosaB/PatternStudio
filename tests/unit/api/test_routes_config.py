@@ -27,7 +27,7 @@ from patternstudio.api.config_records import (
     encode_value,
     routed_topic,
 )
-from patternstudio.api.config_repair import settle_meta
+from patternstudio.api.config_repair import _nothing_signed, settle_meta
 from patternstudio.api.config_transfer import import_db
 from patternstudio.api.config_writer import Draft, WriterUnavailable
 from patternstudio.api.errors import ApiError
@@ -362,6 +362,22 @@ def test_a_route_written_without_the_key_is_not_signed_later(cluster: Cluster) -
     verify_record(public, CONFIG, *_newest_route(cluster, "patternstudio.routed.k"))
     with pytest.raises(SignatureInvalid):
         verify_record(public, CONFIG, *_newest_route(cluster, "patternstudio.routed.user_id"))
+
+
+def test_a_route_signed_once_counts_as_signed(cluster: Cluster) -> None:
+    """As for the rules, the whole history of a route counts, not only its newest record: an
+    unsigned copy written after a signed one does not make the config topic look as 2.1 left it
+    for PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once (review of 3.0)."""
+    _with_meta(cluster.instance(signer=RuleSigner(Ed25519PrivateKey.generate()))).do(
+        create(join("a"))
+    )
+    key, value, _ = _newest_route(cluster, "patternstudio.routed.k")
+    cluster.log.append(CONFIG, key, value)  # no signature
+    made = replica(cluster.log)
+    made.start()
+    made.stop()
+    assert made.state.route_records()["patternstudio.routed.k"][2] is None
+    assert not _nothing_signed(made.state, {}, any_signed=False)
 
 
 # ------------------------------------------------------------------------------------ the API

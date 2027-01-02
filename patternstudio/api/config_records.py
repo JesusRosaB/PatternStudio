@@ -548,6 +548,7 @@ class ConfigState:
         self._routes: dict[str, Route] = {}
         # routed topic to the key, the value and the signature of its newest record
         self._route_records: dict[str, tuple[bytes, bytes | None, bytes | None]] = {}
+        self._any_route_signed = False  # any route record read so far, not only a newest one
         self._broken: set[Key] = set()
         self._operations: dict[str, None] = {}  # an ordered set, oldest first
         self._unknown = 0
@@ -648,6 +649,7 @@ class ConfigState:
                 (self._plain.add if plain else self._plain.discard)(str(found[1]))
             if found[0] == "route":
                 signatures = [v for name, v in headers if name == SIGNATURE_HEADER]
+                self._any_route_signed = self._any_route_signed or bool(signatures)
                 if decoded is None:
                     self._route_records.pop(str(found[1]), None)
                 else:
@@ -693,6 +695,11 @@ class ConfigState:
         its value and its signature (``None``: none, or several), for the repair (R19)."""
         with self._lock:
             return {t: self._route_records[t] for t in self._routes if t in self._route_records}
+
+    def any_route_signed(self) -> bool:
+        """Whether any route record read so far carries a signature."""
+        with self._lock:
+            return self._any_route_signed
 
     def rule(self, rule_id: str) -> RuleHead | None:
         """A copy; ``None`` also for a rule in :attr:`broken`."""
