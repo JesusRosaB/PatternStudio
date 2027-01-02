@@ -942,6 +942,22 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
   still owns its partitions (`stalls`). So prefer more partitions to larger ones. Saves together take about a tenth of the time up to 3 s for all partitions (some 175 000 windows
   here), and then more: a third at 10 s.
 - **Events.** How many a second depends on the rules: [load-test.md](load-test.md) has figures for five simple ones, on a fast computer.
+- **Writes to the disk.** Measured on the three arm64 boards of the lab, whose disk is an SD card (128 GB), with the HA stack of
+  3.0 (one broker, worker, router and API on each, one routed rule), in January 2027:
+
+  | On each board | Written to the card |
+  |---|---:|
+  | Before the stack | 5 MB/h (one board runs other services: 0.3 GB/h) |
+  | The stack, no events | 0.75 to 1.2 GB/h (1.4 with those services) |
+  | The stack, 10 events a second | 1.2 to 1.8 GB/h |
+
+  Without events, on one board (0.9 GB/h in all): the broker 273 MB/h, of which its logs grow by 117 MB/h: 84 MB/h are the
+  progress records of the routers (five transactions a second into each partition of each routed topic, [The
+  router](#the-router)) and 28 MB/h the transactions of Kafka that carry them; the journal of the file system some 290 MB/h, two
+  commits a second, as many as the no-op records that the controllers of Kafka append to their metadata log every 500 ms
+  (`metadata.max.idle.interval.ms`) and write to the disk each time; the rest is written by the kernel for no service that can be
+  told apart without root. Without a routed rule the routers write nothing. That is 20 to 45 GB a day on each card: choose a
+  card, or better a disk, for that many writes.
 - **Broker time costs about 1 µs per event.** Before each event whose append time is new, the worker moves the time of the partition and
   asks the engine what is due. This cost is the same for every event, so it shows only when the rules do almost nothing.
   `tests/benchmarks/runtime_bench.py` measures it with `--time append`. Two more options change the input: `--append-batch N` gives N records one
