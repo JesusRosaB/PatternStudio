@@ -911,6 +911,36 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
   | With `CreateTime`, as in 2.0, either workload | 0.95 to 1.10 |
 
   With one trivial rule a worker still reads over 100 000 events a second on one core, so the engine is rarely the limit there.
+- **3.0 against 2.1.0.** `tests/benchmarks/compare_2_1.py --oracle-python PATH` runs each measure of design 13 of 3.0 in a fresh
+  process of 2.1.0 and then of 3.0, seven times in turn, and compares the medians (`--kafka HOST:PORT` adds a worker on one broker).
+  On one x86-64 development PC with Windows and Python 3.12, in January 2027 (not yet on arm64):
+
+  | Measure | 3.0 / 2.1.0 | Target |
+  |---|---|---|
+  | Engine: the 18 rows of `engine_bench.py`, among them `r` (a regex rule in ten) | 0.96 to 1.05 | at least 0.95 |
+  | Worker: the 10 rows of `runtime_bench.py` | 0.98 to 1.02 | at least 0.95 |
+  | One server without `--db`, three workloads | 0.97 to 1.01 | at least 0.95 |
+  | p99 from an event to its alert: one server; a worker on Kafka (13 to 17 ms for 3.0, 13 to 35 ms for 2.1.0) | 0.98; 0.68 | at most 1.10 |
+  | Memory per key of a small window; per open sequence | 1.00; 1.00 | at most 1.00 |
+  | Start-up of one server; of a worker | 1.00; 1.00 | at most 1.05 |
+  | Memory of one server; of a worker | 1.05; 1.04 | at most 1.10 |
+  | Worker with an `Idempotency-Key` on every event, against 2.1.0 without | 0.86 to 0.87 with light rules; 1.00 with heavier ones | at least 0.90: **not met** |
+  | One server with `--db`, against 2.1.0 (which keeps no alerts and no state) | 0.45 to 0.63 | at least 0.95: **not met** |
+
+  The two rows that miss are exceptions that the owner accepts or not; their causes:
+  - **The alert log costs a fixed amount per alert.** With `--db` each alert is encoded as JSON and written to SQLite (in
+    transactions of up to 500, each alert checked against those already there) before it is published, in the process of the engine:
+    some 20 µs per alert on that PC. The workloads make 5 (`a2`), about 20 (`b`) and 141 (`a`) alerts per event, so the server spends as
+    much time on the log as on the rules, or more. This is the price of keeping every alert over a restart (R23); without `--db`
+    one server is as fast as 2.1.0.
+  - **The check of resent events costs some 6 µs per event** (reading the id in the header, checking it and noting it in the state of
+    the partition, which the snapshots keep). It is the same for every event, so it shows only when the rules do little: with the 250
+    light rules of `a2` (some 38 µs an event) 0.86, with the 250 rules of `a` (some 700 µs) 1.00. Events without the header cost
+    nothing more.
+
+  Two causes found by this comparison were fixed: `==` on numbers and `regex` conditions had become slower than in 2.1 (the engine was
+  at 0.82 with `a2`, 0.70 with `r`). The memory per key is counted with `tracemalloc`, in bytes that Python allocates, and it is the same
+  to the byte; the growth of the RSS takes one of two values on either side, as the arenas of the allocator fall.
 
 A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
 `process_memory_bytes`, `engine_state_size` (open keys, over all rules), `checkpoint_ms` and `partition_lag` in the metrics.

@@ -19,6 +19,8 @@ Scenarios
   d_distinct_1000
             1000 ``value > t`` rules with 1000 DISTINCT thresholds (2% alerts); makes the numeric
             threshold index measurable. Fixed count, ignores --rules.
+  r_regex   the rules of ``a2`` with every tenth one a ``regex`` on ``sensor_id`` instead
+            (``^sensor-<n>$``, 5% of the events), on the paper events.
 
 Per (scenario, rules, engine) and per repeat, with a fresh engine each time:
   * warm-up: the first WARMUP events go through the same engine and are not measured;
@@ -34,6 +36,16 @@ ids were computed eagerly in the engine: see docs/decisions/2026-engine-performa
 ``--read-ids`` reads ``match_id`` of every returned match, as a runtime that publishes or
 deduplicates alerts does; it is recorded as ``read_ids`` in the ``.env.json`` next to the CSV
 (the CSV columns are unchanged).
+
+One server (``--embedded``, ``--db DIR``): the same events go through
+:class:`~patternstudio.api.embedded.EmbeddedBackend` in batches of ``EMBEDDED_BATCH`` (as
+``POST /v2/events`` hands them over, without HTTP), with the rules of the scenario applied. The
+clock covers ``start``, every ``ingest`` and ``stop``. ``--embedded`` adds rows with engine
+``embedded`` (default configuration, nothing kept); ``--db DIR`` adds rows ``embedded_db``: a fresh
+SQLite file in ``DIR`` with the alert log and the engine snapshots on, every
+``snapshot_interval_s`` (default 5 s) and at ``stop``, as ``serve --embedded --db FILE`` runs
+(3.0; the 2.1 server has no alert log and no snapshots). Only ``p50``/``p95``/``p99`` are empty
+there: ``events_per_s`` counts the ingested events over that clock.
 """
 
 from __future__ import annotations
@@ -91,7 +103,9 @@ WARMUP = 500
 WATERMARK_EVERY = 100
 EVENT_STEP_S = 0.05  # 20 events/s overall of synthetic event time
 KEY = "sensor_id"
-SCENARIOS = ("a", "a2", "b", "c", "d")
+SCENARIOS = ("a", "a2", "b", "c", "d", "r")
+EMBEDDED_BATCH = 100
+"""Events per ``ingest`` of one server (``--embedded``, ``--db``)."""
 C_RULES = 1000
 D_RULES = 1000
 
@@ -196,6 +210,20 @@ def distinct_threshold_rules(n: int, prefix: str) -> list[Rule]:
     the case the numeric threshold index is built for. Deterministic.
     """
     return [_simple(prefix, i, ">", 58 + i / n, f"Distinct threshold rule {i}") for i in range(n)]
+
+
+def regex_rules(n: int, prefix: str) -> list[Rule]:
+    """``calibrated_rules`` with every tenth rule a ``regex`` on ``sensor_id`` instead: rule ``i``
+    matches the events of ``sensor-<i % 20>`` (5% of them with 20 sensors)."""
+    out = calibrated_rules(n, prefix)
+    for i in range(9, n, 10):
+        body = threshold(
+            "sensor_id", "regex", f"^sensor-{i % 20}$", id=f"{prefix}-{i:04d}",
+            name=f"{prefix}-{i}", description=f"Regex rule {i}", tags=["benchmark", prefix],
+            partition_by=[KEY],
+        )  # fmt: skip
+        out[i] = Rule.model_validate(body)
+    return out
 
 
 def _rule(rid: str, pattern: Any) -> Rule:
@@ -350,6 +378,62 @@ def measure(
     return run
 
 
+def measure_embedded(
+    rules: list[Rule], events: list[dict[str, Any]], db_dir: Path | None, warmup: int = WARMUP
+) -> Run:
+    """One server: a fresh ``EmbeddedBackend`` (with the alert log and snapshots in a new SQLite
+    file of ``db_dir`` when given) takes ``events`` after the warm-up in batches; events/s over
+    ``start`` + ingest + ``stop``, and the growth of the RSS."""
+    from patternstudio.api.embedded import EmbeddedBackend
+
+    warm = min(warmup, len(events) // 2)
+    opened: list[Any] = []
+    kwargs: dict[str, Any] = {}
+    tmp = None
+    if db_dir is not None:
+        import tempfile
+
+        from patternstudio.api.sqlite_alert_log import SqliteAlertLog, connect
+        from patternstudio.api.store import SqliteEngineSnapshot, SqliteRuleStore
+
+        tmp = tempfile.TemporaryDirectory(dir=db_dir)
+        path = str(Path(tmp.name) / "bench.db")
+        store = SqliteRuleStore(path)  # as the app: it sets up the file (WAL) first
+        alert_log = SqliteAlertLog(connect(path))
+        snapshots = SqliteEngineSnapshot(connect(path))
+        opened += [snapshots.close, alert_log.close, store.close]
+        kwargs = {"alert_log": alert_log, "snapshots": snapshots}
+    try:
+        gc.collect()
+        rss0 = _rss_mb()
+        backend = EmbeddedBackend(**kwargs)
+        for rule in rules:
+            backend.apply_rule(rule)
+        backend.ingest("default", events[:warm])
+        batches = [events[i : i + EMBEDDED_BATCH] for i in range(warm, len(events), EMBEDDED_BATCH)]
+        accepted = 0
+        gc.collect()
+        start = time.perf_counter()
+        backend.start()
+        for batch in batches:
+            accepted += backend.ingest("default", batch).accepted
+        backend.stop()
+        elapsed = time.perf_counter() - start
+        run = Run()
+        run.rss_mb = _rss_mb() - rss0
+        run.events_per_s = accepted / elapsed
+        run.state = backend._engine.state_size()
+        run.alerts = int(backend.info().get("alerts", 0))
+        if accepted != len(events) - warm:
+            raise RuntimeError(f"one server accepted {accepted} of {len(events) - warm} events")
+        return run
+    finally:
+        for close in opened:
+            close()
+        if tmp is not None:
+            tmp.cleanup()
+
+
 # --------------------------------------------------------------------------- orchestration
 def median_run(runs: list[Run]) -> Run:
     out = Run()
@@ -372,6 +456,8 @@ def run_all(
     seed: int,
     scenarios: frozenset[str] = frozenset(SCENARIOS),
     read_ids: bool = False,
+    embedded: bool = False,
+    db_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     paper_events = build_events(n_events + WARMUP, sensors, seed, "paper")
     mixed_events = build_events(n_events + WARMUP, sensors, seed, "random")
@@ -403,6 +489,14 @@ def run_all(
             flush=True,
         )
 
+    def add_server(scenario: str, n_rules: int, rules: list[Rule], events: list[Any]) -> None:
+        if embedded:
+            runs = [measure_embedded(rules, events, None) for _ in range(repeat)]
+            add(scenario, n_rules, "embedded", runs)
+        if db_dir is not None:
+            runs = [measure_embedded(rules, events, db_dir) for _ in range(repeat)]
+            add(scenario, n_rules, "embedded_db", runs)
+
     def add_simple(scenario: str, n_rules: int, rules: list[Rule]) -> None:
         add(
             scenario,
@@ -410,6 +504,7 @@ def run_all(
             "v2",
             [measure(v2_driver(rules, read_ids), paper_events, False) for _ in range(repeat)],
         )
+        add_server(scenario, n_rules, rules, paper_events)
 
     if "c" in scenarios:
         add_simple("c_1000", C_RULES, calibrated_rules(C_RULES, "c"))
@@ -428,6 +523,9 @@ def run_all(
                 "v2",
                 [measure(v2_driver(mixed, read_ids), mixed_events, True) for _ in range(repeat)],
             )
+            add_server("b_mixed", n_rules, mixed, mixed_events)
+        if "r" in scenarios:
+            add_simple("r_regex", n_rules, regex_rules(n_rules, "r"))
     return rows
 
 
@@ -455,7 +553,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=",".join(SCENARIOS),
         help=(
             "comma separated subset of a (paper), a2 (2%% alerts), b (mixed), c (1000 rules), "
-            "d (1000 distinct thresholds)"
+            "d (1000 distinct thresholds), r (a2 with a regex rule in ten)"
         ),
     )
     p.add_argument("--events", type=int, default=10_000)
@@ -471,6 +569,18 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "v2: read match_id of every returned match (lazy, so off by default to stay "
             "comparable with earlier results; recorded as read_ids in the .env.json)"
         ),
+    )
+    p.add_argument(
+        "--embedded",
+        action="store_true",
+        help="also one server: rows 'embedded', the events through EmbeddedBackend in batches",
+    )
+    p.add_argument(
+        "--db",
+        metavar="DIR",
+        type=Path,
+        help="also one server with the alert log and snapshots in a new SQLite file in DIR: rows "
+        "'embedded_db' (3.0)",
     )
     return p.parse_args(argv)
 
@@ -496,8 +606,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"sensors={args.sensors} seed={args.seed} read_ids={args.read_ids}\n"
     )
     rows = run_all(
-        rule_counts, args.events, args.repeat, args.sensors, args.seed, scenarios, args.read_ids
-    )
+        rule_counts, args.events, args.repeat, args.sensors, args.seed, scenarios, args.read_ids,
+        args.embedded, args.db,
+    )  # fmt: skip
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="", encoding="utf-8") as fh:
@@ -513,6 +624,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "seed": args.seed,
                 "scenarios": sorted(scenarios),
                 "read_ids": args.read_ids,
+                "embedded": args.embedded,
+                "db": args.db is not None,
+                "embedded_batch": EMBEDDED_BATCH,
             },
             indent=2,
         )

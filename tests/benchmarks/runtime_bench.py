@@ -35,6 +35,12 @@ With the default of 1, time moves at every record of every partition: the worst 
 their stream in the header ``patternstudio-stream``. Neither option exists in 2.0.0, whose runs
 equal ``--time create`` without ``--shared``.
 
+``--event-ids`` gives every record the header ``patternstudio-event-id`` that the API writes for a
+request with an ``Idempotency-Key`` (3.0, R25): ``<key>/<position>``, one key for each
+``EVENT_ID_BATCH`` events in produce order, as batches of that size sent with a key each. The
+worker then checks every event against the ids it saw and keeps them in its snapshots. 2.1 has no
+such check (it ignores the header).
+
 Snapshots every ``--snapshot-every`` events per partition (default 1000; the time trigger is
 disabled: the clock is a ``ManualClock``). The timed region covers the rule catch-up, every
 step and the final ``stop`` (flush, save, commit per partition). Runs alternate between the
@@ -98,6 +104,9 @@ PARTITIONS = 4
 NEVER = 10**9
 TIMES = ("create", "append")
 APPEND_T0_MS = 1_700_000_000_000  # append time of the first record
+EVENT_ID_HEADER = "patternstudio-event-id"  # of 3.0 (runtime.event_dedup), as the API writes it
+EVENT_ID_BATCH = 100
+"""Events of one ``Idempotency-Key`` with ``--event-ids``."""
 
 
 @dataclass(frozen=True)
@@ -107,6 +116,7 @@ class Timing:
     kind: str = "create"
     shared: bool = False
     append_batch: int = 1
+    event_ids: bool = False
 
 
 class CountingSink:
@@ -159,7 +169,11 @@ def run_once(
     headers = ((STREAM_HEADER, STREAM.encode()),) if shared else ()
     for i, (key, value) in enumerate(encoded):
         ts_ms = APPEND_T0_MS + i // timing.append_batch if append else 0
-        broker.produce(TOPIC, key, value, ts_ms, append_time=append, headers=headers)
+        record_headers = headers
+        if timing.event_ids:
+            event_id = f"bench-{i // EVENT_ID_BATCH}/{i % EVENT_ID_BATCH}".encode()
+            record_headers = (*headers, (EVENT_ID_HEADER, event_id))
+        broker.produce(TOPIC, key, value, ts_ms, append_time=append, headers=record_headers)
     counting = CountingSink()
     dedup = variant.startswith("dedup")
     sink: Any = DedupSink(counting) if dedup else counting
@@ -285,6 +299,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--append-batch", type=int, default=1, help="records with one append time (--time append)"
     )
     p.add_argument("--shared", action="store_true", help="the events topic is a shared one")
+    p.add_argument(
+        "--event-ids",
+        action="store_true",
+        help="every record has an event id, as with an Idempotency-Key on every request (3.0)",
+    )
     p.add_argument("--top", type=int, default=8, help="rows printed by --profile")
     p.add_argument("--out", default=str(Path(__file__).parent / "results" / "runtime_bench.csv"))
     p.add_argument(
@@ -311,7 +330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--append-batch must be at least 1")
     if args.append_batch != 1 and args.time != "append":
         raise SystemExit("--append-batch needs --time append: records with CreateTime have none")
-    timing = Timing(args.time, args.shared, args.append_batch)
+    timing = Timing(args.time, args.shared, args.append_batch, args.event_ids)
     if args.profile:
         _subset(args.profile, SCENARIOS, "scenario")
         profile_scenario(
@@ -326,7 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"  rules={args.rules} events={args.events} partitions={PARTITIONS} repeat={args.repeat} "
         f"snapshot_every={args.snapshot_every} seed={args.seed} time={args.time} "
-        f"shared={args.shared} append_batch={args.append_batch}\n"
+        f"shared={args.shared} append_batch={args.append_batch} event_ids={args.event_ids}\n"
     )
     rows = run_all(
         args.rules, args.events, args.repeat, args.sensors, args.seed,
@@ -354,6 +373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "time": args.time,
                 "shared": args.shared,
                 "append_batch": args.append_batch,
+                "event_ids": args.event_ids,
+                "event_id_batch": EVENT_ID_BATCH,
                 "warmup": "one untimed run of 500 events per scenario",
                 "clock": "ManualClock (time based checkpoint and watermark tick never fire)",
             },
