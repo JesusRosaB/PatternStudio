@@ -80,6 +80,31 @@ def test_every_integration_file_runs_in_exactly_one_job() -> None:
     assert [n for n in sorted(others) if _integration_files(jobs[n])] == []
 
 
+def test_each_file_runs_in_a_job_that_gives_what_it_skips_without() -> None:
+    """A file that skips itself without a variable ("PATTERNSTUDIO_STACK is not 1") runs in a job that sets it:
+    under PATTERNSTUDIO_NO_SKIPS=1 the skip is an error of collection, which stops the whole job. A file that
+    reads a tag (git archive v2.1.0) runs in a job whose checkout has the tags."""
+    jobs = _jobs()
+    for name in OWNERS:
+        job = jobs[name]
+        checkout = next(
+            s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
+        )
+        for file in sorted(_integration_files(job)):
+            text = (INTEGRATION / file).read_text(encoding="utf-8")
+            for variable, value in re.findall(
+                r'skip_for\("docker", "(PATTERNSTUDIO_\w+) is not (1|set)"\)', text
+            ):
+                given = job.get("env", {}).get(variable)
+                assert given == "1" if value == "1" else bool(given), (name, file, variable)
+            if '"git", "-C", str(REPO), "archive"' in text:
+                with_ = checkout.get("with", {})
+                assert with_.get("fetch-depth") == 0 and with_.get("fetch-tags") is True, (
+                    name,
+                    file,
+                )
+
+
 def test_the_integration_jobs_forbid_skips_and_have_time_limits() -> None:
     jobs = _jobs()
     for name, job in jobs.items():
