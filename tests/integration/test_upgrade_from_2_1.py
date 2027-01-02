@@ -90,7 +90,9 @@ RATE = 10  # events a second
 SEQ_MS = 600_000  # far beyond any gap of the generator's events: no alert depends on the clock
 LONG_MS = 3_600_000  # beyond the whole test
 DAY_MS = 86_400_000  # a tumbling window that the test crosses only at midnight (UTC)
+STEP_MARGIN_S = 900  # far more than one step takes (the whole test took under 10 minutes)
 ABSENCE_MS = 30_000
+SETTLED_MS = 20_000  # a worker fires an absence by its clock within this after it is due
 HEADER, SECRET_TEXT = "X-Receiver-Token", f"receiver-secret-{uuid.uuid4().hex}"
 LOST_RUNS = "restarting from the committed offset, open runs are lost"
 INIT = ["--profile", "init", "run", "--rm", "init"]
@@ -957,9 +959,14 @@ class Judge:
         self.hooks: list[dict[str, Any]] = []  # name, rule_ids, from, until
 
     def check(
-        self, what: str, windows: bool = True, until: dict[str, int] | None = None
+        self,
+        what: str,
+        windows: bool = True,
+        until: dict[str, int] | None = None,
+        settled_ms: int | None = None,
     ) -> dict[str, Any]:
-        """``until``: the offsets of the events topic to judge up to (no worker reads on: those committed)."""
+        """``until``: the offsets of the events topic to judge up to (no worker reads on: those committed).
+        ``settled_ms``: the alerts due by the clock so long ago must have come, though no event passed them."""
         said = self.cluster.tool(
             "broker",
             command="check",
@@ -971,6 +978,7 @@ class Judge:
             receiver="http://receiver.test:8080/log",
             limit_s=300,
             until=until,
+            overdue_settled_ms=settled_ms,
         )
         consumers = {node: self._consumers(node) for node in NODES if self.cluster.serves(node)}
         summary = {k: v for k, v in said.items() if k != "ends"}
@@ -1190,6 +1198,18 @@ def test_upgrade_from_2_1_0_step_by_step(tmp_path: Path) -> None:
         print(json.dumps(report.doc["steps"], indent=2))
 
 
+def _day() -> int:
+    return int(time.time() * 1000) // DAY_MS
+
+
+def _clear_of_midnight(label: str) -> None:
+    """Waits past 00:00 UTC if a step could reach it: the window of ``pin-tumbling`` is one day."""
+    left_s = (DAY_MS - int(time.time() * 1000) % DAY_MS) / 1000
+    if left_s < STEP_MARGIN_S:
+        print(f"{label}: {left_s:.0f} s before midnight (UTC), waiting until it has passed")
+        time.sleep(left_s + 60)  # the clocks of the containers may be a little off
+
+
 def _run_steps(cluster: Cluster, report: Report) -> None:
     judge, pins = Judge(cluster, report), Pins(cluster)
     with cluster.http(1) as api:
@@ -1206,11 +1226,17 @@ def _run_steps(cluster: Cluster, report: Report) -> None:
 
     def step(label: str, work: Callable[[], None], lost: bool = False) -> None:
         """``work`` between pins that are open across it; their alerts come after it, or, ``lost``, never."""
+        _clear_of_midnight(label)
+        day = _day()
         users = pins.begin(label)
         start = time.monotonic()
         work()
         report.doc["steps"][label] = round(time.monotonic() - start, 1)
         pins.end(users)
+        # pin-tumbling counts in days of UTC: across 00:00 its window closes, and its alert would be false
+        assert _day() == day, (
+            f"{label} took longer than {STEP_MARGIN_S} s and crossed midnight (UTC)"
+        )
         judge.check(f"after {label}")
         got = pins.alerts(users)
         report.doc["steps"][f"{label}: pins that alerted"] = {
@@ -1347,7 +1373,10 @@ def _run_steps(cluster: Cluster, report: Report) -> None:
 
     _wait(routed, "the routed rule alerts", 240)
     docker("stop", "-t", "30", cluster.generator)
-    judge.check("after the traffic stopped")
+    # no event passes the absences that began last: the workers must fire them by their clock
+    time.sleep((ABSENCE_MS + SETTLED_MS) / 1000)  # all of them are settled now
+    said = judge.check("after the traffic stopped", settled_ms=SETTLED_MS)
+    report.doc["overdue expected at the end"] = said["overdue_expected"]
     journal = cluster.directory / "journal.jsonl"
     docker("cp", f"{cluster.generator}:/tmp/journal.jsonl", str(journal))
     docker("cp", str(journal), f"{cluster.client}:/tmp/journal.jsonl")

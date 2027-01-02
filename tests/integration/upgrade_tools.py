@@ -21,7 +21,9 @@ Commands (``"command"`` of the object):
     the clock, and replays afresh. An alert that binds an event after that end is judged at a later turn or check (so
     every rule binds each of its events under its own alias: ``event_ids`` then name them all). Alerts that are due by
     the clock and that no record of the events topic passed yet may have come or not (``compare_alerts.py``,
-    "overdue"): an absence whose limit passed after the last record. Nothing of an older turn is kept, so an alert
+    "overdue"): an absence whose limit passed after the last record. With ``overdue_settled_ms`` those due that long
+    before the clock of the turn must have come (once no events arrive, the workers fire them by their clock). Nothing
+    of an older turn is kept, so an alert
     written after the events were read is never judged against them. ``until``: judge up to these offsets instead of
     the end (no worker reads on). ``resets``: per partition, the offsets at which a worker began again without its
     open state (the way back to 2.1). The webhooks are judged the same way against what the receiver got, and the
@@ -199,6 +201,7 @@ def check(a: dict[str, Any]) -> dict[str, Any]:
     bootstrap, events_topic, alerts_topic = a["bootstrap"], a["events"], a["alerts"]
     began = time.monotonic()
     until = a.get("until")  # offsets up to which to judge, instead of the ends
+    settled_ms = a.get("overdue_settled_ms")  # overdue alerts due so long ago are expected
     rules = cmp.read_rules(json.dumps(a["rules"]))
     resets = {int(p): list(o) for p, o in a.get("resets", {}).items()}
     names: dict[str, set[str]] = {c.rule_id: set() for c in rules if c.version_only}
@@ -219,6 +222,11 @@ def check(a: dict[str, Any]) -> dict[str, Any]:
         for record in sorted(records, key=lambda r: (r.partition, r.offset)):
             replay.feed(record)
         overdue = replay.finish(now_ms)
+        expected = replay.expected
+        if settled_ms is not None:
+            due = {k: v for k, v in overdue.items() if int(v["ts_ms"]) <= now_ms - settled_ms}
+            expected = {**expected, **due}
+            overdue = {k: v for k, v in overdue.items() if k not in due}
         judged: list[dict[str, Any]] = []
         placed: list[
             tuple[int, int, dict[str, Any]]
@@ -239,7 +247,7 @@ def check(a: dict[str, Any]) -> dict[str, Any]:
             judged.append(alert)
             placed.append((record.partition, record.offset, alert))
         report = cmp.compare(
-            replay.expected, judged, 60_000, version_only=names, also_allowed=overdue.keys()
+            expected, judged, 60_000, version_only=names, also_allowed=overdue.keys()
         )
         every = {
             str(alert["match_id"]): str(alert.get("rule_id")) for alert in _alerts(alert_records)
@@ -250,10 +258,10 @@ def check(a: dict[str, Any]) -> dict[str, Any]:
         if wrong or not waiting or time.monotonic() - began > a.get("limit_s", 240):
             break
         time.sleep(5)
-    by_rule = Counter(str(x["rule_id"]) for x in replay.expected.values())
+    by_rule = Counter(str(x["rule_id"]) for x in expected.values())
     return {
         "events": len(records),
-        "expected": len(replay.expected),
+        "expected": len(expected),
         "expected_by_rule": dict(sorted(by_rule.items())),
         "alerts": len(judged),
         "missing": report.missing[:20],
@@ -261,12 +269,12 @@ def check(a: dict[str, Any]) -> dict[str, Any]:
         "false": report.false[:20],
         # what a false or missing alert is, for whoever reads the report
         "false_alerts": [
-            {**x, "context": _context(x, records, replay.expected, resets)}
+            {**x, "context": _context(x, records, expected, resets)}
             for x in judged
             if str(x.get("match_id")) in set(report.false[:5])
         ],
         "missing_alerts": [
-            {**replay.expected[m], "context": _context(replay.expected[m], records, {}, resets)}
+            {**expected[m], "context": _context(expected[m], records, {}, resets)}
             for m in report.missing[:5]
         ],
         "overdue": sorted(str(m) for m in overdue)[:20],
@@ -274,6 +282,7 @@ def check(a: dict[str, Any]) -> dict[str, Any]:
         "repeated": report.repeated,
         "junk": junk,
         "overdue_allowed": len(overdue),
+        "overdue_expected": len(expected) - len(replay.expected),
         "webhooks": hooks,
         "ends": {str(p): o for p, o in events_end.items()},
         "took_s": round(time.monotonic() - began, 1),
