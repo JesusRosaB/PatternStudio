@@ -12,8 +12,11 @@ from __future__ import annotations
 import json
 import os
 import random
+import subprocess
+import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -32,7 +35,7 @@ if not os.environ.get("PATTERNSTUDIO_KAFKA"):
 
 import shared_writer as sw
 from cluster import CLUSTER, Cluster
-from replicated import BOOTSTRAP, Api, ThreeApis, Topics, documents, rule, wait
+from replicated import BOOTSTRAP, REPO, Api, ThreeApis, Topics, documents, rule, wait
 from test_replicated_webhooks import OF_THE_THREE, Proxy, kill_all, suspend
 
 POSITION = "PatternStudio-Config-Position"
@@ -425,3 +428,124 @@ def test_topic_deleted(three_apis: ThreeApis, which: str) -> None:
             assert (answer.status_code, _code(answer)) == (503, "not_ready"), answer.text
             said = api.logged  # by the thread that looks after the topics, once a second
             wait(lambda: "needs a restart of all API instances" in said(), "the log", 10)  # noqa: B023
+
+
+# -- a worker after many changes ---------------------------------------------------------------
+
+
+def _worker(topics: Topics, alerts: str, logs: Path) -> subprocess.Popen[bytes]:
+    command = [
+        sys.executable, "-m", "patternstudio.runtime", "worker", "--bootstrap", BOOTSTRAP,
+        "--events", f"{topics['events']}=default", "--rules-topic", topics["rules"],
+        "--alerts-topic", alerts, "--group", f"{topics['group']}-worker",
+        "--state-dir", str(logs / "state"), "--snapshot-every-ms", "500",
+        "--consumer-config", "session.timeout.ms=6000", "--log-level", "INFO",
+    ]  # fmt: skip
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    with (logs / "worker.log").open("wb") as out:
+        return subprocess.Popen(
+            command, stdout=out, stderr=subprocess.STDOUT, cwd=REPO, creationflags=flags
+        )
+
+
+class Alerts:
+    """Which rule alerted for which event, by the field ``n`` of the events."""
+
+    def __init__(self, topic: str) -> None:
+        import confluent_kafka as ck
+
+        self.consumer: Any = ck.Consumer(
+            {
+                "bootstrap.servers": BOOTSTRAP,
+                "group.id": f"it-alerts-{uuid.uuid4().hex}",
+                "auto.offset.reset": "earliest",
+                "enable.auto.commit": False,
+            }
+        )
+        self.consumer.subscribe([topic])
+        self.seen: dict[int, set[str]] = {}
+
+    def read(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            message = self.consumer.poll(0.2)
+            if message is None or message.error() or message.value() is None:
+                continue
+            alert = json.loads(message.value())
+            for events in alert["events"].values():
+                for event in events:
+                    self.seen.setdefault(int(event["n"]), set()).add(alert["rule_id"])
+
+    def close(self) -> None:
+        self.consumer.close()
+
+
+def test_a_worker_ends_with_the_rules_after_changes_through_three_apis(
+    three_apis: ThreeApis, tmp_path: Path
+) -> None:
+    """Changes through any of the three instances while a worker reads (switch off and on, delete
+    and create again, restore, replace with ``expected_version``): the worker ends with exactly the
+    rules that are switched on."""
+    topics = three_apis.topics
+    alerts = f"{topics['alerts']}-worker"
+    topics.names.update({"alerts-worker": alerts})
+    topics.create("alerts-worker")
+    worker = _worker(topics, alerts, tmp_path)
+    reader = Alerts(alerts)
+    try:
+        apis = list(three_apis)
+        position = 0
+
+        def change(method: str, path: str, **kw: Any) -> None:
+            nonlocal position
+            api = random.choice(apis)
+            answer = _until_done(api, lambda: api.http.request(method, path, **kw), 30)
+            assert answer.status_code in (200, 201, 204), answer.text
+            position = max(position, int(answer.headers[POSITION]))
+
+        kinds = [f"T{i}" for i in range(8)]
+        for i in range(8):
+            change("POST", "/v2/rules", json=rule(f"r{i}", kinds[i]))
+        for round_ in range(3):  # while the worker reads
+            change("PUT", "/v2/rules/r0", json=rule("r0", kinds[(round_ + 1) % 8]))
+            change("POST", f"/v2/rules/r{1 + round_}/disable")
+            change("POST", "/v2/rules/r1/enable")
+        change("DELETE", "/v2/rules/r4")
+        change("POST", "/v2/rules", json=rule("r4", "T7"))
+        change("DELETE", "/v2/rules/r5")
+        change("POST", "/v2/rules/r0/versions/1/restore")
+        change("PUT", "/v2/rules/r6", json=rule("r6", "T1"), params={"expected_version": 1})
+
+        enabled = _enabled_rules(three_apis[0], position)
+        expected = {t: {r for r, d in enabled.items() if d["pattern"]["where"]["value"] == t}
+                    for t in kinds}  # fmt: skip
+        n = 0
+        last: dict[str, set[str]] = {}
+
+        def has_the_rules() -> bool:
+            nonlocal n, last
+            first = n
+            events = []
+            for t in kinds:
+                n += 1
+                events.append({"t": t, "k": f"k{n}", "n": n})
+            sent = three_apis[1].http.post("/v2/events", json={"events": events})
+            assert sent.status_code == 202, sent.text
+            reader.read(3)
+            last = {t: reader.seen.get(first + 1 + i, set()) for i, t in enumerate(kinds)}
+            return last == expected
+
+        try:
+            wait(has_the_rules, "the worker has the rules", 180)
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}: expected {expected}, last {last}") from None
+        assert worker.poll() is None, "the worker ended"
+    finally:
+        worker.terminate()
+        with suppress(subprocess.TimeoutExpired):
+            worker.wait(60)
+        if worker.poll() is None:
+            worker.kill()
+        reader.close()
+        with suppress(Exception):
+            topics.delete("alerts-worker")
