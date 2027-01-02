@@ -58,7 +58,7 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 KAFKA_IMAGE = os.environ.get("KAFKA_IMAGE") or (
     "apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069"
 )
-JAVA_IMAGE = "eclipse-temurin:21"
+JAVA_IMAGE = "eclipse-temurin@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d"  # eclipse-temurin:21, as CI pulls it
 PARTITIONS = 3
 ORDERS = 60
 DEADLINE_S = 240.0

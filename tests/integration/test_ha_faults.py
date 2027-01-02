@@ -12,7 +12,7 @@ that join events (a sequence), count them (a window) and wait for one that does 
 alerts with a replay: nothing may be missing, false or lost. The rules of other tests and of other files only
 have to carry their names (``version_only``): a test disables its rules at the end, and never deletes them.
 
-The cut needs the image ``alpine:latest`` on the computer already (``docker pull alpine:latest``): it is run with
+The cut needs the image ``ROUTES_IMAGE`` on the computer already (``docker pull`` it, as ``ci.yml`` does): it is run with
 ``--pull=never``. The job ``ha-faults`` of CI pulls it first.
 """
 
@@ -92,7 +92,8 @@ POST_S = 2.0  # the slowest POST /v2/events in those ten minutes (0.17 s measure
 # session timeout of the workers (10 s); 10 s for the restore, the alert and the API that reads it. Before Task 44
 # it alerted only after the heal, 90 s after the cut
 L1_S = FENCE_S + 5 + 20 + 10 + 10
-ROUTES_IMAGE = "alpine:latest"  # its busybox has "ip"; it must be there already, nothing is pulled
+# alpine:latest, pinned as CI pulls it; its busybox has "ip"; it must be there already, nothing is pulled
+ROUTES_IMAGE = "alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
 CUT_OFF: set[int] = set()  # brokers whose routes to the others are dropped
 TOOLS = "/tmp/t22-tools"
 EVENTS = "patternstudio.events"

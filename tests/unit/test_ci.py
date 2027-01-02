@@ -8,6 +8,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -120,13 +121,29 @@ def test_the_jobs_of_three_nodes_keep_their_logs_when_they_fail() -> None:
 
 
 def test_the_cut_finds_its_image() -> None:
-    """test_ha_faults.py runs ``alpine:latest`` with ``--pull=never``."""
+    """test_ha_faults.py runs its alpine with ``--pull=never``: the one that CI pulls."""
     runs = _runs(_jobs()["ha-faults"])
-    pull = runs.index("docker pull alpine:latest")
-    assert any("test_ha_faults.py" in run for run in runs[pull + 1 :])
-    assert 'ROUTES_IMAGE = "alpine:latest"' in (INTEGRATION / "test_ha_faults.py").read_text(
-        "utf-8"
-    )
+    [pull] = [r for r in runs if r.startswith("docker pull alpine")]
+    assert any("test_ha_faults.py" in run for run in runs[runs.index(pull) + 1 :])
+    image = pull.removeprefix("docker pull ")
+    assert f'ROUTES_IMAGE = "{image}"' in (INTEGRATION / "test_ha_faults.py").read_text("utf-8")
+
+
+def test_every_image_that_ci_pulls_is_pinned_by_digest() -> None:
+    """As the actions and the images of the Compose files (security review of 3.0, M6)."""
+    pulls = [r for job in _jobs().values() for r in _runs(job) if "docker pull" in r]
+    assert pulls
+    assert [p for p in pulls if not re.search(r"docker pull \S+@sha256:[0-9a-f]{64}$", p)] == []
+    java = (INTEGRATION / "test_shared_topic.py").read_text("utf-8")
+    assert re.search(r'JAVA_IMAGE = "eclipse-temurin@sha256:[0-9a-f]{64}"', java)
+
+
+def test_no_checkout_keeps_the_token() -> None:
+    """No job needs git credentials after the checkout (security review of 3.0, M6)."""
+    for name, job in _jobs().items():
+        for step in job.get("steps", []):
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                assert step.get("with", {}).get("persist-credentials") is False, name
 
 
 def test_both_images_are_built_for_both_platforms() -> None:
@@ -303,6 +320,21 @@ def runs_on(job: dict[str, Any], event: str, ref: str) -> bool:
     text = text.replace("github.event_name", repr(event)).replace("github.ref", repr(ref))
     value = eval(text, {"__builtins__": {}, "_starts": str.startswith, "true": True})
     return bool(value)
+
+
+@pytest.mark.parametrize("name", ["integration", "integration-tls", "stack", "images"])
+def test_the_jobs_of_the_release_criteria_run_on_each_push_of_3_0(name: str) -> None:
+    """A push of v3.0 runs the Kafka integration suite, the TLS one, the stacks as shipped and
+    both images (review of 3.0, I3), where they ran before too: at night, and on pushes of v2.1
+    and of release branches."""
+    job = _jobs()[name]
+    for event, ref in EVENTS:
+        wanted = (
+            event == "schedule"
+            or (name == "stack" and event == "workflow_dispatch")
+            or (event == "push" and ref != "refs/heads/feature")
+        )
+        assert runs_on(job, event, ref) == wanted, (event, ref)
 
 
 def test_the_certificate_tests_run_wherever_they_ran_before_and_on_3_0() -> None:

@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # the tag v2.0.0: tests/unit/api/test_config_transfer.py reads its modules
           fetch-tags: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -51,6 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # the tag v2.1.0, or the branch of the fallback
           fetch-tags: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -82,6 +84,8 @@ jobs:
         working-directory: ui
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -115,6 +119,8 @@ jobs:
         working-directory: ui
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -143,13 +149,15 @@ jobs:
     timeout-minutes: 20  # a few minutes; without a limit, a hung broker would hold the runner for six hours
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
       - run: docker compose -f tests/integration/docker-compose.three.yml up -d
       - run: python tests/integration/cluster.py
-      - run: docker pull eclipse-temurin:21
+      - run: docker pull eclipse-temurin@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d  # eclipse-temurin:21
       - run: python -m pytest -m integration tests/integration/test_shared_topic.py -k producers
         env:
           PATTERNSTUDIO_NO_SKIPS: "1"
@@ -162,6 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # the tag v2.0.0: tests/unit/api/test_config_transfer.py reads its modules
           fetch-tags: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -189,6 +198,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
@@ -214,6 +225,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: |
           for image in runtime api; do
             tag="patternstudio-$image:native-check"
@@ -231,7 +244,7 @@ jobs:
   integration:
     if: >-
       github.event_name == 'schedule' || (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
+      (github.ref == 'refs/heads/v2.1' || github.ref == 'refs/heads/v3.0' || startsWith(github.ref, 'refs/heads/release/')))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -242,6 +255,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # the tag v2.0.0, for the workers of 2.0 (test_replicated_faults.py)
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -289,6 +303,8 @@ jobs:
       PATTERNSTUDIO_V11_LOGS: faults-logs
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -312,7 +328,7 @@ jobs:
   integration-tls:
     if: >-
       github.event_name == 'schedule' || (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
+      (github.ref == 'refs/heads/v2.1' || github.ref == 'refs/heads/v3.0' || startsWith(github.ref, 'refs/heads/release/')))
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -321,6 +337,8 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -348,7 +366,7 @@ jobs:
   stack:
     if: >-
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
+      (github.ref == 'refs/heads/v2.1' || github.ref == 'refs/heads/v3.0' || startsWith(github.ref, 'refs/heads/release/')))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -359,6 +377,8 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -392,13 +412,15 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev,kafka]"
       # the cut runs "ip" in this image with --pull=never, so it must be here first. Not pinned by a digest: none
       # was recorded, and any recent alpine has the "ip" of busybox
-      - run: docker pull alpine:latest
+      - run: docker pull alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e  # alpine:latest
       - run: python -m pytest -m integration tests/integration/test_ha_faults.py --durations=20
         timeout-minutes: 140  # less than the job, so that the logs are still collected
       - if: failure() || cancelled()
@@ -418,11 +440,13 @@ jobs:
   images:
     if: >-
       github.event_name == 'schedule' || (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/v2.1' || startsWith(github.ref, 'refs/heads/release/')))
+      (github.ref == 'refs/heads/v2.1' || github.ref == 'refs/heads/v3.0' || startsWith(github.ref, 'refs/heads/release/')))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
@@ -452,6 +476,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # the tag v2.0.0, for the workers of 2.0 (test_replicated_faults.py)
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -504,6 +529,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # the tags v2.0.0 and v2.1.0: their Compose files and the source of their images
           fetch-tags: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -544,6 +570,8 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -581,6 +609,8 @@ jobs:
       PATTERNSTUDIO_NO_SKIPS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
