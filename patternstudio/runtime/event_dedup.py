@@ -177,6 +177,8 @@ class EventDedup:
         remember an event it did not store asks this first and calls :meth:`seen` once it did
         (under one lock with the storing, so that two copies are not both stored)."""
         key, position = event_id
+        if self._shared is not None:
+            self._shared._settle()
         entry = self._keys.get(key)
         return entry is not None and at_ms - entry.last_ms <= self.window_ms and entry.has(position)
 
@@ -184,6 +186,8 @@ class EventDedup:
         """Whether the event is a repeat of one seen before. It is remembered either way."""
         key, position = event_id
         self._snapshot = None
+        if self._shared is not None:
+            self._shared._settle()  # before this state changes: the order counts it as it was
         self._expire(at_ms)
         entry = self._keys.get(key)
         new = entry is None
@@ -289,7 +293,9 @@ class SharedKeys:
     key counts once however many of the states hold it; past the bound the key whose last copy was
     read longest ago, in any state, is forgotten in all of them. ``shed`` counts them, the first
     one is logged, and :attr:`warning` is ``event_dedup_shedding`` from then on. A state takes part
-    from :meth:`join` until :meth:`leave`. Not thread-safe."""
+    from :meth:`join` until :meth:`leave`. The keys of the states that joined are ordered when the
+    bound is next used (a read of a state, :meth:`bound`, :meth:`leave`, ``len``), once for all
+    the partitions of a rebalance, not once for each. Not thread-safe."""
 
     def __init__(self, max_keys: int = MAX_KEYS) -> None:
         if type(max_keys) is not int or max_keys < 1:
@@ -301,10 +307,12 @@ class SharedKeys:
         # key -> how many states hold it, the key whose last copy was read longest ago first
         self._order: OrderedDict[str, int] = OrderedDict()
         self._states: list[EventDedup] = []
+        self._joined = False  # states joined since the keys were last ordered
         self._logged = False
 
     def __len__(self) -> int:
         """How many different keys the states hold."""
+        self._settle()
         return len(self._order)
 
     @property
@@ -324,6 +332,18 @@ class SharedKeys:
         if state.shed:
             self._count_shed(state.shed)
             state.shed = 0
+        self._joined = True
+
+    def _settle(self) -> None:
+        """Order the keys if states joined since they were last ordered, and keep to the bound."""
+        if self._joined:
+            self._joined = False
+            self._order_all()
+            self._trim()
+
+    def _order_all(self) -> None:
+        """The keys of all states, in the order of the time at which each was last seen in any of
+        them (on equal times, the order of before, then that of the states and their keys)."""
         newest: dict[str, int] = {}
         held: dict[str, int] = {}
         for member in self._states:
@@ -335,12 +355,12 @@ class SharedKeys:
         rank = {key: n for n, key in enumerate(old)}
         ordered = sorted(newest, key=lambda key: (newest[key], rank.get(key, len(old))))
         self._order = OrderedDict((key, held[key]) for key in ordered)
-        self.bound()
 
     def leave(self, state: EventDedup) -> None:
         """Stop counting the keys of ``state`` (a partition that the worker no longer has)."""
         if state._shared is not self:
             return
+        self._settle()
         state._shared = None
         self._states = [member for member in self._states if member is not state]
         for key in state._keys:
@@ -363,6 +383,10 @@ class SharedKeys:
 
     def bound(self) -> None:
         """Forget keys in every state until at most ``max_keys`` are left."""
+        self._settle()
+        self._trim()
+
+    def _trim(self) -> None:
         while len(self._order) > self.max_keys:
             key, _ = self._order.popitem(last=False)
             for state in self._states:
