@@ -59,6 +59,8 @@ KILL_AFTER_S = 30
 TIMED_OUT = 124  # the exit code of timeout(1)
 SILENCE_S = 1800.0  # without a byte of output, the connection is given up on
 _LEFT_OVER = "what it started may still run: python scripts/lab/remote.py down {}"
+_NOT_LAN = ("docker", "br-", "veth", "tailscale", "wg", "tun", "lo")  # interfaces of no LAN
+_PRIVATE = ("10.", "192.168.") + tuple(f"172.{n}." for n in range(16, 32))
 # a terminal, but no colours, bars or other drawing in what comes back
 _PLAIN = (
     "export TERM=dumb NO_COLOR=1 COMPOSE_ANSI=never COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain"
@@ -441,6 +443,31 @@ class Lab:
         if code == TIMED_OUT:
             out += f"\n{node}: time limit of {limit_s:g} s reached; {_LEFT_OVER.format(node)}\n"
         return Result(code, out)
+
+    def shell(
+        self, node: str, script: str, timeout_s: float = 3600.0, data: bytes | None = None
+    ) -> Result:
+        """``script`` (shell text) as :meth:`run` runs a command; ``data`` goes to its input."""
+        return self._shell(node, script, timeout_s, data)
+
+    def lan_address(self, node: str) -> str:
+        """The private IPv4 address of ``node`` on its wired network (not Docker's, not a VPN):
+        for the files of a cluster, never for printing. It is hidden from then on."""
+        client = self._connect(node)
+        try:
+            _, out, _ = client.exec_command("ip -4 -o addr show scope global", timeout=CONNECT_S)
+            text = str(out.read().decode("utf-8", "replace"))
+        finally:
+            client.close()
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[1].startswith(_NOT_LAN):
+                continue
+            address = str(parts[3].split("/")[0])
+            if _IPV4.fullmatch(address) and address.startswith(_PRIVATE):
+                _hide(address, "[address]")
+                return address
+        raise LabError(f"{node}: no private IPv4 address on a wired interface")
 
     def run(self, node: str, command: Sequence[str], timeout_s: float = 3600.0) -> Result:
         """``command`` in ``~/patternstudio-lab/runner/src``, ended after ``timeout_s`` in all."""

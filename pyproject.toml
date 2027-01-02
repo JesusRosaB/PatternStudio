@@ -111,6 +111,7 @@ extend-select = ["E501"]
 # tests (long expected strings) are not held to the line length
 "patternstudio/api/messages_es.py" = ["E501"]  # one message per line
 "tests/**" = ["E501"]
+"scripts/lab/programme.py" = ["E501"]  # shell text of the guides, as they write it
 
 [tool.mypy]
 python_version = "3.12"

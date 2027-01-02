@@ -1,0 +1,42 @@
+[
+  {
+    "ir_version": 2,
+    "id": "lab-hot",
+    "name": "Hot",
+    "partition_by": ["sensor_id"],
+    "pattern": {
+      "kind": "event",
+      "alias": "hot",
+      "where": {"kind": "cmp", "field": "temp", "op": ">", "value": 80}
+    }
+  },
+  {
+    "ir_version": 2,
+    "id": "lab-seq",
+    "name": "A then B",
+    "partition_by": ["sensor_id"],
+    "pattern": {
+      "kind": "sequence",
+      "within_ms": 30000,
+      "steps": [
+        {"event": {"kind": "event", "alias": "a", "where": {"kind": "cmp", "field": "type", "op": "==", "value": "a"}}},
+        {"event": {"kind": "event", "alias": "b", "where": {"kind": "cmp", "field": "type", "op": "==", "value": "b"}}}
+      ]
+    }
+  },
+  {
+    "ir_version": 2,
+    "id": "lab-window",
+    "name": "Three c in 10 s",
+    "partition_by": ["sensor_id"],
+    "pattern": {
+      "kind": "window",
+      "window": {"type": "tumbling", "size_ms": 10000},
+      "where": {"kind": "cmp", "field": "type", "op": "==", "value": "c"},
+      "field": "temp",
+      "agg": "count",
+      "op": ">=",
+      "value": 3
+    }
+  }
+]
