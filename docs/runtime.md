@@ -1011,7 +1011,9 @@ the state of the partition it saves on top (above). The bound fits only if **sta
 the limit**. With 60 % that holds from about three partitions per worker of equal size; **with one or two partitions per worker it
 does not**: a worker of 512 MB with one partition can reach 0.6 × 512 × 2.3 + 60 ≈ 770 MB while it saves, and be stopped. There, set
 `--max-state-bytes` lower: (limit − 60 MB) / (1 + 1.3 / partitions), for instance 195 MB for one partition in 512 MB, 270 MB for two.
-The default has not been checked yet on machines with little memory.
+On the arm64 boards of the lab (Raspberry Pi 5, Orange Pi 5 Plus), in a container of 512 MB with one partition: at the default bound
+(307 MiB) the container is stopped during the save; at 195 MiB the save succeeds with a peak of 479 MB, 94 % of the limit
+(`scripts/lab/board/state_save.py`).
 
 - **What is counted** is an estimate, taken after every change of a state: a constant for each key, each open sequence, each window
   entry and each container, plus the events that a sequence or a window that alerts at its close keeps (their fields and values).
