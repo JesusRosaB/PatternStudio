@@ -83,6 +83,11 @@ class Flaky:
         return self.log.newest()
 
 
+def _catching_up() -> bool:
+    """Whether a thread of a webhook that catches up from the alert log still runs."""
+    return any(t.name.startswith(CATCH_UP_THREAD) and t.is_alive() for t in threading.enumerate())
+
+
 @pytest.fixture
 def db(tmp_path: Path) -> Path:
     path = tmp_path / "one.db"
@@ -148,7 +153,9 @@ def test_a_failed_catch_up_counts_what_the_webhook_lost(
     feed = Feed(first_dropped=False)
     feed.latest_seq = 5
     registry.start(feed)  # type: ignore[arg-type]
-    wait_until(lambda: history.failed == 1)
+    # until the catch-up has given up: an alert that comes while it runs is its own, and one that
+    # comes before it counts what it lost is lost too (it waited for the catch-up)
+    wait_until(lambda: history.failed == 1 and not _catching_up())
     log.append_many([alert(6)])
     feed.live.items.put(alert(6) | {"seq": 6})
     wait_until(lambda: sender.seqs() == [6])
