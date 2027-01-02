@@ -414,6 +414,13 @@ def build_parser() -> argparse.ArgumentParser:
         "whatever max_run_events its rule states: a larger bound is clamped to this, and logged "
         "once per rule (an overflow is counted in run_overflow; default %(default)s)",
     )
+    # the option of 2.1, named here: else argparse takes it as an abbreviation, without a word
+    w.add_argument(
+        "--max-run-events",
+        type=_positive,
+        default=None,
+        help="DEPRECATED alias of --max-run-events-cap",
+    )
     w.add_argument(
         "--event-dedup-window-ms",
         type=_positive,
@@ -661,6 +668,15 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
     shared_topics = parse_shared_events(args.shared_events, args.stream_field)
     if not topics and not shared_topics:
         raise ValueError("--events or --shared-events is required")
+    cap = args.max_run_events_cap
+    if args.max_run_events is not None:
+        logger.warning(
+            "--max-run-events is deprecated: use --max-run-events-cap. Each rule states its own "
+            "bound (max_run_events); this is the most that the worker allows"
+        )
+        if cap not in (MAX_RUN_EVENTS_CAP, args.max_run_events):
+            raise ValueError("--max-run-events and --max-run-events-cap disagree")
+        cap = args.max_run_events
     bound = args.max_out_of_orderness_ms
     if args.lateness_ms is not None:
         logger.warning("--lateness-ms is deprecated: use --max-out-of-orderness-ms")
@@ -682,7 +698,7 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         topics=topics,
         shared_topics=shared_topics,
         state_ttl_ms=args.state_ttl_ms,
-        max_run_events_cap=args.max_run_events_cap,
+        max_run_events_cap=cap,
         max_future_skew_ms=args.max_future_skew_ms,
         event_dedup_window_ms=args.event_dedup_window_ms,
         event_dedup_max_keys=args.event_dedup_max_keys,

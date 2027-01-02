@@ -131,6 +131,22 @@ def test_cli_event_time_and_cadence_options() -> None:
         build_config(_args("--events", "t=s", "--lateness-ms", "1"))
 
 
+def test_the_option_of_2_1_for_the_run_bound_is_a_deprecated_alias(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not an abbreviation that argparse finds by chance: named, and said so."""
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["worker", "--help"])
+    assert "DEPRECATED alias of --max-run-events-cap" in " ".join(capsys.readouterr().out.split())
+    with caplog.at_level(logging.WARNING):
+        old = build_config(_args("--events", "t=s", "--max-run-events", "200"))
+    assert old.max_run_events_cap == 200 and "--max-run-events is deprecated" in caplog.text
+    with pytest.raises(ValueError, match="disagree"):
+        build_config(
+            _args("--events", "t=s", "--max-run-events", "200", "--max-run-events-cap", "300")
+        )
+
+
 def test_cli_lateness_ms_is_deprecated(
     caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
