@@ -324,7 +324,8 @@ curl -H "Authorization: Bearer <the secret of feed>" ...
   `chmod 600` it.
 
 - With no tokens configured, everything but health answers 401. The API is never open by accident:
-  only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it.
+  only `PATTERNSTUDIO_API_AUTH_DISABLED=true` opens it. With that setting the API starts only on a
+  loopback `--host` (exit code 2 otherwise, also with TLS).
 - The files of the web console (`GET` and `HEAD` under `/ui/`, and `/`, which leads there) are public.
   They hold no data: every call the console makes to `/v2` needs a token.
   `PATTERNSTUDIO_API_CONSOLE=false` turns the console off. The console is not supported under a root path

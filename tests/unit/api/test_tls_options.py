@@ -74,6 +74,29 @@ def test_options_that_do_not_go_together_exit_2(
     assert code == EXIT_USAGE and said in stderr, stderr
 
 
+@pytest.mark.parametrize(
+    "host, opts, code",
+    [
+        ("127.0.0.1", [], 0),
+        ("0.0.0.0", ["--tls-self-signed"], 2),
+        ("0.0.0.0", ["--insecure-http"], 2),
+    ],
+)
+def test_without_tokens_the_api_listens_only_on_loopback(
+    host: str,
+    opts: list[str],
+    code: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PATTERNSTUDIO_API_AUTH_DISABLED opens every route: not to the network, even over HTTPS."""
+    monkeypatch.setenv("PATTERNSTUDIO_API_AUTH_DISABLED", "true")
+    argv = ["serve", "--embedded", "--db", str(tmp_path / "rules.db"), "--host", host, *opts]
+    exit_code, stderr = _run(argv, monkeypatch, capsys)
+    assert exit_code == code and (code == 0 or "PATTERNSTUDIO_API_AUTH_DISABLED" in stderr), stderr
+
+
 def test_a_self_signed_certificate_needs_a_place(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

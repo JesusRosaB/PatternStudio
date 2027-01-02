@@ -48,7 +48,7 @@ events count once.
   token silently becomes a named one whose secret is only the text after the second `:`.
 - **`serve` refuses an address that is not loopback without TLS** (exit code 2): give `--tls-cert` and `--tls-key`, or
   `--tls-self-signed`, or `--insecure-http` behind a proxy that ends TLS. The API image serves HTTPS with a certificate
-  that it makes in its volume.
+  that it makes in its volume. With `PATTERNSTUDIO_API_AUTH_DISABLED=true` it starts only on a loopback address.
 - **Webhooks are signed**, and `http://` beyond loopback is refused. A new webhook gets a secret in the answer of its
   creation; each delivery carries `PatternStudio-Signature`. Webhooks of 2.1 have no secret and are delivered unsigned
   until `POST /v2/webhooks/{id}/secret` (scope `admin`) gives them one. An `http://` target beyond loopback gets 422

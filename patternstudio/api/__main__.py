@@ -512,6 +512,11 @@ def tls_problem(args: argparse.Namespace, settings: Settings) -> str | None:
                 "to the database"
             )
         args.tls_dir = Path(settings.db_path).parent
+    if settings.auth_disabled and not is_loopback(args.host):
+        return (
+            f"--host {args.host} is not a loopback address, and PATTERNSTUDIO_API_AUTH_DISABLED "
+            "opens every route without a token: serve on a loopback address, or give tokens"
+        )
     if given or args.tls_self_signed or args.insecure_http or is_loopback(args.host):
         return None
     return (
