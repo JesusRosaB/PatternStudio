@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from patternstudio.api.incidents import IncidentReader
-from patternstudio.runtime.deadletter import encode_incident, incident_record
+from patternstudio.runtime.deadletter import (
+    INCIDENT_HEADER,
+    encode_incident,
+    incident_record,
+    read_incident,
+)
 
 TOPIC = "dl"
 
@@ -162,6 +167,10 @@ def test_refused_events_other_kinds_and_unreadable_records_are_passed_over() -> 
     assert not reader.take(bad_ts, headers)
     assert reader.counts("r1") == (0, None)
     assert reader.unreadable == 6
+
+
+def test_an_incident_too_deep_to_read_is_none() -> None:
+    assert read_incident(b"[" * 200_000, [(INCIDENT_HEADER, b"overflow")]) is None
 
 
 def test_the_reader_is_generic_over_kinds() -> None:

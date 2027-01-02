@@ -76,7 +76,7 @@ def read_incident(
         return None
     try:
         record = json.loads(value)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     if not isinstance(record, dict) or record.get("kind") != kind.decode("utf-8", "replace"):
         return None

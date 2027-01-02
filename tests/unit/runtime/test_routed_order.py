@@ -185,6 +185,7 @@ def test_source_keys(value: bytes, key: Any) -> None:
         b'{"s": {"a:0": [1]}, "n": {}}',
         b'{"s": {}, "n": {"a": 0}}',
         b'{"s": {"a": [1, 2]}, "n": {}}',
+        b"[" * 200_000,  # too deep for the parser: not a crash of the worker
     ],
 )
 def test_progress_records_that_cannot_be_read(value: bytes) -> None:

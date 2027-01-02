@@ -134,7 +134,7 @@ def read_progress(
         counts = {str(t): n for t, n in doc["n"].items()}
         if not all(_int(n, 1) for n in counts.values()):
             return None
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return None
     return bounds, counts
 
