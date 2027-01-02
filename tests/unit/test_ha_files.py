@@ -468,6 +468,20 @@ def test_the_sections_that_messages_name_are_in_the_guide() -> None:
     assert {(name, section) for name, section in named if section not in headings} == set()
 
 
+def test_the_plain_copy_of_the_config_topic_is_kept_private_and_removed() -> None:
+    """docs/high-availability.md, "Upgrade from 2.1": the copy of step 0 holds the URLs and headers of
+    the webhooks in plain text. Only its owner reads it, and step 6 removes it with the rest."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    upgrade = guide.partition("## Upgrade from 2.1")[2].partition("\n## ")[0]
+    step_0, _, rest = upgrade.partition("**1. Prepare")
+    made = step_0.index(
+        "sudo install -m 600 -o 10001 /dev/null /srv/patternstudio/backup/config-2.1.tsv"
+    )
+    assert made < step_0.index("sudo tee /srv/patternstudio/backup/config-2.1.tsv")
+    step_6 = rest.partition("**6. ")[2]
+    assert "sudo shred -u /srv/patternstudio/backup/config-2.1.tsv" in step_6
+
+
 def test_the_permissions_of_step_1_of_the_upgrade_are_those_of_init() -> None:
     """docs/high-availability.md, "Upgrade from 2.1", step 1: the new permissions of the API, by hand, before init."""
     guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")

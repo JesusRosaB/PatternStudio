@@ -630,6 +630,7 @@ sudo install -d -m 750 -o 10001 /srv/patternstudio/backup
 ha21 run --rm --no-deps -v /srv/patternstudio/backup:/backup api export-db \
   --bootstrap=$PATTERNSTUDIO_HOST_1:9094,$PATTERNSTUDIO_HOST_2:9094,$PATTERNSTUDIO_HOST_3:9094 \
   --config-topic=patternstudio.config /backup/rules-2.1.db
+sudo install -m 600 -o 10001 /dev/null /srv/patternstudio/backup/config-2.1.tsv    # only the API user may read it
 ha --profile init run --rm -T init kafka-console-consumer.sh --topic patternstudio.config --from-beginning \
   --isolation-level read_committed --property print.key=true --property key.separator=$'\t' --timeout-ms 20000 \
   | sudo tee /srv/patternstudio/backup/config-2.1.tsv > /dev/null
@@ -639,7 +640,8 @@ docker run --rm -v /srv/patternstudio/backup:/backup:ro -e PATTERNSTUDIO_API_TOK
   upgrade-check /backup/config-2.1.tsv
 ```
 
-`--isolation-level read_committed` matters: without it the console shows the records of transactions that the APIs aborted too,
+The copy of the config topic holds the URLs and headers of the webhooks in plain text: only the user of the API (10001)
+may read it, and step 6 removes it. `--isolation-level read_committed` matters: without it the console shows the records of transactions that the APIs aborted too,
 as if they were valid. `patternstudio-api:dev` is the image of 3.0 (`ha build api`), and `PATTERNSTUDIO_API_TOKENS` is that of your
 env file (`set -a; . /etc/patternstudio/node.env; set +a`). Only the records of the config topic hold the webhooks; `rules-2.1.db` is
 also what you go back with (below). `upgrade-check` lists what 3.0 does otherwise, with the fix of each
@@ -804,7 +806,14 @@ ha --profile init run --rm init kafka-configs.sh --alter --entity-type topics --
   --delete-config segment.ms,min.cleanable.dirty.ratio,min.compaction.lag.ms
 ```
 
-In the test that took a few minutes. Only then `init` of 3.0, on one machine: it gives `router`, `worker` and `worker-extra` their
+In the test that took a few minutes. The copy of step 0 holds the same secrets: remove it too. `rules-2.1.db` holds no
+webhook; keep it while you may still go back (step 3).
+
+```bash
+sudo shred -u /srv/patternstudio/backup/config-2.1.tsv
+```
+
+Only then `init` of 3.0, on one machine: it gives `router`, `worker` and `worker-extra` their
 permissions (`permissions: added`). Then remove `upgrade.yml`, and on each machine start everything of the Compose file of 3.0: the
 routers and the workers with `--routed-events` and the public key.
 
