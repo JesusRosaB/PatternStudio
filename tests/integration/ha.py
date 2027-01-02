@@ -255,11 +255,16 @@ class HaStack:
                     text = self.compose(node, "logs", "--timestamps", check=False).stdout
                     (Path(directory) / f"node{node}.log").write_text(text, encoding="utf-8")
 
-    def compose(self, node: int, *args: str, check: bool = True) -> Any:
+    def compose(
+        self, node: int, *args: str, check: bool = True, overrides: tuple[Path, ...] = ()
+    ) -> Any:
+        """``overrides``: Compose files after those of the node."""
+        files = (COMPOSE, self.directory / f"override{node}.yml", *overrides)
         return docker(
             *("compose", "-p", f"{self.name}-{node}"),
             *("--env-file", str(self.directory / f"node{node}.env")),
-            *("-f", str(COMPOSE), "-f", str(self.directory / f"override{node}.yml"), *args),
+            *(word for file in files for word in ("-f", str(file))),
+            *args,
             check=check,
         )
 

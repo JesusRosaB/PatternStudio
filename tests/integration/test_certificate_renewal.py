@@ -35,7 +35,7 @@ pytestmark = pytest.mark.integration
 if os.environ.get("PATTERNSTUDIO_HA") != "1":
     skip_for("docker", "PATTERNSTUDIO_HA is not 1")
 
-from ha import BOOTSTRAP, METRICS, NODES, REPO, HaStack, docker, wait
+from ha import BOOTSTRAP, CERT_FILES, METRICS, NODES, REPO, HaStack, docker, wait
 from test_ha_stack import HOT, _is_back
 
 DAY_S = 86_400
@@ -378,9 +378,21 @@ openssl x509 -req -in node.csr -CA /pki/new/ca.pem -CAkey /pki/new/ca.key -set_s
         f"--volume={stack.name}-pki:/pki", f"--volume={stack.name}-expired:/certs",
         "cp /pki/new/expired/node.crt /pki/new/expired/node.key /pki/new/ca.pem /certs/ && chown -R 10001 /certs",
     )  # fmt: skip
-    volume = f"{stack.name}-expired:/certs:ro"
+    # file by file, in place of the mounts of override1.yml: a volume given to "compose run --volume /certs"
+    # would lie under them, and Kafka would start with the certificate of node 1
+    mounts = "".join(
+        f"\n      - {{type: volume, source: expired, target: /certs/{name}, read_only: true, "
+        f"volume: {{subpath: {name}}}}}"
+        for name in CERT_FILES["kafka"]
+    )
+    expired = stack.directory / "expired.yml"
+    expired.write_text(
+        f"services:\n  kafka:\n    volumes:{mounts}\n"
+        f"volumes:\n  expired: {{external: true, name: {stack.name}-expired}}\n",
+        encoding="utf-8",
+    )
     done = stack.compose(
-        1, "run", "--rm", "-T", "--no-deps", "--volume", volume, "kafka", check=False
+        1, "run", "--rm", "-T", "--no-deps", "kafka", check=False, overrides=(expired,)
     )
     assert done.returncode == 1, done.stdout[-3000:]
     assert "ERROR: a certificate in /certs/node.crt expired on 2024-01-02" in done.stdout
