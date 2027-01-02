@@ -136,6 +136,8 @@ def test_every_image_that_ci_pulls_is_pinned_by_digest() -> None:
     assert [p for p in pulls if not re.search(r"docker pull \S+@sha256:[0-9a-f]{64}$", p)] == []
     java = (INTEGRATION / "test_shared_topic.py").read_text("utf-8")
     assert re.search(r'JAVA_IMAGE = "eclipse-temurin@sha256:[0-9a-f]{64}"', java)
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8")
+    assert "not pinned" not in " ".join(text.lower().split()), "a comment says otherwise"
 
 
 def test_no_checkout_keeps_the_token() -> None:
