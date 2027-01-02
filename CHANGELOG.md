@@ -61,7 +61,8 @@ events count once.
   only rules and routes whose records a trusted key signed: its own, or for a new pair the one before it
   (`PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE`); it never signs a rule that only the config topic vouches for.
   The rules of 2.1 are signed in step 3 of the upgrade by one start with `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`,
-  which does it only while no record of the rules topic is signed; remove the setting after that start.
+  which signs the rules and routes of the config topic only while no record of the rules topic and no route carries
+  a signature, and else ends the start with code 2; remove the setting after that start.
 - **Metrics and health of the workers need a token beyond loopback.** A worker with `--metrics-host` other than
   loopback needs `--metrics-token-file`, or `--metrics-insecure`. `/healthz` answers JSON, `{"status": ...}`, and its
   `reasons` and `warnings` only to a client with the token.
@@ -103,7 +104,8 @@ by 3.0 directly.
   step 3, start the workers of 2.1 again; after it, a new config topic and rules topic, with the export of step 0
   imported. Either way the open windows and sequences are lost once, and changes made with 3.0 are not in the backup.
 - **Signing the rules of 2.1 is asked for once.** Start the first API of 3.0 in step 3 with
-  `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`, and start it again without it at once, as the guide shows. No API
+  `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once`, and start it again without it once its log says that it is done, as
+  the guide shows. No API
   signs the unsigned rules of 2.1 without it, and workers with the public key would not run them.
 - **Keys.** Keep `PATTERNSTUDIO_API_SECRET_KEY_FILE` (or `FILE.key`) and the key pair of the rules safe, and out of the
   backups of the data. Without the secret key the secrets of the webhooks cannot be read: they must be entered again.

@@ -217,10 +217,11 @@ python -m patternstudio.api serve --bootstrap k1:9092,k2:9092,k3:9092 --config-t
   as `ir_version` 3, every rule whose record in the rules topic is not signed with its key but with the key before it,
   `PATTERNSTUDIO_API_RULES_PREVIOUS_PUBLIC_KEY_FILE` (a public key in PEM, for a new pair). A rule that only the config
   topic vouches for is never signed (the log names it in an error), with one exception that you ask for:
-  `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` (the only value; step 3 of the upgrade from 2.1) signs every rule once if
-  no record of the rules topic is signed at all, and else ends the start with code 2. Remove it after that start. Without the variable the records are not signed and the log says so at
-  the start. The key
-  pair, the rotation and what the workers do: [Signed rules](high-availability.md#signed-rules).
+  `PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` (the only value; step 3 of the upgrade from 2.1) signs every rule and
+  route of the config topic once if no record of the rules topic and no route carries a signature at all, and else
+  ends the start with code 2. Remove it after that start. Without a key file the records are not signed and the log
+  says so at the start. The key pair, the rotation and what the workers do:
+  [Signed rules](high-availability.md#signed-rules).
 - **All instances need the same settings**: event key fields, events topic, whether it is shared, rules topic and default stream. The first one
   writes them into the topic, and they cannot be changed afterwards, with [one exception](#from-one-stream-to-a-shared-topic). One with other settings ends with code 1, and
   its log names the setting and both values. So does one whose config topic holds something else. The tokens should be the same as well; nothing checks that.

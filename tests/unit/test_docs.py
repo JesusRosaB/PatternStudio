@@ -168,3 +168,12 @@ def test_the_version_is_a_beta_before_the_boards() -> None:
     """The tree is 3.0.0b1, not published, with the classifier Beta; 3.0.0 comes after the boards, as
     Production/Stable. The release changes this test, the links to the tag and the CHANGELOG heading together."""
     assert _version() == "3.0.0b1"
+
+
+@pytest.mark.parametrize("name", ["CHANGELOG.md", "docs/api.md", "SECURITY.md"])
+def test_the_setting_that_signs_once_is_described_as_the_code_does(name: str) -> None:
+    """config_repair._nothing_signed looks at the rules topic and at the routes, and a signed
+    record ends the start with code 2 (review of 3.0)."""
+    text = " ".join((ROOT / name).read_text(encoding="utf-8").split())
+    part = text[text.index("PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once") :][:600]
+    assert "no route" in part and "code 2" in part, part
