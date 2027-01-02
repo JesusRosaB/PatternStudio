@@ -468,6 +468,28 @@ def test_the_sections_that_messages_name_are_in_the_guide() -> None:
     assert {(name, section) for name, section in named if section not in headings} == set()
 
 
+def test_the_integration_mounts_the_files_that_the_compose_file_mounts() -> None:
+    """tests/integration/ha.py puts the volume of certificates in place of the files of each service: the
+    same files, one by one, so that no service sees a key that the Compose file keeps from it (R17)."""
+    from tests.integration.ha import OVERRIDE
+
+    compose = yaml.safe_load((ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8"))
+    text = OVERRIDE.format(name="n", images="i", node=1, aliases="[]", api_port=1)
+    override = yaml.safe_load(re.sub(r"!\w+ ", "", text))["services"]
+    for service in ("kafka", "worker", "router", "api"):
+        wanted = {
+            mount["target"]
+            for mount in compose["services"][service]["volumes"]
+            if isinstance(mount, dict) and mount["target"].startswith("/certs/")
+        }
+        given = set()
+        for mount in override[service]["volumes"]:
+            assert isinstance(mount, dict), (service, mount)  # not the whole volume
+            assert mount["volume"]["subpath"] == PurePosixPath(mount["target"]).name
+            given.add(mount["target"])
+        assert given == wanted, service
+
+
 def test_the_plain_copy_of_the_config_topic_is_kept_private_and_removed() -> None:
     """docs/high-availability.md, "Upgrade from 2.1": the copy of step 0 holds the URLs and headers of
     the webhooks in plain text. Only its owner reads it, and step 6 removes it with the rest."""

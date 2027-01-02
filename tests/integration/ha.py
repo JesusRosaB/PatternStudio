@@ -38,32 +38,48 @@ EVENT_PARTITIONS = 3
 START_S = 180.0
 PORT_FROM = int(os.environ.get("PATTERNSTUDIO_TEST_PORT_FROM", "0"))
 
-OVERRIDE = """\
+# The files of /certs that each service mounts in docker-compose.ha.yml, one by one (R17): no service sees a key
+# that the Compose file keeps from it. tests/unit/test_ha_files.py compares them.
+CERT_FILES = {
+    "kafka": ("ca.pem", "node.crt", "node.key"),
+    "worker": ("ca.pem", "node.crt", "metrics.token", "rules-signing.pub"),
+    "router": ("ca.pem", "metrics.token", "rules-signing.pub"),
+    "api": ("ca.pem", "api.crt", "api.key", "api-secret.key", "rules-signing.key"),
+}
+
+
+def _mounts(service: str) -> str:
+    """The files of the service from the volume of certificates, in place of those of the Compose file."""
+    return "".join(
+        f"\n      - {{{{type: volume, source: certs, target: /certs/{name}, read_only: true, "
+        f"volume: {{{{subpath: {name}}}}}}}}}"
+        for name in CERT_FILES[service]
+    )
+
+
+OVERRIDE = f"""\
 services:
   kafka:
     ports: !reset []
-    volumes:  # in place of the three files of the broker, by their target
-      - {{type: volume, source: certs, target: /certs/ca.pem, read_only: true, volume: {{subpath: ca.pem}}}}
-      - {{type: volume, source: certs, target: /certs/node.crt, read_only: true, volume: {{subpath: node.crt}}}}
-      - {{type: volume, source: certs, target: /certs/node.key, read_only: true, volume: {{subpath: node.key}}}}
+    volumes:  # merged by their target: the other files of the service stay{_mounts("kafka")}
     networks:
-      default: {{aliases: [{aliases}]}}
+      default: {{{{aliases: [{{aliases}}]}}}}
   worker:
-    image: {images}-runtime
+    image: {{images}}-runtime
     ports: !reset []
-    volumes: !override ["certs:/certs:ro"]
+    volumes:{_mounts("worker")}
   router:
-    image: {images}-runtime
+    image: {{images}}-runtime
     ports: !reset []
-    volumes: !override ["certs:/certs:ro"]
+    volumes:{_mounts("router")}
   api:
-    image: {images}-api
-    ports: !override ["127.0.0.1:{api_port}:8000"]
-    volumes: !override ["certs:/certs:ro"]
+    image: {{images}}-api
+    ports: !override ["127.0.0.1:{{api_port}}:8000"]
+    volumes:{_mounts("api")}
 networks:
-  default: !override {{external: true, name: {name}}}
+  default: !override {{{{external: true, name: {{name}}}}}}
 volumes:
-  certs: {{external: true, name: {name}-certs{node}}}
+  certs: {{{{external: true, name: {{name}}-certs{{node}}}}}}
 """
 
 # In a container with the scripts at /ha. Sets 1 to 3 belong to the user of the containers; "root" is what
