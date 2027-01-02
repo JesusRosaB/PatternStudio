@@ -53,10 +53,14 @@ backfills.
 
 **Alert log** (``alert_log``, one server with ``--db``, R23). The alerts are written to it in
 batches before anyone gets them: a thread writes, in one transaction, what the engine raised in
-at most ``BATCH_WAIT_S`` (50 ms) or ``BATCH_MAX`` (500) alerts, and only then publishes it to the
+at most ``BATCH_WAIT_S`` (50 ms) or ``BATCH_MAX`` (5000) alerts, and only then publishes it to the
 buffer, which the stream, ``GET /v2/alerts`` and the webhooks read. A batch of events or a tick
 that is over does not wait for more, so an alert comes a commit later than without the log, and
-right after ``ingest`` returns it may not be in the buffer yet. An alert whose ``match_id`` is in
+right after ``ingest`` returns it may not be in the buffer yet. **Group commit:** the thread begins
+a transaction at most every ``COMMIT_EVERY_S`` (100 ms) unless a batch is full, so in a steady
+flow an alert waits up to that long for the next commit, and a busy log writes few large
+transactions instead of one per ingest: on an SD card the pages that each commit writes again (the
+index of ``match_id`` above all) bound the speed of the server. An alert whose ``match_id`` is in
 the log already is not published again. At the start the buffer is filled with the newest alerts
 of the log, and ``seq`` goes on from the log. :meth:`EmbeddedBackend.stop` writes what is left;
 :meth:`EmbeddedBackend.flush` does it at once.
@@ -168,10 +172,16 @@ THREAD_NAME = "patternstudio-watermark"
 STOP_TIMEOUT_S = 10.0
 INGEST_CHUNK = 16
 """Events processed per hold of the engine lock."""
-BATCH_MAX = 500
-"""Alerts written to the alert log in one transaction, at most."""
+BATCH_MAX = 5000
+"""Alerts written to the alert log in one transaction, at most. A commit costs by the pages it
+writes, and the index of ``match_id`` is written again in each one: few large transactions write
+far less than many small ones (on an SD card, that bounds the speed of one server)."""
 BATCH_WAIT_S = 0.05
 """How long the first alert of a batch waits for others before the batch is written."""
+COMMIT_EVERY_S = 0.1
+"""Group commit: the writer's thread begins a transaction at most this often, unless a batch is
+full. An alert after a quiet time is written at once; in a steady flow alerts wait for the next
+commit, at most this long. ``flush``, ``settle`` and ``stop`` do not wait for it."""
 RETRY_S = 1.0
 WRITER_THREAD = "patternstudio-alert-log"
 SNAPSHOT_COMPRESSION = 1
@@ -200,6 +210,7 @@ class AlertWriter:
         self._pending: deque[dict[str, Any] | tuple[dict[str, Any]]] = deque()
         self._arrived: deque[float] = deque()  # when each pending alert came, by ``_cond``
         self._due = False  # the producer is done for now: write without waiting
+        self._last_commit = -math.inf  # when the thread began its last transaction (monotonic)
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._writing = threading.Lock()  # one batch at a time: written and published in order
@@ -306,12 +317,20 @@ class AlertWriter:
                 self._cond.wait_for(lambda: self._pending or self._stopping)
                 if self._stopping:
                     return  # ``stop`` writes the rest
-                # the oldest pending alert waits BATCH_WAIT_S at most, also after a full batch
-                while 0 < len(self._pending) < BATCH_MAX and not self._stopping and not self._due:
-                    left = self._arrived[0] + BATCH_WAIT_S - time.monotonic()
+                # the oldest pending alert waits BATCH_WAIT_S at most (not when the producer is
+                # done for now), and a transaction begins COMMIT_EVERY_S after the last one at the
+                # earliest; a full batch waits for neither
+                while 0 < len(self._pending) < BATCH_MAX and not self._stopping:
+                    ready = self._last_commit + COMMIT_EVERY_S
+                    if not self._due:
+                        ready = max(ready, self._arrived[0] + BATCH_WAIT_S)
+                    left = ready - time.monotonic()
                     if left <= 0:
                         break
                     self._cond.wait(left)
+                if self._stopping:
+                    return  # ``stop`` writes the rest
+            self._last_commit = time.monotonic()
             if not self._write_batch():
                 with self._cond:
                     self._cond.wait_for(lambda: self._stopping, RETRY_S)

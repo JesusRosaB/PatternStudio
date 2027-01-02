@@ -31,9 +31,15 @@ from typing import Any
 
 from patternstudio.api.store import ALERT_LOG_TABLES
 
-__all__ = ["DEFAULT_MAX_ROWS", "SqliteAlertLog", "connect"]
+__all__ = ["DEFAULT_MAX_ROWS", "WAL_CHECKPOINT_PAGES", "SqliteAlertLog", "connect"]
 
 DEFAULT_MAX_ROWS = 10_000
+WAL_CHECKPOINT_PAGES = 10_000
+"""Pages of the write-ahead log (4 KiB each, about 40 MB) after which a commit of these connections
+copies them into the file, which waits for the disk. SQLite checkpoints every 1000 by default: on an
+SD card a busy alert log then spends most of its time there. The ``-wal`` file keeps the size it
+reached. A crash of the process loses no commit either way; a power loss or a crash of the
+operating system can roll back the commits that the disk did not have yet (``docs/api.md``)."""
 _TRIM_INCIDENTS = (
     "DELETE FROM incident_log WHERE kind = :kind AND id < (SELECT MIN(id) FROM "
     "(SELECT id FROM incident_log WHERE kind = :kind ORDER BY id DESC LIMIT :rows))"
@@ -56,6 +62,7 @@ def connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, check_same_thread=False)
     try:
         conn.execute("PRAGMA synchronous=NORMAL")  # with WAL, which the rule store sets
+        conn.execute(f"PRAGMA wal_autocheckpoint={WAL_CHECKPOINT_PAGES}")
     except BaseException:
         conn.close()
         raise

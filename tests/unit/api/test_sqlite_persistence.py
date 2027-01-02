@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -17,14 +18,14 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from patternstudio.api import sqlite_webhooks
+from patternstudio.api import embedded, sqlite_webhooks
 from patternstudio.api.__main__ import main
 from patternstudio.api.alerts import AlertBuffer
 from patternstudio.api.app import NOTHING_PERSISTS, create_app
-from patternstudio.api.embedded import EmbeddedBackend
+from patternstudio.api.embedded import BATCH_MAX, COMMIT_EVERY_S, EmbeddedBackend
 from patternstudio.api.secret_box import SecretBox, SecretKeyMismatch, create_key_file, key_id
 from patternstudio.api.settings import Settings
-from patternstudio.api.sqlite_alert_log import SqliteAlertLog, connect
+from patternstudio.api.sqlite_alert_log import WAL_CHECKPOINT_PAGES, SqliteAlertLog, connect
 from patternstudio.api.sqlite_webhooks import (
     RotationRefused,
     SqliteWebhookStore,
@@ -368,10 +369,95 @@ def test_alerts_are_written_in_batches(db: Path) -> None:
     order: list[str] = []
     backend = EmbeddedBackend(alert_log=RecordingLog(connect(str(db)), order))
     backend.apply_rule(rule(threshold()))
-    backend.ingest("default", [{"t": 50}] * 1200)
+    backend.ingest("default", [{"t": 50}] * (2 * BATCH_MAX + 200))
     assert order == [] and backend.alerts().latest_seq == 0  # the writer is not started
     backend.flush()
-    assert order == ["log"] * 3 and backend.alerts().latest_seq == 1200
+    assert order == ["log"] * 3 and backend.alerts().latest_seq == 2 * BATCH_MAX + 200
+
+
+def test_the_log_checkpoints_its_wal_seldom(db: Path) -> None:
+    """Each checkpoint writes the pages of the log to the file again and waits for the disk: with the
+    default (1000 pages) a busy log spends most of its time there on an SD card."""
+    conn = connect(str(db))
+    try:
+        assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == WAL_CHECKPOINT_PAGES
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        conn.close()
+    assert WAL_CHECKPOINT_PAGES >= 10_000
+
+
+def test_a_transaction_holds_thousands_of_alerts(db: Path) -> None:
+    """A commit on an SD card costs by the pages it writes, and the index of ``match_id`` is
+    written again in every transaction: few large ones write far less than many small ones."""
+    order: list[str] = []
+    backend = EmbeddedBackend(alert_log=RecordingLog(connect(str(db)), order))
+    backend.apply_rule(rule(threshold()))
+    backend.ingest("default", [{"t": 50}] * 5000)
+    backend.flush()
+    assert order == ["log"] and backend.alerts().latest_seq == 5000
+
+
+def test_the_writer_commits_at_most_every_commit_interval(
+    db: Path, stopping: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Group commit: a steady flow of small ingests, each of which asks for a write, gives one
+    transaction per ``COMMIT_EVERY_S``, not one per ingest."""
+    assert 0 < COMMIT_EVERY_S <= 0.25  # an alert waits that long at most in a steady flow
+    monkeypatch.setattr(embedded, "COMMIT_EVERY_S", 0.5)  # long: the count does not hang on timing
+    order: list[str] = []
+    backend = EmbeddedBackend(alert_log=RecordingLog(connect(str(db)), order))
+    backend.apply_rule(rule(threshold()))
+    backend.start()
+    stopping.append(backend)
+    began = time.monotonic()
+    sent = 0
+    while time.monotonic() - began < 1.5:
+        backend.ingest("default", [{"t": 50}])
+        sent += 1
+        time.sleep(0.005)
+    took = time.monotonic() - began
+    wait_until(lambda: backend.alerts().latest_seq == sent)
+    assert sent >= 20
+    assert len(order) <= took / 0.5 + 2
+
+
+def test_an_alert_after_a_quiet_time_is_written_at_once(
+    db: Path, stopping: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The interval holds back only a commit that follows another one: the first alert after a quiet
+    time waits for no interval, the next one does."""
+    monkeypatch.setattr(embedded, "COMMIT_EVERY_S", 30.0)
+    order: list[str] = []
+    backend = EmbeddedBackend(alert_log=RecordingLog(connect(str(db)), order))
+    backend.apply_rule(rule(threshold()))
+    backend.start()
+    stopping.append(backend)
+    backend.ingest("default", [{"t": 50}])
+    wait_until(lambda: backend.alerts().latest_seq == 1, timeout_s=10)  # not 30 s
+    backend.ingest("default", [{"t": 50}])
+    time.sleep(0.5)
+    assert backend.alerts().latest_seq == 1 and order == ["log"]  # waits for the interval
+    backend.flush()  # does not wait for it
+    assert backend.alerts().latest_seq == 2 and order == ["log"] * 2
+
+
+def test_a_full_batch_does_not_wait_for_the_interval(
+    db: Path, stopping: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(embedded, "COMMIT_EVERY_S", 30.0)
+    monkeypatch.setattr(embedded, "BATCH_MAX", 10)
+    order: list[str] = []
+    backend = EmbeddedBackend(alert_log=RecordingLog(connect(str(db)), order))
+    backend.apply_rule(rule(threshold()))
+    backend.start()
+    stopping.append(backend)
+    backend.ingest("default", [{"t": 50}])
+    wait_until(lambda: backend.alerts().latest_seq == 1, timeout_s=10)
+    backend.ingest("default", [{"t": 50}] * 25)
+    wait_until(lambda: backend.alerts().latest_seq == 21, timeout_s=10)  # two full batches
+    assert order == ["log"] * 3
 
 
 def test_the_buffer_starts_from_the_log(db: Path) -> None:
