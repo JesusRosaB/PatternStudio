@@ -36,7 +36,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -59,6 +58,7 @@ if os.environ.get("PATTERNSTUDIO_UPGRADE") != "1":
     skip_for("docker", "PATTERNSTUDIO_UPGRADE is not 1")
 import httpx
 from ha import REPO, docker
+from ports import free_port
 
 sys.path.insert(0, str(REPO))
 from scripts import compare_alerts as cmp
@@ -185,11 +185,6 @@ def _changes() -> list[cmp.RuleChange]:
 
 
 # ------------------------------------------------------------------------------------------- helpers
-def _free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        return int(free.getsockname()[1])
-
-
 def _wait(condition: Callable[[], Any], what: str, limit_s: float = 120) -> Any:
     deadline = time.monotonic() + limit_s
     while True:
@@ -478,7 +473,7 @@ class Stack:
         self.network = f"{self.name}_default"
         self.images = IMAGES or self.name
         self.built = not IMAGES
-        self.port = _free_port()
+        self.port = free_port()
         if LOGS:
             Path(LOGS).mkdir(parents=True, exist_ok=True)
         self.bootstrap = f"127.0.0.1:{self.port}"

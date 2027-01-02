@@ -14,7 +14,6 @@ import http.client
 import json
 import os
 import shutil
-import socket
 import ssl
 import subprocess
 import sys
@@ -36,6 +35,7 @@ if not os.environ.get("PATTERNSTUDIO_KAFKA"):
     skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 
 import httpx
+from ports import bound, free_port
 from replicated import BOOTSTRAP, REPO, TOKEN, Api, Topics, wait
 
 from patternstudio.sdk.client import Client
@@ -58,11 +58,6 @@ def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", *with_label(args)], capture_output=True, text=True, timeout=180, check=check
     )  # labelled only under the lab runner
-
-
-def free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        return int(s.getsockname()[1])
 
 
 @pytest.fixture(scope="module")
@@ -106,7 +101,7 @@ class NeverReady:
 
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(certs.cert), str(certs.key))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = bound(lambda at: ThreadingHTTPServer(at, Handler))
         self.server.daemon_threads = True
         self.server.socket = context.wrap_socket(
             self.server.socket, server_side=True, do_handshake_on_connect=False

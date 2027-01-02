@@ -22,7 +22,6 @@ import http.server
 import json
 import os
 import random
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -33,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ports import bound, free_port
 
 from patternstudio.api.embedded import BATCH_WAIT_S
 
@@ -104,11 +104,6 @@ RULES = [
 
 
 # ------------------------------------------------------------------------------------- helpers
-def free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as sock:
-        return int(sock.getsockname()[1])
-
-
 def call(port: int, method: str, path: str, body: Any = None, timeout: float = 10) -> Any:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -146,7 +141,7 @@ class Receiver:
                 pass  # the sender was killed in the middle of a request
 
         self.got, self.lock = got, lock
-        self.server = Quiet(("127.0.0.1", 0), Handler)
+        self.server = bound(lambda at: Quiet(at, Handler))
         self.port = int(self.server.server_address[1])
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 

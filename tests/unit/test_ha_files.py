@@ -468,9 +468,12 @@ def test_the_sections_that_messages_name_are_in_the_guide() -> None:
     assert {(name, section) for name, section in named if section not in headings} == set()
 
 
-def test_the_integration_mounts_the_files_that_the_compose_file_mounts() -> None:
+def test_the_integration_mounts_the_files_that_the_compose_file_mounts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """tests/integration/ha.py puts the volume of certificates in place of the files of each service: the
     same files, one by one, so that no service sees a key that the Compose file keeps from it (R17)."""
+    monkeypatch.syspath_prepend(str(ROOT / "tests" / "integration"))  # as pytest runs them
     from tests.integration.ha import OVERRIDE
 
     compose = yaml.safe_load((ROOT / "docker-compose.ha.yml").read_text(encoding="utf-8"))

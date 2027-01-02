@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import time
 import urllib.request
@@ -35,6 +34,7 @@ BOOTSTRAP = os.environ.get("PATTERNSTUDIO_KAFKA", "")
 if not BOOTSTRAP:
     skip_for("docker", "PATTERNSTUDIO_KAFKA is not set")
 import confluent_kafka as ck
+from ports import free_port
 from test_kafka_worker import STATE_TOPIC, _create_topics, _delete_topics, _worker
 
 from patternstudio.runtime.kafka_probe import KafkaProbe, ask_broker
@@ -129,9 +129,7 @@ class _Run:
     # -- workers
     def start(self, topics: dict[str, str] | None = None, *extra: str) -> subprocess.Popen[bytes]:
         topics = topics or self.topics
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         args = (
             *("--snapshot-every-events", "1"),
             *("--metrics-host", "127.0.0.1", "--metrics-port", str(port)),

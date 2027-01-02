@@ -35,6 +35,7 @@ if not os.environ.get("PATTERNSTUDIO_KAFKA"):
 
 import processes
 from cluster import CLUSTER
+from ports import bound, free_port
 from replicated import Api, ThreeApis, Topics, documents, wait
 from test_alert_cursors import Alerts
 
@@ -93,7 +94,7 @@ class Receiver:
             def log_message(self, *args: Any) -> None:
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = bound(lambda at: ThreadingHTTPServer(at, Handler))
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/hook"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -282,8 +283,7 @@ def _holders(listen: str) -> str:
 
 def test_a_closed_proxy_gives_its_port_back() -> None:
     """The proxies of one test listen at the ports of the next one (test_replicated_faults.py)."""
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        listen = f"127.0.0.1:{free.getsockname()[1]}"
+    listen = f"127.0.0.1:{free_port()}"
     proxy = Proxy(listen, "127.0.0.1:9", threading.Event())
     time.sleep(0.2)  # its thread waits in accept
     proxy.close()

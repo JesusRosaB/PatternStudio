@@ -6,7 +6,7 @@ reach each other as ``node1.test`` to ``node3.test`` over a network of Docker in
 the ports, the address they are bound to and the firewall are not under test. The services of one node share one
 volume of certificates, and the names begin with ``PATTERNSTUDIO_HA_PREFIX`` (``ps-ha``). With ``PATTERNSTUDIO_HA_LOGS=DIRECTORY``
 the logs of all containers are written there at the end. With ``PATTERNSTUDIO_TEST_PORT_FROM=N`` the API of
-node ``n`` is published on port ``N + n`` of 127.0.0.1, else on a port that Docker chooses. The
+node ``n`` is published on port ``N + n`` of 127.0.0.1, else on a free one below 32768 (``ports.py``). The
 secrets and certificates are made for each run, by the scripts of ``deploy/ha``, in volumes: files that a
 container reads as another user do not work the same from a directory of Windows.
 """
@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from ports import free_port
 
 from scripts.lab.labels import with_label
 
@@ -199,7 +200,7 @@ class HaStack:
         self._make_secrets()
         for node in NODES:
             aliases = HOSTS[node] + (f", {STRANGER}" if node == 1 else "")
-            api_port = str(PORT_FROM + node) if PORT_FROM else ""
+            api_port = str(PORT_FROM + node) if PORT_FROM else str(free_port())
             text = OVERRIDE.format(
                 name=self.name, images=self.images, node=node, aliases=aliases, api_port=api_port
             )

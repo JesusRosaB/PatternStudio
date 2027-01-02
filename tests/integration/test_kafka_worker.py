@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -43,6 +42,7 @@ if not BOOTSTRAP:
 import confluent_kafka as ck
 import confluent_kafka.admin as admin_mod
 from cluster import REPLICAS, make_topics
+from ports import free_port
 
 REPO = Path(__file__).resolve().parents[2]
 KEYS = [f"k{i}" for i in range(12)]
@@ -306,9 +306,7 @@ def test_a_run_over_its_bound_is_an_overflow_in_the_dead_letter_topic(tmp_path: 
             "steps": [_step("S"), _step("R", max_run_events=1000), _step("E")],
         },
     }
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     backend = KafkaBackend(
         BOOTSTRAP,
         events_topic=topics["events"],
