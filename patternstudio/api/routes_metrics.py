@@ -37,6 +37,9 @@ def build_metrics_router(ctx: ApiContext) -> APIRouter:
             webhooks_lost=ctx.webhooks.lost()
             if isinstance(ctx.webhooks, WebhookRegistry)
             else None,
+            webhook_log_read_failures=ctx.webhooks.log_read_failures
+            if isinstance(ctx.webhooks, WebhookRegistry)
+            else None,
             sse=ctx.alert_streams.stats(),
         )
         return PlainTextResponse(text, media_type=CONTENT_TYPE)

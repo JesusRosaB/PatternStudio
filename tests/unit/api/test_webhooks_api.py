@@ -507,6 +507,14 @@ def metric(c: TestClient, name: str) -> float:
     return value
 
 
+def test_failed_reads_of_the_alert_log_are_a_metric() -> None:
+    registry = WebhookRegistry(resolver=public, sender=RawRecorder())
+    with mk(registry) as c:
+        assert metric(c, "patternstudio_webhook_log_read_failures_total") == 0
+        registry.log_read_failures = 3
+        assert metric(c, "patternstudio_webhook_log_read_failures_total") == 3
+
+
 def test_webhook_without_secret_is_counted_and_unsigned() -> None:
     recorder = RawRecorder()
     registry = WebhookRegistry(resolver=public, sender=recorder)

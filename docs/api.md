@@ -152,7 +152,9 @@ webhooks, with how far each webhook was delivered. With `--embedded` it also kee
   in a thread of its own, the alerts of the log that it had not got, then the new ones; a receiver that is down holds
   back only its own webhook. An alert can reach a receiver twice (after a crash, the ones in flight), always with the
   same `Idempotency-Key`. Alerts that `ALERT_LOG_MAX` deleted from the log before a webhook got them are not sent; the
-  log names the webhook and `patternstudio_webhook_lost_total` counts them (alerts of other rules count too). A new
+  log names the webhook and `patternstudio_webhook_lost_total` counts them (alerts of other rules count too). While the
+  log cannot be read, the delivery of new alerts waits too, and `patternstudio_webhook_log_read_failures_total` counts
+  the failed reads: alert on any increase. A new
   webhook gets the alerts from the moment it is made. With Kafka (`--bootstrap ... --db`) the file keeps the webhooks
   only, without alert log or progress; a later start with `--embedded` begins them at the newest alert of the log.
 - **Secrets encrypted.** The URL, the headers and the signing secrets of each webhook are stored with AES-256-GCM, with

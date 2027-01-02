@@ -120,6 +120,7 @@ class Metrics:
         delivering: bool | None = None,
         unsigned_webhooks: int = 0,
         webhooks_lost: Mapping[str, int] | None = None,
+        webhook_log_read_failures: int | None = None,
     ) -> str:
         with self._lock:
             requests = dict(self._requests)
@@ -294,6 +295,10 @@ class Metrics:
             family(name, "counter", "Alerts that the alert log deleted before they were delivered.")
             for webhook, lost in sorted(webhooks_lost.items()):
                 out.append(f"{name}{_labels(webhook=webhook)} {lost}")
+        if webhook_log_read_failures is not None:
+            name = "patternstudio_webhook_log_read_failures_total"
+            family(name, "counter", "Times the alerts that webhooks missed could not be read.")
+            out.append(f"{name} {webhook_log_read_failures}")
         if backend.get("alert_log_pending") is not None:
             name = "patternstudio_alert_log_pending"
             family(name, "gauge", "Alerts waiting to be written to the alert log (one server).")
