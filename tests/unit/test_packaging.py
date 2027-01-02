@@ -290,8 +290,8 @@ def _tracked() -> list[str]:
 
 
 def test_status_is_beta_until_the_boards_have_run() -> None:
-    """2.1.0 is published as Beta; the classifier goes to Production/Stable when version 3.0 has passed the lab programme
-    on the physical machines. Both READMEs say the same as the classifier."""
+    """The classifier stays Beta until version 3.0 has passed the lab programme on the physical machines; 3.0.0 is then
+    Production/Stable. Both READMEs say the same as the classifier."""
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     status = [c for c in project["classifiers"] if c.startswith("Development Status ::")]
     assert status == ["Development Status :: 4 - Beta"]

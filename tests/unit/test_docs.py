@@ -165,5 +165,6 @@ def test_status_line_is_factual(name: str) -> None:
 
 
 def test_the_version_is_a_beta_before_the_boards() -> None:
-    """3.0.0b1 with the classifier Beta; Production/Stable comes with 3.0.0, after the boards."""
+    """The tree is 3.0.0b1, not published, with the classifier Beta; 3.0.0 comes after the boards, as
+    Production/Stable. The release changes this test, the links to the tag and the CHANGELOG heading together."""
     assert _version() == "3.0.0b1"
