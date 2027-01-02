@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,22 @@ MANUAL_ONLY: dict[str, str] = {
     "test_v3_facts.py": "spike of version 3.0; needs the 2.1.0 tag and the HA stack, run by hand",
     "test_router_transactions.py": "spike V4 of version 3.0; restarts brokers for many minutes, run by hand",
 }
+
+
+def dockerfiles_of_the_repository(root: Path) -> set[Path]:
+    """The Dockerfiles that git has or would add (new ones too), not those of ignored folders."""
+    done = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=root, capture_output=True, check=True, timeout=60,
+    )  # fmt: skip
+    names = [n for n in done.stdout.decode("utf-8").split("\0") if n]
+    return {
+        root / n
+        for n in names
+        if Path(n).name.startswith("Dockerfile")
+        and "node_modules" not in Path(n).parts
+        and (root / n).is_file()
+    }
 
 
 def _jobs() -> dict[str, Any]:
@@ -268,9 +285,24 @@ def test_dependabot_covers_four_ecosystems() -> None:
                 "npm": lambda n: n == "package.json",
             }[update["package-ecosystem"]]
             assert any(wanted(n) for n in names), (update["package-ecosystem"], d)
-    dockerfiles = {p.parent for p in ROOT.rglob("Dockerfile*") if "node_modules" not in p.parts}
+    dockerfiles = {p.parent for p in dockerfiles_of_the_repository(ROOT)}
     docker = next(u for u in updates if u["package-ecosystem"] == "docker")
     assert {ROOT / d.strip("/") for d in docker["directories"]} == dockerfiles
+
+
+def test_only_the_dockerfiles_of_the_repository_count(tmp_path: Path) -> None:
+    """A copy of the tree in a folder that git ignores (as the lab keeps one) is not the repository."""
+    git = ["git", "-c", "init.defaultBranch=main", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (tmp_path / ".gitignore").write_text("copies/\n", encoding="utf-8")
+    for name in ("Dockerfile.api", "copies/3.0/Dockerfile.api", "node_modules/x/Dockerfile"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("FROM scratch\n", encoding="utf-8")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    subprocess.run([*git, "add", "Dockerfile.api", ".gitignore"], check=True)
+    found = dockerfiles_of_the_repository(tmp_path)
+    assert found == {tmp_path / "Dockerfile.api", tmp_path / "new" / "Dockerfile"}
 
 
 def test_the_jobs_that_never_ran_run_on_each_push_of_3_0_and_at_night() -> None:
