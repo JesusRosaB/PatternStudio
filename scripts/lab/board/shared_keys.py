@@ -1,4 +1,5 @@
-"""How long ``SharedKeys.join`` takes with 200 000 keys: 12 partitions of a worker join in turn.
+"""How long ``SharedKeys.join`` takes with 200 000 keys: 12 partitions of a worker join in turn,
+then the first read orders the keys (``order_s``; 0 where each join ordered them itself).
 
     python scripts/lab/board/shared_keys.py   # in the runtime image, the repository on PYTHONPATH
 
@@ -25,10 +26,15 @@ def main() -> None:
         start = time.perf_counter()
         shared.join(state)
         took.append(time.perf_counter() - start)
-    print(f"keys={len(shared)}")
+    start = time.perf_counter()
+    keys = len(shared)  # the first use of the bound after the joins
+    order_s = time.perf_counter() - start
+    print(f"keys={keys}")
     print(f"joins={STATES}")
     print(f"join_total_s={sum(took):.3f}")
     print(f"join_max_s={max(took):.3f}")
+    print(f"order_s={order_s:.3f}")
+    print(f"blocked_s={sum(took) + order_s:.3f}")
 
 
 if __name__ == "__main__":
