@@ -626,12 +626,23 @@ $B/venv30/bin/python tests/benchmarks/compare_2_1.py --oracle-python $B/venv21/b
     # -- jobs that outlive the connection
     def detach(self, node: str, name: str, script: str) -> None:
         jobs = f"{BASE}/jobs"
-        start = (
-            f"mkdir -p {jobs} && cat > {jobs}/{name}.sh && rm -f {jobs}/{name}.exit && "
-            f"nohup setsid sh -c 'sh {jobs}/{name}.sh > {jobs}/{name}.log 2>&1; "
-            f"echo $? > {jobs}/{name}.exit' > /dev/null 2>&1 < /dev/null & echo started {name}"
+        # The job file is written by a call of its own, and only the start is sent
+        # to the background: "a && b &" puts the whole list there, with its input
+        # taken from /dev/null, so cat wrote an empty job.
+        written = self.shell(
+            node,
+            f"mkdir -p {jobs} && cat > {jobs}/{name}.sh && test -s {jobs}/{name}.sh && echo written",
+            120.0,
+            script.encode(),
         )
-        result = self.shell(node, start, 120.0, script.encode())
+        if written.code or "written" not in written.out:
+            raise ProgrammeError(f"{node}: job {name} was not written: {written.out[-300:]}")
+        start = (
+            f"rm -f {jobs}/{name}.exit {jobs}/{name}.log; "
+            f"setsid -f nohup sh -c 'sh {jobs}/{name}.sh > {jobs}/{name}.log 2>&1; "
+            f"echo $? > {jobs}/{name}.exit' > /dev/null 2>&1 < /dev/null; echo started {name}"
+        )
+        result = self.shell(node, start, 120.0)
         if result.code:
             raise ProgrammeError(f"{node}: job {name} did not start: {result.out[-300:]}")
 
