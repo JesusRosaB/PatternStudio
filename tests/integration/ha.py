@@ -153,22 +153,24 @@ def docker(
     check: bool = True,
     limit_s: float = 300,
     env: dict[str, str] | None = None,
+    stderr_apart: bool = False,
 ) -> Any:
-    """``env``: variables added to those of this process."""
+    """``env``: variables added to those of this process. ``stderr_apart``: stderr in ``.stderr``, not mixed
+    into ``.stdout``."""
     done = subprocess.run(
         ["docker", *with_label(args)],  # labelled only under the lab runner
         env=None if env is None else {**os.environ, **env},
         input=stdin,
         stdin=subprocess.DEVNULL if stdin is None else None,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE if stderr_apart else subprocess.STDOUT,
         check=False,
         encoding="utf-8",
         errors="replace",
         timeout=limit_s,
     )
     if check and done.returncode:
-        raise RuntimeError(f"docker {args[0]} {args[-1]}: {done.stdout[-3000:]}")
+        raise RuntimeError(f"docker {args[0]} {args[-1]}: {done.stdout[-3000:]}{done.stderr or ''}")
     return done
 
 
@@ -279,11 +281,25 @@ class HaStack:
         """Python code in the container for clients, logged in as this user."""
         secret = password or self.env[f"PATTERNSTUDIO_{user.upper().replace('-', '_')}_PASSWORD"]
         settings = [f"--env={k}={v}" for k, v in self.connection(user, secret).items()]
-        done = docker("exec", "-i", *settings, self.client, "python", "-", *args, stdin=code)
-        # the client library writes its own lines too, and they can come after this one
+        # stdout alone: librdkafka writes its log lines to stderr, and docker exec can cut one of them in two
+        # around the line of the script (run 53291122733: "...(id hf1we1zrQB6CYi9said: TOPIC_AUTHORIZATION_FAILED
+        # \n+uLGMQQ) partition count changed...")
+        done = docker(
+            "exec",
+            "-i",
+            *settings,
+            self.client,
+            "python",
+            "-",
+            *args,
+            stdin=code,
+            stderr_apart=True,
+        )
         found = re.findall(r"^said: (.*?)\r?$", done.stdout, re.MULTILINE)
         # the whole output when the line is not there, as the test cannot tell why otherwise
-        assert len(found) == 1, f"docker exec ended with {done.returncode}: {done.stdout[-4000:]!r}"
+        assert len(found) == 1, (
+            f"docker exec ended with {done.returncode}: {done.stdout[-4000:]!r} {done.stderr[-4000:]!r}"
+        )
         return str(found[0])
 
     def connection(self, user: str, password: str) -> dict[str, str]:
