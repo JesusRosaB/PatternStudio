@@ -430,7 +430,8 @@ class KafkaCut:
                 except OSError:
                     client.close()
                     continue
-                self.sockets += [client, broker]
+                with self.lock:
+                    self.sockets += [client, broker]
                 threading.Thread(target=self._pass, args=(client, broker, _Frames()),
                                  daemon=True).start()  # fmt: skip
                 threading.Thread(target=self._pass, args=(broker, client, None),
@@ -491,7 +492,9 @@ class KafkaCut:
             with suppress(OSError):
                 server.shutdown(socket.SHUT_RDWR)
             server.close()
-        for sock in list(self.sockets):
+        with self.lock:
+            sockets = list(self.sockets)
+        for sock in sockets:
             with suppress(OSError):
                 sock.close()
 
@@ -642,6 +645,8 @@ class Traffic(threading.Thread):
             late = start + ticks * BATCH / RATE - time.monotonic()
             if late > 0:
                 self.stopping.wait(late)
+            elif late < -BATCH / RATE:  # after a long request: on at RATE, not in a burst
+                start, ticks = time.monotonic(), 0
 
     def done(self) -> None:
         self.stopping.set()
@@ -676,7 +681,12 @@ class Run:
         self.workers = 0
         self.routers = 0
         self.admin = AdminClient({"bootstrap.servers": BOOTSTRAP})
-        self._topics()
+        try:
+            self._topics()
+        except BaseException:
+            if self.kafka_cut is not None:  # its proxies listen at the ports of the next test
+                self.kafka_cut.close()
+            raise
 
     def __getitem__(self, name: str) -> str:  # what ``replicated.Api`` asks of its topics
         return self.names[name]
@@ -823,27 +833,35 @@ class Run:
         return "\n".join(out)
 
     def close(self) -> None:
-        if self.traffic is not None:
-            self.traffic.stopping.set()
-            self.traffic.join(30)
-            self.traffic.client.close()
+        """Each part on its own: one that fails leaves the others to be closed."""
+        traffic = self.traffic
+        if traffic is not None:
+            traffic.stopping.set()
+            traffic.join(30)
+            with suppress(Exception):
+                traffic.client.close()
         for stream in self.streams:
             stream.stop.set()
-            stream.client.close()
+            with suppress(Exception):
+                stream.client.close()
         for proc in self.procs:
             with suppress(Exception):
                 _kill(proc)
         for api in self.apis:
             with suppress(Exception):
                 api.kill()
-            api.http.close()
+            with suppress(Exception):
+                api.http.close()
         for receiver in self.receivers:
-            receiver.server.shutdown()
-            receiver.server.server_close()
+            with suppress(Exception):
+                receiver.server.shutdown()
+                receiver.server.server_close()
         for cut in self.answer_cuts:
-            cut.close()
+            with suppress(Exception):
+                cut.close()
         if self.kafka_cut is not None:
-            self.kafka_cut.close()
+            with suppress(Exception):
+                self.kafka_cut.close()
         if LOGS:
             target = Path(LOGS) / self.id
             target.mkdir(parents=True, exist_ok=True)
