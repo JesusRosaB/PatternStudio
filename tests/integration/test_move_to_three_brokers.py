@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import ssl
 import sys
 import time
 import uuid
@@ -245,7 +246,7 @@ class OneBroker:
         self.compose("up", "-d", "--no-build")
         self.http = httpx.Client(
             base_url=f"https://127.0.0.1:{self.api_port}",
-            verify=str(clone / "secrets" / "ca" / "api-ca.pem"),
+            verify=ssl.create_default_context(cafile=str(clone / "secrets" / "ca" / "api-ca.pem")),
             headers={"Authorization": f"Bearer {TOKEN}"},
             timeout=60,
             limits=ONE_USE,
