@@ -308,6 +308,31 @@ def test_the_source_gives_up_its_partitions_when_it_joins_again_for_a_partial_as
     assert source.assign() == set() and source.group_metadata() is None
 
 
+def test_a_failed_give_up_still_leaves_the_old_consumer() -> None:
+    """As a reconnect does: else the new consumer stays in the group without being polled, and the
+    old one reads on."""
+    cluster = FakeCluster()
+    source, made = _source(cluster)
+
+    def revoked(tps: set[tuple[str, int]]) -> None:
+        raise RuntimeError("the save failed")
+
+    source.on_rebalance(revoked, lambda tps: None)
+    made[0].rebalance("assign", [("ev", 0)])
+    source.poll()
+    source.resubscribe(owned_too=True)
+    with pytest.raises(RuntimeError, match="the save failed"):
+        source.poll()
+    deadline = time_module.monotonic() + 5
+    while not made[0].closed:  # in a thread of its own
+        assert time_module.monotonic() < deadline
+        time_module.sleep(0.01)
+    assert len(made) == 2 and source.assign() == set()
+    made[1].rebalance("assign", [("ev", 0)])
+    source.poll()
+    assert source.assign() == {("ev", 0)}
+
+
 # ------------------------------------------------------------------------------ asking the group
 class _Future:
     def __init__(self, value: Any) -> None:

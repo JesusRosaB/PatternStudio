@@ -703,17 +703,17 @@ class KafkaSource:
                 self.config["group.id"],
                 sorted(owned),
             )
-            try:
-                if self._revoked_cb is not None:
-                    self._revoked_cb(set(owned))  # still owned here: the worker may commit
-            finally:
-                self._release(owned)
-        old, self._consumer, self._member = self._consumer, new, None
-        # it leaves the group, so that no member of it waits for nothing; a close that hangs
-        # must not hold up the worker
-        threading.Thread(
-            target=_close_quietly, args=(old,), name="consumer-close", daemon=True
-        ).start()
+        try:
+            if owned and self._revoked_cb is not None:
+                self._revoked_cb(set(owned))  # still owned here: the worker may commit
+        finally:  # as in _move: a failed give-up must not keep both consumers in the group
+            self._release(owned)
+            old, self._consumer, self._member = self._consumer, new, None
+            # it leaves the group, so that no member of it waits for nothing; a close that hangs
+            # must not hold up the worker
+            threading.Thread(
+                target=_close_quietly, args=(old,), name="consumer-close", daemon=True
+            ).start()
 
     def reconnect(self, address: str) -> bool:
         """Read through a new consumer that starts at the broker ``address``: the leader of a
