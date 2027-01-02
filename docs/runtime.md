@@ -975,7 +975,7 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
 - **3.0 against 2.1.0.** `tests/benchmarks/compare_2_1.py --oracle-python PATH` runs each measure of design 13 of 3.0 in a fresh
   process of each version, seven times, and compares the medians; it also shows the median of the ratios of each round
   (`--kafka HOST:PORT` adds a worker on one broker). The order of the two versions changes with every round. On one x86-64
-  development PC with Windows and Python 3.12, in January 2027 (not yet on arm64):
+  development PC with Windows and Python 3.12, in January 2027 (arm64 below the notes):
 
   | Measure | 3.0 / 2.1.0 |
   |---|---|
@@ -1009,6 +1009,26 @@ Longer events, and more of them in each window or sequence, need more: a sequenc
 
   The memory per key is counted with `tracemalloc`, in bytes that Python allocates; the growth of the RSS takes one of two values on
   either side, as the arenas of the allocator fall.
+
+  On a Raspberry Pi 5 (arm64, Debian 13, Python 3.13 in a virtual environment, the files on its SD card), seven rounds, in January
+  2027, with `--kafka` on three brokers of the same board:
+
+  | Measure | 3.0 / 2.1.0 |
+  |---|---|
+  | Engine: the 18 rows | 0.97 to 1.07 |
+  | Worker: the 10 rows | 0.98 to 1.00 |
+  | Worker with an `Idempotency-Key` on every event, against 2.1.0 without | 0.88 to 0.90 with light rules; 0.97 to 0.98 with heavier ones |
+  | One server without `--db` | 0.98 to 1.00; 0.93 for `quiet` (a run of 0.2 s) |
+  | p99 from an event to its alert: one server without `--db`; a worker on Kafka | 1.01; 1.09 (median of the rounds 0.97) |
+  | Memory per key of a small window; per open sequence | 1.00; 1.00 |
+  | Start-up of one server; of a worker | 0.99; 1.07 (median of the rounds 1.00) |
+  | Memory of one server; of a worker | 1.07; 1.08 |
+  | One server with `--db`, against 2.1.0 without | 0.11 to 0.27; 0.72 for `quiet` |
+
+  **One server with `--db` on an SD card** spends most of its time in the commits of the alert log: 70 % of a run of 250 rules
+  that alert often (`a`), 0.13 s a commit. The same run with the file on tmpfs is five times faster (108 events a second instead
+  of 21), which is 0.55 of 2.1.0, as on the PC. The p99 from an event to its alert is 0.47 s there, against 4 ms without `--db`.
+  Put the database of one server on a disk, not on an SD card, when the rules alert often.
 
 A worker with too much to do says so: 503 on [`/healthz`](#is-a-worker-healthy) with `memory: ...` or `load: ...`, the same in the log, and
 `process_memory_bytes`, `engine_state_size` (open keys, over all rules), `checkpoint_ms` and `partition_lag` in the metrics.
