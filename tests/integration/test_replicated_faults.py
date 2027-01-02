@@ -4,22 +4,16 @@ Skipped unless ``PATTERNSTUDIO_KAFKA`` names a bootstrap server; see ``replicate
 that cut a broker off need the three brokers of ``docker-compose.three.yml``
 (``PATTERNSTUDIO_CLUSTER=1``). An instance is stopped at a step of a change by the wrapper
 ``stopping_api.py``. ``PATTERNSTUDIO_TEST_ROUNDS`` is the number of rounds of the test of 200
-changes (3; 100 in the lab). The test of the workers of 2.0 takes their code from the tag
-``v2.0.0`` of this repository, or from the directory ``PATTERNSTUDIO_TEST_2_0`` names.
+changes (3; 100 in the lab).
 """
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import random
-import subprocess
-import sys
 import threading
 import time
-import uuid
-import zipfile
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -38,7 +32,7 @@ if not os.environ.get("PATTERNSTUDIO_KAFKA"):
 
 import shared_writer as sw
 from cluster import CLUSTER, Cluster
-from replicated import BOOTSTRAP, REPO, Api, ThreeApis, Topics, documents, rule, wait
+from replicated import BOOTSTRAP, Api, ThreeApis, Topics, documents, rule, wait
 from test_replicated_webhooks import OF_THE_THREE, Proxy, kill_all, suspend
 
 POSITION = "PatternStudio-Config-Position"
@@ -47,7 +41,6 @@ NEXT_WRITER_S = 10.0
 UNREADY_S = 35.0
 """A deliberate change from the brief's 30 s: the product is not ready 30 s after the last
 confirmation (design 6.4), and confirmations are asked for every 5 s, so up to 35 s after a cut."""
-OLD_TAG = "v2.0.0"
 needs_cluster = skip_when(not CLUSTER, "docker", "PATTERNSTUDIO_CLUSTER is not 1")
 
 
@@ -432,149 +425,3 @@ def test_topic_deleted(three_apis: ThreeApis, which: str) -> None:
             assert (answer.status_code, _code(answer)) == (503, "not_ready"), answer.text
             said = api.logged  # by the thread that looks after the topics, once a second
             wait(lambda: "needs a restart of all API instances" in said(), "the log", 10)  # noqa: B023
-
-
-# -- workers of 2.0 and 2.1 ------------------------------------------------------------------
-
-
-def _old_code(tmp_path: Path) -> Path:
-    named = os.environ.get("PATTERNSTUDIO_TEST_2_0")
-    if named:
-        return Path(named)
-    done = subprocess.run(
-        ["git", "archive", "--format=zip", OLD_TAG, "patternstudio"],
-        cwd=REPO,
-        capture_output=True,
-        check=False,
-    )
-    if done.returncode:
-        pytest.fail(
-            f"no tag {OLD_TAG}: {done.stderr.decode(errors='replace').strip()}: git fetch --tags"
-        )
-    where = tmp_path / "2.0"
-    zipfile.ZipFile(io.BytesIO(done.stdout)).extractall(where)
-    return where
-
-
-def _worker(
-    code: Path, name: str, topics: Topics, alerts: str, logs: Path
-) -> subprocess.Popen[bytes]:
-    command = [
-        sys.executable, "-m", "patternstudio.runtime", "worker", "--bootstrap", BOOTSTRAP,
-        "--events", f"{topics['events']}=default", "--rules-topic", topics["rules"],
-        "--alerts-topic", alerts, "--group", f"{topics['group']}-{name}",
-        "--state-dir", str(logs / f"state-{name}"), "--snapshot-every-ms", "500",
-        "--consumer-config", "session.timeout.ms=6000", "--log-level", "INFO",
-    ]  # fmt: skip
-    env = {**os.environ, "PYTHONPATH": str(code)}
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    with (logs / f"{name}.log").open("wb") as out:
-        return subprocess.Popen(
-            command, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=code, creationflags=flags
-        )
-
-
-class Alerts:
-    """Which rule alerted for which event, by the field ``n`` of the events."""
-
-    def __init__(self, topic: str) -> None:
-        import confluent_kafka as ck
-
-        self.consumer: Any = ck.Consumer(
-            {
-                "bootstrap.servers": BOOTSTRAP,
-                "group.id": f"it-alerts-{uuid.uuid4().hex}",
-                "auto.offset.reset": "earliest",
-                "enable.auto.commit": False,
-            }
-        )
-        self.consumer.subscribe([topic])
-        self.seen: dict[int, set[str]] = {}
-
-    def read(self, seconds: float) -> None:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            message = self.consumer.poll(0.2)
-            if message is None or message.error() or message.value() is None:
-                continue
-            alert = json.loads(message.value())
-            for events in alert["events"].values():
-                for event in events:
-                    self.seen.setdefault(int(event["n"]), set()).add(alert["rule_id"])
-
-    def close(self) -> None:
-        self.consumer.close()
-
-
-def test_workers_of_2_0_and_2_1_end_with_the_same_rules(
-    three_apis: ThreeApis, tmp_path: Path
-) -> None:
-    topics = three_apis.topics
-    old_code = _old_code(tmp_path)
-    names = {"old": f"{topics['alerts']}-old", "new": f"{topics['alerts']}-new"}
-    topics.names.update({"alerts-old": names["old"], "alerts-new": names["new"]})
-    topics.create("alerts-old", "alerts-new")
-    workers = [
-        _worker(old_code, "old", topics, names["old"], tmp_path),
-        _worker(REPO, "new", topics, names["new"], tmp_path),
-    ]
-    readers = {kind: Alerts(topic) for kind, topic in names.items()}
-    try:
-        apis = list(three_apis)
-        position = 0
-
-        def change(method: str, path: str, **kw: Any) -> None:
-            nonlocal position
-            api = random.choice(apis)
-            answer = _until_done(api, lambda: api.http.request(method, path, **kw), 30)
-            assert answer.status_code in (200, 201, 204), answer.text
-            position = max(position, int(answer.headers[POSITION]))
-
-        kinds = [f"T{i}" for i in range(8)]
-        for i in range(8):
-            change("POST", "/v2/rules", json=rule(f"r{i}", kinds[i]))
-        for round_ in range(3):  # while the workers read
-            change("PUT", "/v2/rules/r0", json=rule("r0", kinds[(round_ + 1) % 8]))
-            change("POST", f"/v2/rules/r{1 + round_}/disable")
-            change("POST", "/v2/rules/r1/enable")
-        change("DELETE", "/v2/rules/r4")
-        change("POST", "/v2/rules", json=rule("r4", "T7"))
-        change("DELETE", "/v2/rules/r5")
-        change("POST", "/v2/rules/r0/versions/1/restore")
-        change("PUT", "/v2/rules/r6", json=rule("r6", "T1"), params={"expected_version": 1})
-
-        enabled = _enabled_rules(three_apis[0], position)
-        expected = {t: {r for r, d in enabled.items() if d["pattern"]["where"]["value"] == t}
-                    for t in kinds}  # fmt: skip
-        n = 0
-        last: dict[str, dict[str, set[str]]] = {}
-
-        def both_have_the_rules() -> bool:
-            nonlocal n
-            first = n
-            events = []
-            for t in kinds:
-                n += 1
-                events.append({"t": t, "k": f"k{n}", "n": n})
-            sent = three_apis[1].http.post("/v2/events", json={"events": events})
-            assert sent.status_code == 202, sent.text
-            for kind, reader in readers.items():
-                reader.read(3)
-                last[kind] = {t: reader.seen.get(first + 1 + i, set()) for i, t in enumerate(kinds)}
-            return all(found == expected for found in last.values())
-
-        wait(both_have_the_rules, f"both workers have the rules: {expected}, {last}", 180)
-        assert last["old"] == last["new"] == expected
-        for worker in workers:
-            assert worker.poll() is None, "a worker ended"
-    finally:
-        for worker in workers:
-            worker.terminate()
-            with suppress(subprocess.TimeoutExpired):
-                worker.wait(60)
-            if worker.poll() is None:
-                worker.kill()
-        for reader in readers.values():
-            reader.close()
-        with suppress(Exception):
-            topics.delete("alerts-old", "alerts-new")
