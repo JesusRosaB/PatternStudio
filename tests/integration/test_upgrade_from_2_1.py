@@ -1294,10 +1294,14 @@ def _run_steps(cluster: Cluster, report: Report) -> None:
     lines = guide_block("<!-- upgrade: step 3 -->", "bash").strip().splitlines()
     assert [line.split()[:4] for line in lines] == [
         ["PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once", "ha", "up", "-d"],
-        ["ha", "logs", "api", "|"],
+        ["until", "ha", "logs", "api"],
         ["ha", "up", "-d", "--no-deps"],
     ], lines
     once = dict([lines[0].split()[0].split("=", 1)])
+    # line 2: until "ha logs api | grep -E 'PATTERN'" finds a line; then the last line, not before
+    found = re.fullmatch(r"until ha logs api \| grep -E '([^']+)'; do sleep 5; done", lines[1])
+    assert found, lines[1]
+    done_or_not = re.compile(found.group(1))
     again = [w for w in lines[2].split()[1:] if w != "--build"]
 
     def step3() -> None:
@@ -1305,10 +1309,16 @@ def _run_steps(cluster: Cluster, report: Report) -> None:
             cluster.compose(node, "2.1", "stop", "api")
         first = NODES[0]
         cluster.compose(first, "3.0", "up", "-d", "--no-deps", "api", env=once)
-        _wait(lambda: cluster.serves(first), "the first API of 3.0 is ready", 240)
-        said = cluster.logs(cluster.container(first, "api"))
+        container = cluster.container(first, "api")
+        _wait(
+            lambda: done_or_not.search(cluster.logs(container)),
+            "line 2 of step 3 of the guide",
+            300,
+        )
+        said = cluster.logs(container)
+        assert "cannot start" not in said, said[-3000:]
         assert "they are written again, signed" in said, said[-3000:]
-        cluster.compose(first, "3.0", *again)
+        cluster.compose(first, "3.0", *again)  # at once, as the guide
         for node in NODES:
             if node != first:
                 cluster.compose(node, "3.0", "up", "-d", "--no-deps", "api")

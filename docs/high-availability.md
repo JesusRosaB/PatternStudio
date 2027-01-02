@@ -728,16 +728,25 @@ the first API of 3.0 is ready; producers that write to Kafka do not notice. Then
 <!-- upgrade: step 3 -->
 ```bash
 PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once ha up -d --build --no-deps api
-ha logs api | grep -E 'they are written again, signed|config topic'
+until ha logs api | grep -E 'start this instance again without|cannot start'; do sleep 5; done
 ha up -d --no-deps --force-recreate api
 ```
 
 The first API of 3.0 moves the config topic to format 2 in one transaction ([Secret key](#secret-key), From 2.1), and writes every
 rule again, signed and as `ir_version` 3: `rules topic 'patternstudio.rules' holds records that are not signed with the key ...; they
 are written again, signed`. The workers find each rule equal to the one that they run, and keep its state. It does so only because
-`PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` asks for it, and only while no record of the rules topic is signed
-([Signed rules](#signed-rules)). The last line starts the same API again without the setting: never leave it set. Then `ha up -d
---build --no-deps api` on the other two machines, without the setting. From now on an API of 2.1 does not start: `the config topic has format 2, this release
+`PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED=once` asks for it, and only while no record of the rules topic and no route is signed
+([Signed rules](#signed-rules)). The second line waits, for minutes with many rules, until the API says that it is done:
+`the rules (N) and routes (M) of config topic 'patternstudio.config' are signed: start this instance again without
+PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED`, or that it cannot start. Run the last line only then: it starts the same API again
+without the setting, which must never stay. Then `ha up -d --build --no-deps api` on the other two machines, without the setting.
+
+If the second line shows `cannot start`, the API stopped before it had signed every rule (a broker that did not answer, for
+instance; the line says why). Run the last line all the same, and read the log of the API that it starts: `... they are NOT
+signed ...` names the rules that are still not signed. If it names every rule, nothing was signed: run the three lines again.
+If it names only some, the setting no longer works (part of the rules topic is signed): write each rule that it names again
+through an API, as step 3 of [A new key pair](#signed-rules) says (switch it off and on, or `PUT` it with a changed
+`description`), until a start of an API names none. From now on an API of 2.1 does not start: `the config topic has format 2, this release
 knows up to 1`. The windows of 2.1 are listed with `"emit": "every_event"`, and the webhooks with `"signed": false`.
 
 **Going back after step 3, once, with the open state lost.** Only with the export of step 0: changes of rules and webhooks made since

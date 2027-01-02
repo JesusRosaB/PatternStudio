@@ -507,6 +507,24 @@ def test_the_plain_copy_of_the_config_topic_is_kept_private_and_removed() -> Non
     assert "sudo shred -u /srv/patternstudio/backup/config-2.1.tsv" in step_6
 
 
+def test_step_3_waits_until_the_rules_are_signed() -> None:
+    """docs/high-availability.md, step 3 of "Upgrade from 2.1": the API is started again without the
+    setting only after it said that it is done (or cannot start); a
+    start that ended midway has its way out."""
+    guide = (ROOT / "docs" / "high-availability.md").read_text(encoding="utf-8")
+    block = guide.partition("<!-- upgrade: step 3 -->")[2].partition("```bash\n")[2]
+    lines = block.partition("```")[0].strip().splitlines()
+    assert lines[1] == (
+        "until ha logs api | grep -E 'start this instance again without|cannot start'; "
+        "do sleep 5; done"
+    )
+    # the line itself: tests/unit/api/test_rule_signing_api.py, test_head_rules_republished_signed
+    after = " ".join(block.partition("```")[2].partition("**Going back")[0].split())
+    assert (
+        "If the second line shows `cannot start`" in after and "run the three lines again" in after
+    )
+
+
 def test_a_stolen_key_is_not_given_as_the_key_before() -> None:
     """docs/high-availability.md, "A new key pair": an API signs again what the key before signed,
     so after a theft that key must not be given; the rules are looked at and saved again instead."""

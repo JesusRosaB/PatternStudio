@@ -93,6 +93,9 @@ def test_head_rules_republished_signed(
             assert json.loads(entry.value)["ir_version"] == 3, rule_id
     assert "not signed with the key" in caplog.text
     assert "did not come through the config topic" not in caplog.text
+    # the last word of the signing, which step 3 of the guide waits for
+    done = "are signed: start this instance again without PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED"
+    assert caplog.text.index("did not hold every rule") < caplog.text.index(done)
     # the next start finds every rule signed, and writes nothing
     end = cluster_2_1.log.end_of(RULES)
     _start(cluster_2_1, SIGNER)

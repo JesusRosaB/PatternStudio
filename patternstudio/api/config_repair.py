@@ -505,6 +505,12 @@ def repair(
             *(writer.rules_topic, len(published), _some(published)),
         )
     routes = _resign_routes(writer, state, until, first) if signer is not None else []
+    if first:  # the line that step 3 of the upgrade waits for
+        log.warning(
+            "the rules (%d) and routes (%d) of config topic %r are signed: start this instance "
+            "again without PATTERNSTUDIO_API_RULES_SIGN_UNSIGNED",
+            *(len(published), len(routes), writer.config_topic),
+        )
     return RepairReport(published, foreign, unsigned, untrusted, routes)
 
 
