@@ -76,6 +76,7 @@ class _Setup:
         self.clock = _Clock()
         self.state = ConfigState()
         self.looks = 0
+        self.judged = 0
         self.look = self.log.probe(self.clock)
         self.made: list[ConfigFollower] = []
 
@@ -98,8 +99,16 @@ class _Setup:
             "check_every_s": 0.02,
             "monotonic": self.clock,
         } | kw
-        self.made.append(ConfigFollower(BOOTSTRAP, T, self.state, **options))
-        return self.made[-1]
+        reader = ConfigFollower(BOOTSTRAP, T, self.state, **options)
+        judge = reader._judge
+
+        def judged(view: View, asked_at: int) -> None:
+            judge(view, asked_at)
+            self.judged += 1
+
+        reader._judge = judged  # type: ignore[method-assign]
+        self.made.append(reader)
+        return reader
 
     def start(self, **kw: Any) -> ConfigFollower:
         reader = self.follower(**kw)
@@ -108,9 +117,11 @@ class _Setup:
         return reader
 
     def more_looks(self, n: int = 3) -> None:
-        """Until answers to questions asked from now on were used."""
-        before = self.looks
-        until(lambda: self.looks >= before + n, "looks at the brokers")
+        """Until answers to questions asked from now on were used: judged by the thread that reads,
+        not only got. A test that moves the clock after an answer was got, but before it was
+        judged, would give the reader a later time of the answer than the test means."""
+        before = self.judged
+        until(lambda: self.judged >= before + n, "answers of the brokers judged")
 
     def readers(self) -> int:
         """How many clients were made to follow the topic (one more is made for the start)."""
